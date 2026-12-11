@@ -120,6 +120,44 @@ fn read_back(rs: &egui_wgpu::RenderState, t: &Target, size: [u32; 2]) -> egui::C
     egui::ColorImage::new([w as usize, h as usize], pixels)
 }
 
+/// A local recorder can read complete RGBA frames without a display server.
+/// Read back the GPU only while a reader is attached. A stalled recorder
+/// loses its connection instead of freezing Play or desynchronizing frames.
+#[cfg(target_os = "linux")]
+struct FrameSocket {
+    listener: std::os::unix::net::UnixListener,
+    writer: Option<std::os::unix::net::UnixStream>,
+}
+
+#[cfg(target_os = "linux")]
+impl FrameSocket {
+    fn bind(path: std::ffi::OsString) -> std::io::Result<Self> {
+        let listener = std::os::unix::net::UnixListener::bind(path)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self { listener, writer: None })
+    }
+
+    fn connected(&mut self) -> bool {
+        if self.writer.is_none() {
+            if let Ok((writer, _)) = self.listener.accept() {
+                if writer.set_write_timeout(Some(Duration::from_secs(2))).is_ok() {
+                    self.writer = Some(writer);
+                }
+            }
+        }
+        self.writer.is_some()
+    }
+
+    fn send(&mut self, image: &egui::ColorImage) {
+        use std::io::Write;
+        if let Some(writer) = self.writer.as_mut() {
+            if writer.write_all(image.as_raw()).is_err() {
+                self.writer = None;
+            }
+        }
+    }
+}
+
 /// Runs the app until it asks to close; returns the exit code.
 pub fn run<A: eframe::App>(
     config: egui_wgpu::WgpuConfiguration,
@@ -150,6 +188,14 @@ pub fn run<A: eframe::App>(
     ];
     let points = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
     let frame = rs.as_ref().map(|rs| target(rs, size));
+    #[cfg(target_os = "linux")]
+    let mut recorder = match std::env::var_os("RUSTUDIO_FRAME_SOCKET").map(FrameSocket::bind).transpose() {
+        Ok(socket) => socket,
+        Err(e) => {
+            eprintln!("RUSTUDIO_FRAME_SOCKET: {e}");
+            return 1;
+        }
+    };
     let mut app = make(&ctx, rs.clone());
     let start = rustudio_core::sim_clock::now();
     // RUSTUDIO_HEADLESS_HZ: another display rate (a 144 Hz monitor's vsync).
@@ -253,8 +299,16 @@ pub fn run<A: eframe::App>(
                 renderer.free_texture(id);
             }
             drop(renderer);
-            if !shots.is_empty() {
+            #[cfg(target_os = "linux")]
+            let streaming = recorder.as_mut().is_some_and(FrameSocket::connected);
+            #[cfg(not(target_os = "linux"))]
+            let streaming = false;
+            if streaming || !shots.is_empty() {
                 let image = Arc::new(read_back(rs, t, size));
+                #[cfg(target_os = "linux")]
+                if let Some(socket) = &mut recorder {
+                    socket.send(&image);
+                }
                 for user_data in shots {
                     events.push(egui::Event::Screenshot {
                         viewport_id: egui::ViewportId::ROOT,
