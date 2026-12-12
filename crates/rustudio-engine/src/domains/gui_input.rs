@@ -947,6 +947,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| w.mode == RunMode::Edit)))?,
     )?;
     g.set(
+        "is_play",
+        lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| w.mode == RunMode::Play)))?,
+    )?;
+    g.set(
         "topbar_inset",
         lua.create_function(|lua, ()| {
             let w = world(lua)?;
@@ -1706,7 +1710,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 let d = w.d();
                 let dm = d.dom.root_ref();
                 let k_sheet = rbx_dom_weak::ustr("StyleSheet");
-                let live: Vec<(Ref, Ref, Ref)> = list
+                let mut live: Vec<(Ref, Ref, Ref, usize)> = list
                     .iter()
                     .filter_map(opt_inst)
                     .filter_map(|link| {
@@ -1719,7 +1723,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         // The sheet can live in storage. Its link must be in a
                         // styling tree (Studio's service-scope measurements).
                         let mut top = root;
+                        let mut depth = 0;
                         while top != dm {
+                            depth += 1;
                             let node = d.dom.get_by_ref(top)?;
                             if node.parent() == dm {
                                 if !matches!(node.class.as_str(), "Workspace" | "Players" | "StarterGui" | "Lighting" | "CoreGui")
@@ -1731,16 +1737,19 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                             }
                             top = node.parent();
                         }
-                        d.is_ancestor(dm, sheet).then_some((link, sheet, root))
+                        d.is_ancestor(dm, sheet).then_some((link, sheet, root, depth))
                     })
                     .collect();
+                // Later values win when merging. A nested link overrides
+                // its ancestor independently of Lua table traversal order.
+                live.sort_by_key(|&(_, _, _, depth)| depth);
                 let mut roots: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<Ref>> = Default::default();
-                for &(_, sheet, root) in &live {
+                for &(_, sheet, root, _) in &live {
                     roots.entry(sheet).or_default().insert(root);
                 }
                 let mut seen: rustc_hash::FxHashSet<(Ref, Ref)> = Default::default();
                 live.into_iter()
-                    .map(|(link, sheet, root)| {
+                    .map(|(link, sheet, root, _)| {
                         let same_root = !seen.insert((sheet, root));
                         let set = &roots[&sheet];
                         let mut covered = same_root;

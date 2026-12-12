@@ -896,7 +896,9 @@ local function col_compute(entry)
 end
 
 local function col_refresh_entry(entry)
-	if entry.dead then return end
+	-- A frame refresh must not pull later additions ahead of the queued
+	-- initial snapshot or deliver them twice before its first callback.
+	if entry.dead or entry.initializing then return end
 	if rs.is_destroyed(entry.root) then
 		entry.dead = true
 		entry.members = {}
@@ -933,10 +935,11 @@ local function col_refresh_entry(entry)
 	end
 end
 
-function M.collections_hook(kind, id, inst, extra)
+function M.collections_hook(kind, id, inst, extra, parent)
 	if kind == "first_added" then
 		local entry = col_list[id]
 		if not entry or entry.dead then return end
+		entry.initializing = nil
 		local cb = entry.cbs.OnAdded
 		if cb then
 			for _, m in table.clone(entry.order) do
@@ -978,10 +981,17 @@ function M.collections_hook(kind, id, inst, extra)
 	for _, cid in col_order do
 		local entry = col_list[cid]
 		if entry and not entry.dead then
+			-- Ignore changes made outside this collection. An exit can
+			-- remove old members, but never counts as an in-scope write.
+			local inside = parent and (parent == entry.root or parent:IsDescendantOf(entry.root))
+			if not inside and (kind ~= "move" or inst:IsDescendantOf(entry.root)) then
+				alive += 1
+				continue
+			end
 			col_refresh_entry(entry)
 			if not entry.dead then
 				alive += 1
-				if (kind == "move" or kind == "prop") and entry.cbs.OnChanged and extra ~= nil then
+				if inside and (kind == "move" or kind == "prop") and entry.cbs.OnChanged and extra ~= nil then
 					if entry.members[inst] and rs.query_matches(entry.root, entry.query, inst) then
 						task.spawn(entry.cbs.OnChanged, inst, extra)
 					end
@@ -1070,6 +1080,7 @@ function M.CreateCollection(self, ...)
 		members = {},
 		order = {},
 		dead = false,
+		initializing = true,
 		cbs = {},
 		handle = nil,
 	}

@@ -710,6 +710,21 @@ impl Ord for TimerHeapKey {
     }
 }
 
+/// A task and a signal queued at the same resumption point share FIFO order.
+/// Record the gap in the signal vector instead of sorting or adding a second
+/// queue entry to every signal fire. Children inherit the invoking depth.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DeferPoint {
+    after_events: usize,
+    depth: u32,
+}
+
+impl DeferPoint {
+    fn at(w: &World) -> Self {
+        Self { after_events: w.events.len(), depth: w.defer_depth + 1 }
+    }
+}
+
 #[derive(Default)]
 struct Sched {
     /// Active pending timers by monotonic id (O(1) cancel/remove).
@@ -720,7 +735,7 @@ struct Sched {
     /// Number of active legacy timers in `timer_map` or `ready`.
     legacy_count: usize,
     ready: VecDeque<(u64, Timer)>,
-    deferred: VecDeque<(u64, SchedThread, Vec<Value>)>,
+    deferred: VecDeque<(u64, SchedThread, Vec<Value>, DeferPoint)>,
     /// O(1) active state lookup by thread pointer (`co as usize`).
     thread_states: rustc_hash::FxHashMap<usize, (&'static str, u64)>,
     /// Lazy tombstones for cancelled entries currently sitting in `ready` or `deferred`.
@@ -809,26 +824,22 @@ impl Sched {
         self.timer_heap.push(TimerHeapKey { at, id });
     }
 
-    fn push_deferred(&mut self, thread: Thread, args: Vec<Value>) {
+    fn push_deferred(&mut self, thread: Thread, args: Vec<Value>, point: DeferPoint) {
         if self.drop_deferred {
             return;
         }
         self.next_id += 1;
         let id = self.next_id;
         self.thread_states.insert(thread.to_pointer() as usize, ("deferred", id));
-        self.deferred.push_back((id, SchedThread::Handle(thread), args));
+        self.deferred.push_back((id, SchedThread::Handle(thread), args, point));
     }
 
     #[inline]
-    fn push_deferred_slot(&mut self, state: *mut mlua::ffi::lua_State, slot: i32) {
-        if self.drop_deferred {
-            self.free_slot(slot);
-            return;
-        }
+    fn push_deferred_slot(&mut self, state: *mut mlua::ffi::lua_State, slot: i32, point: DeferPoint) {
         self.next_id += 1;
         let id = self.next_id;
         self.thread_states.insert(state as usize, ("deferred", id));
-        self.deferred.push_back((id, SchedThread::Slot { state, slot }, Vec::new()));
+        self.deferred.push_back((id, SchedThread::Slot { state, slot }, Vec::new(), point));
     }
 
     #[inline]
@@ -987,12 +998,12 @@ impl Sched {
         self.timer_heap.push(TimerHeapKey { at, id });
     }
 
-    fn drain_deferred(&mut self, freed_slots_out: &mut Vec<i32>) -> Vec<(SchedThread, Vec<Value>)> {
+    fn drain_deferred(&mut self, freed_slots_out: &mut Vec<i32>) -> Vec<(SchedThread, Vec<Value>, DeferPoint)> {
         if self.deferred.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(self.deferred.len());
-        while let Some((id, th, args)) = self.deferred.pop_front() {
+        while let Some((id, th, args, point)) = self.deferred.pop_front() {
             if self.cancelled.remove(&id) {
                 if let Some(slot) = th.slot() {
                     self.free_slot(slot);
@@ -1004,7 +1015,7 @@ impl Sched {
             if self.thread_states.get(&key).is_some_and(|(_, eid)| *eid == id) {
                 self.thread_states.remove(&key);
             }
-            out.push((th, args));
+            out.push((th, args, point));
         }
         out
     }
@@ -1199,6 +1210,7 @@ fn sweep_dyn_sig_names(lua: &Lua) {
     }
     let is_slot = |u: &rbx_dom_weak::Ustr| u.as_str().starts_with(DYN_SIG_MARK);
     live.extend(s.conns.iter().filter(|(k, v)| is_slot(&k.1) && !v.is_empty()).map(|(k, _)| k.1));
+    live.extend(s.retired.keys().filter(|k| is_slot(&k.1)).map(|k| k.1));
     live.extend(s.waiters.iter().filter(|(k, v)| is_slot(&k.1) && !v.is_empty()).map(|(k, _)| k.1));
     let freed = w.dyn_sigs.release_unused(&live);
     if freed.is_empty() {
@@ -1228,12 +1240,12 @@ struct Signals {
     /// Monotonic counter bumped on every disconnect so multi-handler `deliver` skips O(N) live checks
     /// with a single atomic load (zero AppData borrow inside handler loops).
     disconnect_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Destroy disconnects these handlers from future fires. A queued
-    /// AncestryChanged can still deliver through the last pre-Destroy sequence.
-    destroyed_ancestry: rustc_hash::FxHashMap<Ref, (u64, Vec<Conn>)>,
+    /// Destroy disconnects future fires, but unlike explicit Disconnect it
+    /// leaves already queued callbacks eligible through this sequence.
+    retired: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), (u64, Vec<Conn>)>,
     /// can look up handlers without walking the other instances' signals.
     conn_names: rustc_hash::FxHashMap<Ref, Vec<rbx_dom_weak::Ustr>>,
-    /// Active and queued AncestryChanged handlers by their callback's script.
+    /// Active and queued handlers by their callback's script.
     /// Destroy can stop a script without inspecting other scripts' callbacks.
     script_connections: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), usize>>,
     /// Pre-connect invocations queued for reliable `RemoteEvent`s while no
@@ -1285,7 +1297,7 @@ impl Signals {
 
     fn remove_connections(&mut self, key: &(Ref, rbx_dom_weak::Ustr), retired: bool, mut remove: impl FnMut(&Conn) -> bool) -> bool {
         let list: &mut Vec<Conn> = if retired {
-            let Some((_, list)) = self.destroyed_ancestry.get_mut(&key.0) else { return false };
+            let Some((_, list)) = self.retired.get_mut(key) else { return false };
             list
         } else {
             let Some(arc) = self.conns.get_mut(key) else { return false };
@@ -1385,7 +1397,7 @@ fn prune_listener(lua: &Lua, r: Ref) {
             }
         }
     }
-    if w.listening.contains(&r) && !s.destroyed_ancestry.contains_key(&r) {
+    if w.listening.contains(&r) {
         w.listening.remove(&r);
         w.forget_layout_listener(r);
     }
@@ -2427,7 +2439,7 @@ impl UserData for LConn {
                                     let empty = {
                                         let mut s = signals(lua)?;
                                         let mut e = s.remove_conn_by_id(&this.key, this.id);
-                                        if this.key.1 == rustudio_core::ukey!("AncestryChanged") {
+                                        if !s.retired.is_empty() {
                                             e |= s.remove_connections(&this.key, true, |c| c.id == this.id);
                                         }
                                         e
@@ -2473,7 +2485,7 @@ impl UserData for LConn {
                         let empty = {
                             let mut s = signals(lua)?;
                             let mut e = s.remove_conn_by_id(&this.key, this.id);
-                            if this.key.1 == rustudio_core::ukey!("AncestryChanged") {
+                            if !s.retired.is_empty() {
                                 e |= s.remove_connections(&this.key, true, |c| c.id == this.id);
                             }
                             e
@@ -2497,12 +2509,11 @@ impl UserData for LConn {
                                     let conn = p.read_unaligned();
                                     let res = Lua::rs_fast_app_mut::<SLOT_SIGNALS, Signals, _>(l, |s| {
                                         let mut e = s.remove_conn_by_id(&conn.key, conn.id);
-                                        if conn.key.1 == rustudio_core::ukey!("AncestryChanged") {
+                                        if !s.retired.is_empty() {
                                             e |= s.remove_connections(&conn.key, true, |c| c.id == conn.id);
                                         }
                                         if e {
                                             !s.has_listener(conn.key.0)
-                                                && !s.destroyed_ancestry.contains_key(&conn.key.0)
                                         } else {
                                             false
                                         }
@@ -6038,6 +6049,17 @@ fn fire_parent_signals_slice_ex(
     let parent = if ancestry.is_empty() { Value::Nil } else { inst_value(lua, new_parent)? };
     domains::services::note_collection_event(lua, "move", r, Some("Parent"));
     let mut w = world(lua)?;
+    // A rule's owner changes at reparent time. Waiting for a class-watch
+    // callback would put this signal a full round behind the Parent write.
+    if (w.listening.contains(&old) || w.listening.contains(&new_parent))
+        && w.d().dom.get_by_ref(r).is_some_and(|i| i.class == "StyleRule")
+    {
+        for owner in [old, new_parent] {
+            if w.listening.contains(&owner) && w.d().dom.get_by_ref(owner).is_some_and(|i| doc::is_a(&i.class, "StyleBase")) {
+                w.fire(owner, "StyleRulesChanged", vec![]);
+            }
+        }
+    }
     if old.is_some() {
         w.fire(old, "ChildRemoved", vec![me.clone()]);
         for (a, name, v) in fires {
@@ -7654,7 +7676,7 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
             if s.remove_connections(&key, false, remove) {
                 changed.push(key.0);
             }
-            if include_retired && key.1 == rustudio_core::ukey!("AncestryChanged") {
+            if include_retired && !s.retired.is_empty() {
                 s.remove_connections(&key, true, remove);
             }
         }
@@ -7755,7 +7777,7 @@ fn retain_scheduled_states(lua: &Lua, mut keep: impl FnMut(*mut mlua::ffi::lua_S
             false
         }
     });
-    deferred.retain(|(_, th, _)| {
+    deferred.retain(|(_, th, _, _)| {
         if keep(th.state()) {
             true
         } else {
@@ -7796,7 +7818,7 @@ fn retain_scheduled_states(lua: &Lua, mut keep: impl FnMut(*mut mlua::ffi::lua_S
                 s.thread_states.insert(t.thread.ptr_usize(), (st, *id));
             }
         }
-        for (id, th, _) in &deferred {
+        for (id, th, _, _) in &deferred {
             s.thread_states.insert(th.ptr_usize(), ("deferred", *id));
         }
         s.timer_map = timer_map;
@@ -8900,7 +8922,8 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     if !listened.is_empty() {
         let mut s = signals(lua)?;
         let cutoff = s.next_id;
-        let mut retired_ancestry = false;
+        let deferred = world(lua)?.signal_mode == signal_timing::SignalMode::Deferred;
+        let mut retired = false;
         for &x in &listened {
             let Some(mut names) = s.conn_names.remove(&x) else { continue };
             let destroying = rustudio_core::ukey!("Destroying");
@@ -8912,13 +8935,13 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
                 let key = (x, name);
                 if let Some(arc) = s.conns.remove(&key) {
                     let v = std::sync::Arc::unwrap_or_clone(arc);
-                    if name == ancestry && !v.is_empty() {
-                        if let Some((_, old)) = s.destroyed_ancestry.insert(x, (cutoff, v)) {
+                    if (deferred || name == ancestry) && !v.is_empty() {
+                        if let Some((_, old)) = s.retired.insert(key, (cutoff, v)) {
                             for conn in old {
                                 s.forget_connection(&key, conn.owner);
                             }
                         }
-                        retired_ancestry = true;
+                        retired = true;
                     } else {
                         for conn in v {
                             s.forget_connection(&key, conn.owner);
@@ -8931,7 +8954,7 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
                 s.conn_names.insert(x, names);
             }
         }
-        if retired_ancestry {
+        if retired {
             s.next_id += 1;
             world(lua)?.conn_seq = s.next_id;
         }
@@ -11659,7 +11682,12 @@ impl Runtime {
                     "Cannot call task.defer on a thread that is already '{st}' in the task library"
                 )));
             }
-            sched(lua)?.push_deferred(th.clone(), it.collect());
+            let point = DeferPoint::at(&*world(lua)?);
+            if point.depth > signal_timing::MAX_REENTRANCY {
+                signal_timing::reject_defer(lua);
+            } else {
+                sched(lua)?.push_deferred(th.clone(), it.collect(), point);
+            }
             Ok(th)
         })?;
         let sched_threads = lua.create_table()?;
@@ -11669,17 +11697,21 @@ impl Runtime {
             use mlua::ffi;
             unsafe {
                 let n = ffi::lua_gettop(l);
-                if n == 1
-                    && ffi::lua_type(l, 1) == ffi::LUA_TFUNCTION
-                    && !crate::script_profiler::on()
-                    && Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.actor_owner.is_none()).unwrap_or(false)
-                {
+                let point = if n == 1 && ffi::lua_type(l, 1) == ffi::LUA_TFUNCTION && !crate::script_profiler::on() {
+                    Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
+                        (w.actor_owner.is_none() && w.defer_depth < signal_timing::MAX_REENTRANCY && !w.drop_deferred)
+                            .then(|| DeferPoint::at(w))
+                    }).flatten()
+                } else {
+                    None
+                };
+                if let Some(point) = point {
                     ffi::luaL_checkstack(l, 3, std::ptr::null());
                     let co = ffi::lua_newthread(l);
                     ffi::lua_xpush(l, co, 1);
                     let slot = Lua::rs_fast_app_mut::<SLOT_SCHED, Sched, _>(l, |s| {
                         let slot = s.alloc_slot();
-                        s.push_deferred_slot(co, slot);
+                        s.push_deferred_slot(co, slot, point);
                         slot
                     });
                     if let Some(slot) = slot {
@@ -14076,8 +14108,19 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         self.resume_due_timers(now, realtime, fixed_step);
         actor_scheduler::timers(lua, dt);
         drop(_st);
+        // On the server a timer's style changes are visible to its deferred
+        // work, not to code still running inside that timer.
+        let server_styles = lua.app_data_ref::<World>().is_some_and(|w| w.side == Side::Server && w.mode == RunMode::Play);
+        if server_styles {
+            domains::gui_input::restyle_dt(lua, dt);
+        }
         let _s2 = rustudio_core::bench::scope("rt_dispatch2");
         self.dispatch_rounds(1);
+        if server_styles {
+            // GetStyled is already current, but notifications are delivered
+            // in the post-Heartbeat flush, not in the timer's first round.
+            domains::gui_input::flush_style_signals(lua);
+        }
         drop(_s2);
         ext::flush_terrain(lua);
     }
@@ -14620,11 +14663,6 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         self.dispatch_rounds(mech::MAX_DISPATCH_ROUNDS);
     }
 
-    /// Runs deferred threads and queued signal fires for at most `max_rounds` rounds.
-    pub fn dispatch_rounds(&self, max_rounds: usize) {
-        self.dispatch_rounds_seeded(max_rounds, 0);
-    }
-
     fn event_delivery_count(lua: &Lua, events: &[(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)]) -> usize {
         let Ok(s) = signals(lua) else { return events.len() };
         let mut total = 0usize;
@@ -14643,11 +14681,14 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         total
     }
 
-    fn dispatch_rounds_seeded(&self, max_rounds: usize, seed_round: usize) {
+    /// Runs deferred threads and queued signal fires for at most `max_rounds` rounds.
+    pub fn dispatch_rounds(&self, max_rounds: usize) {
         let _flush = FloatFlushGuard::enter();
         let lua = &self.lua;
-        let mut round_count: usize = usize::from(seed_round > 0);
-        let mut round_sizes: [usize; 4] = [0, 0, 0, seed_round];
+        // Count only complete feedback rounds. The frame event itself
+        // is not a generation of the callback tree it interrupts.
+        let mut round_count = 0usize;
+        let mut round_sizes = [0usize; 4];
         for _ in 0..max_rounds {
             if let Err(e) = domains::web_social::purchase::drain_disconnects(lua) {
                 report(lua, &e);
@@ -14662,32 +14703,26 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 .map(|mut w| std::mem::take(&mut w.to_start))
                 .unwrap_or_default();
             let mut freed_slots = Vec::new();
-            let deferred: Vec<(SchedThread, Vec<Value>)> = sched(lua)
-                .map(|mut s| s.drain_deferred(&mut freed_slots))
-                .unwrap_or_default();
-            clear_sched_slots(lua, &freed_slots);
             // Fires made outside any script call (engine steps, input) that
             // the place runs immediately: run them first, at this point.
             {
                 let _sc = rustudio_core::bench::scope("dis_immediate");
                 signal_timing::flush_immediate(lua);
             }
+            let deferred = sched(lua).map(|mut s| s.drain_deferred(&mut freed_slots)).unwrap_or_default();
+            clear_sched_slots(lua, &freed_slots);
             let events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)> = lua
                 .app_data_mut::<World>()
                 .map(|mut w| std::mem::take(&mut w.events))
                 .unwrap_or_default();
-            // Threads the immediate fires just deferred (a handler's
-            // task.defer) run in this cycle too, as Roblox drains its
-            // deferred queue before the invocation point ends.
+            // Immediate listeners may themselves have queued more work.
             let more = || {
                 sched(lua).is_ok_and(|s| !s.deferred.is_empty())
                     || lua.app_data_ref::<World>().is_some_and(|w| w.actor_owner.is_none() && !w.to_start.is_empty())
             };
             if deferred.is_empty() && events.is_empty() && starting.is_empty() && !more() && !actors_ran {
                 if let Ok(mut s) = signals(lua) {
-                    let ancestry = rustudio_core::ukey!("AncestryChanged");
-                    for (r, (_, list)) in std::mem::take(&mut s.destroyed_ancestry) {
-                        let key = (r, ancestry);
+                    for (key, (_, list)) in std::mem::take(&mut s.retired) {
                         for conn in list {
                             s.forget_connection(&key, conn.owner);
                         }
@@ -14717,22 +14752,31 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     s.drop_deferred = true;
                 }
             }
-            let _sc = rustudio_core::bench::scope("dis_events");
             rustudio_core::bench::add("count: dis_events_n", events.len() as f64, 1);
-            for (r, name, args, seq, depth) in events {
-                if name.as_str() == "\0col" {
-                    domains::services::run_collection_hook(lua, &args);
-                    continue;
+            let total = events.len();
+            let mut events = events.into_iter();
+            let mut pending = deferred.into_iter();
+            loop {
+                let point = pending.as_slice().first().map(|t| t.2);
+                let end = point.map_or(total, |p| p.after_events);
+                let _sc = rustudio_core::bench::scope("dis_events");
+                let count = end.saturating_sub(total - events.len());
+                for (r, name, args, seq, depth) in events.by_ref().take(count) {
+                    if name.as_str() == "\0col" {
+                        signal_timing::deliver_collection(lua, &args, depth);
+                    } else if name.as_str().starts_with('\0') {
+                        domains::anim::run_hook(lua, name.as_str(), &args);
+                    } else {
+                        signal_timing::deliver_deferred(lua, r, name, args, seq, depth);
+                    }
                 }
-                if name.as_str().starts_with('\0') {
-                    domains::anim::run_hook(lua, name.as_str(), &args);
-                    continue;
-                }
-                signal_timing::deliver_deferred(lua, r, name, args, seq, depth);
-            }
-            drop(_sc);
-            let _sc = rustudio_core::bench::scope("dis_deferred");
-            if !deferred.is_empty() {
+                drop(_sc);
+                let Some(point) = point else { break };
+                // Keep consecutive tasks batched, including the registry-slot
+                // fast path. Work they enqueue belongs to the next round.
+                let _sc = rustudio_core::bench::scope("dis_deferred");
+                let batch = pending.as_slice().iter().take_while(|t| t.2 == point).count();
+                let prev = world(lua).map(|mut w| std::mem::replace(&mut w.defer_depth, point.depth)).ok();
                 let fast_def = !rustudio_core::bench::lua_prof_on()
                     && !crate::script_profiler::on()
                     && !rustudio_core::bench::hitch_on()
@@ -14740,7 +14784,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 let sched_tbl = lua.named_registry_value::<Table>("rs_sched_threads").ok();
                 let outermost = if fast_def { begin_budget(lua) } else { false };
                 let mut done_slots: Vec<i32> = Vec::new();
-                if fast_def && deferred.iter().all(|(_, a)| a.is_empty()) {
+                let no_args = fast_def && pending.as_slice()[..batch].iter().all(|(_, a, _)| a.is_empty());
+                let deferred = pending.by_ref().take(batch);
+                if no_args {
                     let mut batch_errors: Vec<(*mut mlua::ffi::lua_State, mlua::Error)> = Vec::new();
                     unsafe {
                         lua.exec_raw_lua(|raw| {
@@ -14748,7 +14794,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                             let cur = raw.state();
                             let has_tbl = sched_tbl.as_ref().is_some_and(|t| raw.push(t).is_ok());
                             let tbl_idx = if has_tbl { ffi::lua_gettop(cur) } else { 0 };
-                            for (th, _args) in deferred {
+                            for (th, _args, _) in deferred {
                                 let co = th.state();
                                 let slot_opt = th.slot();
                                 let cs = ffi::lua_costatus(cur, co);
@@ -14792,7 +14838,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                         }
                     }
                 } else {
-                    for (th, args) in deferred {
+                    for (th, args, _) in deferred {
                         match th {
                             SchedThread::Handle(th) => {
                                 crate::script_profiler::with_entry(
@@ -14823,8 +14869,10 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 if outermost {
                     end_budget(lua);
                 }
+                if let (Some(depth), Ok(mut w)) = (prev, world(lua)) {
+                    w.defer_depth = depth;
+                }
             }
-            drop(_sc);
             if !starting.is_empty() {
                 let _sc = rustudio_core::bench::scope("dis_start");
                 for s in starting {
@@ -14856,13 +14904,13 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// Fires an event and immediately delivers its deferred listeners before
     /// draining any remaining deferred threads/events (used for Heartbeat).
     pub fn fire_event_now_then_dispatch(&self, r: Ref, name: &str, args: Vec<Value>) {
+        // Timers have drained exactly one round. Only the frame event is
+        // due now; nested fires stay interleaved with their deferred peers.
+        let prior = self.lua.app_data_ref::<World>().map_or(0, |w| w.events.len());
         self.fire(r, name, args);
-        let events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)> = self
-            .lua
-            .app_data_mut::<World>()
-            .map(|mut w| std::mem::take(&mut w.events))
-            .unwrap_or_default();
-        let seed = Self::event_delivery_count(&self.lua, &events);
+        let events = self.lua.app_data_mut::<World>().map(|mut w| {
+            if prior == 0 { std::mem::take(&mut w.events) } else { w.events.split_off(prior) }
+        }).unwrap_or_default();
         for (er, ename, eargs, seq, depth) in events {
             if ename.as_str().starts_with('\0') {
                 domains::anim::run_hook(&self.lua, ename.as_str(), &eargs);
@@ -14870,7 +14918,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             }
             signal_timing::deliver_deferred(&self.lua, er, ename, eargs, seq, depth);
         }
-        self.dispatch_rounds_seeded(mech::MAX_DISPATCH_ROUNDS, seed);
+        self.dispatch();
     }
 }
 

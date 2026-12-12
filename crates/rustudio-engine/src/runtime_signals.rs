@@ -21,10 +21,8 @@
 //! input) run at the next `dispatch`, before deferred threads.
 //!
 //! Re-entrancy limits (Studio):
-//! - Deferred: FInt `MaxDeferReentrancyDepth` (name, value
-//! default 80); past it logs at error level
-//! "Maximum event re-entrancy depth (%d) exceeded for %s.%s"
-//!   and drops the invocation.
+//! - Deferred: handlers and task.defer share one invocation depth. A rejected
+//!   wait stays suspended; a rejected Once is consumed just like a normal fire.
 //! - Immediate: "Maximum event re-entrancy depth exceeded for {}.{} when
 //! calling {} on line {} in {}". The
 //!   depth constant for this path wasn't located; it uses the same 80.
@@ -241,22 +239,92 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Valu
     true
 }
 
+/// At the limit a Wait subscription is consumed at the fire, even though
+/// its thread cannot be resumed. Later subscriptions are unaffected.
+fn reject_waiters(s: &mut Signals, key: &(Ref, rbx_dom_weak::Ustr), seq: u64) -> usize {
+    let Some(list) = s.waiters.get_mut(key) else { return 0 };
+    let before = list.len();
+    list.retain(|(id, th)| {
+        if *id > seq { return true }
+        s.waiter_threads.remove(&(th.to_pointer() as usize));
+        false
+    });
+    let count = before - list.len();
+    if list.is_empty() { s.waiters.remove(key); }
+    count
+}
+
+fn log_waiter_cuts(w: &mut World, count: usize) {
+    for _ in 0..count {
+        w.output.push((Level::Error, format!("Maximum re-entrancy depth ({MAX_REENTRANCY}) exceeded")));
+    }
+}
+
+pub(super) fn reject_defer(lua: &Lua) {
+    let Ok(mut w) = world(lua) else { return };
+    // A Wait resumption and task.defer report at scheduling time, before
+    // the corresponding handler diagnostics at the next dispatch point.
+    if let Ok(mut s) = signals(lua) {
+        if !s.waiters.is_empty() {
+            let count = w.events.iter().filter(|e| e.4 >= MAX_REENTRANCY)
+                .map(|e| reject_waiters(&mut s, &(e.0, e.1), e.3)).sum();
+            log_waiter_cuts(&mut w, count);
+        }
+    }
+    w.output.push((Level::Error, format!("Maximum re-entrancy depth ({MAX_REENTRANCY}) exceeded calling task.defer")));
+}
+
+fn reject_signal(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), seq: u64) {
+    let Ok(mut s) = signals(lua) else { return };
+    let waits = reject_waiters(&mut s, key, seq);
+    let mut errors = Vec::new();
+    for retired in [false, true] {
+        let list = if retired {
+            s.retired.get(key).filter(|(cut, _)| seq <= *cut).map(|(_, v)| v)
+        } else {
+            s.conns.get(key).map(|v| &**v)
+        };
+        let Some(list) = list else { continue };
+        let mut once = false;
+        for c in list.iter().rev().filter(|c| c.id <= seq) {
+            errors.push(c.func.info());
+            once |= c.once;
+        }
+        if once { s.remove_connections(key, retired, |c| c.once && c.id <= seq); }
+    }
+    drop(s);
+    if waits != 0 || !errors.is_empty() { prune_listener(lua, key.0); }
+    let name = super::sig_text(lua, key.1.as_str());
+    let event = match name.strip_prefix("Changed:") {
+        Some(prop) => format!("Object.{prop}Changed"),
+        None => format!("{}.{}", class_of(lua, key.0), event_name(&name)),
+    };
+    if let Ok(mut w) = world(lua) {
+        log_waiter_cuts(&mut w, waits);
+        for info in errors {
+            let func = info.name.as_deref().filter(|n| !n.is_empty()).unwrap_or("anonymous function");
+            let line = info.line_defined.unwrap_or(0);
+            let src = info.short_src.or(info.source).unwrap_or_default();
+            w.output.push((Level::Error, format!(
+                "Maximum event re-entrancy depth exceeded for {event} when calling {func} on line {line} in {}",
+                src.trim_start_matches('='))));
+        }
+    }
+}
+
+pub(super) fn deliver_collection(lua: &Lua, args: &[Value], depth: u32) {
+    if depth >= MAX_REENTRANCY { return }
+    let prev = world(lua).map(|mut w| std::mem::replace(&mut w.defer_depth, depth + 1)).ok();
+    domains::services::run_collection_hook(lua, args);
+    if let (Some(p), Ok(mut w)) = (prev, world(lua)) { w.defer_depth = p; }
+}
+
 /// Runs a deferred fire's handlers at a resumption point; fires they make
 /// are one level deeper.
 pub fn deliver_deferred(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Value>, seq: u64, depth: u32) {
     let key = (r, name);
     if depth >= MAX_REENTRANCY {
-        if !has_handlers(lua, &key, seq) {
-            return;
-        }
-        let msg = format!(
-            "Maximum event re-entrancy depth ({MAX_REENTRANCY}) exceeded for {}.{}",
-            class_of(lua, r),
-            event_name(&super::sig_text(lua, key.1.as_str()))
-        );
-        if let Ok(mut w) = world(lua) {
-            w.output.push((Level::Error, msg));
-        }
+        reject_signal(lua, &key, seq);
         return;
     }
     let prev = world(lua).map(|mut w| std::mem::replace(&mut w.defer_depth, depth + 1)).ok();
@@ -271,9 +339,7 @@ fn has_handlers(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), seq: u64) -> bool {
     signals(lua).is_ok_and(|s| {
         s.conns.get(key).is_some_and(|v| !v.is_empty())
             || s.waiters.get(key).is_some_and(|v| !v.is_empty())
-            || key.1 == rustudio_core::ukey!("AncestryChanged")
-                && s.destroyed_ancestry
-                    .get(&key.0)
+            || s.retired.get(key)
                     .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty())
     })
 }
@@ -813,7 +879,6 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
         },
         Fallback,
     }
-    let ancestry = rustudio_core::ukey!("AncestryChanged");
     let has_sent = args.iter().any(super::table_copy::is_sent_arg);
     // An Actor's VM takes the general path: each handler thread carries its
     // phase (ConnectParallel) and resumes through actor_vm::route.
@@ -821,10 +886,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
     let plan = match unsafe {
         lua.with_fast_slot_mut::<SLOT_SIGNALS, Signals, _>(|s| {
             let has_waiters = !s.waiters.is_empty() && s.waiters.get(key).is_some_and(|w| !w.is_empty());
-            let has_retired = key.1 == ancestry
-                && !s.destroyed_ancestry.is_empty()
-                && s.destroyed_ancestry
-                    .get(&key.0)
+            let has_retired = !s.retired.is_empty() && s.retired.get(key)
                     .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty());
             if has_sent || has_waiters || has_retired || in_actor {
                 FastPlan::Fallback
@@ -1119,8 +1181,8 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                 });
             }
         }
-        if key.1 == ancestry {
-            if let Some((cutoff, v)) = s.destroyed_ancestry.get(&key.0) {
+        if !s.retired.is_empty() {
+            if let Some((cutoff, v)) = s.retired.get(key) {
                 if seq <= *cutoff {
                     for c in v.iter().filter(|c| c.id <= seq) {
                         targets.push(Target::Handler {
@@ -1172,7 +1234,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                 let still_live = {
                     let Ok(mut s) = signals(lua) else { continue };
                     let list = if retired {
-                        s.destroyed_ancestry.get(&key.0).map(|(_, l)| l)
+                        s.retired.get(key).map(|(_, l)| l)
                     } else {
                         s.conns.get(key).map(|v| &**v)
                     };
@@ -1456,6 +1518,76 @@ mod tests {
         assert_eq!(line(&out, "VALUE"), (MAX_REENTRANCY + 1).to_string(), "{out:?}");
         let errs: Vec<_> = out.iter().filter(|(l, _)| *l == Level::Error).collect();
         assert_eq!(errs.len(), 1, "{out:?}");
-        assert_eq!(errs[0].1, "Maximum event re-entrancy depth (80) exceeded for IntValue.Changed");
+        assert!(errs[0].1.starts_with("Maximum event re-entrancy depth exceeded for IntValue.Changed when calling anonymous function on line "), "{out:?}");
+    }
+
+    #[test]
+    fn deferred_tasks_and_fires_share_order_and_depth() {
+        let out = run(Some(2), r#"
+            local e, log = Instance.new('BindableEvent'), {}
+            local function mark(n) table.insert(log, n) end
+            e.Event:Connect(mark)
+            for i = 1, 128 do
+                task.defer(mark, i*3-2)
+                e:Fire(i*3-1)
+                task.defer(function() mark(i*3) end)
+            end
+            task.wait()
+            for i = 1, 384 do assert(log[i] == i) end
+            local n = 0
+            local chain = Instance.new('BindableEvent')
+            chain.Event:Connect(function()
+                n += 1
+                task.defer(function() n += 1; chain:Fire() end)
+            end)
+            chain:Fire()
+            task.wait()
+            task.wait()
+            print('DEPTH', n)
+        "#);
+        assert_eq!(line(&out, "DEPTH"), MAX_REENTRANCY.to_string());
+        assert_eq!(out.iter().filter(|(l, _)| *l == Level::Error).count(), 1, "{out:?}");
+    }
+
+    #[test]
+    fn collection_callbacks_ignore_changes_before_entry_and_between_visits() {
+        let out = run(Some(2), r#"
+            local root = Instance.new('Folder', workspace)
+            local h = game:GetService('CollectionService'):CreateCollection('.Tracked', root)
+            local log = {}
+            local function mark(v) table.insert(log, v) end
+            h.OnAdded = function() mark('added') end
+            h.OnChanged = function(_, key) mark(key) end
+            local p = Instance.new('Part')
+            p.Name = 'outside'
+            p:AddTag('Tracked')
+            task.defer(mark, 'before')
+            p.Parent = root
+            task.defer(mark, 'after')
+            task.wait()
+            p.Parent = nil
+            p.Name = 'away'
+            p.Parent = root
+            task.wait()
+            print('ORDER', table.concat(log, ','))
+        "#);
+        assert_eq!(line(&out, "ORDER"), "before,added,Parent,after,Parent", "{out:?}");
+    }
+
+    #[test]
+    fn destroyed_signal_delivers_pending_work_unless_disconnected() {
+        let out = run(Some(2), r#"
+            local e, log = Instance.new('BindableEvent'), {}
+            local function mark(n) table.insert(log, n) end
+            local removed = e.Event:Connect(mark)
+            e.Event:Once(mark)
+            e:Fire('first')
+            e:Fire('second')
+            e:Destroy()
+            removed:Disconnect()
+            task.wait()
+            print('SEEN', table.concat(log, ','))
+        "#);
+        assert_eq!(line(&out, "SEEN"), "first");
     }
 }

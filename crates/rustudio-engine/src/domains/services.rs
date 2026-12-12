@@ -4840,12 +4840,19 @@ pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) 
         Some(p) => lua.create_string(p).map(Value::String).unwrap_or(Value::Nil),
         None => Value::Nil,
     };
+    // Eligibility depends on where this write happened, not just on where
+    // the object ends up when deferred callbacks run.
+    let parent = world(lua).ok().and_then(|w| w.d().dom.get_by_ref(r).map(|i| i.parent()));
+    let parent_v = match parent.filter(|p| p.is_some()) {
+        Some(p) => match inst_value(lua, p) { Ok(v) => v, Err(_) => return },
+        None => Value::Nil,
+    };
     if let Ok(mut w) = world(lua) {
         let (seq, depth) = (w.conn_seq, w.defer_depth);
         w.events.push((
             Ref::none(),
             rbx_dom_weak::ustr("\0col"),
-            vec![kind_v, Value::Integer(0), inst_v, prop_v],
+            vec![kind_v, Value::Integer(0), inst_v, prop_v, parent_v],
             seq,
             depth,
         ));

@@ -7774,9 +7774,8 @@ impl Game {
                 }
             }
         }
-        // StyleSheets once more after every script of this frame ran
-        // (RenderStepped's last), before it is drawn: gui_input::restyle.
-        self.with_side(Side::Server, |rt, _, _| rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua));
+        // Draw newly mounted client rows styled in their first frame. The
+        // server already resolved its styles at the timer resumption point.
         for idx in 0..client_count {
             self.swap_client(idx);
             self.with_side(Side::Client, |rt, _, _| rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua));

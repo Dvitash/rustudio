@@ -84,7 +84,6 @@ local links_dirty = true -- the StyleLinks or the trees they style changed: step
 local rule_state = {
     selector_dirty = setmetatable({}, { __mode = "k" }),
     selectors_dirty = false,
-    parent = setmetatable({}, { __mode = "k" }),
     revision = setmetatable({}, { __mode = "k" }),
 }
 __rs_styles_dirty = function()
@@ -106,9 +105,6 @@ local function track(i)
             links_dirty = true
             if class == "StyleRule" then
                 rule_state.selector_dirty[i] = true
-                local p = i.Parent
-                rule_state.parent[i] = p
-                if p and p:IsA("StyleBase") then fire(p, "StyleRulesChanged") end
             end
         end
     end
@@ -134,10 +130,6 @@ local function start_tracking()
                 links_dirty = true
                 if cn == "StyleRule" then
                     rule_state.selector_dirty[i] = nil
-                    -- The deferred removal arrives after Parent has changed.
-                    local p = rule_state.parent[i]
-                    rule_state.parent[i] = nil
-                    if p and p:IsA("StyleBase") then fire(p, "StyleRulesChanged") end
                 end
             end
         end
@@ -3300,11 +3292,18 @@ end
 -- rows flashed in their class defaults for one frame otherwise).
 function M.restyle(dt)
     if not tracking then start_tracking() end
-    SQ.defer = G.is_client() and not G.is_edit()
+    SQ.defer = G.is_play()
     if dt and dt > 0 then
         step_style_transitions(dt)
     end
-    local _, style_rev, vw, vh, hover_sig = G.style_state()
+    local tree_rev, style_rev, vw, vh, hover_sig = G.style_state()
+    -- The draw-time catch-up exists for newly mounted rows. A rule edit
+    -- from a render callback alone belongs to the next PreRender pass.
+    if dt == 0 and SQ.defer and SQ.tree_rev == tree_rev then
+        SQ.defer = false
+        return
+    end
+    SQ.tree_rev = tree_rev
     G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
     SQ.defer = false
 end
@@ -5093,6 +5092,8 @@ local function step_all(dt)
     G.profile_step(12, step_fx)
     if not G.is_client() then
         G.profile_step(14, start_tracking)
+        -- Play resolves server styles after due waits, before their defers.
+        if G.is_play() then return styles_dirty end
         local has_tr = M._step_style_transitions(dt)
         G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
         return styles_dirty or has_tr
