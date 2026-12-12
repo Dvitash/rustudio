@@ -1357,7 +1357,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 || rustudio_core::doc::db()
                     .classes
                     .get(class.as_str())
-                    .is_some_and(|c| c.properties.contains_key(prop.as_str()));
+                    .is_some_and(|c| c.properties.contains_key(prop.as_str()))
+                || crate::runtime::stubs::lookup(&class, &prop)
+                    .is_some_and(|s| s.kind == rustudio_core::api::Kind::Property);
             Ok(is_prop)
         })?,
     )?;

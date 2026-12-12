@@ -90,7 +90,8 @@ impl<'a> RootIndex<'a> {
             if skip_non_ui_class(cls.as_str()) {
                 continue;
             }
-            let is_styleable = *isa_cache
+            // Path2D accepts style rules but does not inherit GuiBase2d or UIBase.
+            let is_styleable = cls == "Path2D" || *isa_cache
                 .entry((cls, k_gui))
                 .or_insert_with(|| doc::is_a(cls.as_str(), "GuiBase2d"))
                 || *isa_cache

@@ -1044,11 +1044,26 @@ struct Conn {
 }
 
 /// Maximum pre-connect invocations buffered per `(RemoteEvent, event)` before
-/// dropping and warning once (matches Roblox's RemoteEvent invocation queue).
+/// dropping invocations. Studio reports cumulative drops at powers of two.
 const REMOTE_QUEUE_LIMIT: usize = 256;
 
 fn is_remote_event_signal(name: &str) -> bool {
     matches!(name, "OnClientEvent" | "OnServerEvent")
+}
+
+fn check_remote_listener(lua: &Lua, r: Ref, name: &str) -> mlua::Result<()> {
+    if !is_remote_event_signal(name) {
+        return Ok(());
+    }
+    let w = world(lua)?;
+    if w.mode != RunMode::Edit && w.d().class_of(r).is_some_and(|c| matches!(c.as_str(), "RemoteEvent" | "UnreliableRemoteEvent")) {
+        match (w.side, name) {
+            (Side::Server, "OnClientEvent") => return Err(rt_err("OnClientEvent can only be used on the client")),
+            (Side::Client, "OnServerEvent") => return Err(rt_err("OnServerEvent can only be used on the server")),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Signal names that end in a string a script picks: GetAttributeChangedSignal
@@ -1224,7 +1239,7 @@ struct Signals {
     /// Pre-connect invocations queued for reliable `RemoteEvent`s while no
     /// listener or waiter is attached to `OnClientEvent` / `OnServerEvent`.
     remote_queue: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), VecDeque<Vec<Value>>>,
-    remote_queue_warned: rustc_hash::FxHashSet<(Ref, rbx_dom_weak::Ustr)>,
+    remote_drops: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), u64>,
 }
 impl Signals {
     fn note_name(&mut self, r: Ref, name: rbx_dom_weak::Ustr) {
@@ -1969,6 +1984,31 @@ impl World {
         } else {
             self.now.push((r, uname, args, seq));
         }
+    }
+
+    /// ValueBase.Changed is a value-only event. Property signals and
+    /// DataModel.ItemChanged still observe changes like Name and Parent.
+    fn property_changed(&mut self, r: Ref, name: &str, arg: Value) {
+        let class = self.d().class_of(r);
+        if class.is_some_and(|c| doc::is_a(&c, "ValueBase")) {
+            if name != "Value" {
+                if self.item_changed {
+                    domains::services::on_fire(self, r, "Changed", &[arg]);
+                }
+                self.fire(r, &format!("Changed:{name}"), vec![]);
+                return;
+            }
+            // Studio's deferred order differs for numeric and object values.
+            if self.signal_mode == signal_timing::SignalMode::Deferred && matches!(class.as_deref(),
+                Some("IntValue" | "NumberValue" | "IntConstrainedValue" | "DoubleConstrainedValue" | "ObjectValue"))
+            {
+                self.fire(r, "Changed:Value", vec![]);
+                self.fire(r, "Changed", vec![arg]);
+                return;
+            }
+        }
+        self.fire(r, "Changed", vec![arg]);
+        self.fire(r, &format!("Changed:{name}"), vec![]);
     }
 
     /// Queues a native frame hook right behind the frame event `after`, in
@@ -4668,6 +4708,10 @@ fn index_routed(
     // named "transparency" there (VFX Suite's buttons), not Transparency.
     let api_alias = |c: &str| rustudio_core::api::get().map_or(true, |a| a.lookup(c, key).is_some());
     if let Some(cap) = capitalized(key).filter(|c| real_member(&class, c) && api_alias(&class)) {
+        if key == "changed" && doc::is_a(class, "ValueBase") {
+            // The deprecated signal has its own identity but shares listeners.
+            return signal(lua, r, key);
+        }
         if key == "loadAsset" && class == "InsertService" {
             if let Disp::Method(method, base) = routes::route(class_u, &cap, -1).disp {
                 return Ok(Value::Function(method_fn(lua, method, base, Some("loadAsset"))?));
@@ -6011,8 +6055,7 @@ fn fire_parent_signals_slice_ex(
     for (cs, name, v) in tag_fires {
         w.fire(cs, &name, vec![v]);
     }
-    w.fire(r, "Changed", vec![pname]);
-    w.fire(r, "Changed:Parent", vec![]);
+    w.property_changed(r, "Parent", pname);
     if pre_ancestry_unequip.is_some() || !pre_ancestry_ungripped.is_empty() {
         drop(w);
         for &weld in pre_ancestry_ungripped {
@@ -6337,8 +6380,7 @@ fn store_prop_in_world(
             w.fire(r, "Changed", vec![Value::String(lua.create_string("CurrentPhysicalProperties")?)]);
             w.fire(r, "Changed:CurrentPhysicalProperties", vec![]);
         }
-        w.fire(r, "Changed", vec![pname]);
-        w.fire(r, &format!("Changed:{name}"), vec![]);
+        w.property_changed(r, name, pname);
         if part_cf_changed {
             for k in ["Position", "AssemblyCenterOfMass", "Orientation", "Rotation"] {
                 w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
@@ -6387,8 +6429,7 @@ fn fire_changed(lua: &Lua, r: Ref, key: &str) -> mlua::Result<()> {
     }
     let pname = Value::String(lua.create_string(key)?);
     let mut w = world(lua)?;
-    w.fire(r, "Changed", vec![pname]);
-    w.fire(r, &format!("Changed:{key}"), vec![]);
+    w.property_changed(r, key, pname);
     drop(w);
     domains::services::note_collection_event(lua, "prop", r, Some(key));
     Ok(())
@@ -6905,14 +6946,12 @@ fn newindex_routed(
             if !changed {
                 return Ok(());
             }
-            let pname = Value::String(lua.create_string("Name")?);
             w.dm().mark_prop(r, ustr("Name"));
             crate::spatial_grid::on_prop_written(lua, w.d(), r, "Name");
             drop(w);
             let pname = Value::String(lua.create_string("Name")?);
             let mut w = world(lua)?;
-            w.fire(r, "Changed", vec![pname]);
-            w.fire(r, "Changed:Name", vec![]);
+            w.property_changed(r, "Name", pname);
             w.record(RepOp::Name(r));
             drop(w);
             domains::services::note_collection_event(lua, "prop", r, Some("Name"));
@@ -8879,13 +8918,13 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         }
     }
     if let Ok(mut s) = signals(lua) {
-        if !s.remote_queue.is_empty() || !s.remote_queue_warned.is_empty() {
+        if !s.remote_queue.is_empty() || !s.remote_drops.is_empty() {
             let evs = [rustudio_core::ukey!("OnClientEvent"), rustudio_core::ukey!("OnServerEvent")];
             for x in std::iter::once(r).chain(order.iter().map(|x| x.0)) {
                 for ev in evs {
                     let key = (x, ev);
                     s.remote_queue.remove(&key);
-                    s.remote_queue_warned.remove(&key);
+                    s.remote_drops.remove(&key);
                 }
             }
         }
@@ -9030,8 +9069,7 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
         }
         let mut w = world(lua)?;
         if d_hears || item_changed {
-            w.fire(d, "Changed", vec![pname.clone()]);
-            w.fire(d, "Changed:Parent", vec![]);
+            w.property_changed(d, "Parent", pname.clone());
         }
         for j in targets {
             w.fire(order[j].0, "AncestryChanged", vec![child.clone(), Value::Nil]);
@@ -9076,8 +9114,8 @@ pub(crate) fn is_known_reflection_name(name: &str) -> bool {
         let mut s = rustc_hash::FxHashSet::default();
         for &k in &[
             "nil", "function", "EventInstance", "bool", "int", "int32", "int64", "uint",
-            "float", "double", "string", "void", "Variant", "Tuple", "Array", "Dictionary",
-            "ValueArray", "ValueTable", "Objects", "Instances", "Object", "Instance",
+            "float", "double", "string", "Variant", "Tuple", "Array", "Dictionary",
+            "ValueArray", "ValueTable", "Instances", "Object", "Instance",
             "InstanceRef", "User", "Buffer", "buffer", "Content", "ContentId",
             "ProtectedString", "BinaryString", "CoordinateFrame", "Rect2D",
             "Vector3int16", "Region3int16", "WeakFunctionRef",
@@ -12047,6 +12085,7 @@ impl Runtime {
                 if security::is_sandboxed(lua) {
                     security::sandbox_check_event(lua, inst.0, &name, "wait")?;
                 }
+                check_remote_listener(lua, inst.0, &name)?;
                 if name == "RenderStepped" {
                     let is_server_rs = world(lua).is_ok_and(|w| {
                         w.side == Side::Server
@@ -12072,7 +12111,7 @@ impl Runtime {
                         let item = s.remote_queue.get_mut(&key).and_then(VecDeque::pop_front);
                         if s.remote_queue.get(&key).is_some_and(VecDeque::is_empty) {
                             s.remote_queue.remove(&key);
-                            s.remote_queue_warned.remove(&key);
+                            s.remote_drops.remove(&key);
                         }
                         item
                     } else {
@@ -12164,6 +12203,7 @@ impl Runtime {
                 if security::is_sandboxed(lua) {
                     security::sandbox_check_event(lua, inst.0, &name, "connect")?;
                 }
+                check_remote_listener(lua, inst.0, &name)?;
                 if name == "RenderStepped" {
                     let is_server_rs = world(lua).is_ok_and(|w| {
                         w.side == Side::Server
@@ -12208,11 +12248,11 @@ impl Runtime {
                             let item = s.remote_queue.get_mut(&key).and_then(VecDeque::pop_front);
                             if s.remote_queue.get(&key).is_some_and(VecDeque::is_empty) {
                                 s.remote_queue.remove(&key);
-                                s.remote_queue_warned.remove(&key);
+                                s.remote_drops.remove(&key);
                             }
                             item.into_iter().collect()
                         } else {
-                            s.remote_queue_warned.remove(&key);
+                            s.remote_drops.remove(&key);
                             s.remote_queue
                                 .remove(&key)
                                 .map(|q| q.into_iter().collect())
@@ -14442,7 +14482,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             }
             s.waiters.retain(|(r, _), _| !gone.contains(r));
             s.remote_queue.retain(|(r, _), _| !gone.contains(r));
-            s.remote_queue_warned.retain(|(r, _)| !gone.contains(r));
+            s.remote_drops.retain(|(r, _), _| !gone.contains(r));
         }
         domains::anim::forget_freed(lua, &freed);
         if let Some(mut ix) = lua.app_data_mut::<ChildIndex>() {
@@ -16002,7 +16042,7 @@ impl Runtime {
                 .is_some_and(|w| w.d().dom.get_by_ref(remote).is_some_and(|i| i.class == "RemoteEvent"));
             if is_reliable {
                 let key = (remote, ustr(event));
-                let mut warn_overflow = false;
+                let mut report_drops = None;
                 let mut queued = false;
                 if let Some(mut s) = lua.app_data_mut::<Signals>() {
                     let has_listener = s.conns.get(&key).is_some_and(|v| !v.is_empty())
@@ -16012,19 +16052,23 @@ impl Runtime {
                         let q = s.remote_queue.entry(key).or_default();
                         if q.len() < REMOTE_QUEUE_LIMIT {
                             q.push_back(std::mem::take(&mut vals));
-                        } else if s.remote_queue_warned.insert(key) {
-                            warn_overflow = true;
+                        } else {
+                            let count = s.remote_drops.entry(key).or_default();
+                            *count = count.saturating_add(1);
+                            if count.is_power_of_two() {
+                                report_drops = Some(*count);
+                            }
                         }
                         queued = true;
                     }
                 }
-                if warn_overflow {
+                if let Some(count) = report_drops {
                     if let Some(mut w) = lua.app_data_mut::<World>() {
                         let full = w.full_name(remote);
                         w.output.push((
-                            Level::Warn,
+                            Level::Error,
                             format!(
-                                "Remote event invocation queue exhausted for {full}; did you forget to implement {event}?"
+                                "Remote event invocation queue exhausted for {full}; did you forget to implement {event}? ({count} events dropped)"
                             ),
                         ));
                     }
@@ -16293,10 +16337,7 @@ impl Runtime {
             Some(())
         });
         if removed.is_some() {
-            if let (Ok(s), Ok(mut w)) = (lua.create_string(name), world(lua)) {
-                w.fire(r, "Changed", vec![Value::String(s)]);
-                w.fire(r, &format!("Changed:{name}"), vec![]);
-            }
+            notify_prop_in(lua, r, name);
         }
     }
 
@@ -16341,8 +16382,7 @@ impl Runtime {
         });
         if changed.is_some() {
             if let (Ok(s), Ok(mut w)) = (lua.create_string("Name"), world(lua)) {
-                w.fire(r, "Changed", vec![Value::String(s)]);
-                w.fire(r, "Changed:Name", vec![]);
+                w.property_changed(r, "Name", Value::String(s));
             }
         }
     }
@@ -17874,6 +17914,53 @@ mod tests {
             assert(light:GetAttribute("BaseBrightness") == nil)
         "#);
         assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn path_styles_apply_without_changing_stored_properties() {
+        let out = run(r#"
+            local gui = Instance.new('ScreenGui', workspace)
+            local frame = Instance.new('Frame', gui)
+            local path = Instance.new('Path2D', frame)
+            local link = Instance.new('StyleLink', gui)
+            local sheet = Instance.new('StyleSheet', gui)
+            local rule = Instance.new('StyleRule', sheet)
+            rule.Selector = 'Path2D'
+            rule:SetProperty('Closed', true)
+            rule:SetProperty('Thickness', 12)
+            link.StyleSheet = sheet
+            task.wait()
+            task.wait()
+            assert(path:GetStyled('Closed') and path:GetStyled('Thickness') == 12)
+            assert(not path.Closed)
+            local folder = Instance.new('Folder')
+            assert(folder:GetStyled('ExplorerIconContent') == folder.ExplorerIconContent)
+            print('style applied')
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("style applied")), "{out:?}");
+    }
+
+    #[test]
+    fn json_decode_preserves_normal_numbers_and_flushes_underflow() {
+        let out = run(r#"
+            local t = game:GetService('HttpService'):JSONDecode('[5e-324,-1e-310,2.2250738585072014e-308]')
+            assert(t[1] == 0 and 1/t[2] == -math.huge and t[3] > 0)
+            print('decoded')
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("decoded")), "{out:?}");
+    }
+
+    #[test]
+    fn service_lookup_rejects_unknown_types_but_accepts_reflected_nonservices() {
+        let out = run(r#"
+            for _,lookup in {game.GetService, game.FindService} do
+                assert(not pcall(lookup, game, 'void'))
+                assert(not pcall(lookup, game, 'Objects'))
+                assert(lookup(game, 'Part') == nil)
+            end
+            print('checked lookup')
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("checked lookup")), "{out:?}");
     }
 
     #[test]
@@ -19412,8 +19499,7 @@ pub fn notify_prop_in(lua: &Lua, r: Ref, name: &str) {
         }
     };
     if let Ok(mut w) = world(lua) {
-        w.fire(r, "Changed", vec![v]);
-        w.fire(r, &format!("Changed:{name}"), vec![]);
+        w.property_changed(r, name, v);
     }
 }
 
@@ -20592,7 +20678,7 @@ mod weld_offset_tests {
         }
         // UnreliableRemoteEvent must drop pre-connect invocations.
         rt.deliver_event(unreliable, "OnClientEvent", None, &[Xfer::Num(99.0)], &nomap);
-        // Overflow queue past REMOTE_QUEUE_LIMIT (256) to check cap + single warning.
+        // Ten drops should report at 1, 2, 4 and 8, without displacing queued events.
         for n in 0..(REMOTE_QUEUE_LIMIT + 10) {
             rt.deliver_event(cap_re, "OnClientEvent", None, &[Xfer::Num(n as f64)], &nomap);
         }
@@ -20606,7 +20692,6 @@ mod weld_offset_tests {
             rt.step(1.0 / 60.0);
         }
         let out = rt.leave().output;
-        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(
             line(&out, "LOG"),
             "once:1,wait:2,c1:3,c1:4,c2:5,c1:5",
@@ -20614,13 +20699,12 @@ mod weld_offset_tests {
         );
         assert_eq!(line(&out, "UNRELIABLE"), "0", "{out:?}");
         assert_eq!(line(&out, "CAPPED"), REMOTE_QUEUE_LIMIT.to_string(), "{out:?}");
-        let warns: Vec<&str> = out
-            .iter()
-            .filter(|(l, _)| *l == Level::Warn)
-            .map(|(_, s)| s.as_str())
-            .collect();
-        assert_eq!(warns.len(), 1, "expected exactly one overflow warning: {warns:?}");
-        assert!(warns[0].contains("Remote event invocation queue exhausted"), "{warns:?}");
+        let errors: Vec<_> = out.iter().filter(|(l, _)| *l == Level::Error).map(|(_, s)| s.as_str()).collect();
+        assert_eq!(errors.len(), 4, "{out:?}");
+        for (error, count) in errors.iter().zip([1, 2, 4, 8]) {
+            assert!(error.contains("Remote event invocation queue exhausted for ReplicatedStorage.Capped"), "{error}");
+            assert!(error.ends_with(&format!("OnClientEvent? ({count} events dropped)")), "{error}");
+        }
     }
 
     #[test]

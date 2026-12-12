@@ -2153,7 +2153,7 @@ unsafe fn fast_namecall(
                                     }
                                 }
                                 if !Lua::rs_fast_app_ref::<SLOT_SIGNALS, Signals, _>(l, |s| {
-                                    s.remote_queue.is_empty() && s.remote_queue_warned.is_empty()
+                                    s.remote_queue.is_empty() && s.remote_drops.is_empty()
                                 })
                                 .unwrap_or(false)
                                 {

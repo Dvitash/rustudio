@@ -1327,7 +1327,31 @@ mod tests {
         let out = run(Some(2), ORDER);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "SYNC"), "a,b,c");
-        assert_eq!(line(&out, "LATER"), "a,b,c,changed5,prop,childP,descP,bind1,inner,bind2");
+        assert_eq!(line(&out, "LATER"), "a,b,c,prop,changed5,childP,descP,bind1,inner,bind2");
+    }
+
+    #[test]
+    fn deferred_values_only_notify_eligible_listeners_in_class_order() {
+        let out = run(Some(2), r#"
+            local log = {}
+            local n = Instance.new('NumberValue')
+            local b = Instance.new('BoolValue')
+            assert(n.Changed ~= n.changed)
+            n.Changed:Connect(function(v) table.insert(log, 'n' .. tostring(v)) end)
+            n.Value = 1
+            n:GetPropertyChangedSignal('Value'):Connect(function() table.insert(log, 'prop') end)
+            n:GetPropertyChangedSignal('Name'):Connect(function() table.insert(log, 'rename') end)
+            n.changed:Once(function(v) table.insert(log, 'once' .. tostring(v)) end)
+            n.Name = 'New'
+            n.Parent = workspace
+            n.Value = 2
+            b.Changed:Connect(function(v) table.insert(log, tostring(v)) end)
+            b:GetPropertyChangedSignal('Value'):Connect(function() table.insert(log, 'bool') end)
+            b.Value = true
+            task.wait()
+            print('ORDER', table.concat(log, ','))
+        "#);
+        assert_eq!(line(&out, "ORDER"), "n1,rename,prop,once2,n2,true,bool", "{out:?}");
     }
 
     #[test]

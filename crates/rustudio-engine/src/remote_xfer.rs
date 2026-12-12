@@ -821,6 +821,28 @@ mod tests {
     }
 
     #[test]
+    fn remote_signals_reject_wrong_side_listeners_before_connecting() {
+        for (side, valid, wrong) in [
+            (Side::Server, "OnServerEvent", "OnClientEvent"),
+            (Side::Client, "OnClientEvent", "OnServerEvent"),
+        ] {
+            let rt = make_rt(side);
+            rt.lua.load(r#"
+                local valid, wrong = ...
+                local storage = game:GetService('ReplicatedStorage')
+                for _,event in {storage.Rel, storage.Unrel} do
+                    local connection = event[valid]:Connect(function() end)
+                    assert(connection.Connected)
+                    connection:Disconnect()
+                    local ok, err = pcall(function() event[wrong]:Once(function() end) end)
+                    assert(not ok and string.find(tostring(err), wrong .. ' can only be used', 1, true))
+                end
+            "#).call::<()>((valid, wrong)).unwrap();
+            rt.leave();
+        }
+    }
+
+    #[test]
     fn all_roblox_wire_datatypes_round_trip_and_non_wire_become_nil() {
         let rt = make_rt(Side::Client);
         let lua = &rt.lua;

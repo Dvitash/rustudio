@@ -3687,11 +3687,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
                 w.record(RepOp::Prop(r, "Value".into()));
             }
-            let v = Value::Number(next as f64);
-            let mut w = world(lua)?;
-            w.fire(r, "Changed", vec![v.clone()]);
-            w.fire(r, "changed", vec![v]);
-            w.fire(r, "Changed:Value", vec![]);
+            world(lua)?.property_changed(r, "Value", Value::Number(next as f64));
         }
         return Ok(true);
     }
@@ -3760,7 +3756,6 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                             let v = Value::Number(kept as f64);
                             let mut w = world(lua)?;
                             w.fire(r, "Changed:Value", vec![]);
-                            w.fire(r, "changed", vec![v.clone()]);
                             w.fire(r, "Changed", vec![v]);
                         }
                     } else {
@@ -3784,7 +3779,6 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                             let v = Value::Number(kept);
                             let mut w = world(lua)?;
                             w.fire(r, "Changed:Value", vec![]);
-                            w.fire(r, "changed", vec![v.clone()]);
                             w.fire(r, "Changed", vec![v]);
                         }
                     }
