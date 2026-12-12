@@ -395,3 +395,9 @@ not implemented.
 ### UIBlur (Studio 0.750)
 
 UIBlur and UIBlurStrength round-trip in places. File → Beta Features enables insertion and ScreenGui backdrop rendering on native wgpu. CanvasGroup and world-space UI are excluded.
+
+### Collision group notifications
+
+Studio reflection and script captures expose `PhysicsService.CollisionGroupCollidableChanged`
+even though it is absent from the public API dump. Scripts can connect, but changing
+a collision pair does not deliver a notification to game scripts.

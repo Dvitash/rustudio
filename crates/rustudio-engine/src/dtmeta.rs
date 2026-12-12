@@ -2476,6 +2476,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vector3_interpolation_errors_preserve_method_spelling() {
+        let lua = lua();
+        lua.load(r#"
+            local v = Vector3.new(2, 4, 6)
+            for _, name in {"Lerp", "lerp"} do
+                local f = v[name]
+                local ok, err = pcall(f, v)
+                assert(not ok and string.find(err, "missing argument #2 to '" .. name .. "'", 1, true), err)
+                ok, err = pcall(f, v, v, false)
+                assert(not ok and string.find(err, "invalid argument #3 to '" .. name .. "'", 1, true), err)
+            end
+            local ok, err = pcall(function() return v:lerp() end)
+            assert(not ok and string.find(err, "missing argument #2 (Vector3 expected)", 1, true), err)
+        "#).exec().unwrap();
+    }
+
     /// Studio probes Vector3 rows: Luau's native vector.
     #[test]
     fn vector3_is_native() {

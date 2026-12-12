@@ -1592,6 +1592,17 @@ impl Mesh {
         out
     }
 
+    // Only virtual bones take part in facial poses. Both removal and
+    // switching off Virtual discard that bone's entries (Studio).
+    fn clear_bone_poses(&mut self, bone: u64) {
+        let keep = |pose: &mut Vec<(u64, Xform)>| {
+            pose.retain(|(id, _)| *id != bone);
+            !pose.is_empty()
+        };
+        self.facs.retain(|_, pose| keep(pose));
+        self.correctives.retain_mut(|(_, pose)| keep(pose));
+    }
+
     fn check_virtual(&self, bone: u64) -> mlua::Result<()> {
         let b = self.bones.get(bone).expect("checked");
         if !b.virt {
@@ -2849,12 +2860,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                     }
                 }
             }
-            for pose in m.facs.values_mut() {
-                pose.retain(|(x, _)| *x != b);
-            }
-            for (_, pose) in m.correctives.iter_mut() {
-                pose.retain(|(x, _)| *x != b);
-            }
+            m.clear_bone_poses(b);
             none()
         }
         "GetBoneByName" => {
@@ -2878,7 +2884,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         "SetBoneIsVirtual" => {
             let b = m.check(id1, K_BONE)?;
             let v = !matches!(a2, Value::Nil | Value::Boolean(false));
-            m.bones.get_mut(b).expect("checked").virt = v;
+            let bone = m.bones.get_mut(b).expect("checked");
+            let was_virtual = bone.virt;
+            bone.virt = v;
+            if was_virtual && !v {
+                m.clear_bone_poses(b);
+            }
             none()
         }
         "SetBoneName" => {
@@ -3155,18 +3166,21 @@ fn pose_in(m: &Mesh, bones: &Value, cframes: &Value) -> mlua::Result<Vec<(u64, X
         let b = m.check(bid, K_BONE)?;
         m.check_virtual(b)?;
         let x = cf(&c).ok_or_else(|| rt_err("Variant cast failed"))?;
-        let is_id = x.pos.length_squared() == 0.0
-            && (x.rot.x_axis - Vec3::X).length_squared() < 1e-12
-            && (x.rot.y_axis - Vec3::Y).length_squared() < 1e-12
-            && (x.rot.z_axis - Vec3::Z).length_squared() < 1e-12;
-        if is_id {
-            out.retain(|(id, _)| *id != b);
-        } else if let Some(entry) = out.iter_mut().find(|(id, _)| *id == b) {
-            entry.1 = x;
+        // Repeated ids compose in input order, not last-write-wins
+        // (Studio measurements in roblox-engine-emulator, meshes.rs).
+        if let Some((_, held)) = out.iter_mut().find(|(id, _)| *id == b) {
+            *held = rustudio_core::math::cf_mul(held, &x);
         } else {
             out.push((b, x));
         }
     }
+    out.retain(|(_, x)| {
+        let is_id = x.pos.length_squared() == 0.0
+            && (x.rot.x_axis - Vec3::X).length_squared() < 1e-12
+            && (x.rot.y_axis - Vec3::Y).length_squared() < 1e-12
+            && (x.rot.z_axis - Vec3::Z).length_squared() < 1e-12;
+        !is_id
+    });
     out.sort_by_key(|(id, _)| *id);
     Ok(out)
 }

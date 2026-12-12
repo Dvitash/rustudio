@@ -191,14 +191,16 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     }
     method!("Dot", LVector3, |a, o| Ok(Value::Number(a.dot(o.0) as f64)));
     method!("Cross", LVector3, |a, o| Ok(LVector3(a.cross(o.0)).into_value()));
-    let v3_lerp = |lua: &Lua, args: mlua::MultiValue| -> LResult<Value> {
-        let a = luau_ud::<LVector3>(&args, 1, "Lerp", "Vector3")?.0;
-        let o = luau_ud::<LVector3>(&args, 2, "Lerp", "Vector3")?.0;
-        let t = luau_num_arg(lua, &args, 3, "Lerp")? as f32;
-        Ok(LVector3(Vec3::new(a.x + (o.x - a.x) * t, a.y + (o.y - a.y) * t, a.z + (o.z - a.z) * t)).into_value())
-    };
-    methods.raw_set("Lerp", lua.create_function(v3_lerp)?)?;
-    methods.raw_set("lerp", lua.create_function(v3_lerp)?)?;
+    // Dot calls name the spelling the caller retrieved, including on errors
+    // after the receiver. The namecall adapter strips it for colon calls.
+    for name in ["Lerp", "lerp"] {
+        methods.raw_set(name, lua.create_function(move |lua, args: mlua::MultiValue| -> LResult<Value> {
+            let a = luau_ud::<LVector3>(&args, 1, name, "Vector3")?.0;
+            let o = luau_ud::<LVector3>(&args, 2, name, "Vector3")?.0;
+            let t = luau_num_arg(lua, &args, 3, name)? as f32;
+            Ok(LVector3(Vec3::new(a.x + (o.x - a.x) * t, a.y + (o.y - a.y) * t, a.z + (o.z - a.z) * t)).into_value())
+        })?)?;
+    }
     method!("Abs", (), |a, ()| Ok(LVector3(a.abs()).into_value()));
     method!("Floor", (), |a, ()| Ok(LVector3(a.floor()).into_value()));
     method!("Ceil", (), |a, ()| Ok(LVector3(a.ceil()).into_value()));

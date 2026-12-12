@@ -9153,6 +9153,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 )));
             }
         };
+        // Studio keeps even an unregistered name when assigned an empty string.
+        if s.is_empty() {
+            return Ok(true);
+        }
         if s.len() > 100 {
             let mut cut = 100;
             while cut > 0 && !s.is_char_boundary(cut) {

@@ -2155,6 +2155,27 @@ end
     }
 
     #[test]
+    fn value_curve_keys_compare_by_content_without_aliasing() {
+        run(r#"
+local curve = Instance.new("ValueCurve")
+local mode = Enum.KeyInterpolationMode.Linear
+local first, second = curve:GetKeyAtIndex(1), curve:GetKeyAtIndex(1)
+assert(first == second and not rawequal(first, second))
+second.Value = 5
+assert(first ~= second and first.Value == nil)
+local a = ValueCurveKey.new(2, Vector3.yAxis, mode)
+local b = ValueCurveKey.new(2, Vector3.yAxis, mode)
+assert(a == b and not rawequal(a, b))
+b.Value = Vector3.xAxis
+assert(a ~= b and a.Value == Vector3.yAxis)
+assert(a ~= ValueCurveKey.new(3, a.Value, mode))
+assert(a ~= ValueCurveKey.new(2, a.Value, Enum.KeyInterpolationMode.Constant))
+assert(ValueCurveKey.new(1, 3) ~= ValueCurveKey.new(1, "3"))
+print("anim-pass")
+"#, 1);
+    }
+
+    #[test]
     fn float_curve_keys_as_studio() {
         run(r#"
 local function eq(a, b) assert(a == b, tostring(a) .. " ~= " .. tostring(b)) end

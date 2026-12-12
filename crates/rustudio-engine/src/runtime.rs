@@ -9158,9 +9158,15 @@ pub(crate) fn is_known_reflection_name(name: &str) -> bool {
     NAMES.contains(name)
 }
 
+// Studio omits these runtime objects even with Archivable set. A Path
+// also returns nil through its own Clone method in the services domain.
+fn omitted_from_clone(class: &str) -> bool {
+    matches!(class, "Player" | "Path" | "PlayerGui" | "PlayerScripts" | "GetTextBoundsParams")
+}
+
 /// Stitch keys (and client-made prediction markers) for a `Clone` copy made
 /// inside a simulation callback: walks `this` and `r` in lockstep, skipping
-/// `Archivable = false` descendants (which `Clone` omits).
+/// non-copyable descendants just as the clone pass does.
 /// (Out of line: kept off the instance methods' hot dispatch.)
 #[inline(never)]
 fn record_clone_keys(lua: &Lua, this: Ref, r: Ref) -> mlua::Result<()> {
@@ -9178,8 +9184,7 @@ fn record_clone_keys(lua: &Lua, this: Ref, r: Ref) -> mlua::Result<()> {
     if !in_simulation() {
         return Ok(());
     }
-    // Walk `this` (skipping Archivable=false subtrees) in lockstep with `r`
-    // (which already had Archivable=false subtrees pruned).
+    // Walk the original and the pruned copy in lockstep.
     let pairs: Vec<(Ref, Ref, rbx_dom_weak::Ustr)> = {
         let d = w.d();
         let mut out = Vec::new();
@@ -9196,7 +9201,8 @@ fn record_clone_keys(lua: &Lua, this: Ref, r: Ref) -> mlua::Result<()> {
                 .filter(|k| {
                     d.dom
                         .get_by_ref(*k)
-                        .is_some_and(|ki| !matches!(ki.properties.get(&arch), Some(Variant::Bool(false))))
+                        .is_some_and(|ki| !omitted_from_clone(ki.class.as_str())
+                            && !matches!(ki.properties.get(&arch), Some(Variant::Bool(false))))
                 })
                 .collect();
             let c_kids = ci.children();
@@ -9545,7 +9551,7 @@ fn call_method_routed(
                 let full = world(lua)?.full_name(this);
                 return Err(rt_err(format!("{full} cannot be cloned")));
             }
-            if matches!(class, "PlayerGui" | "PlayerScripts" | "GetTextBoundsParams")
+            if omitted_from_clone(class)
                 || matches!(
                     world(lua)?.d().prop(this, "Archivable"),
                     Some(Variant::Bool(false))
@@ -9607,7 +9613,7 @@ fn call_method_routed(
                     }
                 }
             }
-            // Descendants with Archivable = false aren't copied (Roblox):
+            // Omit non-copyable objects and non-archivable subtrees:
             // prune them BEFORE recording stitch keys so indices stay 1:1.
             {
                 let mut w = world(lua)?;
@@ -9617,10 +9623,8 @@ fn call_method_routed(
                     .descendants_of(r)
                     .filter(|i| {
                         i.referent() != r
-                            && matches!(
-                                i.properties.get(&ustr("Archivable")),
-                                Some(Variant::Bool(false))
-                            )
+                            && (omitted_from_clone(i.class.as_str())
+                                || matches!(i.properties.get(&ustr("Archivable")), Some(Variant::Bool(false))))
                     })
                     .map(|i| i.referent())
                     .collect();
@@ -16849,6 +16853,23 @@ mod tests {
         rt.leave().output
     }
 
+    #[test]
+    fn classifier_calls_distinguish_empty_results_from_no_arguments() {
+        let out = run(r#"
+            local function empty() end
+            local ok, err = pcall(function() return math.isnan(empty()) end)
+            assert(not ok and string.find(err, "number expected, got nil", 1, true), err)
+            ok, err = pcall(function() return math.isnan() end)
+            assert(not ok and string.find(err, "missing argument #1", 1, true), err)
+            local indirect = {test = math.isfinite}
+            ok, err = pcall(function() return indirect.test(empty()) end)
+            assert(not ok and string.find(err, "missing argument #1", 1, true), err)
+            assert(math.isinf(table.unpack({math.huge, 1})))
+            print("classifier arguments preserved")
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("classifier arguments preserved")), "{out:?}");
+    }
+
     /// MeshSize reads the size a union was made at (InitialSize), not its
     /// Size, and isn't 0 when the property itself never arrived (it is
     /// neither saved nor replicated) [Studio: TriangleMeshPartProp's MeshSize
@@ -18518,6 +18539,26 @@ mod legacy_tests {
             rt.step(1.0 / 60.0);
         }
         rt.leave().output
+    }
+
+    #[test]
+    fn cloning_omits_players_and_path_subtrees() {
+        let out = run_with_player(r#"
+            local player = game:GetService('Players'):GetPlayers()[1]
+            player.Archivable = true
+            assert(player:Clone() == nil)
+            local folder = Instance.new('Folder')
+            local route = game:GetService('PathfindingService'):CreatePath()
+            route.Archivable = true
+            route.Parent = folder
+            Instance.new('Folder', route)
+            Instance.new('Folder', folder).Name = 'Keep'
+            local copy = folder:Clone()
+            assert(route:Clone() == nil and #copy:GetDescendants() == 1 and copy.Keep.Parent == copy)
+            assert(route.Parent == folder and #route:GetChildren() == 1)
+            print('runtime objects omitted')
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("runtime objects omitted")), "{out:?}");
     }
 
     /// Round 12's members, against Roblox's documented results.
@@ -20414,6 +20455,30 @@ mod weld_offset_tests {
             assert(close(part.Color, Color3.fromRGB(8, 216, 128)))
         "#);
         assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn collision_group_empty_assignment_keeps_name_and_id() {
+        let out = run(|_| {}, r#"
+            local physics = game:GetService('PhysicsService')
+            local seen = false
+            local connection = physics.CollisionGroupCollidableChanged:Connect(function() seen = true end)
+            physics:RegisterCollisionGroup('Solid')
+            physics:CollisionGroupSetCollidable('Solid', 'Solid', false)
+            local part = Instance.new('Part')
+            part.CollisionGroup = 'Solid'
+            local id = part.CollisionGroupId
+            part.CollisionGroup = ''
+            assert(part.CollisionGroup == 'Solid' and part.CollisionGroupId == id)
+            part.CollisionGroup = 'Unknown'
+            part.CollisionGroup = ''
+            assert(part.CollisionGroup == 'Unknown')
+            task.wait()
+            assert(connection.Connected and not seen)
+            connection:Disconnect()
+            print('group preserved')
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("group preserved")), "{out:?}");
     }
 
     #[test]

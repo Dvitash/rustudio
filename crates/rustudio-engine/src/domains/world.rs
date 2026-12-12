@@ -217,6 +217,9 @@ pub const METHODS: &[(&str, &str)] = &[
 ];
 
 pub const EVENTS: &[(&str, &str)] = &[
+    // Present in Studio reflection but omitted from the public dump.
+    // Game scripts can connect; toggling a pair does not notify them.
+    ("CollisionGroupCollidableChanged", "PhysicsService"),
     // play.rs fires these beside Touched / TouchEnded (Studio does).
     ("LocalSimulationTouched", "BasePart"),
     ("StoppedTouching", "BasePart"),

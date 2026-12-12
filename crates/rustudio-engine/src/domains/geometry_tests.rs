@@ -27,6 +27,33 @@ pub fn run(src: &str) -> String {
 }
 
 #[test]
+fn editable_mesh_facial_pose_composition_and_virtual_membership() {
+    let out = run(r#"
+local mesh = game:GetService("AssetService"):CreateEditableMesh()
+local function bone(name)
+    return mesh:AddBone({Name=name, CFrame=CFrame.new(), Virtual=true})
+end
+local a, b = bone("A"), bone("B")
+local unit = Enum.FacsActionUnit.JawDrop
+local pair = {unit, Enum.FacsActionUnit.Pucker}
+local turn, move = CFrame.Angles(0, 0, math.pi/2), CFrame.new(2, 0, 0)
+mesh:SetFacsPose(unit, {a, b, a}, {turn, move, move})
+local ids, poses = mesh:GetFacsPose(unit)
+assert(#ids == 2 and ids[1] == a and (poses[1].Position - Vector3.new(0, 2, 0)).Magnitude < 1e-5)
+mesh:SetFacsCorrectivePose(pair, {a}, {move})
+mesh:SetBoneIsVirtual(a, false)
+mesh:SetBoneIsVirtual(a, true)
+ids, poses = mesh:GetFacsPose(unit)
+assert(#ids == 1 and ids[1] == b and poses[1] == move)
+assert(#mesh:GetFacsCorrectivePoses() == 0)
+mesh:RemoveBone(b)
+assert(#mesh:GetFacsPoses() == 0)
+print("pose membership updated")
+"#);
+    assert!(out.contains("pose membership updated"), "{out}");
+}
+
+#[test]
 fn editable_mesh_ids_and_corners() {
     let out = run(r#"
 local AS=game:GetService("AssetService")
@@ -259,6 +286,22 @@ print("big", pcall(function() dst:DrawImageTransformed(Vector2.zero,Vector2.new(
     for want in ["inf true", "far true", "big true"] {
         assert!(out.contains(want), "missing {want:?} in\n{out}");
     }
+}
+
+#[test]
+fn apply_mesh_distinguishes_null_from_non_objects() {
+    let out = run(r#"
+local target = Instance.new("MeshPart")
+local function failure(source)
+    local ok, err = pcall(function() target:ApplyMesh(source) end)
+    assert(not ok)
+    return err
+end
+assert(failure(nil) == failure(Instance.new("Part")))
+assert(failure(3) == "Unable to cast value to Object")
+print("invalid sources rejected")
+"#);
+    assert!(out.contains("invalid sources rejected"), "{out}");
 }
 
 #[test]

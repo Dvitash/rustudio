@@ -148,6 +148,12 @@ impl UserData for LValueCurveKey {
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok(""));
+        // Studio returns a fresh key for each read, but compares the fields
+        // by value. Captured tables retain their separate identities.
+        m.add_meta_method(MetaMethod::Eq, |_, this, other: mlua::AnyUserData| {
+            let Ok(other) = other.borrow::<LValueCurveKey>() else { return Ok(false) };
+            Ok(this.time == other.time && this.interp == other.interp && this.value.equals(&other.value)?)
+        });
     }
 }
 /// Studio's cast-failure name for a Lua value ("double", "string", …).
