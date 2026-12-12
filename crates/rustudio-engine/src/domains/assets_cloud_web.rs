@@ -204,11 +204,25 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         let mut jobs=lua.app_data_mut::<Jobs>().unwrap();jobs.next+=1;let token=jobs.next;jobs.pending.insert(token,rx);drop(jobs);
         crate::runtime::domains::spawn_io(move || {
             let response=(|| {
+                // Resolve offline pins before waiting for a session. Keep the
+                // normal worker, yield, decoding and insertion paths on a hit.
+                if rustudio_core::assets::offline() {
+                    let store = || rustudio_core::assets::local_assets_dir()
+                        .ok_or_else(|| "HTTP 401 (Unauthorized)".to_string());
+                    if let Read::Latest(asset) = &read {
+                        let version = load::latest_version(&store()?, *asset)?;
+                        return Ok(Reply::Json(format!(r#"{{"data":[{{"Id":{version}}}]}}"#)));
+                    }
+                    if name == "LoadAssetVersion" {
+                        let version = id.expect("version request has an id");
+                        return Ok(Reply::Asset(load::version_model(&store()?, version)?, version));
+                    }
+                }
                 if let Some(id)=id {
                     let bytes=if name=="LoadAssetVersion" {
                         let session = match crate::runtime::domains::avatar::web::session() {
                             Some(session) => session,
-                            None if rustudio_core::assets::offline() || std::env::var_os("RUSTUDIO_NO_SESSION").is_some() => {
+                            None if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() => {
                                 return Err("HTTP 401 (Unauthorized)".to_string());
                             }
                             None => {
