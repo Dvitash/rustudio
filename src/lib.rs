@@ -592,6 +592,10 @@ pub fn run() -> eframe::Result<()> {
     {
         let argv: Vec<String> = std::env::args().collect();
         let headless = argv.iter().any(|a| a == "--headless" || a == "--no-render");
+        #[cfg(target_os = "linux")]
+        if headless {
+            rustudio_core::assets::start_headless();
+        }
         if headless && !argv.iter().any(|a| a == "--audio") && std::env::var_os("RUSTUDIO_NO_AUDIO").is_none() {
             std::env::set_var("RUSTUDIO_NO_AUDIO", "1");
         }
