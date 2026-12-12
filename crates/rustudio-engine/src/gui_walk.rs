@@ -835,7 +835,7 @@ pub(super) struct LocalHit {
 /// (gui_input.rs `memo_up` drops it and every ancestor's, like Studio's
 /// LayoutDirty / ViewportDirty bits going up the LayoutNode tree).
 pub(super) struct Memo {
-    key: [u32; 28],
+    key: [u32; 30],
     pub(super) segs: Vec<Seg>,
 }
 
@@ -848,7 +848,7 @@ pub(super) enum Seg {
         kids: Vec<Ref>,
         vfs: Vec<(Ref, [u32; 2], egui::TextureId)>,
     },
-    Child { r: Ref, parent: Rect, laid: Option<Rect>, dn: Down },
+    Child { r: Ref, parent: Rect, laid: Option<Rect>, dn: Down, canvas: Option<egui::Vec2> },
 }
 
 /// A memo being written: where its current run of own pieces starts.
@@ -949,6 +949,10 @@ impl Walk<'_, '_> {
 
     /// Lays out and draws the GuiObject children of `parent` inside `content`.
     pub(super) fn children(&mut self, parent: Ref, content: Rect, dn: Down) {
+        self.children_in(parent, content, dn, None);
+    }
+
+    fn children_in(&mut self, parent: Ref, content: Rect, dn: Down, canvas: Option<egui::Vec2>) {
         let d = self.input.doc;
         // Folders organize GUI descendants without introducing a layout box.
         // Skip script/data-only Folders (e.g. CoreGui.RobloxGui.Modules with
@@ -1023,7 +1027,7 @@ impl Walk<'_, '_> {
             sorted.sort_by_key(|k| num(d, *k, "ZIndex", 1.0) as i32);
         }
         for k in sorted {
-            self.object_memo(k, content, placed.get(&k).copied(), dn);
+            self.object_memo(k, content, placed.get(&k).copied(), dn, canvas);
         }
         // Path2D children of GuiBase2d containers (drawn over siblings in ZIndex order).
         self.paths2d(parent, content, &dn);
@@ -2595,7 +2599,8 @@ impl<M: AutoText> Sizer<'_, M> {
 impl Walk<'_, '_> {
     /// What a memo depends on besides the document: where and how the walk
     /// reaches the object.
-    fn memo_key(&self, parent: Rect, laid: Option<Rect>, dn: &Down) -> [u32; 28] {
+    fn memo_key(&self, parent: Rect, laid: Option<Rect>, dn: &Down, canvas: Option<egui::Vec2>) -> [u32; 30] {
+        let basis = canvas.unwrap_or(egui::vec2(-1.0, -1.0));
         let l = laid.unwrap_or(Rect::NOTHING);
         [
             parent.min.x, parent.min.y, parent.max.x, parent.max.y,
@@ -2604,6 +2609,7 @@ impl Walk<'_, '_> {
             dn.clip.min.x, dn.clip.min.y, dn.clip.max.x, dn.clip.max.y,
             dn.alpha, dn.tint[0], dn.tint[1], dn.tint[2], dn.scale, dn.z as f32,
             self.global_z as u32 as f32, self.abs_offset[0], self.abs_offset[1],
+            basis.x, basis.y,
         ]
         .map(f32::to_bits)
     }
@@ -2639,14 +2645,14 @@ impl Walk<'_, '_> {
 
     /// A child GuiObject: from its memo when it has a valid one, else walked
     /// (and its memo written, unless something it drew changes by itself).
-    pub(super) fn object_memo(&mut self, k: Ref, parent: Rect, laid: Option<Rect>, dn: Down) {
+    fn object_memo(&mut self, k: Ref, parent: Rect, laid: Option<Rect>, dn: Down, canvas: Option<egui::Vec2>) {
         if self.replaying == 0 {
             self.close_own();
             if let Some(top) = self.rec.last_mut() {
-                top.segs.push(Seg::Child { r: k, parent, laid, dn });
+                top.segs.push(Seg::Child { r: k, parent, laid, dn, canvas });
             }
         }
-        let key = self.memo_key(parent, laid, &dn);
+        let key = self.memo_key(parent, laid, &dn, canvas);
         let memo_hit = !self.gui.memo_off
             && self.gui.rot_clips.is_empty()
             && self.gui.memo.get(&k).is_some_and(|m| {
@@ -2685,7 +2691,7 @@ impl Walk<'_, '_> {
                             self.gui.vf_walked.insert(r, Some(id));
                         }
                     }
-                    Seg::Child { r, parent, laid, dn } => self.object_memo(*r, *parent, *laid, *dn),
+                    Seg::Child { r, parent, laid, dn, canvas } => self.object_memo(*r, *parent, *laid, *dn, *canvas),
                 }
             }
             self.replaying -= 1;
@@ -2697,7 +2703,7 @@ impl Walk<'_, '_> {
             self.rec.push(Rec { start: lens, segs: Vec::new(), no_cache: self.gui.no_cache.take() });
             let cur = std::mem::replace(&mut self.cur, k);
             let waiting = std::mem::replace(&mut self.gui.walk_cur, Some(k));
-            self.object(k, parent, laid, dn);
+            self.object(k, parent, laid, dn, canvas);
             self.gui.walk_cur = waiting;
             self.cur = cur;
             self.close_own();
@@ -2719,7 +2725,7 @@ impl Walk<'_, '_> {
         }
     }
 
-    fn object(&mut self, r: Ref, parent: Rect, laid: Option<Rect>, dn: Down) {
+    fn object(&mut self, r: Ref, parent: Rect, laid: Option<Rect>, dn: Down, canvas: Option<egui::Vec2>) {
         fn is_ui_modifier(class: &str) -> bool {
             matches!(class, "Path2D" | "ParticleEmitter2D") || doc::is_a(class, "UIBase")
         }
@@ -2731,7 +2737,17 @@ impl Walk<'_, '_> {
             return;
         }
         self.gui.walk_kids.push(r);
-        let signed = self.own_size_signed(r, parent, dn.scale, 0);
+        // Keep a canvas child's unscaled basis independent of its screen
+        // position. A Rect's max - min would lose precision far from zero.
+        let local = canvas.filter(|_| laid.is_none() && dn.scale > 0.0
+            && enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0) == 0
+            && child_of_class(d, r, "UISizeConstraint").is_none()
+            && child_of_class(d, r, "UIAspectRatioConstraint").is_none());
+        let signed = if let Some(basis) = local {
+            self.own_size_signed(r, Rect::from_min_size(Pos2::ZERO, basis), 1.0, 0) * dn.scale
+        } else {
+            self.own_size_signed(r, parent, dn.scale, 0)
+        };
         // Normalize negative Size axes for painting and hit-testing (e.g.
         // Load Character Lite's Exit button uses Size = UDim2.new(0, -30, 0, 30))
         // while preserving signed `AbsoluteSize` / `AbsolutePosition` below.
@@ -2741,10 +2757,14 @@ impl Walk<'_, '_> {
             None => {
                 let p = udim2(d, r, "Position");
                 let anchor = anchor_point(d, r);
-                let at = Pos2::new(
-                    parent.left() + p[0] * parent.width() + p[1] * dn.scale,
-                    parent.top() + p[2] * parent.height() + p[3] * dn.scale,
-                );
+                let at = if let Some(basis) = local {
+                    parent.min + egui::vec2(p[0] * basis.x + p[1], p[2] * basis.y + p[3]) * dn.scale
+                } else {
+                    Pos2::new(
+                        parent.left() + p[0] * parent.width() + p[1] * dn.scale,
+                        parent.top() + p[2] * parent.height() + p[3] * dn.scale,
+                    )
+                };
                 let origin = Pos2::new(
                     at.x - anchor[0] * signed.x,
                     at.y - anchor[1] * signed.y,
@@ -3183,12 +3203,7 @@ impl Walk<'_, '_> {
         let draggable = interactable && active && boolp(d, r, "Draggable", false);
         let scroll_vpos = if scrolling { enum_u32(eff_prop(d, r, "VerticalScrollBarPosition")).unwrap_or(0) } else { 0 };
         let scroll_th = if scrolling {
-            let th_raw = num(d, r, "ScrollBarThickness", 12.0);
-            if (me.scale - 1.0).abs() > 1e-4 && th_raw > 0.0 {
-                (th_raw * me.scale).round().max(1.0)
-            } else {
-                th_raw * me.scale
-            }
+            num(d, r, "ScrollBarThickness", 12.0) * me.scale
         } else {
             0.0
         };
@@ -3286,10 +3301,7 @@ impl Walk<'_, '_> {
                 Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
                 _ => [0.0, 0.0, 2.0, 0.0],
             };
-            let mut raw = egui::vec2(
-                cs[0] * parent.width() + cs[1] * me.scale,
-                cs[2] * parent.height() + cs[3] * me.scale,
-            );
+            let mut raw = { let [x, y] = crate::gui::canvas_size(cs, [parent.width(), parent.height()], me.scale); egui::vec2(x, y) };
             let acs = enum_u32(eff_prop(d, r, "AutomaticCanvasSize")).unwrap_or(0);
             let held = if acs != 0 {
                 self.content_size_in(r, rect.size(), me.scale, acs, 0, rect.width())
@@ -3312,12 +3324,12 @@ impl Walk<'_, '_> {
             let can_y = sd != 1;
             // Coupled scrollbar visibility: showing one bar shrinks the orthogonal window
             // by `gutter`, which can push the other axis over its window too.
-            let mut show_v = can_y && raw.y > rect.height() + 0.5;
-            let mut show_h = can_x && raw.x > rect.width() + 0.5;
-            if show_v && !show_h && can_x && raw.x > (rect.width() - gutter).max(0.0) + 0.5 {
+            let mut show_v = can_y && raw.y > rect.height();
+            let mut show_h = can_x && raw.x > rect.width();
+            if show_v && !show_h && can_x && raw.x >= rect.width() - gutter {
                 show_h = true;
             }
-            if show_h && !show_v && can_y && raw.y > (rect.height() - gutter).max(0.0) + 0.5 {
+            if show_h && !show_v && can_y && raw.y >= rect.height() - gutter {
                 show_v = true;
             }
             // ScrollBarInset: None 0, ScrollBar 1, Always 2.
@@ -3346,8 +3358,8 @@ impl Walk<'_, '_> {
             );
             let canvas = raw.max(floor);
             let window = egui::vec2(
-                (rect.width() - if show_v { gutter } else { 0.0 }).max(0.0),
-                (rect.height() - if show_h { gutter } else { 0.0 }).max(0.0),
+                rect.width() - if show_v { gutter } else { 0.0 },
+                rect.height() - if show_h { gutter } else { 0.0 },
             );
             let max_scroll = (canvas - window).max(egui::Vec2::ZERO);
             let cp = vec2(d, r, "CanvasPosition", [0.0, 0.0]);
@@ -3357,14 +3369,16 @@ impl Walk<'_, '_> {
                 floor: [floor.x, floor.y],
                 scale: me.scale,
             };
+            let reported_canvas = [crate::gui::extent_at(gb.pos[0], canvas.x), crate::gui::extent_at(gb.pos[1], canvas.y)];
+            let reported_window = [crate::gui::extent_at(gb.pos[0], window.x), crate::gui::extent_at(gb.pos[1], window.y)];
             if let Some(b) = self.gui.layout.get_mut(&r) {
-                b.canvas = Some([canvas.x, canvas.y]);
-                b.window = Some([window.x, window.y]);
+                b.canvas = Some(reported_canvas);
+                b.window = Some(reported_window);
                 b.canvas_fit = Some(fit);
             }
             if let Some((_, b)) = self.boxes.iter_mut().rev().find(|(k, _)| *k == r) {
-                b.canvas = Some([canvas.x, canvas.y]);
-                b.window = Some([window.x, window.y]);
+                b.canvas = Some(reported_canvas);
+                b.window = Some(reported_window);
                 b.canvas_fit = Some(fit);
             }
             let left_shift = if vpos == 1 {
@@ -3372,12 +3386,24 @@ impl Walk<'_, '_> {
             } else {
                 0.0
             };
-            let origin = Pos2::new(
-                rect.left() + left_shift - cp[0],
-                rect.top() - cp[1],
-            );
-            let canvas_rect = Rect::from_min_size(origin, canvas);
-            let mut inner_canvas = padded(d, r, canvas_rect, me.scale);
+            let density = self.ctx.pixels_per_point();
+            let (mut inner_canvas, child_basis) = if acs == 0 && !chat_style && me.scale > 0.0 {
+                let pad = child_of_class(d, r, "UIPadding");
+                let padding = |key| pad.map_or([0.0; 2], |p| udim(d, p, key));
+                let (dx, w) = crate::gui::canvas_axis(abs_size.x / me.scale, canvas.x, cp[0], me.scale, density,
+                    padding("PaddingLeft"), padding("PaddingRight"));
+                let (dy, h) = crate::gui::canvas_axis(abs_size.y / me.scale, canvas.y, cp[1], me.scale, density,
+                    padding("PaddingTop"), padding("PaddingBottom"));
+                let origin = abs_min + egui::vec2(left_shift + dx, dy);
+                let basis = egui::vec2(w, h);
+                (Rect::from_min_size(origin, basis * me.scale), Some(basis))
+            } else {
+                let origin = Pos2::new(
+                    rect.left() + left_shift - (cp[0] * density).round() / density,
+                    rect.top() - (cp[1] * density).round() / density,
+                );
+                (padded(d, r, Rect::from_min_size(origin, canvas), me.scale), None)
+            };
             if chat_style {
                 inner_canvas = inner_canvas.shrink(17.0 * me.scale);
             }
@@ -3392,7 +3418,7 @@ impl Walk<'_, '_> {
                 let auto_h = (rect.height() - inset_h).max(0.0);
                 inner_canvas.max.y = inner_canvas.min.y + auto_h;
             }
-            self.children(r, inner_canvas, child_me);
+            self.children_in(r, inner_canvas, child_me, child_basis);
             let st = num(d, r, "ScrollBarImageTransparency", 0.0);
             let div_w = sf_border * me.scale;
             if div_w > 0.0 && bg_t < 1.0 {
@@ -6099,6 +6125,39 @@ mod layout_tests {
         });
         out.textures_delta.clear();
         map
+    }
+
+    #[test]
+    fn scrolling_frame_rounds_position_but_truncates_scaled_canvas_offsets() {
+        let mut doc = Document::new_place();
+        let parent = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Frame"));
+        let frame = doc.dom.insert(parent, InstanceBuilder::new("ScrollingFrame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 60), UDim::new(0.0, 40)))
+            .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 201), UDim::new(0.0, 203)))
+            .with_property("CanvasPosition", rbx_dom_weak::types::Vector2::new(4.49, 6.5))
+            .with_property("BorderSizePixel", 0i32)
+            .with_property("ScrollBarThickness", 7i32));
+        doc.dom.insert(frame, InstanceBuilder::new("UIScale").with_property("Scale", 0.5f32));
+        let child = doc.dom.insert(frame, InstanceBuilder::new("Frame")
+            .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))));
+        let boxes = walk_boxes(&doc, parent, [200.0, 100.0]);
+        assert_eq!(boxes[&frame].canvas, Some([100.0, 101.0]));
+        assert_eq!(boxes[&frame].window, Some([26.5, 16.5]));
+        assert_eq!(boxes[&child].pos, [-4.0, -7.0]);
+        assert_eq!(boxes[&child].size, [100.0, 101.0]);
+    }
+
+    #[test]
+    fn scrolling_frame_inverted_window_reports_distance_between_edges() {
+        let mut doc = Document::new_place();
+        let parent = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Frame"));
+        let frame = doc.dom.insert(parent, InstanceBuilder::new("ScrollingFrame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 3), UDim::new(0.0, 20)))
+            .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 200)))
+            .with_property("BorderSizePixel", 1i32)
+            .with_property("ScrollBarThickness", 7i32));
+        let boxes = walk_boxes(&doc, parent, [200.0, 100.0]);
+        assert_eq!(boxes[&frame].window, Some([5.0, 12.0]));
     }
 
     #[test]

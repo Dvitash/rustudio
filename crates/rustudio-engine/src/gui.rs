@@ -83,15 +83,42 @@ pub struct CanvasFit {
     pub scale: f32,
 }
 
+/// ScrollingFrame multiplies canvas scale by its parent's content size,
+/// but truncates the scaled offsets to integer pixels (Studio 0.747).
+pub(crate) fn canvas_size(cs: [f32; 4], parent: [f32; 2], scale: f32) -> [f32; 2] {
+    [cs[0] * parent[0] + (cs[1] * scale).trunc(), cs[2] * parent[1] + (cs[3] * scale).trunc()]
+}
+
+/// Absolute canvas and window sizes read back through the far corner.
+pub(crate) fn extent_at(pos: f32, size: f32) -> f32 {
+    ((pos + size) - pos).abs()
+}
+
+/// Local origin inset and child basis, measured on scrolling frames in
+/// Studio. The two insets are rounded separately, so subtracting them is
+/// not interchangeable with using the canvas width directly.
+pub(crate) fn canvas_axis(
+    frame: f32, canvas: f32, scroll: f32, scale: f32, density: f32,
+    leading: [f32; 2], trailing: [f32; 2],
+) -> (f32, f32) {
+    let inverse = scale.recip();
+    let offset = ((scroll * density).round() / density) * inverse;
+    let local = canvas * inverse;
+    let start = leading[0] * local + leading[1];
+    let end = trailing[0] * local + trailing[1];
+    let left = offset - start;
+    let right = (local - offset) - end;
+    let basis = (frame + left) - (frame - right);
+    (if basis < 0.0 { right * scale } else { -left * scale }, basis.abs())
+}
+
 impl GuiBox {
     /// The canvas a ScrollingFrame would get now with CanvasSize `cs`
     /// (scale x, offset x, scale y, offset y), at its last laid-out size.
     pub fn canvas_for(&self, cs: [f32; 4]) -> Option<[f32; 2]> {
         let f = self.canvas_fit?;
-        Some([
-            (cs[0] * f.basis[0] + cs[1] * f.scale).max(f.floor[0]),
-            (cs[2] * f.basis[1] + cs[3] * f.scale).max(f.floor[1]),
-        ])
+        let size = canvas_size(cs, f.basis, f.scale);
+        Some(std::array::from_fn(|i| extent_at(self.pos[i], size[i].max(f.floor[i]))))
     }
 }
 

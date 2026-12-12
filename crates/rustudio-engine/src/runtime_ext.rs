@@ -6588,7 +6588,7 @@ fn scroll_geometry(
         Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
         _ => [0.0, 0.0, 2.0, 0.0],
     };
-    let raw = [cs[0] * parent_size[0] + cs[1] * scale, cs[2] * parent_size[1] + cs[3] * scale];
+    let raw = crate::gui::canvas_size(cs, parent_size, scale);
     let auto = enum_u32(crate::gui::eff_prop(d, r, "AutomaticCanvasSize")).unwrap_or(0);
     let nominal = [raw[0].max(size[0]), raw[1].max(size[1])];
     let canvas = if auto == 0 {
@@ -6601,13 +6601,16 @@ fn scroll_geometry(
         ]
     };
     let direction = enum_u32(crate::gui::eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
-    let vbar = direction != 1 && canvas[1] > size[1] + 0.5;
-    let hbar = direction != 2 && canvas[0] > size[0] + 0.5;
     let thickness = f32_of(crate::gui::eff_prop(d, r, "ScrollBarThickness")).unwrap_or(12.0);
-    let gutter = if thickness > 0.0 { (thickness + 1.0) * scale } else { 0.0 };
+    let border = f32_of(crate::gui::eff_prop(d, r, "BorderSizePixel")).unwrap_or(1.0).max(0.0);
+    let gutter = if thickness > 0.0 { (thickness + border) * scale } else { 0.0 };
+    let mut vbar = direction != 1 && canvas[1] > size[1];
+    let mut hbar = direction != 2 && canvas[0] > size[0];
+    hbar |= vbar && direction != 2 && raw[0] >= size[0] - gutter;
+    vbar |= hbar && direction != 1 && raw[1] >= size[1] - gutter;
     let window = [
-        (size[0] - if vbar { gutter } else { 0.0 }).max(0.0),
-        (size[1] - if hbar { gutter } else { 0.0 }).max(0.0),
+        size[0] - if vbar { gutter } else { 0.0 },
+        size[1] - if hbar { gutter } else { 0.0 },
     ];
     let inset = |name, shown| match enum_u32(crate::gui::eff_prop(d, r, name)).unwrap_or(0) {
         2 => gutter,
@@ -6631,10 +6634,18 @@ pub(crate) fn scrolling_prop(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Value
     let value = if let Some(v) = cached {
         v
     } else {
-        let size = abs_now(&mut w, r).size;
+        let bounds = abs_now(&mut w, r);
+        let size = bounds.size;
         let scale = layout_scale(&mut w, r);
         let geom = scroll_geometry_now(&mut w, r, size, scale);
-        if key == "AbsoluteCanvasSize" { geom.canvas } else { geom.window }
+        std::array::from_fn(|i| {
+            let extent = if key == "AbsoluteCanvasSize" {
+                geom.canvas[i]
+            } else {
+                crate::gui::extent_at(bounds.pos[i], size[i]) - (size[i] - geom.window[i])
+            };
+            crate::gui::extent_at(bounds.pos[i], extent)
+        })
     };
     Ok(Value::UserData(lua.create_userdata(LVector2(glam::Vec2::from_array(value)))?))
 }
@@ -7134,8 +7145,8 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             });
             csize = content;
             if let Some(Variant::Vector2(p)) = d.prop(cur_ref, "CanvasPosition") {
-                cpos[0] -= p.x.clamp(0.0, (canvas[0] - window[0]).max(0.0));
-                cpos[1] -= p.y.clamp(0.0, (canvas[1] - window[1]).max(0.0));
+                cpos[0] -= p.x.clamp(0.0, (canvas[0] - window[0]).max(0.0)).round();
+                cpos[1] -= p.y.clamp(0.0, (canvas[1] - window[1]).max(0.0)).round();
             }
         }
         if let Some(pad) = parent_layout.padding {
