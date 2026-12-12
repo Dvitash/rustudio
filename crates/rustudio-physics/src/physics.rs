@@ -1460,6 +1460,8 @@ impl BuoyPart {
 struct PartBody {
     /// The dynamic assembly this part rides on (None = fixed collider).
     asm: Option<u32>,
+    /// A fixed root bounds a velocity write; a welded follower does not.
+    fixed_root: bool,
     collider: rp::ColliderHandle,
     /// The part's pose relative to its assembly's body.
     local: rp::Pose,
@@ -1736,8 +1738,8 @@ pub struct Physics {
     /// The Humanoid's body box mover (no steps, no snapping: the floor
     /// rays and the hip spring do that, as in Studio).
     hum_controller: KinematicCharacterController,
-    /// Velocities scripts gave anchored parts (a conveyor's
-    /// AssemblyLinearVelocity carries what stands on it).
+    /// Surface velocities on fixed parts: set by a script or retained when
+    /// a moving assembly was anchored. The pose itself remains stationary.
     anchored_vel: HashMap<Ref, Vec3>,
     /// Velocities scripts gave parts the physics hasn't built yet (made
     /// this frame): applied once their body exists (frames left to wait).
@@ -2682,6 +2684,7 @@ impl Physics {
         // The world is new: characters' bodies are built again by their owner.
         self.hums.new_world();
         let Some(ws) = self.root_of(doc) else {
+            self.anchored_vel.clear();
             return;
         };
         let mut seeds = HashSet::default();
@@ -2734,6 +2737,7 @@ impl Physics {
         }
         self.query_live = false;
         self.build(doc, ws, seeds, &HashSet::default());
+        self.anchored_vel.retain(|r, _| self.parts.contains_key(r));
         self.build_terrain(doc);
         self.prime();
         self.query_live = true;
@@ -2944,6 +2948,13 @@ impl Physics {
                 }
             }
         }
+        if !self.anchored_vel.is_empty() {
+            for r in &all {
+                if !info.contains_key(r) {
+                    self.anchored_vel.remove(r);
+                }
+            }
+        }
         drop(b3);
         let _b4 = rustudio_core::bench::scope("pb_asm");
         // Pre-build unique mesh/union collider shapes in parallel across CPU cores
@@ -3051,6 +3062,19 @@ impl Physics {
         let anchored = filtered_out || held || group.iter().any(|r| info[r].1.anchored);
         if anchored {
             // Anchored assembly: plain fixed colliders, never simulated.
+            // Studio retains the last linear velocity on both the new root
+            // and its welded parts. Only a real anchor causes this transition,
+            // not a step filter, a remote owner or a weld to fixed scenery.
+            if !held && !filtered_out && !prev_vel.is_empty() {
+                let moving_anchor = group.iter().find_map(|r| {
+                    let &(v, _) = prev_vel.get(r)?;
+                    (v != Vec3::ZERO && v.is_finite() && matches!(doc.prop(*r, "Anchored"), Some(Variant::Bool(true))))
+                        .then_some(v)
+                });
+                if let Some(v) = moving_anchor {
+                    self.anchored_vel.extend(group.iter().map(|&member| (member, v)));
+                }
+            }
             for r in group {
                 let (xf, sig) = &info[r];
                 let (b, offset, pending) = collider(sig);
@@ -3082,6 +3106,7 @@ impl Physics {
                     *r,
                     PartBody {
                         asm: None,
+                        fixed_root: sig.anchored || filtered_out,
                         collider: c,
                         local: rp::Pose::IDENTITY,
                         buoy: BuoyPart::NONE,
@@ -3248,6 +3273,7 @@ impl Physics {
                 *r,
                 PartBody {
                     asm: Some(id),
+                    fixed_root: false,
                     collider: c,
                     local,
                     buoy,
@@ -5383,8 +5409,24 @@ impl Physics {
                 }
             }
         }
-        // Anchored: kept for what stands on it (a conveyor).
-        self.anchored_vel.insert(r, v);
+        // A script can override (or clear) the retained assembly velocity.
+        // Don't walk a fixed map through joints between independent anchors.
+        if self.adj.get(&r).is_none_or(Vec::is_empty) {
+            self.anchored_vel.insert(r, v);
+            return;
+        }
+        let mut seen = HashSet::default();
+        let mut pending = vec![r];
+        let mut found_root = false;
+        while let Some(part) = pending.pop() {
+            let Some(pb) = self.parts.get(&part) else { continue };
+            if pb.asm.is_some() || (pb.fixed_root && found_root) || !seen.insert(part) {
+                continue;
+            }
+            found_root |= pb.fixed_root;
+            self.anchored_vel.insert(part, v);
+            pending.extend(self.neighbours(part));
+        }
     }
 
     /// The loose bodies the given assembly roots are in (the parts a player owns:
@@ -5514,9 +5556,14 @@ impl Physics {
         }
     }
 
-    /// Linear velocities of the parts on moving assemblies.
+    /// Linear velocities exposed to scripts, including anchored conveyors.
     pub fn velocities(&self) -> rustc_hash::FxHashMap<Ref, Vec3> {
         let mut out = HashMap::default();
+        for (&r, &v) in &self.anchored_vel {
+            if v != Vec3::ZERO && self.parts.get(&r).is_some_and(|p| p.asm.is_none()) {
+                out.insert(r, v);
+            }
+        }
         for a in self.asms.values() {
             let Some(b) = self.world.bodies.get(a.body) else {
                 continue;
@@ -8861,6 +8908,38 @@ mod tests {
     }
 
     #[test]
+    fn nextgen_free_flight_changes_stride_without_advancing_the_clock() {
+        let cube = part("Cube", Vec3::Y * 100.0, false)
+            .with_property("Size", Vector3::new(1.0, 1.0, 1.0));
+        let (mut doc, mut physics) = hum_world(vec![cube]);
+        physics.studio = Some(Box::new(crate::solver::StudioSolver::new(crate::solver::SolverKind::StudioNextGen)));
+        physics.reconcile(&doc);
+        let cube = doc.find_named(doc.workspace().unwrap(), "Cube").unwrap();
+        let body = physics.body_of(cube).unwrap();
+        physics.set_velocity(cube, Vec3::X * 15.0);
+        // One 60 Hz interval starts with four fine integrations, then the
+        // unforced cube advances a full frame on each coarse solve.
+        physics.step(&mut doc, DT);
+        assert_eq!(physics.studio.as_ref().unwrap().next_solve(body), (4, true));
+        let y = pos_of(&doc, cube).y;
+        physics.step(&mut doc, DT);
+        let vy = vel_of(&physics, cube).y;
+        assert_eq!(pos_of(&doc, cube).y, y + vy * DT);
+        assert_eq!(pos_of(&doc, cube).x, 0.5);
+        assert_eq!(physics.steps, 8);
+        // Force a higher rate with a speed change. There is still only
+        // one frame of horizontal travel even when gravity carries over.
+        physics.set_velocity(cube, Vec3::X * 240.0);
+        physics.step(&mut doc, DT);
+        assert_eq!(physics.studio.as_ref().unwrap().next_solve(body), (1, true));
+        let before = vel_of(&physics, cube).y;
+        physics.step(&mut doc, DT);
+        assert_eq!(physics.steps, 16);
+        assert_eq!(pos_of(&doc, cube).x, 8.5);
+        assert!((vel_of(&physics, cube).y - before * 2.75).abs() < 1e-5);
+    }
+
+    #[test]
     fn fixed_workspace_keeps_awake_assemblies_at_240_hz() {
         let (mut doc, mut physics) = hum_world(vec![part("Block", Vec3::Y * 100.0, false)]);
         let ws = doc.workspace().unwrap();
@@ -9963,6 +10042,7 @@ mod tests {
         run(&mut p, &mut doc, 2);
         // Script assigns velocity while Anchored = true, then unanchors next frame.
         p.set_velocity(part, Vec3::new(0.0, 0.0, -90.0));
+        assert_eq!(vel_of(&p, part), Vec3::new(0.0, 0.0, -90.0));
         run(&mut p, &mut doc, 1);
         doc.set_prop_live(part, ustr("Anchored"), Variant::Bool(false));
         run(&mut p, &mut doc, 2);
@@ -10529,6 +10609,48 @@ mod tests {
     }
 
     #[test]
+    fn velocity_writes_stop_at_separate_anchors() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let a = doc.dom.insert(ws, part("A", Vec3::Y * 30.0, true));
+        let b = doc.dom.insert(ws, part("B", Vec3::new(2.0, 30.0, 0.0), true));
+        doc.dom.insert(a, InstanceBuilder::new("WeldConstraint").with_property("Part0", a).with_property("Part1", b));
+        let mut p = Physics::new(&mut doc);
+        p.set_velocity(a, Vec3::X);
+        p.set_velocity(b, Vec3::Z);
+        run(&mut p, &mut doc, 1);
+        assert_eq!(vel_of(&p, a), Vec3::X);
+        assert_eq!(vel_of(&p, b), Vec3::Z);
+        doc.dom.transfer_within(a, Ref::none());
+        doc.mark_tree(a);
+        p.sync(&mut doc);
+        assert!(!p.velocities().contains_key(&a));
+    }
+
+    #[test]
+    fn anchoring_retains_flight_velocity_through_translation_and_release() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let body = doc.dom.insert(ws, part("Block", Vec3::Y * 60.0, false));
+        let mut p = Physics::new(&mut doc);
+        run(&mut p, &mut doc, 7);
+        let falling = vel_of(&p, body);
+        assert!(falling.y < 0.0);
+        doc.set_prop_live(body, ustr("Anchored"), Variant::Bool(true));
+        let moved = pos_of(&doc, body) + Vec3::Y * 2.0;
+        doc.set_prop_live(body, ustr("CFrame"), Variant::CFrame(CFrame::new(v3(moved), CFrame::identity().orientation)));
+        run(&mut p, &mut doc, 8);
+        assert_eq!(vel_of(&p, body), falling);
+        assert_eq!(pos_of(&doc, body), moved);
+        doc.set_prop_live(body, ustr("Anchored"), Variant::Bool(false));
+        p.sync(&mut doc);
+        assert_eq!(vel_of(&p, body), falling);
+        p.step(&mut doc, DT);
+        assert!(vel_of(&p, body).y < falling.y);
+        assert!(pos_of(&doc, body).y < moved.y);
+    }
+
+    #[test]
     fn welded_parts_fall_as_one_assembly_and_anchoring_holds_them() {
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
@@ -10558,6 +10680,8 @@ mod tests {
             "stayed welded: {ya:?} {yb:?}"
         );
         // Anchoring one part anchors the assembly.
+        let falling = vel_of(&p, a);
+        assert!(falling.y < 0.0);
         doc.set_prop_live(b, ustr("Anchored"), Variant::Bool(true));
         p.sync(&mut doc);
         assert_eq!(
@@ -10571,11 +10695,18 @@ mod tests {
             p.step(&mut doc, 1.0 / 60.0);
         }
         assert_eq!(xform_of(&doc, a).unwrap().pos, before, "held in place");
+        assert_eq!(vel_of(&p, a), falling);
+        assert_eq!(vel_of(&p, b), falling);
+        p.set_velocity(a, Vec3::X);
+        assert_eq!(vel_of(&p, b), Vec3::X);
+        p.set_velocity(b, Vec3::ZERO);
+        assert_eq!(vel_of(&p, a), Vec3::ZERO);
         // Removing the weld lets A fall alone.
         doc.dom.transfer_within(w, Ref::none());
         doc.mark_tree(w);
         p.sync(&mut doc);
         assert_eq!(p.counts(), (1, 3));
+        assert_eq!(vel_of(&p, a), Vec3::ZERO);
     }
 
     #[test]
