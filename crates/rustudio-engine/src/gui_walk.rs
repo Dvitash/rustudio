@@ -2739,15 +2739,14 @@ impl Walk<'_, '_> {
         self.gui.walk_kids.push(r);
         // Keep a canvas child's unscaled basis independent of its screen
         // position. A Rect's max - min would lose precision far from zero.
-        let local = canvas.filter(|_| laid.is_none() && dn.scale > 0.0
+        let local = canvas.or_else(|| {
+            (class == "ScrollingFrame" && dn.scale > 0.0).then(|| parent.size() / dn.scale)
+        }).filter(|_| laid.is_none() && dn.scale > 0.0
             && enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0) == 0
             && child_of_class(d, r, "UISizeConstraint").is_none()
             && child_of_class(d, r, "UIAspectRatioConstraint").is_none());
-        let signed = if let Some(basis) = local {
-            self.own_size_signed(r, Rect::from_min_size(Pos2::ZERO, basis), 1.0, 0) * dn.scale
-        } else {
-            self.own_size_signed(r, parent, dn.scale, 0)
-        };
+        let local_size = local.map(|basis| self.own_size_signed(r, Rect::from_min_size(Pos2::ZERO, basis), 1.0, 0));
+        let signed = local_size.map_or_else(|| self.own_size_signed(r, parent, dn.scale, 0), |size| size * dn.scale);
         // Normalize negative Size axes for painting and hit-testing (e.g.
         // Load Character Lite's Exit button uses Size = UDim2.new(0, -30, 0, 30))
         // while preserving signed `AbsoluteSize` / `AbsolutePosition` below.
@@ -2765,9 +2764,12 @@ impl Walk<'_, '_> {
                         parent.top() + p[2] * parent.height() + p[3] * dn.scale,
                     )
                 };
+                let anchor_size = |a: f32, size: f32, local: Option<f32>| {
+                    local.map_or(a * size, |s| (a * s) * dn.scale)
+                };
                 let origin = Pos2::new(
-                    at.x - anchor[0] * signed.x,
-                    at.y - anchor[1] * signed.y,
+                    at.x - anchor_size(anchor[0], signed.x, local_size.map(|s| s.x)),
+                    at.y - anchor_size(anchor[1], signed.y, local_size.map(|s| s.y)),
                 );
                 (Rect::from_two_pos(origin, origin + signed), origin, signed)
             }
@@ -3301,7 +3303,11 @@ impl Walk<'_, '_> {
                 Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
                 _ => [0.0, 0.0, 2.0, 0.0],
             };
-            let mut raw = { let [x, y] = crate::gui::canvas_size(cs, [parent.width(), parent.height()], me.scale); egui::vec2(x, y) };
+            let parent_size = canvas.map_or_else(|| parent.size(), |v| v * dn.scale);
+            let [x, y] = crate::gui::canvas_size(cs, [parent_size.x, parent_size.y], me.scale);
+            let mut raw = egui::vec2(x, y);
+            let frame = egui::vec2(abs_size.x.abs(), abs_size.y.abs());
+            let corner = (abs_min + abs_size * 0.5) - abs_size * 0.5;
             let acs = enum_u32(eff_prop(d, r, "AutomaticCanvasSize")).unwrap_or(0);
             let held = if acs != 0 {
                 self.content_size_in(r, rect.size(), me.scale, acs, 0, rect.width())
@@ -3317,19 +3323,20 @@ impl Walk<'_, '_> {
             let th = scroll_th;
             // ScrollingFrame reserves ScrollBarThickness + BorderSizePixel (default 1 px).
             let sf_border = num(d, r, "BorderSizePixel", 1.0).max(0.0);
-            let gutter = if th > 0.0 { th + sf_border * me.scale } else { 0.0 };
+            let local_bar = if th > 0.0 { num(d, r, "ScrollBarThickness", 12.0) + sf_border } else { 0.0 };
+            let gutter = local_bar * me.scale;
             // ScrollingDirection: X 1, Y 2, XY 4 (default).
             let sd = enum_u32(eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
             let can_x = sd != 2;
             let can_y = sd != 1;
             // Coupled scrollbar visibility: showing one bar shrinks the orthogonal window
             // by `gutter`, which can push the other axis over its window too.
-            let mut show_v = can_y && raw.y > rect.height();
-            let mut show_h = can_x && raw.x > rect.width();
-            if show_v && !show_h && can_x && raw.x >= rect.width() - gutter {
+            let mut show_v = can_y && raw.y > frame.y;
+            let mut show_h = can_x && raw.x > frame.x;
+            if show_v && !show_h && can_x && raw.x >= frame.x - gutter {
                 show_h = true;
             }
-            if show_h && !show_v && can_y && raw.y >= rect.height() - gutter {
+            if show_h && !show_v && can_y && raw.y >= frame.y - gutter {
                 show_v = true;
             }
             // ScrollBarInset: None 0, ScrollBar 1, Always 2.
@@ -3353,24 +3360,24 @@ impl Walk<'_, '_> {
                 raw.y = raw.y.max(auto_y);
             }
             let floor = egui::vec2(
-                (rect.width() - inset_v).max(0.0).max(auto_x),
-                (rect.height() - inset_h).max(0.0).max(auto_y),
+                (frame.x - inset_v).max(0.0).max(auto_x),
+                (frame.y - inset_h).max(0.0).max(auto_y),
             );
             let canvas = raw.max(floor);
-            let window = egui::vec2(
-                rect.width() - if show_v { gutter } else { 0.0 },
-                rect.height() - if show_h { gutter } else { 0.0 },
-            );
+            let bars = egui::vec2(if show_v { gutter } else { 0.0 }, if show_h { gutter } else { 0.0 });
+            let window = frame - bars;
             let max_scroll = (canvas - window).max(egui::Vec2::ZERO);
             let cp = vec2(d, r, "CanvasPosition", [0.0, 0.0]);
             let cp = [cp[0].clamp(0.0, max_scroll.x), cp[1].clamp(0.0, max_scroll.y)];
             let fit = crate::gui::CanvasFit {
-                basis: [parent.width(), parent.height()],
+                basis: [parent_size.x, parent_size.y],
                 floor: [floor.x, floor.y],
                 scale: me.scale,
             };
-            let reported_canvas = [crate::gui::extent_at(gb.pos[0], canvas.x), crate::gui::extent_at(gb.pos[1], canvas.y)];
-            let reported_window = [crate::gui::extent_at(gb.pos[0], window.x), crate::gui::extent_at(gb.pos[1], window.y)];
+            let (cx, wx) = crate::gui::scroll_extents(corner.x, frame.x, bars.x, canvas.x, inset_v > 0.0);
+            let (cy, wy) = crate::gui::scroll_extents(corner.y, frame.y, bars.y, canvas.y, inset_h > 0.0);
+            let reported_canvas = [cx, cy];
+            let reported_window = [wx, wy];
             if let Some(b) = self.gui.layout.get_mut(&r) {
                 b.canvas = Some(reported_canvas);
                 b.window = Some(reported_window);
@@ -3390,11 +3397,14 @@ impl Walk<'_, '_> {
             let (mut inner_canvas, child_basis) = if acs == 0 && !chat_style && me.scale > 0.0 {
                 let pad = child_of_class(d, r, "UIPadding");
                 let padding = |key| pad.map_or([0.0; 2], |p| udim(d, p, key));
-                let (dx, w) = crate::gui::canvas_axis(abs_size.x / me.scale, canvas.x, cp[0], me.scale, density,
+                let local_frame = local_size.filter(|_| me.scale == dn.scale).unwrap_or_else(|| frame / me.scale);
+                let bx = (inset_v > 0.0 && canvas.x == window.x).then_some(local_bar);
+                let by = (inset_h > 0.0 && canvas.y == window.y).then_some(local_bar);
+                let (dx, w) = crate::gui::canvas_axis(local_frame.x, canvas.x, bx, cp[0], me.scale, density,
                     padding("PaddingLeft"), padding("PaddingRight"));
-                let (dy, h) = crate::gui::canvas_axis(abs_size.y / me.scale, canvas.y, cp[1], me.scale, density,
+                let (dy, h) = crate::gui::canvas_axis(local_frame.y, canvas.y, by, cp[1], me.scale, density,
                     padding("PaddingTop"), padding("PaddingBottom"));
-                let origin = abs_min + egui::vec2(left_shift + dx, dy);
+                let origin = corner + egui::vec2(left_shift + dx, dy);
                 let basis = egui::vec2(w, h);
                 (Rect::from_min_size(origin, basis * me.scale), Some(basis))
             } else {
@@ -3448,7 +3458,21 @@ impl Walk<'_, '_> {
                 }
             }
         } else {
-            self.children(r, content, child_me);
+            // Keep the original parent dimensions when a UIScale is the
+            // only transform. Subtracting a large screen origin loses bits.
+            let basis = if me.scale > 0.0 && me.scale != 1.0 && content == rect && laid.is_none()
+                && enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0) == 0
+                && child_of_class(d, r, "UISizeConstraint").is_none()
+                && child_of_class(d, r, "UIAspectRatioConstraint").is_none()
+            {
+                let size = udim2(d, r, "Size");
+                if size[0] == 0.0 && size[2] == 0.0 {
+                    Some(egui::vec2(size[1].abs(), size[3].abs()))
+                } else {
+                    Some(egui::vec2(abs_size.x.abs(), abs_size.y.abs()) / me.scale)
+                }
+            } else { None };
+            self.children_in(r, content, child_me, basis);
         }
         if let Some((prev_len, prev_arc)) = rot_clip_restore {
             self.gui.rot_clips.truncate(prev_len);
@@ -6125,6 +6149,25 @@ mod layout_tests {
         });
         out.textures_delta.clear();
         map
+    }
+
+    #[test]
+    fn scrolling_frame_keeps_local_size_and_reads_back_the_window_edges() {
+        let mut doc = Document::new_place();
+        let parent = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Frame"));
+        let holder = doc.dom.insert(parent, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 2), UDim::new(0.0, 2)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 100))));
+        doc.dom.insert(holder, InstanceBuilder::new("UIScale").with_property("Scale", 1.3f32));
+        let sf = doc.dom.insert(holder, InstanceBuilder::new("ScrollingFrame")
+            .with_property("Position", UDim2::new(UDim::new(0.05, 1), UDim::new(0.1, 0)))
+            .with_property("Size", UDim2::new(UDim::new(0.37, 3), UDim::new(0.3, 1)))
+            .with_property("CanvasSize", UDim2::new(UDim::new(1.7, 11), UDim::new(2.3, 7)))
+            .with_property("ScrollBarThickness", 7i32).with_property("BorderSizePixel", 0i32));
+        let boxes = walk_boxes(&doc, parent, [600.0, 300.0]);
+        assert_eq!(boxes[&sf].size, [100.099998, 40.2999992]);
+        assert_eq!(boxes[&sf].pos, [16.2999992, 15.0000019]);
+        assert_eq!(boxes[&sf].window, Some([90.9999847, 31.2000027]));
     }
 
     #[test]

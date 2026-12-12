@@ -6531,37 +6531,18 @@ pub(crate) fn seed_unlaid(w: &mut World, r: Ref) {
 /// match Studio (and `domains/gui_input.luau`).
 fn scrolling_sizes(w: &mut World, r: Ref) -> ([f32; 2], [f32; 2]) {
     let _styled = crate::gui::enter_styled(w.d().id);
-    let size = drawn_box(w, r).map_or_else(|| abs_now(w, r).size, |b| b.size);
-    let d = w.d();
-    let cs = match crate::gui::eff_prop(d, r, "CanvasSize") {
-        Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
-        _ => [0.0, 0.0, 2.0, 0.0],
-    };
-    let thickness = rustudio_render::scene::f32_of(crate::gui::eff_prop(d, r, "ScrollBarThickness")).unwrap_or(12.0);
-    let gutter = if thickness > 0.0 { thickness + 1.0 } else { 0.0 };
-    let sd = rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
-    let can_x = sd != 2;
-    let can_y = sd != 1;
-    let laid = w.input.gui_layout.get(&r).copied();
-    let canvas = match laid {
-        Some(b) => b.canvas_for(cs).or(b.canvas).unwrap_or([
-            (cs[0] * size[0] + cs[1]).max(size[0]),
-            (cs[2] * size[1] + cs[3]).max(size[1]),
-        ]),
-        None => [
-            (cs[0] * size[0] + cs[1]).max(size[0]),
-            (cs[2] * size[1] + cs[3]).max(size[1]),
-        ],
-    };
-    let window = laid.and_then(|b| b.window).unwrap_or_else(|| {
-        let show_v = can_y && canvas[1] > size[1] + 0.5;
-        let show_h = can_x && canvas[0] > size[0] + 0.5;
-        [
-            if show_v { (size[0] - gutter).max(0.0) } else { size[0] },
-            if show_h { (size[1] - gutter).max(0.0) } else { size[1] },
-        ]
-    });
-    (canvas, window)
+    if let Some(b) = w.input.gui_layout.get(&r).filter(|_| !layout_needs_read(w, r)) {
+        if let (Some(canvas), Some(window)) = (b.canvas, b.window) {
+            return (canvas, window);
+        }
+    }
+    let bounds = abs_now(w, r);
+    let scale = layout_scale(w, r);
+    let geom = scroll_geometry_now(w, r, bounds.size, scale);
+    let [x, y] = [0, 1].map(|i| crate::gui::scroll_extents(
+        bounds.pos[i], bounds.size[i], geom.bars[i], geom.canvas[i], geom.local_inset[i].is_some(),
+    ));
+    ([x.0, y.0], [x.1, y.1])
 }
 
 #[derive(Clone, Copy)]
@@ -6569,6 +6550,8 @@ struct ScrollGeometry {
     canvas: [f32; 2],
     window: [f32; 2],
     content: [f32; 2],
+    bars: [f32; 2],
+    local_inset: [Option<f32>; 2],
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -6608,45 +6591,30 @@ fn scroll_geometry(
     let mut hbar = direction != 2 && canvas[0] > size[0];
     hbar |= vbar && direction != 2 && raw[0] >= size[0] - gutter;
     vbar |= hbar && direction != 1 && raw[1] >= size[1] - gutter;
-    let window = [
-        size[0] - if vbar { gutter } else { 0.0 },
-        size[1] - if hbar { gutter } else { 0.0 },
-    ];
+    let bars = [if vbar { gutter } else { 0.0 }, if hbar { gutter } else { 0.0 }];
+    let window = [size[0] - bars[0], size[1] - bars[1]];
     let inset = |name, shown| match enum_u32(crate::gui::eff_prop(d, r, name)).unwrap_or(0) {
         2 => gutter,
         1 if shown => gutter,
         _ => 0.0,
     };
     let insets = [inset("VerticalScrollBarInset", vbar), inset("HorizontalScrollBarInset", hbar)];
-    let content = [
-        (if auto & 1 != 0 { size[0] } else { canvas[0] }).min(canvas[0] - insets[0]).max(0.0),
-        (if auto & 2 != 0 { size[1] } else { canvas[1] }).min(canvas[1] - insets[1]).max(0.0),
-    ];
-    ScrollGeometry { canvas, window, content }
+    let canvas = std::array::from_fn(|i| {
+        let extent = if auto & (1 << i) == 0 { raw[i] } else { canvas[i] };
+        extent.max(size[i] - insets[i])
+    });
+    let local_inset = std::array::from_fn(|i| {
+        (insets[i] > 0.0 && canvas[i] == window[i]).then_some(thickness + border)
+    });
+    let content = std::array::from_fn(|i| if auto & (1 << i) == 0 { canvas[i] } else { size[i] });
+    ScrollGeometry { canvas, window, content, bars, local_inset }
 }
 
 pub(crate) fn scrolling_prop(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Value> {
     let mut w = world(lua)?;
     abs_scan(&mut w);
-    let laid = w.input.gui_layout.get(&r)
-        .filter(|_| !layout_needs_read(&w, r));
-    let cached = laid.and_then(|b| if key == "AbsoluteCanvasSize" { b.canvas } else { b.window });
-    let value = if let Some(v) = cached {
-        v
-    } else {
-        let bounds = abs_now(&mut w, r);
-        let size = bounds.size;
-        let scale = layout_scale(&mut w, r);
-        let geom = scroll_geometry_now(&mut w, r, size, scale);
-        std::array::from_fn(|i| {
-            let extent = if key == "AbsoluteCanvasSize" {
-                geom.canvas[i]
-            } else {
-                crate::gui::extent_at(bounds.pos[i], size[i]) - (size[i] - geom.window[i])
-            };
-            crate::gui::extent_at(bounds.pos[i], extent)
-        })
-    };
+    let (canvas, window) = scrolling_sizes(&mut w, r);
+    let value = if key == "AbsoluteCanvasSize" { canvas } else { window };
     Ok(Value::UserData(lua.create_userdata(LVector2(glam::Vec2::from_array(value)))?))
 }
 
@@ -7119,6 +7087,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
     };
     let mut cur_ref = if base_idx < chain.len() { chain[base_idx] } else { Ref::none() };
     let mut scroll_basis = start.basis;
+    let mut local_size = if scale > 0.0 { cur.size.map(|v| v / scale) } else { cur.size };
     for k in (0..base_idx).rev() {
         let x = chain[k];
         let Some(class) = d.class_of(x) else { break };
@@ -7139,17 +7108,28 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         // The parent's content box (inside its UIPadding), unturned.
         let (mut cpos, mut csize) = (cur.pos, cur.size);
         let parent_layout = ReadLayout::entry(&mut w.read_layout, d, cur_ref);
+        let mut basis = local_size;
         if d.class_of(cur_ref).as_deref() == Some("ScrollingFrame") {
-            let ScrollGeometry { canvas, window, content } = parent_layout.scroll_geometry(d, cur_ref, ScrollSizeInputs {
+            let geom = parent_layout.scroll_geometry(d, cur_ref, ScrollSizeInputs {
                 size: cur.size, parent_size: scroll_basis, scale,
             });
-            csize = content;
-            if let Some(Variant::Vector2(p)) = d.prop(cur_ref, "CanvasPosition") {
-                cpos[0] -= p.x.clamp(0.0, (canvas[0] - window[0]).max(0.0)).round();
-                cpos[1] -= p.y.clamp(0.0, (canvas[1] - window[1]).max(0.0)).round();
+            let scroll = match d.prop(cur_ref, "CanvasPosition") {
+                Some(Variant::Vector2(p)) => [p.x, p.y],
+                _ => [0.0; 2],
+            };
+            let pad = |key| match parent_layout.padding.and_then(|p| crate::gui::eff_prop(d, p, key)) {
+                Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
+                _ => [0.0; 2],
+            };
+            for (i, (start, end)) in [("PaddingLeft", "PaddingRight"), ("PaddingTop", "PaddingBottom")].into_iter().enumerate() {
+                let offset = scroll[i].clamp(0.0, (geom.canvas[i] - geom.window[i]).max(0.0));
+                let (shift, length) = crate::gui::canvas_axis(local_size[i], geom.content[i], geom.local_inset[i],
+                    offset, scale, 1.0, pad(start), pad(end));
+                cpos[i] += shift;
+                basis[i] = length;
+                csize[i] = length * scale;
             }
-        }
-        if let Some(pad) = parent_layout.padding {
+        } else if let Some(pad) = parent_layout.padding {
             let u = |name: &str| match crate::gui::eff_prop(d, pad, name) {
                 Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
                 _ => [0.0, 0.0],
@@ -7163,6 +7143,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             );
             cpos = [x1.min(x2), y1.min(y2)];
             csize = [(x2 - x1).abs(), (y2 - y1).abs()];
+            basis = csize.map(|v| v / scale);
         }
         let placed = if d.dom.get_by_ref(x).is_some_and(|i| i.parent() == cur_ref) {
             parent_layout.resolve(d, cur_ref, csize, scale);
@@ -7194,11 +7175,12 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
         let s = u2("Size");
         let p = u2("Position");
         let (sw, sh) = match rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, x, "SizeConstraint")) {
-            Some(1) => (csize[0], csize[0]),
-            Some(2) => (csize[1], csize[1]),
-            _ => (csize[0], csize[1]),
+            Some(1) => (basis[0], basis[0]),
+            Some(2) => (basis[1], basis[1]),
+            _ => (basis[0], basis[1]),
         };
-        let mut size = [s[0] * sw + s[1] * scale, s[2] * sh + s[3] * scale];
+        let unscaled = [s[0] * sw + s[1], s[2] * sh + s[3]];
+        let mut size = unscaled.map(|v| v * scale);
         if let Some(c) = child_of(x, "UISizeConstraint") {
             let v = |n: &str, dflt: f32| match crate::gui::eff_prop(d, c, n) {
                 Some(Variant::Vector2(v)) => [v.x, v.y],
@@ -7243,10 +7225,12 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             }
         }
         // (negative sizes are reported as they are, as in Studio)
+        local_size = if size == unscaled.map(|v| v * scale) { unscaled } else { size.map(|v| v / scale) };
         size = [size[0] * own, size[1] * own];
         let anchor = crate::gui::anchor_point(d, x);
         let (left, top) = if let Some((slot, grid)) = placed {
             size = [slot.width(), slot.height()];
+            local_size = size.map(|v| v / (scale * own));
             if grid && auto != 0 {
                 if let Some(rec) = rec.as_deref_mut() {
                     rec.deps.push((x, drawn(x), w.layout_dirty.contains(&x)));
@@ -7264,15 +7248,19 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             }
         } else {
             (
-                cpos[0] + p[0] * csize[0] + p[1] * scale - anchor[0] * size[0],
-                cpos[1] + p[2] * csize[1] + p[3] * scale - anchor[1] * size[1],
+                cpos[0] + (p[0] * basis[0] + p[1]) * scale - (anchor[0] * local_size[0]) * (scale * own),
+                cpos[1] + (p[2] * basis[1] + p[3]) * scale - (anchor[1] * local_size[1]) * (scale * own),
             )
         };
         let (cx, cy) = (left + size[0] * 0.5, top + size[1] * 0.5);
-        let (pcx, pcy) = (cur.pos[0] + cur.size[0] * 0.5, cur.pos[1] + cur.size[1] * 0.5);
-        let (sn, cs) = cur.rot.to_radians().sin_cos();
-        let (dx, dy) = (cx - pcx, cy - pcy);
-        let (tx, ty) = (pcx + cs * dx - sn * dy, pcy + sn * dx + cs * dy);
+        let (tx, ty) = if cur.rot == 0.0 {
+            (cx, cy)
+        } else {
+            let (pcx, pcy) = (cur.pos[0] + cur.size[0] * 0.5, cur.pos[1] + cur.size[1] * 0.5);
+            let (sn, cs) = cur.rot.to_radians().sin_cos();
+            let (dx, dy) = (cx - pcx, cy - pcy);
+            (pcx + cs * dx - sn * dy, pcy + sn * dx + cs * dy)
+        };
         // (a UIListLayout / UIGridLayout's child doesn't turn: gui_walk)
         let rot = if placed.is_some() { 0.0 } else { rustudio_render::scene::f32_of(crate::gui::eff_prop(d, x, "Rotation")).unwrap_or(0.0) };
         cur = AbsBox { pos: [tx - size[0] * 0.5, ty - size[1] * 0.5], size, rot: cur.rot + rot };
@@ -12969,7 +12957,7 @@ mod tests {
         rt.dispatch();
         lua.load(r#"
             assert(#canvas_fires == 2, "expected 2 AbsoluteCanvasSize fires, got " .. #canvas_fires)
-            assert(canvas_fires[2].X == 243 and canvas_fires[2].Y == 302, tostring(canvas_fires[2]))
+            assert(canvas_fires[2].X == 234 and canvas_fires[2].Y == 302, tostring(canvas_fires[2]))
             assert(#win_fires == 2, "expected 2 AbsoluteWindowSize fires, got " .. #win_fires)
             -- ScrollBarThickness 8 + Studio's 1 px separator = 9 px gutter (243 - 9 = 234).
             assert(win_fires[2].X == 234 and win_fires[2].Y == 0, tostring(win_fires[2]))

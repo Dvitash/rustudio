@@ -94,11 +94,19 @@ pub(crate) fn extent_at(pos: f32, size: f32) -> f32 {
     ((pos + size) - pos).abs()
 }
 
+/// A scrollbar cuts the frame after the first corner read. The window
+/// itself is read back through that same corner (including inverted axes).
+pub(crate) fn scroll_extents(pos: f32, frame: f32, bar: f32, canvas: f32, inset: bool) -> (f32, f32) {
+    let window = extent_at(pos, extent_at(pos, frame) - bar);
+    let canvas = if inset && canvas == frame - bar { window } else { extent_at(pos, canvas) };
+    (canvas, window)
+}
+
 /// Local origin inset and child basis, measured on scrolling frames in
 /// Studio. The two insets are rounded separately, so subtracting them is
 /// not interchangeable with using the canvas width directly.
 pub(crate) fn canvas_axis(
-    frame: f32, canvas: f32, scroll: f32, scale: f32, density: f32,
+    frame: f32, canvas: f32, inset_bar: Option<f32>, scroll: f32, scale: f32, density: f32,
     leading: [f32; 2], trailing: [f32; 2],
 ) -> (f32, f32) {
     let inverse = scale.recip();
@@ -107,7 +115,7 @@ pub(crate) fn canvas_axis(
     let start = leading[0] * local + leading[1];
     let end = trailing[0] * local + trailing[1];
     let left = offset - start;
-    let right = (local - offset) - end;
+    let right = (inset_bar.map_or(local, |bar| frame - bar) - offset) - end;
     let basis = (frame + left) - (frame - right);
     (if basis < 0.0 { right * scale } else { -left * scale }, basis.abs())
 }
