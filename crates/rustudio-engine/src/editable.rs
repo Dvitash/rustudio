@@ -2034,24 +2034,26 @@ fn mesh_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resul
     }
     let m = with(|s| s.meshes.get(&this).cloned()).ok_or_else(|| rt_err("the EditableMesh was destroyed"))?;
     let mut g = lock(&m);
-    let r = em::call(lua, &mut g, name, args)?.unwrap_or_default();
-    let mutated = mutates(name);
+    // BatchSetValues can fail after mutating a prefix. Publish those edits
+    // even when the caller catches the error and never writes another value.
+    let was_empty = g.journal.is_empty();
+    let result = em::call(lua, &mut g, name, args);
+    let mutated = mutates(name) && (result.is_ok() || name == "BatchSetValues");
     if g.live && mutated {
         // (a journal with entries is already in `changed`: every taker of
         // the journal drains `changed` first, `sync_live`)
-        let was_empty = g.journal.is_empty();
         em::note_edit(&mut g, name, args);
         if was_empty && !g.journal.is_empty() {
             drop(g);
             live(|l| l.changed.insert(this));
             note_cage_edit(this);
-            return Ok(r);
+            return result.map(Option::unwrap_or_default);
         }
     }
     drop(g);
     if mutated {
         note_cage_edit(this);
     }
-    Ok(r)
+    result.map(Option::unwrap_or_default)
 }
 
