@@ -1589,10 +1589,11 @@ impl Game {
         self.with_side(Side::Server, |rt, _, map| {
             rt.gc_collect();
             for _ in 0..4 {
-                let _ = rt.collect(
+                let freed = rt.collect(
                     &|r| pinned_players.contains(&r) || pinned_models.contains(&r) || map.s2c.contains_key(&r),
                     60_000,
                 );
+                map.forget_collected_server(&freed);
                 let cut = rt.world_mut().is_some_and(|w| w.gc_cut);
                 if !cut {
                     return;
@@ -4104,6 +4105,10 @@ impl Game {
                         self.doc = w.doc.take().expect("server document returned");
                         server_output = std::mem::take(&mut w.output);
                         server.world = Some(w);
+                        s.map.forget_collected_server(&freed);
+                        for slot in s.client_slots.iter_mut().flatten() {
+                            slot.map.forget_collected_server(&freed);
+                        }
                         (freed.len(), stats, cut)
                     } else {
                         Default::default()
@@ -4471,7 +4476,7 @@ impl Game {
                 if !to_server.is_empty() {
                     self.with_side(Side::Server, |rt, _, map| {
                         let m: &RepMap = map;
-                        let c2s = |c: Ref| m.c2s.get(&c).copied();
+                        let c2s = |c: Ref| m.remote_server_ref(c);
                         for mut msg in to_server {
                             replicate::wire_xfer(&mut msg.args);
                             if let RemoteKind::Reply(id, ok) = msg.kind {
@@ -4562,7 +4567,7 @@ impl Game {
                     any_delivered = true;
                     self.with_side(Side::Client, |rt, _, map| {
                         let m: &RepMap = map;
-                        let s2c = |s: Ref| m.s2c.get(&s).copied();
+                        let s2c = |s: Ref| m.remote_client_ref(s);
                         for mut msg in to_client {
                             replicate::wire_xfer(&mut msg.args);
                             match msg.kind {
@@ -4572,7 +4577,12 @@ impl Game {
                                     }
                                 }
                                 RemoteKind::Event | RemoteKind::UnreliableEvent => {
-                                    if let Some(remote) = m.s2c.get(&msg.inst).copied() {
+                                    let target = if matches!(msg.kind, RemoteKind::Event) {
+                                        m.reliable_event_target(msg.inst)
+                                    } else {
+                                        m.s2c.get(&msg.inst).copied()
+                                    };
+                                    if let Some(remote) = target {
                                         rt.deliver_event(remote, "OnClientEvent", None, &msg.args, &s2c);
                                     }
                                 }

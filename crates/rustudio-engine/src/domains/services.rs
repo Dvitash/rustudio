@@ -2756,6 +2756,13 @@ fn ensure_dm_service(lua: &Lua, dm: Ref, class: &str) -> mlua::Result<Ref> {
     Ok(r)
 }
 
+/// Replication can instantiate a service before any client GetService call.
+pub(crate) fn note_replicated_service(lua: &Lua, service: Ref) {
+    if let Some(mut st) = lua.app_data_mut::<State>() {
+        st.created_services.insert(service);
+    }
+}
+
 fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     let raw = crate::runtime::ext::cast_string_param(lua, &arg(args, 1), 1, true)?;
     let c = raw.split('\0').next().unwrap_or(&raw);
@@ -4520,7 +4527,7 @@ pub fn wrap_post_bind(lua: &Lua) -> mlua::Result<()> {
             end
         "#)
         .set_name("=rustudio.services.remotes_post")
-        .call::<()>((lm, validate_invoke, orig_is, orig_ic))?;
+        .call::<()>((lm, crate::cmeta::wrap(lua, validate_invoke, false)?, orig_is, orig_ic))?;
     }
     Ok(())
 }

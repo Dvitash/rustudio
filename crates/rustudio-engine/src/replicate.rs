@@ -216,8 +216,10 @@ fn wire_prop_variant(_class: &str, _prop: &str, v: Variant) -> Variant {
         Variant::Attributes(mut attrs) => {
             let mut updates: Vec<(String, Variant)> = Vec::new();
             for (k, av) in attrs.iter() {
-                if let Variant::CFrame(cf) = av {
-                    updates.push((k.clone(), Variant::CFrame(replicated_cframe(cf, true))));
+                match av {
+                    Variant::CFrame(cf) => updates.push((k.clone(), Variant::CFrame(replicated_cframe(cf, true)))),
+                    Variant::Float64(n) if n.is_subnormal() => updates.push((k.clone(), Variant::Float64(0.0_f64.copysign(*n)))),
+                    _ => {}
                 }
             }
             for (k, av) in updates {
@@ -229,24 +231,18 @@ fn wire_prop_variant(_class: &str, _prop: &str, v: Variant) -> Variant {
     }
 }
 
-/// Flushes IEEE-754 subnormal floats to signed zero (matching Roblox wire encoding).
-#[inline]
-fn flush_sub_f64(x: f64) -> f64 {
-    if x != 0.0 && x.abs() < f64::MIN_POSITIVE { 0.0_f64.copysign(x) } else { x }
-}
-
+/// Studio rounds underflows on the wire to signed zero.
 #[inline]
 fn flush_sub_f32(x: f32) -> f32 {
     if x != 0.0 && x.abs() < f32::MIN_POSITIVE { 0.0_f32.copysign(x) } else { x }
 }
 
-/// Applies Roblox wire encoding to `Xfer` remote arguments in place (CFrames,
-/// subnormal floats, nested tables).
+/// Applies Roblox wire encoding to remote arguments in place.
 pub fn wire_xfer(args: &mut [crate::runtime::Xfer]) {
     for a in args.iter_mut() {
         match a {
-            crate::runtime::Xfer::Num(n) => {
-                *n = flush_sub_f64(*n);
+            crate::runtime::Xfer::Num(n) if n.is_subnormal() => {
+                *n = 0.0_f64.copysign(*n);
             }
             crate::runtime::Xfer::V3(v) => {
                 v.x = flush_sub_f32(v.x);
@@ -332,6 +328,12 @@ pub struct RepMap {
     /// returning them to a replicated parent reuses the same client Instance.
     hidden: rustc_hash::FxHashMap<Ref, Ref>,
     hidden_client: rustc_hash::FxHashMap<Ref, Ref>,
+    /// Previously shared instances referenced by remotes after a deletion.
+    /// These ids are not in the active maps that pin instances during GC.
+    retired: rustudio_core::RefMap,
+    retired_client: rustudio_core::RefMap,
+    /// Reliable calls already in flight may target a newly detached remote.
+    detached_events: rustudio_core::RefMap,
     streaming: Option<Streaming>,
     /// Server changes not yet applied to the client, oldest first.
     queue: VecDeque<Pending>,
@@ -445,6 +447,16 @@ impl RepMap {
     }
 
     pub fn forget_collected_client(&mut self, freed: &[Ref]) {
+        for c in freed {
+            if let Some(s) = self.retired_client.remove(c) {
+                self.retired.remove(&s);
+                self.detached_events.remove(&s);
+            }
+            if let Some(s) = self.hidden_client.remove(c) {
+                self.hidden.remove(&s);
+                self.detached_events.remove(&s);
+            }
+        }
         if let Some(state) = &mut self.streaming {
             for c in freed {
                 if let Some(s) = state.parked_client.remove(c) {
@@ -452,6 +464,27 @@ impl RepMap {
                 }
             }
         }
+    }
+
+    pub fn forget_collected_server(&mut self, freed: &[Ref]) {
+        for s in freed {
+            if let Some(c) = self.retired.remove(s) {
+                self.retired_client.remove(&c);
+                self.detached_events.remove(s);
+            }
+        }
+    }
+
+    pub fn remote_client_ref(&self, s: Ref) -> Option<Ref> {
+        self.s2c.get(&s).or_else(|| self.retired.get(&s)).copied()
+    }
+
+    pub fn remote_server_ref(&self, c: Ref) -> Option<Ref> {
+        self.c2s.get(&c).or_else(|| self.retired_client.get(&c)).copied()
+    }
+
+    pub fn reliable_event_target(&self, s: Ref) -> Option<Ref> {
+        self.s2c.get(&s).or_else(|| self.detached_events.get(&s)).copied()
     }
 
     fn allowed(&self, r: Ref) -> bool {
@@ -571,14 +604,16 @@ impl RepMap {
         }
     }
 
-    fn unlink_client(&mut self, c: Ref) {
+    fn unlink_client(&mut self, c: Ref) -> Option<Ref> {
         self.revision += 1;
-        if let Some(s) = self.c2s.remove(&c) {
+        let server = self.c2s.remove(&c);
+        if let Some(s) = server {
             self.s2c.remove(&s);
             if let Some(state) = &mut self.streaming {
                 state.part_mapping_changed(s);
             }
         }
+        server
     }
 
     /// Sets symmetric simulated one-way network latency in seconds (RTT / 2).
@@ -610,6 +645,7 @@ impl RepMap {
     /// starts at its first apply with something queued, as Roblox steps on
     /// the packets already received.
     pub fn begin_frame(&mut self, dt: f64) {
+        self.detached_events.clear();
         if dt.is_finite() && dt > 0.0 {
             self.sim_time += dt;
         }
@@ -673,7 +709,8 @@ impl RepMap {
 
     /// The client → server remote calls that may cross now (delayed by
     /// `c2s_lag_s` when simulated network latency is enabled).
-    pub fn gate_client_remotes(&mut self, msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
+    pub fn gate_client_remotes(&mut self, mut msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
+        order_remote_batch(&mut msgs);
         if self.c2s_lag_s <= 0.0 && self.c2s_held.is_empty() {
             return msgs;
         }
@@ -695,12 +732,13 @@ impl RepMap {
     /// until the replication sent before them has been applied (and any
     /// simulated `s2c_lag_s`); `UnreliableRemoteEvent` calls obey `s2c_lag_s`
     /// without stalling behind reliable replication backlog.
-    pub fn gate_remotes(&mut self, msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
+    pub fn gate_remotes(&mut self, mut msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
         if self.s2c_lag_s <= 0.0
             && self.queue.is_empty()
             && self.held.is_empty()
             && self.unreliable_s2c_held.is_empty()
         {
+            order_remote_batch(&mut msgs);
             return msgs;
         }
         let deliver_at = if self.s2c_lag_s > 0.0 {
@@ -717,19 +755,28 @@ impl RepMap {
         }
         let first_waiting = self.queue.front().map(|p| p.seq);
         let mut out = Vec::new();
-        while let Some((at, _)) = self.unreliable_s2c_held.front() {
-            if *at > self.sim_time + 1e-9 {
-                break;
-            }
-            out.push(self.unreliable_s2c_held.pop_front().unwrap().1);
-        }
         while let Some((seq, at, _)) = self.held.front() {
             if first_waiting.is_some_and(|w| w <= *seq) || *at > self.sim_time + 1e-9 {
                 break;
             }
             out.push(self.held.pop_front().unwrap().2);
         }
+        while let Some((at, _)) = self.unreliable_s2c_held.front() {
+            if *at > self.sim_time + 1e-9 {
+                break;
+            }
+            out.push(self.unreliable_s2c_held.pop_front().unwrap().1);
+        }
         out
+    }
+}
+
+/// Studio delivers a frame's reliable calls in send order before the
+/// unreliable tail. No ordering across separate packets is implied.
+fn order_remote_batch(msgs: &mut [RemoteMsg]) {
+    let unreliable = |m: &RemoteMsg| matches!(m.kind, crate::runtime::RemoteKind::UnreliableEvent);
+    if let Some(first) = msgs.iter().position(unreliable) {
+        msgs[first..].sort_by_key(unreliable);
     }
 }
 
@@ -1890,6 +1937,7 @@ fn apply_op(
             let val = match inst.properties.get(&ustr("Attributes")) {
                 Some(Variant::Attributes(a)) => a.get(name.as_str()).cloned().map(|v| match v {
                     Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(&cf, true)),
+                    Variant::Float64(n) if n.is_subnormal() => Variant::Float64(0.0_f64.copysign(n)),
                     other => other,
                 }),
                 _ => None,
@@ -1955,6 +2003,8 @@ fn apply_op(
             // forever on `car:WaitForChild("Info")` for every car removed).
             if let Some(hc) = map.hidden.remove(&r) {
                 map.hidden_client.remove(&hc);
+                map.retired.insert(r, hc);
+                map.retired_client.insert(hc, r);
             }
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
@@ -1966,7 +2016,13 @@ fn apply_op(
                 .unwrap_or_default();
             client.apply_parent(c, Ref::none());
             for d in subtree {
-                map.unlink_client(d);
+                if let Some(s) = map.unlink_client(d) {
+                    map.retired.insert(s, d);
+                    map.retired_client.insert(d, s);
+                    if server.class_of(s).is_some_and(|k| k == "RemoteEvent") {
+                        map.detached_events.insert(s, d);
+                    }
+                }
                 if let Some(s) = map.hidden_client.remove(&d) {
                     map.hidden.remove(&s);
                 }
@@ -2004,6 +2060,7 @@ fn apply_op(
                             });
                             if let Some(existing_c) = existing {
                                 map.link(r, existing_c);
+                                crate::runtime::domains::services::note_replicated_service(&client.lua, existing_c);
                                 if REPLICATED_SERVICES.contains(&cls.as_str()) && (!map.joined || cls != "ReplicatedFirst") {
                                     map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
                                 }
@@ -2019,6 +2076,11 @@ fn apply_op(
                     // New to the client: copy it (unparented), then parent it
                     // so events fire. A big one streams over in pieces.
                     arrive(server, client, map, r, cp, !budgeted, seq, created);
+                    if sp == server.dom.root_ref() {
+                        if let Some(&c) = map.s2c.get(&r) {
+                            crate::runtime::domains::services::note_replicated_service(&client.lua, c);
+                        }
+                    }
                 }
                 (_, Some(c), _) => {
                     // Left the replicated tree (unparented, moved to ServerStorage,
@@ -2032,10 +2094,11 @@ fn apply_op(
                         .map(|mut w| w.dm().subtree(c))
                         .unwrap_or_default();
                     for d in subtree {
-                        let s_ref = map.c2s.get(&d).copied();
-                        map.unlink_client(d);
-                        if alive {
-                            if let Some(sr) = s_ref {
+                        if let Some(sr) = map.unlink_client(d) {
+                            if server.class_of(sr).is_some_and(|k| k == "RemoteEvent") {
+                                map.detached_events.insert(sr, d);
+                            }
+                            if alive {
                                 map.hidden.insert(sr, d);
                                 map.hidden_client.insert(d, sr);
                             }
@@ -2197,6 +2260,46 @@ mod tests {
         }
         drop(w);
         c.dispatch();
+    }
+
+    #[test]
+    fn retired_remote_arguments_are_weak_and_not_active_routes() {
+        let (s, c, mut map) = pair();
+        s.lua.load("local item = Instance.new('Folder', workspace); item.Name = 'SharedItem'").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let sr = {
+            let w = s.world_mut().unwrap();
+            w.d().find_named(w.d().dom.root_ref(), "SharedItem").unwrap()
+        };
+        let cr = map.s2c[&sr];
+        s.lua.load("workspace.SharedItem:Destroy()").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert!(!map.s2c.contains_key(&sr) && !map.c2s.contains_key(&cr));
+        assert_eq!(map.remote_server_ref(cr), Some(sr));
+        assert_eq!(map.remote_client_ref(sr), Some(cr));
+        map.forget_collected_client(&[cr]);
+        assert_eq!(map.remote_server_ref(cr), None);
+        assert_eq!(map.remote_client_ref(sr), None);
+    }
+
+    #[test]
+    fn frame_remote_channels_keep_send_order_within_each_channel() {
+        use crate::runtime::RemoteKind::{Event, UnreliableEvent};
+        let mut map = RepMap::default();
+        let msgs: Vec<_> = [UnreliableEvent, Event, UnreliableEvent, Event].into_iter()
+            .map(|kind| RemoteMsg { inst: Ref::new(), target: None, kind, args: Vec::new() }).collect();
+        let expected = [msgs[1].inst, msgs[3].inst, msgs[0].inst, msgs[2].inst];
+        for batch in [map.gate_remotes(msgs.clone()), map.gate_client_remotes(msgs)] {
+            assert!(batch.iter().map(|m| m.inst).eq(expected));
+        }
+    }
+
+    #[test]
+    fn replicated_service_children_are_visible_to_find_service() {
+        let (s, c, mut map) = pair();
+        s.lua.load("Instance.new('Folder', game:GetService('LocalizationService')).Name = 'Ready'").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        c.lua.load("assert(game:FindService('LocalizationService'):FindFirstChild('Ready'))").exec().unwrap();
     }
 
     /// A SeatWeld the server adds under a VehicleSeat fills the client's

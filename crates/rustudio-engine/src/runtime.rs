@@ -8333,6 +8333,7 @@ fn get_service(lua: &Lua, class: &str, create: bool) -> mlua::Result<Option<Ref>
         .insert(root, InstanceBuilder::new(class).with_name(service_name));
     w.dm().mark_tree(r);
     w.structure_changed = true;
+    w.record(RepOp::Parent(r));
     Ok(Some(r))
 }
 
@@ -9332,6 +9333,9 @@ fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
             } else if opt_ud::<LAxes>(v).is_some() {
                 return Err(rt_err("Axes is not a supported attribute type"));
             } else if let Some(x) = crate::ltypes::datatype_to_variant(v) {
+                if matches!(x, Variant::Ray(_) | Variant::Region3(_) | Variant::Vector3int16(_)) {
+                    return Err(rt_err(format!("{:?} is not a supported attribute type", x.ty())));
+                }
                 Some(x)
             } else if let Some(p) = opt_ud::<LVector3>(v) {
                 Some(Variant::Vector3(Vector3::new(p.0.x, p.0.y, p.0.z)))
@@ -16016,6 +16020,31 @@ impl Runtime {
         map: &dyn Fn(Ref) -> Option<Ref>,
     ) {
         let lua = &self.lua;
+        // Unlike reliable events, an unreliable invocation with no listener
+        // is discarded at receipt; there is no payload to materialize.
+        let remote_class = lua.app_data_ref::<World>().and_then(|w| w.d().class_of(remote));
+        if remote_class.as_deref() == Some("UnreliableRemoteEvent") && is_remote_event_signal(event) {
+            let key = (remote, ustr(event));
+            if let Some(mut s) = lua.app_data_mut::<Signals>() {
+                if !s.conns.get(&key).is_some_and(|v| !v.is_empty())
+                    && !s.waiters.get(&key).is_some_and(|v| !v.is_empty())
+                {
+                    let dropped = s.remote_drops.entry(key).or_default();
+                    *dropped = dropped.saturating_add(1);
+                    let count = *dropped;
+                    drop(s);
+                    if count.is_power_of_two() {
+                        if let Some(mut w) = lua.app_data_mut::<World>() {
+                            let full = w.full_name(remote);
+                            w.output.push((Level::Error, format!(
+                                "Remote event invocation discarded event for {full}; did you forget to implement {event}? ({count} events dropped)"
+                            )));
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         let mut vals = Vec::new();
         if let Some(p) = player {
             vals.push(self.inst(p));
@@ -16037,9 +16066,7 @@ impl Runtime {
         // remote), flushing them FIFO when a listener attaches.
         // UnreliableRemoteEvent never queues.
         if is_remote_event_signal(event) {
-            let is_reliable = lua
-                .app_data_ref::<World>()
-                .is_some_and(|w| w.d().dom.get_by_ref(remote).is_some_and(|i| i.class == "RemoteEvent"));
+            let is_reliable = remote_class.as_deref() == Some("RemoteEvent");
             if is_reliable {
                 let key = (remote, ustr(event));
                 let mut report_drops = None;
@@ -20700,8 +20727,9 @@ mod weld_offset_tests {
         assert_eq!(line(&out, "UNRELIABLE"), "0", "{out:?}");
         assert_eq!(line(&out, "CAPPED"), REMOTE_QUEUE_LIMIT.to_string(), "{out:?}");
         let errors: Vec<_> = out.iter().filter(|(l, _)| *l == Level::Error).map(|(_, s)| s.as_str()).collect();
-        assert_eq!(errors.len(), 4, "{out:?}");
-        for (error, count) in errors.iter().zip([1, 2, 4, 8]) {
+        assert_eq!(errors.len(), 5, "{out:?}");
+        assert!(errors[0].contains("discarded event for ReplicatedStorage.Unreliable"), "{errors:?}");
+        for (error, count) in errors[1..].iter().zip([1, 2, 4, 8]) {
             assert!(error.contains("Remote event invocation queue exhausted for ReplicatedStorage.Capped"), "{error}");
             assert!(error.ends_with(&format!("OnClientEvent? ({count} events dropped)")), "{error}");
         }
