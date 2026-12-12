@@ -92,7 +92,7 @@ pub struct Graph {
     joint_stamp: HashMap<Ref, u64>,
     /// Part → its own mass (`part_mass`), kept until the part changes (its
     /// CFrame and velocities aside) or moves in the tree.
-    masses: std::cell::RefCell<HashMap<Ref, rustudio_physics::physics::PMass>>,
+    masses: std::cell::RefCell<HashMap<Ref, rustudio_physics::solver::mass::PartMass>>,
 }
 
 /// Property changes that leave a part's own mass as it was.
@@ -1767,6 +1767,19 @@ fn eff_mass(d: &Document, g: &Graph, r: Ref) -> f32 {
 }
 
 /// Assembly mass, centre of mass (world) and world inertia about it.
+fn cached_part_mass(d: &Document, r: Ref) -> rustudio_physics::solver::mass::PartMass {
+    if let Some(pm) = rustudio_physics::physics::studio_part_mass(d, r) {
+        pm
+    } else {
+        let pm = rustudio_physics::physics::part_mass(d, r);
+        rustudio_physics::solver::mass::PartMass {
+            mass: pm.mass,
+            com: pm.com,
+            i: [pm.inertia.x, 0.0, 0.0, 0.0, pm.inertia.y, 0.0, 0.0, 0.0, pm.inertia.z],
+        }
+    }
+}
+
 pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
     with_graph(d, |g| {
         let parts = g.assembly(r);
@@ -1783,7 +1796,7 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
             let pm = match masses.get(p) {
                 Some(pm) => *pm,
                 None => {
-                    let pm = rustudio_physics::physics::part_mass(d, *p);
+                    let pm = cached_part_mass(d, *p);
                     // Worked out every time: a character's mesh Head (it
                     // weighs its mesh, which may still be loading) and an
                     // accessory's Handle (weightless while a Humanoid is
@@ -1820,7 +1833,7 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
                 continue;
             }
             let k = em / pm.mass;
-            let local = x.rot * Mat3::from_diagonal(pm.inertia * k) * x.rot.transpose();
+            let local = x.rot * (pm.inertia() * k) * x.rot.transpose();
             let o = wc - com;
             let shift = (Mat3::IDENTITY * o.length_squared()) - outer(o, o);
             i += local + shift * em;
@@ -1843,7 +1856,7 @@ pub fn assembly_com_offset(d: &Document, r: Ref) -> Vec3 {
             let pm = match masses.get(p) {
                 Some(pm) => *pm,
                 None => {
-                    let pm = rustudio_physics::physics::part_mass(d, *p);
+                    let pm = cached_part_mass(d, *p);
                     let keep = d.dom.get_by_ref(*p).is_some_and(|i| {
                         i.name != "Head" && !d.class_of(i.parent()).is_some_and(|c| doc::is_a(c.as_str(), "Accoutrement"))
                     });
@@ -2917,7 +2930,7 @@ fn touching_others(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<Mult
             }
         }
     }
-    let mut others: Vec<(Xform, Vec3)> = Vec::new();
+    let mut others: Vec<(Xform, Vec3, u8)> = Vec::new();
     let mut stack: Vec<Ref> = d.dom.get_by_ref(root).map(|i| i.children().to_vec()).unwrap_or_default();
     while let Some(r) = stack.pop() {
         let Some(i) = d.dom.get_by_ref(r) else { continue };
@@ -2925,13 +2938,33 @@ fn touching_others(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<Mult
             continue;
         }
         if doc::is_a(&i.class, "BasePart") && i.class != "Terrain" && !set.contains(&r) {
-            if let Some(obb) = part_obb(d, r) {
-                others.push(obb);
+            if let Some((xf, sz)) = part_obb(d, r) {
+                let kind = rustudio_physics::query_shapes::kind_of(d, r, &i.class);
+                others.push((xf, sz, kind));
             }
         }
         stack.extend_from_slice(i.children());
     }
-    let hit = set.iter().filter_map(|r| part_obb(d, *r)).any(|a| others.iter().any(|b| obb_overlap(&a, b, pad)));
+    let shrink = |sz: Vec3| (sz - Vec3::splat(pad * 2.0)).max(Vec3::splat(1e-4));
+    let hit = set
+        .iter()
+        .filter_map(|r| {
+            let (xf, sz) = part_obb(d, *r)?;
+            let cls = d.class_of(*r).unwrap_or_default();
+            let kind = rustudio_physics::query_shapes::kind_of(d, *r, &cls);
+            Some((xf, sz, kind))
+        })
+        .any(|a| {
+            others.iter().any(|b| {
+                if !obb_overlap(&(a.0, a.1), &(b.0, b.1), pad) {
+                    return false;
+                }
+                if a.2 == rustudio_physics::query_shapes::BOX && b.2 == rustudio_physics::query_shapes::BOX {
+                    return true;
+                }
+                rustudio_physics::query_shapes::part_part(&a.0, shrink(a.1), a.2, &b.0, shrink(b.1), b.2)
+            })
+        });
     one(Value::Boolean(hit))
 }
 
@@ -3758,12 +3791,14 @@ pub fn join_between(lua: &Lua, inst: Ref, target: Option<Ref>) -> mlua::Result<(
 /// and `Surface (1)` create `Weld` for all touching pairs.
 fn joints_list_arg(args: &MultiValue) -> mlua::Result<Vec<Ref>> {
     // Adapted from roblox-engine-emulator (world/mod.rs joints_list).
+    if args.len() < 2 {
+        return Err(rt_err("Argument 1 missing or nil"));
+    }
     let t = match arg(args, 1) {
         Value::Table(t) => t,
         other => {
             let kind = match other {
                 Value::Nil => "nil",
-                Value::Boolean(_) => "boolean",
                 Value::Number(_) | Value::Integer(_) => "number",
                 Value::String(_) => "string",
                 Value::Function(_) => "function",

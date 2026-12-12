@@ -40,6 +40,7 @@ pub mod prediction;
 pub mod stitch;
 pub mod rig;
 pub mod runtime;
+pub mod spatial_grid;
 pub mod play_teleport;
 pub mod tool_grip;
 pub mod script_profiler;

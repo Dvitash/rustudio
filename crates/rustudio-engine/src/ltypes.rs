@@ -6227,6 +6227,10 @@ impl UserData for LSignal {
             };
             if let Some(prop) = raw.strip_prefix("Changed:") {
                 Ok(format!("Signal {prop}Changed"))
+            } else if let Some(tag) = raw.strip_prefix("TagAdded:") {
+                Ok(format!("Signal {tag}InstanceAdded"))
+            } else if let Some(tag) = raw.strip_prefix("TagRemoved:") {
+                Ok(format!("Signal {tag}InstanceRemoved"))
             } else {
                 Ok(format!("Signal {raw}"))
             }
@@ -6420,6 +6424,10 @@ impl UserData for LInstSignal {
                         format!("Signal {prop}Changed")
                     } else if let Some(attr) = raw.strip_prefix("AttributeChanged:") {
                         format!("Signal {attr}AttributeChanged")
+                    } else if let Some(tag) = raw.strip_prefix("TagAdded:") {
+                        format!("Signal {tag}InstanceAdded")
+                    } else if let Some(tag) = raw.strip_prefix("TagRemoved:") {
+                        format!("Signal {tag}InstanceRemoved")
                     } else {
                         format!("Signal {raw}")
                     };

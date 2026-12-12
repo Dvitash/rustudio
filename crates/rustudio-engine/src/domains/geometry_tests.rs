@@ -334,7 +334,7 @@ print(pcall(function() return GS:CreateBasicMeshPart(Enum.BasicMeshPartShape.Cap
         "sweep MeshPart 3, 10, 0 12, 2, 2 nil",
         "90.00,0.00 2.00,2.00,12.00 5.00,0.00,", "sweeprot 3.00,10.00,0.00 ",
         "sweep1 3, 10, 0 2, 2, 2",
-        "This API is not yet released!",
+        "lacking capability InternalTest",
     ] {
         assert!(out.contains(want), "missing {want:?} in\n{out}");
     }

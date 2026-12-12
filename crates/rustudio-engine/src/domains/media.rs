@@ -454,6 +454,10 @@ pub struct Media {
     /// Playing sounds whose scripts explicitly read `Sound.PlaybackLoudness`.
     loudness_loads: HashMap<String, Option<Load>>,
     pub misc: misc::MiscState,
+    /// Deferred `Wire.Changed("Connected")` events fired on the next audio step (`audio_wires`).
+    later_connected: Vec<Ref>,
+    /// Deferred `WiringChanged(false)` on the remaining end when one end left the DataModel.
+    later_apart: Vec<(Ref, String, Ref, Ref)>,
 }
 
 impl Default for Media {
@@ -486,6 +490,8 @@ impl Default for Media {
             sound_loads: HashMap::new(),
             loudness_loads: HashMap::new(),
             misc: Default::default(),
+            later_connected: Vec::new(),
+            later_apart: Vec::new(),
         }
     }
 }
@@ -1452,13 +1458,18 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
             .map(|rec| (rec.on_source, rec.on_target, rec.connected))
             .unwrap_or((false, false, false));
         let wire_in = in_dm(world(lua)?.d(), r);
-        if wire_in && (old_on_src != old_on_tgt || (before_ends.0.is_none() && before_ends.2.is_none())) {
-            let mut w = world(lua)?;
-            w.fire(r, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
-            w.fire(r, "Changed:Connected", vec![]);
+        if wire_in {
+            if old_on_src != old_on_tgt || (before_ends.0.is_none() && before_ends.2.is_none()) {
+                let mut w = world(lua)?;
+                w.fire(r, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                w.fire(r, "Changed:Connected", vec![]);
+            }
+            validate(lua, r, true)?;
+            sync_wire_rewired(lua, r, old_conn)?;
+        } else {
+            validate(lua, r, false)?;
+            media(lua)?.later_connected.push(r);
         }
-        validate(lua, r, true)?;
-        sync_wire_rewired(lua, r, old_conn)?;
         let mut w = world(lua)?;
         w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
         w.fire(r, &format!("Changed:{key}"), vec![]);
@@ -1821,6 +1832,172 @@ fn sync_wire_rewired(lua: &Lua, wire: Ref, _old_conn: bool) -> mlua::Result<()> 
     Ok(())
 }
 
+/// Called from `set_parent_opts` when a subtree enters or leaves the DataModel (`audio_wires`).
+pub fn on_parent_changed(
+    lua: &Lua,
+    _root: Ref,
+    old_in_dm: bool,
+    new_in_dm: bool,
+    descendants: &[Ref],
+) -> mlua::Result<()> {
+    if lua.app_data_ref::<Media>().is_none() {
+        return Ok(());
+    }
+    let desc_set: HashSet<Ref> = descendants.iter().copied().collect();
+    // 1. Wires inside the moved subtree.
+    let moved_wires: Vec<Ref> = {
+        let w = world(lua)?;
+        let d = w.d();
+        descendants
+            .iter()
+            .copied()
+            .filter(|&x| class_of(d, x) == "Wire")
+            .collect()
+    };
+    for &wire in &moved_wires {
+        let old_rec = media(lua)?.wires.get(&wire).cloned().unwrap_or_default();
+        let wv = inst_value(lua, wire)?;
+        if !old_in_dm && new_in_dm {
+            validate(lua, wire, true)?;
+            let (now, new_ends, on_src, on_tgt, no_ends, nil_end) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let (s, sn, t, tn) = wire_ends(d, wire);
+                let rec = media(lua)?.wires.get(&wire).cloned().unwrap_or_default();
+                let now = rec.valid && rec.on_source && rec.on_target;
+                let ends = if now { s.zip(t).map(|(s, t)| (s, sn, t, tn)) } else { None };
+                (now, ends, rec.on_source, rec.on_target, s.is_none() && t.is_none(), s.is_none() || t.is_none())
+            };
+            {
+                let mut m = media(lua)?;
+                let rec = m.wires.entry(wire).or_default();
+                rec.connected = now;
+                rec.ends = new_ends.clone();
+                m.graph_rev += 1;
+            }
+            if on_src || on_tgt || no_ends {
+                let mut w = world(lua)?;
+                w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                w.fire(wire, "Changed:Connected", vec![]);
+            }
+            if now {
+                if let Some((s, sn, t, tn)) = new_ends {
+                    let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
+                    let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
+                    let mut w = world(lua)?;
+                    w.fire(s, "WiringChanged", vec![Value::Boolean(true), snv, wv.clone(), tv]);
+                    w.fire(t, "WiringChanged", vec![Value::Boolean(true), tnv, wv, sv]);
+                    w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                    w.fire(wire, "Changed:Connected", vec![]);
+                }
+            }
+            if nil_end {
+                let mut w = world(lua)?;
+                w.fire(wire, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+                w.fire(wire, "Changed:Connected", vec![]);
+            }
+        } else if old_in_dm && !new_in_dm {
+            if old_rec.connected {
+                if let Some((s, sn, t, tn)) = old_rec.ends {
+                    let (s_in, t_in) = {
+                        let w = world(lua)?;
+                        let d = w.d();
+                        (in_dm(d, s), in_dm(d, t))
+                    };
+                    let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
+                    let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
+                    let mut w = world(lua)?;
+                    if s_in {
+                        w.fire(s, "WiringChanged", vec![Value::Boolean(false), snv, wv.clone(), tv]);
+                    }
+                    if t_in {
+                        w.fire(t, "WiringChanged", vec![Value::Boolean(false), tnv, wv, sv]);
+                    }
+                }
+            }
+            let mut m = media(lua)?;
+            let rec = m.wires.entry(wire).or_default();
+            rec.connected = false;
+            rec.on_source = false;
+            rec.on_target = false;
+            rec.ends = None;
+            m.later_connected.push(wire);
+            m.graph_rev += 1;
+        }
+    }
+    // 2. Other in-DM wires whose source or target moved into or out of the DataModel.
+    let other_wires: Vec<Ref> = {
+        let m = media(lua)?;
+        let w = world(lua)?;
+        let d = w.d();
+        m.wire_order
+            .iter()
+            .copied()
+            .filter(|wr| !moved_wires.contains(wr) && d.exists(*wr) && in_dm(d, *wr))
+            .collect()
+    };
+    for wire in other_wires {
+        let (s, sn, t, tn) = wire_ends(world(lua)?.d(), wire);
+        let s_moved = s.is_some_and(|n| desc_set.contains(&n));
+        let t_moved = t.is_some_and(|n| desc_set.contains(&n));
+        if !s_moved && !t_moved {
+            continue;
+        }
+        let old_rec = media(lua)?.wires.get(&wire).cloned().unwrap_or_default();
+        if old_in_dm && !new_in_dm {
+            if old_rec.connected {
+                let wv = inst_value(lua, wire)?;
+                if let Some((os, osn, ot, otn)) = old_rec.ends {
+                    let (sv, tv) = (inst_value(lua, os)?, inst_value(lua, ot)?);
+                    if s_moved {
+                        let snv = Value::String(lua.create_string(&osn)?);
+                        world(lua)?.fire(os, "WiringChanged", vec![Value::Boolean(false), snv, wv.clone(), tv.clone()]);
+                        if !t_moved {
+                            media(lua)?.later_apart.push((ot, otn.clone(), wire, os));
+                        }
+                    }
+                    if t_moved {
+                        let tnv = Value::String(lua.create_string(&otn)?);
+                        world(lua)?.fire(ot, "WiringChanged", vec![Value::Boolean(false), tnv, wv, sv]);
+                        if !s_moved {
+                            media(lua)?.later_apart.push((os, osn, wire, ot));
+                        }
+                    }
+                }
+            }
+            let mut m = media(lua)?;
+            let rec = m.wires.entry(wire).or_default();
+            rec.connected = false;
+            if s_moved { rec.on_source = false; }
+            if t_moved { rec.on_target = false; }
+            rec.ends = None;
+            m.graph_rev += 1;
+        } else if !old_in_dm && new_in_dm {
+            validate(lua, wire, false)?;
+            let now = media(lua)?.wires.get(&wire).is_some_and(|r| r.valid && r.on_source && r.on_target);
+            let new_ends = if now { s.zip(t).map(|(s, t)| (s, sn, t, tn)) } else { None };
+            {
+                let mut m = media(lua)?;
+                let rec = m.wires.entry(wire).or_default();
+                rec.connected = now;
+                rec.ends = new_ends.clone();
+                m.graph_rev += 1;
+            }
+            if now && !old_rec.connected {
+                if let Some((s, sn, t, tn)) = new_ends {
+                    let wv = inst_value(lua, wire)?;
+                    let (sv, tv) = (inst_value(lua, s)?, inst_value(lua, t)?);
+                    let (snv, tnv) = (Value::String(lua.create_string(&sn)?), Value::String(lua.create_string(&tn)?));
+                    let mut w = world(lua)?;
+                    w.fire(s, "WiringChanged", vec![Value::Boolean(true), snv, wv.clone(), tv]);
+                    w.fire(t, "WiringChanged", vec![Value::Boolean(true), tnv, wv, sv]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Finds wires and audio nodes in the DataModel (at most once per frame
 /// unless `force`): wires made by Clone or loaded from a file are only seen
 /// this way.
@@ -1915,7 +2092,26 @@ fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
             m.indexed_wires = wires;
         }
         m.sounds = sounds;
-        m.indexed_wires.iter().filter(|w| !m.wires.contains_key(w)).copied().collect()
+        let mut to_check: Vec<Ref> = Vec::new();
+        let d = world(lua)?;
+        let doc = d.d();
+        for &w in &m.indexed_wires {
+            let needs = match m.wires.get(&w) {
+                None => true,
+                Some(rec) => {
+                    let (s, sn, t, tn) = wire_ends(doc, w);
+                    let s_in = s.is_some_and(|x| in_dm(doc, x));
+                    let t_in = t.is_some_and(|x| in_dm(doc, x));
+                    let want_half = (s.is_none() && t_in && !rec.on_target)
+                        || (t.is_none() && s_in && !rec.on_source);
+                    want_half || rec.seen.as_ref() != Some(&(s, sn, t, tn))
+                }
+            };
+            if needs {
+                to_check.push(w);
+            }
+        }
+        to_check
     };
     for w in fresh {
         validate(lua, w, false)?;
@@ -2721,6 +2917,26 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         if due {
             let _scope = rustudio_core::bench::scope("media_refresh");
             refresh(lua, true)?;
+        }
+    }
+    // Drain deferred Wire Connected / WiringChanged events from previous frame's moves/writes.
+    let (later_conn, later_apart) = {
+        let mut m = media(lua)?;
+        (std::mem::take(&mut m.later_connected), std::mem::take(&mut m.later_apart))
+    };
+    for wr in later_conn {
+        if world(lua)?.d().exists(wr) {
+            let mut w = world(lua)?;
+            w.fire(wr, "Changed", vec![Value::String(lua.create_string("Connected")?)]);
+            w.fire(wr, "Changed:Connected", vec![]);
+        }
+    }
+    for (node, pin, wr, other) in later_apart {
+        if world(lua)?.d().exists(node) && world(lua)?.d().exists(wr) {
+            let wv = inst_value(lua, wr)?;
+            let ov = inst_value(lua, other)?;
+            let pv = Value::String(lua.create_string(&pin)?);
+            world(lua)?.fire(node, "WiringChanged", vec![Value::Boolean(false), pv, wv, ov]);
         }
     }
     // Scheduled Play / Stop (atTime on the mixer clock).

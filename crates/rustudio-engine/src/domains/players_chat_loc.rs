@@ -901,7 +901,8 @@ fn read_arguments(lua: &Lua, value: &Value) -> mlua::Result<Arguments> {
     let mut named = HashMap::new();
     for pair in table.clone().pairs::<Value, Value>() {
         let (k, item) = pair?;
-        named.insert(lua_key_bytes(lua, &k)?, item);
+        let kb = crate::runtime::ext::table_key_name(lua, table, &k)?;
+        named.insert(kb, item);
     }
     if named.is_empty() {
         return Ok(Arguments::Array(Vec::new()));
@@ -1200,7 +1201,8 @@ fn entries_from_lua(lua: &Lua, v: &Value) -> mlua::Result<Entries> {
         let mut pairs = Vec::new();
         for pair in values.pairs::<Value, Value>() {
             let (k, val) = pair?;
-            pairs.push((lua_key_bytes(lua, &k)?, val));
+            let kb = crate::runtime::ext::table_key_name(lua, &values, &k)?;
+            pairs.push((kb, val));
         }
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, val) in pairs {

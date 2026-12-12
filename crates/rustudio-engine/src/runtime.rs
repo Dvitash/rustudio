@@ -217,7 +217,8 @@ local {
     /// Signal fires waiting to be dispatched: (instance, event, args, last
     /// connection id at fire time, deferred re-entrancy depth). Handlers
     /// connected later don't get it.
-    events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)>,
+    pub events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)>,
+    pub held_events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)>,
     /// Fires whose handlers run before the triggering engine call returns
     /// (Workspace.SignalBehavior Immediate): see `signal_timing`.
     now: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64)>,
@@ -252,6 +253,30 @@ side {
     /// Per-peer `UnreliableRemoteEvent` rate limiter (6000 events / 10 s).
     pub(crate) unreliable_rate: remote_xfer::UnreliableRateTracker,
     pub time: f64,
+    /// Whether `RunService:IsStudio()` returns true (default `true`; false in non-Studio parity runs).
+    pub is_studio: bool,
+    /// Whether `FFlagEnableLoadModule` is enabled for game-script `debug.loadmodule`.
+    pub load_module_enabled: bool,
+    /// `Workspace.DistributedGameTime`, advancing after `PreSimulation`.
+    pub distributed_game_time: f64,
+    /// Set when `PreAnimation` already advanced `World::time` for this frame.
+    pub time_advanced_this_frame: bool,
+    /// Display `security::COMMAND` (1) as Studio command-bar identity 4 in `printidentity`.
+    pub display_command_as_4: bool,
+    /// Last laid-out placement `[rel_x, rel_y, anchor_x, anchor_y]` of a GuiObject detached
+    /// from a `LayerCollector` tree (Studio 0.747 `gui_detached` parity).
+    pub kept_gui_pos: rustc_hash::FxHashMap<Ref, [f32; 4]>,
+    /// Tools whose `Equipped`/`Unequipped` was already fired synchronously in `set_parent_opts`.
+    pub equipped_fired: rustc_hash::FxHashSet<Ref>,
+    pub unequipped_fired: rustc_hash::FxHashSet<Ref>,
+    /// Drop deferred signal fires during a growth-cut round (`deferred_fanout_shape`).
+    pub drop_deferred: bool,
+    /// When true, `World::fire_at_seq` redirects deferred events into `held_events`
+    /// (used during the client render step's tween advance so `RenderStepped`/`PreRender`
+    /// read stepped values while tween signals wait until after `PreRender`).
+    pub hold_events: bool,
+    /// Set on client Play frames where `play.rs` stepped tweens inside the render step.
+    pub tweens_stepped_in_render: bool,
     /// Waits and delays also come due by wall time, as Roblox's scheduler
     /// counts them: Roblox caps the game's frame step at 1/15 s (time(),
     /// animations) but not waits (Studio 0.746 at 4 fps: delay(1) fired at
@@ -503,39 +528,22 @@ impl World {
             // Legacy Scripts also run in a player's Backpack and PlayerGui
             // (tools; StarterGui's server Scripts, as in Studio).
             (Side::Server, "Script") => {
-                // RunContext Server: wherever it is (Studio's own
-                // StarterPlayer.PlayerModule.InputSetup runs in StarterPlayer),
-                // but not in ServerStorage or as a template the engine
-                // copies to players.
-                let server_anywhere = ctx == 1 && !under("ServerStorage") && {
-                    let mut p = i.parent();
-                    let mut template = false;
-                    while let Some(a) = d.dom.get_by_ref(p) {
-                        if matches!(a.class.as_str(), "StarterPlayerScripts" | "StarterCharacterScripts" | "StarterGui" | "StarterPack") {
-                            template = true;
-                            break;
-                        }
-                        p = a.parent();
-                    }
-                    !template
-                };
-                server_anywhere
-                    || ctx != 2
-                    && (under("Workspace")
-                        || under("ServerScriptService")
-                        || d.find_child(root, "Players").is_some_and(|ps| {
-                            d.dom.get_by_ref(ps).is_some_and(|pi| {
-                                pi.children().iter().any(|p| {
-                                    ["Backpack", "PlayerGui"].iter().any(|c| {
-                                        d.find_child(*p, c).is_some_and(|f| d.is_ancestor(f, r))
+                // RunContext Server runs anywhere in the DataModel (matching Studio).
+                ctx == 1
+                    || (ctx != 2
+                        && (under("Workspace")
+                            || under("ServerScriptService")
+                            || d.find_child(root, "Players").is_some_and(|ps| {
+                                d.dom.get_by_ref(ps).is_some_and(|pi| {
+                                    pi.children().iter().any(|p| {
+                                        ["Backpack", "PlayerGui"].iter().any(|c| {
+                                            d.find_child(*p, c).is_some_and(|f| d.is_ancestor(f, r))
+                                        })
                                     })
                                 })
-                            })
-                        }))
+                            })))
             }
-            (Side::Client, "Script") => {
-                ctx == 2 && !under("ServerScriptService") && !under("ServerStorage")
-            }
+            (Side::Client, "Script") => ctx == 2,
             (Side::Client, "LocalScript") => {
                 let lp =
                     d.find_child(root, "Players")
@@ -721,6 +729,7 @@ struct Sched {
     /// WaitForChild calls still waiting (`ChildWait::id`).
     child_waits: HashSet<u64>,
     next_child_wait: u64,
+    drop_deferred: bool,
 }
 // Public Windows Studio uses 0.1 / 60 seconds by default.
 // Studio turns that interval into a deadline for the legacy queue.
@@ -798,6 +807,9 @@ impl Sched {
     }
 
     fn push_deferred(&mut self, thread: Thread, args: Vec<Value>) {
+        if self.drop_deferred {
+            return;
+        }
         self.next_id += 1;
         let id = self.next_id;
         self.thread_states.insert(thread.to_pointer() as usize, ("deferred", id));
@@ -806,6 +818,10 @@ impl Sched {
 
     #[inline]
     fn push_deferred_slot(&mut self, state: *mut mlua::ffi::lua_State, slot: i32) {
+        if self.drop_deferred {
+            self.free_slot(slot);
+            return;
+        }
         self.next_id += 1;
         let id = self.next_id;
         self.thread_states.insert(state as usize, ("deferred", id));
@@ -1395,6 +1411,13 @@ struct Budget {
     timed_out: bool,
 }
 
+impl Cache {
+    #[inline]
+    pub(crate) fn slot_of(&self, r: Ref) -> Option<u64> {
+        self.slots.get(&r).map(|&s| s as u64)
+    }
+}
+
 /// Runs blocking work (a download a Roblox call would yield for, e.g.
 /// InsertService:LoadAsset) outside the running script's timeout budget.
 pub(crate) fn outside_budget<T>(lua: &Lua, f: impl FnOnce() -> T) -> T {
@@ -1616,7 +1639,19 @@ impl World {
             outbox: Vec::new(),
             unreliable_rate: remote_xfer::UnreliableRateTracker::default(),
             time: 0.0,
+            is_studio: true,
+            load_module_enabled: false,
+            distributed_game_time: 0.0,
+            time_advanced_this_frame: false,
             realtime: false,
+            display_command_as_4: false,
+            kept_gui_pos: Default::default(),
+            equipped_fired: Default::default(),
+            unequipped_fired: Default::default(),
+            drop_deferred: false,
+            hold_events: false,
+            held_events: Vec::new(),
+            tweens_stepped_in_render: false,
             network_ping: 0.0,
             events: Vec::new(),
             now: Vec::new(),
@@ -1740,6 +1775,13 @@ impl World {
             return LRect { min: glam::Vec2::ZERO, max: glam::Vec2::ZERO };
         }
         self.topbar_inset.unwrap_or_else(|| {
+            let f = self.input.device.flags;
+            if f.gamepad && !f.keyboard && !f.mouse && !f.touch {
+                return LRect {
+                    min: glam::Vec2::ZERO,
+                    max: glam::Vec2::new(width, mech::GUI_TOP_INSET),
+                };
+            }
             let chat = self.side != Side::Client || !self.core_gui_off.contains("Chat");
             crate::gui::fallback_topbar_inset(width, chat)
         })
@@ -1748,6 +1790,11 @@ impl World {
     /// Notes a server change for replication (clients don't replicate back).
     pub fn record(&mut self, op: RepOp) {
         if self.side == Side::Server && self.has_peer {
+            if let (Some(RepOp::Prop(r1, k1)), RepOp::Prop(r2, k2)) = (self.rep.last(), &op) {
+                if r1 == r2 && k1 == k2 {
+                    return;
+                }
+            }
             self.rep.push(op);
         }
     }
@@ -1907,7 +1954,14 @@ impl World {
             self.once_fired.insert((r, uname), seq);
         }
         if self.signal_mode.defers(name, &args) {
-            self.events.push((r, uname, args, seq, self.defer_depth));
+            if self.drop_deferred {
+                return;
+            }
+            if self.hold_events {
+                self.held_events.push((r, uname, args, seq, self.defer_depth));
+            } else {
+                self.events.push((r, uname, args, seq, self.defer_depth));
+            }
         } else {
             self.now.push((r, uname, args, seq));
         }
@@ -4195,6 +4249,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
         && canon != "CanvasPosition"
         && !joint_pose_property(class, canon) && store_in_place(&mut w, r, info.canon, &value)
     {
+        crate::spatial_grid::on_prop_written(lua, w.d(), r, canon);
         if carry.is_some() {
             drop(w);
             return Some(carry_assembly(lua, r, carry).map(|_| true));
@@ -4225,6 +4280,13 @@ pub(crate) fn typed_write_direct(
     }
     let route = routes::route(class_u, key, atom);
     let Some(info) = route.set else { return false };
+    if matches!(
+        info.canon.as_str(),
+        "CFrame" | "Size" | "Anchored" | "CanCollide" | "CanTouch" | "Massless" | "RootPriority" | "Name"
+    ) && doc::is_a(class_u.as_str(), "BasePart")
+    {
+        return false;
+    }
     let ext_bypass = key == "CFrame"
         && doc::is_a(class_u.as_str(), "BasePart")
         && matches!(
@@ -5049,7 +5111,7 @@ fn set_parent_opts(
     pose: domains::world::part::EnterPose,
     destroy_detach: bool,
 ) -> mlua::Result<()> {
-    let (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds) = {
+    let (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds, tool_equip, tool_unequip) = {
         let mut w = world(lua)?;
         let old = w
             .d()
@@ -5081,6 +5143,25 @@ fn set_parent_opts(
         // Destroy(). Index cleanup repeats Parent=nil on stripped book parts.
         if old == new_parent {
             return Ok(());
+        }
+        // Preserve last laid-out placement when a GuiObject (or Folder holding GuiObjects)
+        // leaves a LayerCollector hierarchy for a non-LayerCollector parent (gui_detached).
+        if old.is_some() {
+            let under_lc = |d: &Document, mut cur: Ref| -> bool {
+                for _ in 0..64 {
+                    let Some(i) = d.dom.get_by_ref(cur) else { break };
+                    if doc::is_a(&i.class, "LayerCollector") {
+                        return true;
+                    }
+                    cur = i.parent();
+                }
+                false
+            };
+            let old_lc = under_lc(w.d(), old);
+            let new_lc = new_parent.is_some() && under_lc(w.d(), new_parent);
+            if old_lc && !new_lc {
+                ext::record_detached_gui_placements(&mut w, r, old);
+            }
         }
         let parent_name = |d: &Document, p: Ref| -> String {
             if p.is_none() {
@@ -5316,7 +5397,35 @@ fn set_parent_opts(
         };
         let gripped = if w.mode != RunMode::Edit { crate::tool_grip::gripped_tools(w.d(), r, enters_ws) } else { Vec::new() };
         let ungripped = if w.mode != RunMode::Edit { crate::tool_grip::ungripped_welds(w.d(), r, old) } else { Vec::new() };
-        (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds)
+        let (tool_equip, tool_unequip) = if w.mode != RunMode::Edit
+            && w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "Tool"))
+        {
+            let d = w.d();
+            let is_char_model = |m: Ref| -> bool {
+                m.is_some()
+                    && d.class_of(m).is_some_and(|c| doc::is_a(&c, "Model"))
+                    && d.dom.get_by_ref(m).is_some_and(|mi| {
+                        mi.children()
+                            .iter()
+                            .any(|&ch| d.class_of(ch).is_some_and(|kc| doc::is_a(&kc, "Humanoid")))
+                    })
+            };
+            let in_ws = |m: Ref| d.workspace().is_some_and(|ws| d.is_ancestor(ws, m));
+            let has_handle_ok = matches!(d.prop(r, "RequiresHandle"), Some(Variant::Bool(false)))
+                || d.dom.get_by_ref(r).is_some_and(|ti| {
+                    ti.children().iter().any(|&ch| {
+                        d.dom
+                            .get_by_ref(ch)
+                            .is_some_and(|hi| hi.name == "Handle" && doc::is_a(&hi.class, "BasePart"))
+                    })
+                });
+            let eq = (is_char_model(new_parent) && in_ws(new_parent) && has_handle_ok).then_some(r);
+            let un = (is_char_model(old) && !is_char_model(new_parent) && (in_ws(old) || w.equipped_fired.contains(&r))).then_some(r);
+            (eq, un)
+        } else {
+            (None, None)
+        };
+        (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds, tool_equip, tool_unequip)
     };
     if enters_protected {
         mark_ud_protected(lua, descendants.as_slice());
@@ -5333,20 +5442,65 @@ fn set_parent_opts(
         let moves = domains::world::part::entering_joint_moves(w.d(), descendants.as_slice(), pose);
         apply_assembly_pose(&mut w, moves);
     }
-    fire_parent_signals_slice(lua, r, old, new_parent, descendants.as_slice(), true)?;
+    let (old_in_dm, new_in_dm) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let root = d.dom.root_ref();
+        let o = !old.is_none() && (old == root || d.is_ancestor(root, old));
+        let n = !new_parent.is_none() && (new_parent == root || d.is_ancestor(root, new_parent));
+        (o, n)
+    };
+    let (old_wr, new_wr) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let ow = if old.is_some() { crate::spatial_grid::world_root_of_parent(d, old) } else { None };
+        let nw = if new_parent.is_some() { crate::spatial_grid::world_root_of_parent(d, new_parent) } else { None };
+        (ow, nw)
+    };
+    if old_wr != new_wr {
+        let w = world(lua)?;
+        crate::spatial_grid::on_reparent(lua, w.d(), r, old_wr, new_wr);
+    }
+    if old_in_dm != new_in_dm {
+        domains::media::on_parent_changed(lua, r, old_in_dm, new_in_dm, descendants.as_slice())?;
+    }
+    if tool_unequip.is_some() {
+        fire_parent_signals_slice_ex(lua, r, old, new_parent, descendants.as_slice(), true, &ungripped, tool_unequip, replicate)?;
+    } else {
+        fire_parent_signals_slice(lua, r, old, new_parent, descendants.as_slice(), true)?;
+    }
     for s in moved_sounds {
         domains::media::touch_sound(lua, s)?;
     }
     // After the hierarchy signals (Studio: an AncestryChanged handler on the Tool still
     // reads CanCollide true; EquipTool has returned with it false): the queued
     // Immediate fires run first.
-    if !gripped.is_empty() || !ungripped.is_empty() {
+    if !gripped.is_empty() || (!ungripped.is_empty() && tool_unequip.is_none()) {
         signal_timing::flush_immediate(lua);
     }
-    for weld in ungripped {
-        let still_exists = world(lua).is_ok_and(|w| w.d().exists(weld));
-        if still_exists {
-            set_parent_opts(lua, weld, Ref::none(), replicate, false, domains::world::part::EnterPose::Full, false)?;
+    if tool_unequip.is_none() {
+        for weld in ungripped {
+            let still_exists = world(lua).is_ok_and(|w| w.d().exists(weld));
+            if still_exists {
+                set_parent_opts(lua, weld, Ref::none(), replicate, false, domains::world::part::EnterPose::Full, false)?;
+            }
+        }
+    }
+    if let Some(tool) = tool_equip {
+        // Fire Tool.Equipped BEFORE creating RightGrip (Studio 0.747 order).
+        let m = match ext::create_any(lua, "PlayerMouse") {
+            Ok(m) => {
+                if let Ok(mut w) = world(lua) {
+                    w.input.tool_mouse = Some(m);
+                }
+                inst_value(lua, m).unwrap_or(Value::Nil)
+            }
+            Err(_) => Value::Nil,
+        };
+        if let Ok(mut w) = world(lua) {
+            w.equipped_fired.insert(tool);
+            w.unequipped_fired.remove(&tool);
+            w.fire(tool, "Equipped", vec![m]);
         }
     }
     for g in gripped {
@@ -5671,6 +5825,21 @@ fn fire_parent_signals_slice(
     descendants: &[Ref],
     removing: bool,
 ) -> mlua::Result<()> {
+    fire_parent_signals_slice_ex(lua, r, old, new_parent, descendants, removing, &[], None, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fire_parent_signals_slice_ex(
+    lua: &Lua,
+    r: Ref,
+    old: Ref,
+    new_parent: Ref,
+    descendants: &[Ref],
+    removing: bool,
+    pre_ancestry_ungripped: &[Ref],
+    pre_ancestry_unequip: Option<Ref>,
+    replicate: bool,
+) -> mlua::Result<()> {
     // The ancestor chains the subtree left and joined, and whether each
     // reaches the DataModel: tagged instances entering or leaving it fire
     // CollectionService's InstanceAdded / InstanceRemoved signals (Roblox
@@ -5815,6 +5984,7 @@ fn fire_parent_signals_slice(
     let me = if needs_child { value_of(r)? } else { Value::Nil };
     let pname = if needs_property { Value::String(lua.create_string("Parent")?) } else { Value::Nil };
     let parent = if ancestry.is_empty() { Value::Nil } else { inst_value(lua, new_parent)? };
+    domains::services::note_collection_event(lua, "move", r, Some("Parent"));
     let mut w = world(lua)?;
     if old.is_some() {
         w.fire(old, "ChildRemoved", vec![me.clone()]);
@@ -5839,10 +6009,30 @@ fn fire_parent_signals_slice(
     }
     w.fire(r, "Changed", vec![pname]);
     w.fire(r, "Changed:Parent", vec![]);
-    for d in ancestry {
-        w.fire(d, "AncestryChanged", vec![me.clone(), parent.clone()]);
+    if pre_ancestry_unequip.is_some() || !pre_ancestry_ungripped.is_empty() {
+        drop(w);
+        for &weld in pre_ancestry_ungripped {
+            let still_exists = world(lua).is_ok_and(|w| w.d().exists(weld));
+            if still_exists {
+                set_parent_opts(lua, weld, Ref::none(), replicate, false, domains::world::part::EnterPose::Full, false)?;
+            }
+        }
+        let mut w = world(lua)?;
+        if let Some(tool) = pre_ancestry_unequip {
+            w.unequipped_fired.insert(tool);
+            w.equipped_fired.remove(&tool);
+            w.fire(tool, "Unequipped", vec![]);
+        }
+        for d in ancestry {
+            w.fire(d, "AncestryChanged", vec![me.clone(), parent.clone()]);
+        }
+        drop(w);
+    } else {
+        for d in ancestry {
+            w.fire(d, "AncestryChanged", vec![me.clone(), parent.clone()]);
+        }
+        drop(w);
     }
-    drop(w);
     domains::players_chat::team_link_after_parent(lua, r, old, new_parent)
 }
 
@@ -6071,6 +6261,7 @@ fn store_prop_in_world(
             let moves = domains::world::part::joint_property_moves(w.d(), r, name, old_frame.as_ref());
             apply_assembly_pose(&mut w, moves);
         }
+        crate::spatial_grid::on_prop_written(lua, w.d(), r, name);
         // (Physics sees the change through the document's marks.)
         // A part's Size changes its mass: Studio fires Changed for Size,
         // then AssemblyMass, then Mass (checks/plugins/services/captures/
@@ -6185,6 +6376,8 @@ fn fire_changed(lua: &Lua, r: Ref, key: &str) -> mlua::Result<()> {
     {
         let w = world(lua)?;
         if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
+            drop(w);
+            domains::services::note_collection_event(lua, "prop", r, Some(key));
             return Ok(());
         }
     }
@@ -6192,6 +6385,8 @@ fn fire_changed(lua: &Lua, r: Ref, key: &str) -> mlua::Result<()> {
     let mut w = world(lua)?;
     w.fire(r, "Changed", vec![pname]);
     w.fire(r, &format!("Changed:{key}"), vec![]);
+    drop(w);
+    domains::services::note_collection_event(lua, "prop", r, Some(key));
     Ok(())
 }
 
@@ -6448,6 +6643,7 @@ fn carry_assembly(lua: &Lua, r: Ref, before: Option<Xform>) -> mlua::Result<()> 
         moves
     };
     apply_assembly_pose(&mut w, moves);
+    crate::spatial_grid::on_prop_written(lua, w.d(), r, "CFrame");
     Ok(())
 }
 
@@ -6564,6 +6760,8 @@ fn set_attr(lua: &Lua, r: Ref, name: &str, var: Option<Variant>) -> mlua::Result
     w.dm().mark_prop(r, key);
     w.record(RepOp::Attr(r, name.to_string()));
     if !w.listening.contains(&r) && !rustudio_core::telemetry::on() {
+        drop(w);
+        domains::services::note_collection_event(lua, "attr", r, Some(name));
         return Ok(());
     }
     drop(w);
@@ -6571,6 +6769,8 @@ fn set_attr(lua: &Lua, r: Ref, name: &str, var: Option<Variant>) -> mlua::Result
     let mut w = world(lua)?;
     w.fire(r, "AttributeChanged", vec![an]);
     w.fire(r, &format!("AttributeChanged:{name}"), vec![]);
+    drop(w);
+    domains::services::note_collection_event(lua, "attr", r, Some(name));
     Ok(())
 }
 
@@ -6703,12 +6903,15 @@ fn newindex_routed(
             }
             let pname = Value::String(lua.create_string("Name")?);
             w.dm().mark_prop(r, ustr("Name"));
+            crate::spatial_grid::on_prop_written(lua, w.d(), r, "Name");
             drop(w);
             let pname = Value::String(lua.create_string("Name")?);
             let mut w = world(lua)?;
             w.fire(r, "Changed", vec![pname]);
             w.fire(r, "Changed:Name", vec![]);
             w.record(RepOp::Name(r));
+            drop(w);
+            domains::services::note_collection_event(lua, "prop", r, Some("Name"));
             return Ok(());
         }
         "Parent" => {
@@ -6753,6 +6956,52 @@ fn newindex_routed(
             }
             if on {
                 start_if_enabled(lua, r)?;
+            }
+            return Ok(());
+        }
+        "CurrentCamera" if class == "Workspace" => {
+            let new_cam = match &value {
+                Value::Nil => Ref::none(),
+                v => {
+                    let c = opt_inst(v).ok_or_else(|| bad_assign("CurrentCamera", "Camera", v))?;
+                    let is_cam = world(lua)?
+                        .d()
+                        .class_of(c)
+                        .is_some_and(|cls| doc::is_a(&cls, "Camera"));
+                    if !is_cam {
+                        return Err(rt_err("Unable to assign property CurrentCamera. Camera expected, got Instance"));
+                    }
+                    c
+                }
+            };
+            let old_cam = match world(lua)?.d().prop(r, "CurrentCamera") {
+                Some(Variant::Ref(c)) => c,
+                _ => Ref::none(),
+            };
+            if new_cam != old_cam {
+                store_prop(lua, r, "CurrentCamera", Variant::Ref(new_cam))?;
+                if new_cam.is_some() {
+                    let others: Vec<Ref> = {
+                        let w = world(lua)?;
+                        let d = w.d();
+                        d.dom
+                            .get_by_ref(r)
+                            .map(|ws| {
+                                ws.children()
+                                    .iter()
+                                    .copied()
+                                    .filter(|&ch| {
+                                        ch != new_cam
+                                            && d.class_of(ch).as_deref() == Some("Camera")
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    for ch in others {
+                        set_parent(lua, ch, Ref::none())?;
+                    }
+                }
             }
             return Ok(());
         }
@@ -8498,6 +8747,7 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     } else {
         set_parent_opts(lua, r, Ref::none(), true, false, domains::world::part::EnterPose::Full, false)?;
     }
+    domains::services::note_collection_event(lua, "destroy", r, None);
     let immediate = {
         let mut w = world(lua)?;
         if w.mode == RunMode::Edit {
@@ -9035,6 +9285,10 @@ fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
                 )))
             } else if let Some(f) = opt_ud::<LFont>(v) {
                 Some(Variant::Font(f.0))
+            } else if opt_ud::<LFaces>(v).is_some() {
+                return Err(rt_err("Faces is not a supported attribute type"));
+            } else if opt_ud::<LAxes>(v).is_some() {
+                return Err(rt_err("Axes is not a supported attribute type"));
             } else if let Some(x) = crate::ltypes::datatype_to_variant(v) {
                 Some(x)
             } else if let Some(p) = opt_ud::<LVector3>(v) {
@@ -9147,9 +9401,8 @@ fn call_method_routed(
             one(opt_ref_value(lua, r)?)
         }
         "FindFirstDescendant" => {
-            let n = arg_str_lua(lua, &args, 1)?;
-            let r = find_child(lua, this, |i| i.name == n, true)?;
-            one(opt_ref_value(lua, r)?)
+            let _n = arg_str_lua(lua, &args, 1)?;
+            Err(rt_err("FindFirstDescendant is not enabled"))
         }
         "FindFirstAncestor" => {
             let n = arg_str_lua(lua, &args, 1)?;
@@ -9678,7 +9931,7 @@ fn call_method_routed(
             one(Value::Boolean(w.side == Side::Client || w.mode == RunMode::Edit))
         }
         "IsServer" => one(Value::Boolean(world(lua)?.side == Side::Server)),
-        "IsStudio" => one(Value::Boolean(true)),
+        "IsStudio" => one(Value::Boolean(world(lua)?.is_studio)),
         "IsRunning" => one(Value::Boolean(world(lua)?.mode != RunMode::Edit)),
         "IsRunMode" => one(Value::Boolean(world(lua)?.mode == RunMode::Run)),
         "IsEdit" => one(Value::Boolean(world(lua)?.mode == RunMode::Edit)),
@@ -10733,6 +10986,7 @@ impl Runtime {
         let (realm, access) = shared.unwrap_or_default();
         lua.set_app_data(realm);
         lua.set_app_data(access);
+        lua.set_app_data(crate::spatial_grid::SpatialGrid::default());
         // On mobile (iOS/wasm32 Jetsam caps), tighten Luau's GC goal so the
         // heap collects early instead of doubling before sweeping.
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -10977,6 +11231,9 @@ impl Runtime {
                 };
                 if !recycled {
                     domains::assets_cloud::scene::track_instance(lua, r)?;
+                }
+                if !recycled {
+                    crate::spatial_grid::note_created(lua, r);
                 }
                 if !parent.is_nil() {
                     let Some(p) = opt_inst(&parent) else {
@@ -11786,6 +12043,16 @@ impl Runtime {
                 if security::is_sandboxed(lua) {
                     security::sandbox_check_event(lua, inst.0, &name, "wait")?;
                 }
+                if name == "RenderStepped" {
+                    let is_server_rs = world(lua).is_ok_and(|w| {
+                        w.side == Side::Server
+                            && w.mode != RunMode::Edit
+                            && w.d().class_of(inst.0).is_some_and(|c| c == "RunService")
+                    });
+                    if is_server_rs {
+                        return Err(rt_err("RenderStepped event can only be used from local scripts"));
+                    }
+                }
                 let uname = sig_key_name(lua, &name);
                 let (id, item_changed, touch, pending) = {
                     let mut s = signals(lua)?;
@@ -11892,6 +12159,16 @@ impl Runtime {
             |lua, (inst, name, f, once, dead, parallel): (LInst, String, Function, bool, Option<bool>, Option<bool>)| {
                 if security::is_sandboxed(lua) {
                     security::sandbox_check_event(lua, inst.0, &name, "connect")?;
+                }
+                if name == "RenderStepped" {
+                    let is_server_rs = world(lua).is_ok_and(|w| {
+                        w.side == Side::Server
+                            && w.mode != RunMode::Edit
+                            && w.d().class_of(inst.0).is_some_and(|c| c == "RunService")
+                    });
+                    if is_server_rs {
+                        return Err(rt_err("RenderStepped event can only be used from local scripts"));
+                    }
                 }
                 let dead = dead.unwrap_or(false);
                 let uname = sig_key_name(lua, &name);
@@ -13011,6 +13288,13 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 store_prop(lua, inst.0, canon, v)
             })?,
         )?;
+        g.set(
+            "__rs_warn_string_param",
+            lua.create_function(|lua, (val, idx): (Value, usize)| {
+                warn_string_param(lua, &val, idx);
+                Ok(())
+            })?,
+        )?;
         // RaycastParams / OverlapParams / CatalogSearchParams (library.luau):
         // a plain userdata with the library's metatable. typeof reads its
         // `__type`, also as the fastcall builtin in sandboxed scripts; a
@@ -13383,7 +13667,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
             // A native frame step that follows this RunService event
             // (TweenService, Animator: domains::anim::hook_after).
-            let hook = domains::anim::hook_after(w.side, name).map(|h| (h, args.first().cloned()));
+            let hook = if name == "PreRender" && w.tweens_stepped_in_render {
+                None
+            } else {
+                domains::anim::hook_after(w.side, name).map(|h| (h, args.first().cloned()))
+            };
             w.fire(r, name, args);
             if let Some((h, dt)) = hook {
                 w.queue_hook(r, name, h, dt.unwrap_or(Value::Nil));
@@ -13552,6 +13840,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// PreAnimation) at this point of the event queue.
     pub fn queue_frame_hook(&self, r: Ref, after: &str, dt: f64) {
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
+            if after == "PreRender" && w.tweens_stepped_in_render {
+                return;
+            }
             if let Some(h) = domains::anim::hook_after(w.side, after) {
                 w.queue_hook(r, after, h, Value::Number(dt));
             }
@@ -13599,6 +13890,18 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         m.and_then(|r| inst_value(lua, r).ok()).unwrap_or(Value::Nil)
     }
 
+    pub fn take_equipped_fired(&self, r: Ref) -> bool {
+        world(&self.lua)
+            .ok()
+            .is_some_and(|mut w| w.equipped_fired.remove(&r))
+    }
+
+    pub fn take_unequipped_fired(&self, r: Ref) -> bool {
+        world(&self.lua)
+            .ok()
+            .is_some_and(|mut w| w.unequipped_fired.remove(&r))
+    }
+
     /// Disconnects and clears the active `Tool.Equipped` mouse so handlers
     /// bound to it (e.g. classic Gears' `mouse.Button1Down`) stop firing once
     /// the tool is unequipped or dropped.
@@ -13644,9 +13947,42 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
     }
 
+    /// Updates `Workspace.DistributedGameTime` to match `World::time` (after `PreSimulation`).
+    /// On the server, fires `Changed("DistributedGameTime")` on Workspace; on the client, silent.
+    pub fn advance_distributed_game_time(&self) {
+        let lua = &self.lua;
+        let server_ws = if let Some(mut w) = lua.app_data_mut::<World>() {
+            let next = w.time;
+            let changed = w.distributed_game_time != next;
+            w.distributed_game_time = next;
+            if changed && w.side == Side::Server {
+                w.d().workspace()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ws) = server_ws {
+            if let Ok(s) = lua.create_string("DistributedGameTime") {
+                if let Some(mut w) = lua.app_data_mut::<World>() {
+                    w.fire(ws, "Changed", vec![Value::String(s)]);
+                    w.fire(ws, "Changed:DistributedGameTime", vec![]);
+                }
+            }
+        }
+    }
+
     /// Advances time: resumes due waits and delays, then dispatches.
     pub fn step(&self, dt: f64) {
-        self.advance_time(dt);
+        let already = self
+            .lua
+            .app_data_mut::<World>()
+            .is_some_and(|mut w| std::mem::replace(&mut w.time_advanced_this_frame, false));
+        if !already {
+            self.advance_time(dt);
+            self.advance_distributed_game_time();
+        }
         self.step_timers_body(dt);
     }
 
@@ -14225,8 +14561,32 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
 
     /// Runs deferred threads and queued signal fires for at most `max_rounds` rounds.
     pub fn dispatch_rounds(&self, max_rounds: usize) {
+        self.dispatch_rounds_seeded(max_rounds, 0);
+    }
+
+    fn event_delivery_count(lua: &Lua, events: &[(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)]) -> usize {
+        let Ok(s) = signals(lua) else { return events.len() };
+        let mut total = 0usize;
+        for (r, name, _, seq, _) in events {
+            if name.as_str().starts_with('\0') {
+                continue;
+            }
+            let key = (*r, *name);
+            if let Some(v) = s.conns.get(&key) {
+                total += v.iter().filter(|c| c.id <= *seq).count();
+            }
+            if let Some(v) = s.waiters.get(&key) {
+                total += v.iter().filter(|w| w.0 <= *seq).count();
+            }
+        }
+        total
+    }
+
+    fn dispatch_rounds_seeded(&self, max_rounds: usize, seed_round: usize) {
         let _flush = FloatFlushGuard::enter();
         let lua = &self.lua;
+        let mut round_count: usize = usize::from(seed_round > 0);
+        let mut round_sizes: [usize; 4] = [0, 0, 0, seed_round];
         for _ in 0..max_rounds {
             if let Err(e) = domains::web_social::purchase::drain_disconnects(lua) {
                 report(lua, &e);
@@ -14240,15 +14600,6 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 .filter(|w| w.actor_owner.is_none())
                 .map(|mut w| std::mem::take(&mut w.to_start))
                 .unwrap_or_default();
-            {
-                let _sc = rustudio_core::bench::scope("dis_start");
-                for s in starting {
-                    let still = world(lua).map(|w| w.runs_here(s)).unwrap_or(false);
-                    if still {
-                        self.run_script(s);
-                    }
-                }
-            }
             let mut freed_slots = Vec::new();
             let deferred: Vec<(SchedThread, Vec<Value>)> = sched(lua)
                 .map(|mut s| s.drain_deferred(&mut freed_slots))
@@ -14271,7 +14622,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 sched(lua).is_ok_and(|s| !s.deferred.is_empty())
                     || lua.app_data_ref::<World>().is_some_and(|w| w.actor_owner.is_none() && !w.to_start.is_empty())
             };
-            if deferred.is_empty() && events.is_empty() && !more() && !actors_ran {
+            if deferred.is_empty() && events.is_empty() && starting.is_empty() && !more() && !actors_ran {
                 if let Ok(mut s) = signals(lua) {
                     let ancestry = rustudio_core::ukey!("AncestryChanged");
                     for (r, (_, list)) in std::mem::take(&mut s.destroyed_ancestry) {
@@ -14283,9 +14634,35 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 }
                 return;
             }
+            let round_cut = if max_rounds > 1 {
+                let sz = deferred.len() + Self::event_delivery_count(lua, &events);
+                if sz > 0 {
+                    round_count += 1;
+                    round_sizes.rotate_left(1);
+                    round_sizes[3] = sz;
+                    let [a, b, c, d] = round_sizes;
+                    round_count >= 4 && b >= 2 * a && c >= 2 * b && d >= 2 * c && b >= 100
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if round_cut {
+                if let Some(mut w) = lua.app_data_mut::<World>() {
+                    w.drop_deferred = true;
+                }
+                if let Ok(mut s) = sched(lua) {
+                    s.drop_deferred = true;
+                }
+            }
             let _sc = rustudio_core::bench::scope("dis_events");
             rustudio_core::bench::add("count: dis_events_n", events.len() as f64, 1);
             for (r, name, args, seq, depth) in events {
+                if name.as_str() == "\0col" {
+                    domains::services::run_collection_hook(lua, &args);
+                    continue;
+                }
                 if name.as_str().starts_with('\0') {
                     domains::anim::run_hook(lua, name.as_str(), &args);
                     continue;
@@ -14387,6 +14764,23 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 }
             }
             drop(_sc);
+            if !starting.is_empty() {
+                let _sc = rustudio_core::bench::scope("dis_start");
+                for s in starting {
+                    let still = world(lua).map(|w| w.runs_here(s)).unwrap_or(false);
+                    if still {
+                        self.run_script(s);
+                    }
+                }
+            }
+            if round_cut {
+                if let Some(mut w) = lua.app_data_mut::<World>() {
+                    w.drop_deferred = false;
+                }
+                if let Ok(mut s) = sched(lua) {
+                    s.drop_deferred = false;
+                }
+            }
         }
         if max_rounds >= mech::MAX_DISPATCH_ROUNDS {
             if let Some(mut w) = lua.app_data_mut::<World>() {
@@ -14407,6 +14801,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             .app_data_mut::<World>()
             .map(|mut w| std::mem::take(&mut w.events))
             .unwrap_or_default();
+        let seed = Self::event_delivery_count(&self.lua, &events);
         for (er, ename, eargs, seq, depth) in events {
             if ename.as_str().starts_with('\0') {
                 domains::anim::run_hook(&self.lua, ename.as_str(), &eargs);
@@ -14414,7 +14809,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             }
             signal_timing::deliver_deferred(&self.lua, er, ename, eargs, seq, depth);
         }
-        self.dispatch();
+        self.dispatch_rounds_seeded(mech::MAX_DISPATCH_ROUNDS, seed);
     }
 }
 
@@ -14878,6 +15273,19 @@ pub(crate) unsafe fn connect_signal_fast(
     if unsafe { security::is_sandboxed_state(l) } {
         return false;
     }
+    if uname.as_str() == "RenderStepped" {
+        let is_server_rs = unsafe {
+            Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
+                w.side == Side::Server
+                    && w.mode != RunMode::Edit
+                    && w.d().class_of(r).is_some_and(|c| c == "RunService")
+            })
+            .unwrap_or(false)
+        };
+        if is_server_rs {
+            return false;
+        }
+    }
     let name = uname.as_str();
     // Fast-accept common unrestricted non-remote signals without touching security/remote tables.
     if !matches!(
@@ -15319,7 +15727,7 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
 /// on compile failure). Disabled at game-script identity (matching Studio when
 /// `FFlagEnableLoadModule` is off); enabled at elevated identities (`>= COMMAND`).
 pub(crate) fn load_module_for_debug(lua: &Lua, args: Variadic<Value>) -> mlua::Result<MultiValue> {
-    if security::current(lua) == security::GAME {
+    if security::current(lua) == security::GAME && !world(lua).is_ok_and(|w| w.load_module_enabled) {
         return Err(rt_err("debug.loadmodule is not enabled."));
     }
     if args.len() != 1 {
@@ -17031,7 +17439,9 @@ mod tests {
         // A tween loop (`… RenderStepped:Wait()`) cancelled by the next
         // tween: only the new one may write.
         let rt = Runtime::new().unwrap();
-        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.side = Side::Client;
+        rt.enter(w);
         rt.bind_globals().unwrap();
         rt.lua.load(r#"
             local rs = game:GetService("RunService")
@@ -17065,7 +17475,9 @@ mod tests {
     #[test]
     fn render_callbacks_run_before_waiting_tasks_resume() {
         let rt = Runtime::new().unwrap();
-        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.side = Side::Client;
+        rt.enter(w);
         rt.bind_globals().unwrap();
         rt.lua.load(r#"
             local seen = false
@@ -20934,7 +21346,9 @@ mod weld_offset_tests {
         );
 
         let rt = Runtime::new().unwrap();
-        rt.enter(World::new(d, RunMode::Play));
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
         rt.bind_globals().unwrap();
         for s in [first_req, second_req, reg1, caller1, reg2, caller2, rs_a, rs_b, driver] {
             rt.run_script(s);

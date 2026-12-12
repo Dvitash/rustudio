@@ -765,15 +765,31 @@ pub fn prevalidate_method_args(
         return Ok(None);
     };
     if m.params.is_empty() {
+        if let Some(msg) = client_side_refusal(lua, owner_class, member) {
+            return Err(rt_err(msg));
+        }
         return Ok(None);
     }
     if should_full_prevalidate(owner_class, member) || should_full_prevalidate(class, member) {
-        return validate_method_args(lua, owner_class, member, args);
+        let res = validate_method_args(lua, owner_class, member, args)?;
+        if let Some(msg) = client_side_refusal(lua, owner_class, member) {
+            return Err(rt_err(msg));
+        }
+        return Ok(res);
     }
     // ContextActionService and CollectionService perform their own exact
     // Roblox argument validation and warnings in their domain handlers.
-    if matches!(owner_class, "ContextActionService" | "CollectionService" | "PhysicsService")
-        || matches!(class, "ContextActionService" | "CollectionService" | "PhysicsService")
+    if matches!(
+        owner_class,
+        "ContextActionService" | "CollectionService" | "PhysicsService" | "AnalyticsService" | "Chat" | "ReflectionService"
+    )
+        || matches!(
+            class,
+            "ContextActionService" | "CollectionService" | "PhysicsService" | "AnalyticsService" | "Chat" | "ReflectionService"
+        )
+        || (matches!(owner_class, "MarketplaceService") && member == "PromptSubscriptionPurchase")
+        || member == "QueryDescendants"
+        || (matches!(owner_class, "LogService" | "Logger") && member == "GetLogger")
         || (matches!(owner_class, "WorldRoot" | "Workspace" | "WorldModel")
             && matches!(
                 member,
@@ -805,6 +821,9 @@ pub fn prevalidate_method_args(
             }
     });
     if !needs_str {
+        if let Some(msg) = client_side_refusal(lua, owner_class, member) {
+            return Err(rt_err(msg));
+        }
         return Ok(None);
     }
     let yields = is_yielding_method(owner_class, member) || is_yielding_method(class, member);
@@ -815,6 +834,12 @@ pub fn prevalidate_method_args(
             None => (param.type_name.as_str(), false),
         };
         let optional = param.optional || opt_suffix;
+        if ty == "Variant" {
+            if let Some(v) = args.get(i + 1) {
+                super::table_copy::validate_table(lua, v, args.len())?;
+            }
+            continue;
+        }
         if param.category != "Primitive" || ty != "string" {
             continue;
         }
@@ -837,7 +862,80 @@ pub fn prevalidate_method_args(
             }
         }
     }
+    if let Some(msg) = client_side_refusal(lua, owner_class, member) {
+        return Err(rt_err(msg));
+    }
     Ok(coerced.map(MultiValue::from_vec))
+}
+
+/// Server-only methods that refuse client calls immediately after argument validation (Studio 0.747).
+fn client_side_refusal(lua: &Lua, class: &str, member: &str) -> Option<&'static str> {
+    if !world(lua).is_ok_and(|w| w.side == Side::Client) {
+        return None;
+    }
+    Some(match (class, member) {
+        ("AnalyticsService", "GetPlayerSegmentsAsync") => {
+            "AnalyticsService:GetPlayerSegmentsAsync can only be called on the server"
+        }
+        ("AssetService", "CreatePlaceAsync") => {
+            "CreatePlaceAsync can only be called from a server script, aborting create function"
+        }
+        ("AssetService", "PromptCreatePlatformContentAsync") => {
+            "AssetService::PromptCreatePlatformContentAsync can only be called from a server script."
+        }
+        ("AvatarCreationService", "PromptSelectAvatarGenerationImageAsync") => {
+            "ServerOnly: Method can only be called on the server"
+        }
+        ("GenerationService", "GenerateMeshAsync") => {
+            "Mesh generation should only be called from the server."
+        }
+        ("GenerationService", "GenerateModelAsync") => {
+            "Model generation should only be called from the server."
+        }
+        ("MarketplaceService", "BindReceiptHandler") => {
+            "BindReceiptHandler can only be called from the server"
+        }
+        ("MarketplaceService", "GetRobloxSubscriptionDetailsAsync") => {
+            "Can only call GetRobloxSubscriptionDetailsAsync from Script with RunContext = Server"
+        }
+        ("MarketplaceService", "PromptRobuxTransferAsync") => {
+            "Can only call PromptRobuxTransferAsync from Script with RunContext = Server"
+        }
+        ("ModerationService", "BindReviewableContentEventProcessor") => {
+            "BindReviewableContentEventProcessor() may only be called on the server"
+        }
+        ("ModerationService", "CreateReviewableContentAsync") => {
+            "CreateReviewableContentAsync() can only be called on the server"
+        }
+        ("OpenCloudService", "InvokeAsync") => {
+            "InvokeAsync should only be called from the server."
+        }
+        ("PolicyService", "CanViewBrandProjectAsync") => {
+            "PolicyService:CanViewBrandProjectAsync can only be called on the server"
+        }
+        ("RecommendationService", "GetRecommendationItemAsync") => {
+            "GetRecommendationItemAsync must run as Server Script."
+        }
+        ("RecommendationService", "RegisterItemAsync") => {
+            "RegisterItemAsync must run as Server Script."
+        }
+        ("RecommendationService", "UpdateItemAsync") => {
+            "UpdateItemAsync must run as Server Script."
+        }
+        ("SocialService", "GetPartyAsync") => {
+            "SocialService:GetPartyAsync Must be called from a server script."
+        }
+        ("SocialService", "GetPlayersByPartyId") => {
+            "SocialService:GetPlayersByPartyId Must be called from a server script."
+        }
+        ("SocialService", "PromptLinkSharing") => {
+            "SocialService:PromptLinkSharing can only be called from script with Server RunContext"
+        }
+        ("SocialService", "PromptLinkSharingAsync") => {
+            "SocialService:PromptLinkSharing can only be called from script with Server RunContext"
+        }
+        _ => return None,
+    })
 }
 
 /// Validates method arguments against Roblox's API dump signature (right-to-left,

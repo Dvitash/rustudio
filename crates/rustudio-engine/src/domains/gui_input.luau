@@ -589,7 +589,9 @@ methods["GuiService.GetInsetArea"] = function(_, insets)
     -- (measured, iPhone 14 portrait: (0, -105, 389, 738)).
     if insets == Enum.ScreenInsets.None and inset > 0 then
         local _, _, sw, sh, l, t = G.device()
-        return Rect.new(-l, -t - inset, sw - l, sh - t - inset)
+        local nx = if l == 0 then 0 else -l
+        local ny = if t == 0 and inset == 0 then 0 else -t - inset
+        return Rect.new(nx, ny, sw - l, sh - t - inset)
     end
     return Rect.new(0, -inset, w, h - inset)
 end
@@ -2305,7 +2307,7 @@ local function query_active(q, screen)
     return true
 end
 -- A query is active against its GuiBase2d parent's size while inside the DataModel.
-get["StyleQuery.IsActive"] = function(q)
+local function compute_query_active(q)
     local parent = q.Parent
     if not parent or not parent:IsA("GuiBase2d") or not q:IsDescendantOf(game) then return false end
     return query_active(q, parent.AbsoluteSize)
@@ -2399,6 +2401,18 @@ local match_cache = setmetatable({}, { __mode = "k" })
 local step_styles
 local prune_styles -- drops destroyed instances from the restyle's tables (prune())
 do
+local SQ = {
+    prev = setmetatable({}, { __mode = "k" }),
+    defer = false,
+    sp = {},
+    qp = {},
+    empty = {},
+}
+get["StyleQuery.IsActive"] = function(q)
+    local cached = SQ.prev[q]
+    if cached ~= nil then return cached end
+    return false
+end
 local merged = {} -- inst → { prop → value }
 local merged_tr = {} -- inst → { prop → TweenInfo }
 local pending_dirty = {} -- inst → true: a styled property written since the last restyle
@@ -2482,8 +2496,6 @@ local function start_style_transition(inst, info, k, from_val, to_val)
     }
     return init_val, true
 end
-local defer_style_sigs = false
-local pending_style_sigs = {}
 local function step_style_transitions(dt)
     if dt <= 0 then return end
     local delta = G.style_f32(dt)
@@ -2535,8 +2547,8 @@ local function step_style_transitions(dt)
             end
         end
         if changed_props then
-            if defer_style_sigs then
-                table.insert(pending_style_sigs, { inst, changed_props })
+            if SQ.defer then
+                table.insert(SQ.sp, { inst, changed_props })
             else
                 fire(inst, "StyledPropertiesChanged")
                 for _, k in changed_props do
@@ -2759,8 +2771,6 @@ local function drop_link(c, cand, released)
         for cls in map do table.insert(released, { host, cls }) end
     end
 end
-local query_active_prev = setmetatable({}, { __mode = "k" })
-local empty_queries = {}
 local function check_one_sel_err(r)
     local err = G.style_selector_error(r)
     local prev = rule_sel_err_cache[r]
@@ -2787,20 +2797,14 @@ local function flush_sel_err()
     end
 end
 function step_styles(style_rev, w, h, hover_sig)
-    -- Build active StyleQuery map only when at least one StyleQuery exists.
-    local active_queries = empty_queries
+    -- Build active StyleQuery map from the previous pass's state (Roblox applies
+    -- newly activated StyleQuery rules on the following style pass).
+    local active_queries = SQ.empty
     if next(tracked.StyleQuery) ~= nil then
         active_queries = {}
         for q in tracked.StyleQuery do
-            local act = get["StyleQuery.IsActive"](q)
-            local prev = query_active_prev[q]
-            if prev ~= nil and prev ~= act then
-                fire(q, "Changed", "IsActive")
-                fire(q, "Changed:IsActive")
-                styles_dirty = true
-            end
-            query_active_prev[q] = act
-            if act then
+            local prev = SQ.prev[q]
+            if prev == true then
                 local p = q.Parent
                 if p then
                     local m = active_queries[p]
@@ -2808,6 +2812,19 @@ function step_styles(style_rev, w, h, hover_sig)
                     m[q.Name] = true
                 end
             end
+            local act = compute_query_active(q)
+            if (prev == true) ~= act then
+                if prev ~= nil then
+                    if SQ.defer then
+                        table.insert(SQ.qp, q)
+                    else
+                        fire(q, "Changed", "IsActive")
+                        fire(q, "Changed:IsActive")
+                    end
+                end
+                styles_dirty = true
+            end
+            SQ.prev[q] = act
         end
     end
     local need = styles_dirty
@@ -3194,8 +3211,8 @@ function step_styles(style_rev, w, h, hover_sig)
             end
         end
         -- Fire StyledPropertiesChanged on every restyled instance, then individual signals.
-        if defer_style_sigs then
-            table.insert(pending_style_sigs, { inst, changed_props })
+        if SQ.defer then
+            table.insert(SQ.sp, { inst, changed_props })
         else
             fire(inst, "StyledPropertiesChanged")
             if changed_props then
@@ -3256,25 +3273,34 @@ end
 -- rows flashed in their class defaults for one frame otherwise).
 function M.restyle(dt)
     if not tracking then start_tracking() end
-    defer_style_sigs = G.is_client() and not G.is_edit()
+    SQ.defer = G.is_client() and not G.is_edit()
     if dt and dt > 0 then
         step_style_transitions(dt)
     end
     local _, style_rev, vw, vh, hover_sig = G.style_state()
     G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
-    defer_style_sigs = false
+    SQ.defer = false
 end
 function M.flush_style_signals()
-    if #pending_style_sigs == 0 then return end
-    local list = pending_style_sigs
-    pending_style_sigs = {}
-    for _, entry in list do
-        local inst, changed_props = entry[1], entry[2]
-        fire(inst, "StyledPropertiesChanged")
-        if changed_props then
-            for _, k in changed_props do
-                fire(inst, "StyledProp:" .. k)
+    if #SQ.sp > 0 then
+        local list = SQ.sp
+        SQ.sp = {}
+        for _, entry in list do
+            local inst, changed_props = entry[1], entry[2]
+            fire(inst, "StyledPropertiesChanged")
+            if changed_props then
+                for _, k in changed_props do
+                    fire(inst, "StyledProp:" .. k)
+                end
             end
+        end
+    end
+    if #SQ.qp > 0 then
+        local qlist = SQ.qp
+        SQ.qp = {}
+        for _, q in qlist do
+            fire(q, "Changed", "IsActive")
+            fire(q, "Changed:IsActive")
         end
     end
 end

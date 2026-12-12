@@ -380,14 +380,8 @@ fn match_into(
                 let Some(pcls) = last.class else { continue };
                 let pkey = pseudo_key(pcls, last.name);
                 if group.segments.len() == 1 {
-                    // Lone `::Class` (or `> ::Class` / `>> ::Class`) applies to every
-                    // GuiBase2d in scope that accepts `pcls`.
-                    for ni in 0..idx.nodes.len() {
-                        let (r, cls) = (idx.nodes[ni].r, idx.nodes[ni].class);
-                        if idx.is_a(cls, k_gui_base) && selector::pseudo_takes(cls.as_str(), pcls.as_str()) {
-                            phits.push((r, pkey));
-                        }
-                    }
+                    // Lone `::Class` with no host segment does not match in Studio 0.747.
+                    continue;
                 } else {
                     let prefix = &group.segments[..group.segments.len() - 1];
                     let list = match idx.candidates_for(prefix.last().unwrap()) {

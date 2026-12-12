@@ -326,10 +326,11 @@ fn read_sensor(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Vec<(String, Sens
         "PhysicsActivitySensor" => {
             let p = v3p(d, r, "Position").unwrap_or(Vec3::ZERO);
             let h = v3p(d, r, "Size").unwrap_or(Vec3::ZERO) * 0.5;
-            let busy = w.velocities.iter().any(|(q, v)| {
-                v.length_squared() > 1e-6
-                    && xf(d, *q, "CFrame").is_some_and(|x| (x.pos - p).abs().cmple(h).all())
-            });
+            let busy = h == Vec3::ZERO
+                || w.velocities.iter().any(|(q, v)| {
+                    v.length_squared() > 1e-6
+                        && xf(d, *q, "CFrame").is_some_and(|x| (x.pos - p).abs().cmple(h).all())
+                });
             vec![("Active".into(), SensorVal::Bool(busy))]
         }
         "ControllerPartSensor" => {
@@ -551,10 +552,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         );
         if ours {
             return sensor_value(lua, r, class, key);
-        }
-        if class == "FluidForceSensor" && matches!(key, "BuoyancyForce" | "BuoyancyTorque") {
-            let full = world(lua)?.full_name(r);
-            return Err(rt_err(format!("{key} is not a valid member of {class} \"{full}\"")));
         }
         if class == "PhysicsActivitySensor" && matches!(key, "Position" | "Size") {
             return Ok(Some(vec3(lua, v3p(world(lua)?.d(), r, key).unwrap_or(Vec3::ZERO))?));

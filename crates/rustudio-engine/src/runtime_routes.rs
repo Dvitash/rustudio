@@ -1305,6 +1305,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                             || w.item_changed
                             || (w.side == Side::Server && w.has_peer)
                             || w.watches_class(class)
+                            || doc::is_a(class.as_str(), "BasePart")
                         {
                             return false;
                         }

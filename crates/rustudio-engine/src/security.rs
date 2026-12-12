@@ -229,12 +229,7 @@ fn parse(text: &str) -> Option<Rules> {
                 }
                 None => (0, 0),
             };
-            // Studio 0.747 capability overrides for properties & methods that drifted from older API dumps.
-            let (mut rc, mut wc) = if class == "GeometryService" && name == "CreateBasicMeshPart" {
-                (rc & !SB_INTERNAL_TEST, wc & !SB_INTERNAL_TEST)
-            } else {
-                (rc, wc)
-            };
+            let (mut rc, mut wc) = (rc, wc);
             let (mut rs, mut ws) = (rs, ws);
             let mut not_scriptable = not_scriptable;
             match (class, name) {
@@ -1809,6 +1804,21 @@ fn gate(lua: &Lua, rule: &'static Rule, key: &str) -> mlua::Result<Function> {
 pub fn install_globals(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
     g.set("__rs_identity", lua.create_function(|lua, ()| Ok(current(lua)))?)?;
+    g.set(
+        "__rs_print_identity",
+        lua.create_function(|lua, ()| {
+            let id = current(lua);
+            if id == COMMAND
+                && lua
+                    .app_data_ref::<crate::runtime::World>()
+                    .is_some_and(|w| w.display_command_as_4)
+            {
+                Ok(4u8)
+            } else {
+                Ok(id)
+            }
+        })?,
+    )?;
     g.set("__rs_sec_event", lua.create_function(event_check)?)?;
     let names = lua.create_table()?;
     if let Some(r) = rules() {
@@ -1870,7 +1880,7 @@ pub fn seal(lua: &Lua) -> mlua::Result<()> {
         checked(lua, r)
     })?;
     g.set("DebuggerManager", crate::cmeta::wrap(lua, debugger_manager, true)?)?;
-    for k in ["__rs_identity", "__rs_sec_event", "__rs_sec_event_names", "__rs_plugin_asset"] {
+    for k in ["__rs_identity", "__rs_print_identity", "__rs_sec_event", "__rs_sec_event_names", "__rs_plugin_asset"] {
         g.raw_set(k, Value::Nil)?;
     }
     Ok(())

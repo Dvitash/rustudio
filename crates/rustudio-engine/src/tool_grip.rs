@@ -36,7 +36,7 @@ fn grip_c0(d: &Document, hand: Ref, r15: bool) -> CFrame {
         c0.rot = Mat3::from_cols(
             Vec3::new(1.0, 0.0, 0.0),
             Vec3::new(0.0, 0.0, -1.0),
-            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-0.0, 1.0, 0.0),
         );
     }
     c0.to_cframe()

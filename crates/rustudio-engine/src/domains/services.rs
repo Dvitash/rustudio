@@ -855,6 +855,10 @@ struct State {
     has_collections: bool,
     /// Optional LogService context tables keyed by `World.output` line index.
     pending_log_ctx: HashMap<usize, mlua::RegistryKey>,
+    /// Client Play `LogService.MessageOut` lines buffered across `with_side` until the render step.
+    pending_msg_out: Vec<(String, u32, Option<mlua::RegistryKey>)>,
+    /// True while `LogService.MessageOut` handlers are running (lines they log do not re-trigger `MessageOut`).
+    in_msg_out: bool,
 }
 
 /// A WebStreamClient: its connection (`stream` module) and state.
@@ -1859,6 +1863,10 @@ fn emit(lua: &Lua, level: rustudio_core::log::Level, text: String) -> mlua::Resu
 /// Turns output lines the session hasn't seen into log history and
 /// LogService.MessageOut (fired deferred, as Studio does).
 fn capture_output(lua: &Lua) -> mlua::Result<()> {
+    capture_output_inner(lua, false)
+}
+
+fn capture_output_inner(lua: &Lua, buffer_msg_out: bool) -> mlua::Result<()> {
     let Some(st) = lua.app_data_ref::<State>() else { return Ok(()) };
     let seen = st.seen;
     drop(st);
@@ -1897,10 +1905,26 @@ fn capture_output(lua: &Lua) -> mlua::Result<()> {
         let mut st = state(lua)?;
         st.seen += fresh.len();
         st.history.extend(lines.iter().cloned());
-        // A long session keeps its most recent lines.
         if st.history.len() > 40_000 {
             st.history.drain(..10_000);
         }
+    }
+    if buffer_msg_out {
+        let mut st = state(lua)?;
+        if !st.in_msg_out {
+            for (idx, (msg, ty, _)) in lines.into_iter().enumerate() {
+                let out_idx = seen + idx;
+                let ctx_key = st.pending_log_ctx.remove(&out_idx);
+                st.pending_msg_out.push((msg, ty, ctx_key));
+            }
+        } else {
+            for idx in 0..fresh.len() {
+                if let Some(k) = st.pending_log_ctx.remove(&(seen + idx)) {
+                    let _ = lua.remove_registry_value(k);
+                }
+            }
+        }
+        return Ok(());
     }
     if let Some(ls) = log_service {
         for (idx, (msg, ty, _)) in lines.into_iter().enumerate() {
@@ -1952,7 +1976,10 @@ pub fn on_enter(lua: &Lua) {
 
 /// The runtime is about to hand its World back (and its output drained).
 pub fn on_leave(lua: &Lua) {
-    let _ = capture_output(lua);
+    let buffer_client_log = lua
+        .app_data_ref::<World>()
+        .is_some_and(|w| w.side == Side::Client && w.mode == RunMode::Play);
+    let _ = capture_output_inner(lua, buffer_client_log);
     if let Some(mut st) = lua.app_data_mut::<State>() {
         if let Some(t) = st.step_started.take() {
             st.heartbeat_time = t.elapsed().as_secs_f64();
@@ -1963,6 +1990,68 @@ pub fn on_leave(lua: &Lua) {
 /// Flushes pending session output lines into LogService history and `MessageOut`.
 pub fn flush_output(lua: &Lua) {
     let _ = capture_output(lua);
+}
+
+/// Captures any pending `World.output` lines into the client Play `MessageOut` buffer and returns its length.
+pub fn snapshot_client_msg_out(lua: &Lua) -> usize {
+    let _ = capture_output_inner(lua, true);
+    lua.app_data_ref::<State>().map(|st| st.pending_msg_out.len()).unwrap_or(0)
+}
+
+/// Delivers buffered client Play `LogService.MessageOut` lines (up to `limit`, or all when `None`).
+pub fn deliver_client_msg_out(lua: &Lua, limit: Option<usize>) {
+    if limit.is_none() {
+        let _ = capture_output_inner(lua, true);
+    }
+    let batch: Vec<(String, u32, Option<mlua::RegistryKey>)> = {
+        let Some(mut st) = lua.app_data_mut::<State>() else { return };
+        let n = limit.map_or(st.pending_msg_out.len(), |l| l.min(st.pending_msg_out.len()));
+        if n == 0 {
+            return;
+        }
+        st.pending_msg_out.drain(..n).collect()
+    };
+    let ls = lua.app_data_ref::<World>().and_then(|w| {
+        w.doc
+            .as_ref()
+            .and_then(|d| d.find_child(d.dom.root_ref(), "LogService"))
+            .filter(|ls| w.listening.contains(ls))
+    });
+    if let Some(ls) = ls {
+        for (msg, ty, ctx_key) in batch {
+            let ctx_tbl = ctx_key
+                .and_then(|k| {
+                    let v = lua.registry_value::<Value>(&k).ok();
+                    let _ = lua.remove_registry_value(k);
+                    v
+                })
+                .and_then(|v| match v {
+                    Value::Table(t) => Some(t),
+                    _ => None,
+                })
+                .or_else(|| lua.create_table().ok());
+            let Some(ctx_tbl) = ctx_tbl else { continue };
+            let Ok(s) = lua.create_string(&msg) else { continue };
+            let Ok(mt) = enum_val(lua, "MessageType", ty) else { continue };
+            let args = vec![Value::String(s), mt, Value::Table(ctx_tbl)];
+            if let Ok(mut w) = world(lua) {
+                w.fire(ls, "MessageOut", args);
+            }
+        }
+    } else {
+        for (_, _, ctx_key) in batch {
+            if let Some(k) = ctx_key {
+                let _ = lua.remove_registry_value(k);
+            }
+        }
+    }
+}
+
+/// Marks whether `LogService.MessageOut` handlers are currently executing.
+pub fn set_in_msg_out(lua: &Lua, active: bool) {
+    if let Some(mut st) = lua.app_data_mut::<State>() {
+        st.in_msg_out = active;
+    }
 }
 
 // ------------------------------------------------------------------ HTTP
@@ -4177,6 +4266,63 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(w.destroyed.contains(&r) || w.d().dom.get_by_ref(r).is_none())
         })?,
     )?;
+    rs.set(
+        "query_validate",
+        lua.create_function(|_, q: mlua::LuaString| {
+            match query::parse_selector_str(&q.as_bytes()) {
+                Ok(()) => Ok((true, None)),
+                Err(msg) => Ok((false, Some(msg))),
+            }
+        })?,
+    )?;
+    rs.set(
+        "query_eval",
+        lua.create_function(|lua, (root, q): (Value, mlua::LuaString)| {
+            let Some(r) = opt_inst(&root) else {
+                return Ok(lua.create_table()?);
+            };
+            query::eval_selector_str(lua, r, &q.as_bytes())
+        })?,
+    )?;
+    rs.set(
+        "query_matches",
+        lua.create_function(|lua, (root, q, inst): (Value, mlua::LuaString, Value)| {
+            let (Some(r), Some(t)) = (opt_inst(&root), opt_inst(&inst)) else {
+                return Ok(false);
+            };
+            query::matches_one_str(lua, r, &q.as_bytes(), t)
+        })?,
+    )?;
+    rs.set(
+        "cast_str",
+        lua.create_function(|lua, (v, idx): (Value, usize)| {
+            crate::runtime::ext::cast_string_param(lua, &v, idx, true)
+        })?,
+    )?;
+    rs.set(
+        "col_defer",
+        lua.create_function(|lua, (kind, id, inst, extra): (String, usize, Value, Value)| {
+            let kind_v = Value::String(lua.create_string(&kind)?);
+            let id_v = Value::Integer(id as i64);
+            if let Ok(mut w) = world(lua) {
+                let (seq, depth) = (w.conn_seq, w.defer_depth);
+                w.events.push((
+                    Ref::none(),
+                    rbx_dom_weak::ustr("\0col"),
+                    vec![kind_v, id_v, inst, extra],
+                    seq,
+                    depth,
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    rs.set(
+        "make_signal",
+        lua.create_function(|_, (data, methods): (Table, Table)| {
+            Ok(crate::ltypes::LSignal::new(data, methods))
+        })?,
+    )?;
     // Enum.StepFrequency value → simulation frames between calls
     // (rustudio_core::fixed_sim).
     rs.set(
@@ -4712,6 +4858,38 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         let _ = f.call::<()>(());
     }
     Ok(())
+}
+
+/// Queues a deferred CollectionHandle update when any collection handle is live.
+/// Zero cost when no `CollectionService:CreateCollection` handle exists.
+pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) {
+    if !state(lua).is_ok_and(|st| st.has_collections) {
+        return;
+    }
+    let Ok(kind_v) = lua.create_string(kind).map(Value::String) else { return };
+    let Ok(inst_v) = inst_value(lua, r) else { return };
+    let prop_v = match prop {
+        Some(p) => lua.create_string(p).map(Value::String).unwrap_or(Value::Nil),
+        None => Value::Nil,
+    };
+    if let Ok(mut w) = world(lua) {
+        let (seq, depth) = (w.conn_seq, w.defer_depth);
+        w.events.push((
+            Ref::none(),
+            rbx_dom_weak::ustr("\0col"),
+            vec![kind_v, Value::Integer(0), inst_v, prop_v],
+            seq,
+            depth,
+        ));
+    }
+}
+
+/// Dispatches a queued `"\0col"` deferred CollectionHandle hook inside `Runtime::dispatch`.
+pub fn run_collection_hook(lua: &Lua, args: &[Value]) {
+    if let Ok(f) = impl_fn(lua, "collections_hook") {
+        let mv: MultiValue = args.iter().cloned().collect();
+        let _ = f.call::<()>(mv);
+    }
 }
 
 /// CollectionService.TagAdded / TagRemoved and ServiceProvider.ServiceAdded

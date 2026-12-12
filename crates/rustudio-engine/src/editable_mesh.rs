@@ -103,6 +103,27 @@ impl<T> Slab<T> {
         self.order.push(slot as u32);
         mk(self.kind, slot, self.gens[slot])
     }
+    fn reserve_slots(&mut self, n: usize) {
+        let have = self.free.len();
+        if n > have {
+            let add = n - have;
+            let base = self.items.len();
+            self.items.resize_with(base + add, || None);
+            self.gens.resize(base + add, 0);
+            for i in 0..add {
+                self.free.push((base + i) as u32);
+            }
+        }
+    }
+    fn take_slot(&mut self) -> usize {
+        self.free.pop().expect("reserved") as usize
+    }
+    fn put_slot(&mut self, slot: usize, v: T) -> u64 {
+        self.gens[slot] += 1;
+        self.items[slot] = Some(v);
+        self.order.push(slot as u32);
+        mk(self.kind, slot, self.gens[slot])
+    }
     fn slot(&self, id: u64) -> Option<usize> {
         let (k, s, g) = parse(id as f64)?;
         (k == self.kind && self.gens.get(s) == Some(&g) && self.items[s].is_some()).then_some(s)
@@ -465,6 +486,12 @@ impl Mesh {
         let uv = vs.iter().map(|v| self.vertex_default(*v, 1)).collect();
         let c = vs.iter().map(|v| self.vertex_default(*v, 2)).collect();
         Ok(self.faces.add(Face { v: vs.to_vec(), n, uv, c }))
+    }
+    fn build_face_data(&mut self, vs: &[u64]) -> Face {
+        let n = vs.iter().map(|v| self.vertex_default(*v, 0)).collect();
+        let uv = vs.iter().map(|v| self.vertex_default(*v, 1)).collect();
+        let c = vs.iter().map(|v| self.vertex_default(*v, 2)).collect();
+        Face { v: vs.to_vec(), n, uv, c }
     }
 
     pub fn add_vertex(&mut self, p: Vec3) -> u64 {
@@ -1361,7 +1388,7 @@ fn luau_int64_arg(v: &Value, arg_pos: usize, method: Option<&str>) -> mlua::Resu
                 Some(m) => format!(" to '{m}'"),
                 None => String::new(),
             };
-            Err(rt_err(format!(
+            Err(crate::cmeta::located(format!(
                 "invalid argument #{arg_pos}{to} (int64 expected, got {})",
                 lua_typeof(other)
             )))
@@ -2049,33 +2076,140 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "BatchAdd" => {
             check_fixed(m)?;
+            if args.len() < 3 {
+                return Err(rt_err("BatchAdd: expects at least 2 arguments (attr, data)"));
+            }
             let kind = mesh_attr_kind(&a1)?;
-            let t = table_arg(&a2, name, 2)?;
-            let vals: Vec<Value> = t.sequence_values::<Value>().filter_map(Result::ok).collect();
-            let mut out = Vec::with_capacity(vals.len());
-            for v in &vals {
-                let id = match kind {
-                    K_VERTEX => m.add_vertex(v3(v).ok_or_else(|| rt_err("BatchAdd: Vector3 expected"))?),
-                    K_NORMAL => m.add_normal(v3(v)),
-                    K_UV => m.add_uv(v2(v).ok_or_else(|| rt_err("BatchAdd: Vector2 expected"))?),
-                    K_COLOR => m.add_color(ud::<LColor3>(v).map(|c| c.0).ok_or_else(|| rt_err("BatchAdd: Color3 expected"))?, 1.0),
-                    _ => {
-                        let vs = ids_of(v);
-                        if vs.len() != 3 && vs.len() != 4 {
+            let (label, expects, wanted) = match kind {
+                K_VERTEX => ("Vertex", "1 argument (positions)", 1usize),
+                K_NORMAL => ("Normal", "1 argument (normals)", 1),
+                K_COLOR => ("Color", "2 arguments (colors, alphas)", 2),
+                K_UV => ("UV", "1 argument (uvs)", 1),
+                _ => ("Face", "1 argument (vertexIds)", 1),
+            };
+            let prefix = format!("BatchAdd(Enum.MeshAttribute.{label}, ...)");
+            if args.len() - 2 != wanted {
+                return Err(rt_err(format!("{prefix}: expects {expects}")));
+            }
+            let get_arr = |at: usize, field: &str| -> mlua::Result<Vec<Value>> {
+                match arg(args, at) {
+                    Value::Table(t) => {
+                        let mut out = Vec::new();
+                        let n = t.raw_len();
+                        for i in 1..=n {
+                            out.push(t.raw_get::<Value>(i)?);
+                        }
+                        Ok(out)
+                    }
+                    _ => Err(rt_err(format!("{prefix}: {field} must be an array"))),
+                }
+            };
+            let wrong = |expected: &str, number: i32, v: &Value| {
+                crate::cmeta::located(format!(
+                    "invalid argument #{number} ({expected} expected, got {})",
+                    lua_typeof(v)
+                ))
+            };
+            let out: Vec<u64> = match kind {
+                K_VERTEX => {
+                    let items = get_arr(2, "positions")?;
+                    let ids: Vec<u64> = items.iter().map(|_| m.add_vertex(Vec3::ZERO)).collect();
+                    for (&id, item) in ids.iter().zip(&items) {
+                        let p = v3(item).ok_or_else(|| wrong("Vector3", -1, item))?;
+                        m.verts.get_mut(id).expect("made").p = p;
+                    }
+                    ids
+                }
+                K_NORMAL => {
+                    let items = get_arr(2, "normals")?;
+                    let ids: Vec<u64> = items.iter().map(|_| m.add_normal(None)).collect();
+                    for (&id, item) in ids.iter().zip(&items) {
+                        if !item.is_nil() {
+                            let n = v3(item).ok_or_else(|| wrong("Vector3", -1, item))?;
+                            *m.normals.get_mut(id).expect("made") = Normal { v: n, auto: false };
+                        }
+                    }
+                    ids
+                }
+                K_COLOR => {
+                    let colors = get_arr(2, "colors")?;
+                    let alphas = get_arr(3, "alphas")?;
+                    if colors.len() != alphas.len() {
+                        return Err(rt_err(format!("{prefix}: colors and alphas arrays must be the same length")));
+                    }
+                    let ids: Vec<u64> = colors.iter().map(|_| m.add_color([1.0; 3], 1.0)).collect();
+                    for ((&id, color), opacity) in ids.iter().zip(&colors).zip(&alphas) {
+                        let rgb = ud::<LColor3>(color).map(|c| c.0).ok_or_else(|| wrong("Color3", 5, color))?;
+                        let raw_a = match opacity {
+                            Value::Number(n) => *n,
+                            Value::Integer(n) => *n as f64,
+                            Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0),
+                            _ => 0.0,
+                        };
+                        let a = ((raw_a.clamp(0.0, 1.0) * 255.0).round() / 255.0) as f32;
+                        *m.colors.get_mut(id).expect("made") = (rgb, a);
+                    }
+                    ids
+                }
+                K_UV => {
+                    let items = get_arr(2, "uvs")?;
+                    let ids: Vec<u64> = items.iter().map(|_| m.add_uv(Vec2::ZERO)).collect();
+                    for (&id, item) in ids.iter().zip(&items) {
+                        let uv = v2(item).ok_or_else(|| wrong("Vector2", 4, item))?;
+                        *m.uvs.get_mut(id).expect("made") = uv;
+                    }
+                    ids
+                }
+                _ => {
+                    let items = match arg(args, 2) {
+                        Value::Table(t) => {
+                            let mut out = Vec::new();
+                            for i in 1..=t.raw_len() {
+                                out.push(t.raw_get::<Value>(i)?);
+                            }
+                            out
+                        }
+                        _ => return Err(rt_err(format!("{prefix}: vertexIds must be a 2D array"))),
+                    };
+                    let mut faces: Vec<Vec<u64>> = Vec::with_capacity(items.len());
+                    for (index, item) in items.iter().enumerate() {
+                        let Value::Table(ft) = item else {
                             return Err(rt_err(format!(
-                                "AddFace called with {} vertices, currently only supports 3 or 4 vertices",
-                                vs.len()
+                                "{prefix}: element {} must be an array of 3 or 4 vertex ids",
+                                index + 1
+                            )));
+                        };
+                        let n = ft.raw_len();
+                        if !(3..=4).contains(&n) {
+                            return Err(rt_err(format!(
+                                "{prefix}: element {} must have 3 or 4 vertex ids, got {n}",
+                                index + 1
                             )));
                         }
-                        let mut ok = Vec::new();
-                        for x in vs {
-                            ok.push(m.check(x, K_VERTEX)?);
+                        let mut vs = Vec::with_capacity(n);
+                        for k in 1..=n {
+                            let v = ft.raw_get::<Value>(k)?;
+                            vs.push(m.check(idv(&v), K_VERTEX)?);
                         }
-                        m.add_face(&ok)?
+                        faces.push(vs);
                     }
-                };
-                out.push(id);
-            }
+                    m.faces.reserve_slots(faces.len());
+                    let slots: Vec<usize> = (0..faces.len()).map(|_| m.faces.take_slot()).collect();
+                    let mut made: Vec<Option<Face>> = vec![None; faces.len()];
+                    for quads in [false, true] {
+                        for (index, vs) in faces.iter().enumerate() {
+                            if (vs.len() == 4) == quads {
+                                made[index] = Some(m.build_face_data(vs));
+                            }
+                        }
+                    }
+                    let mut ids = Vec::with_capacity(faces.len());
+                    for (face, slot) in made.into_iter().zip(slots) {
+                        ids.push(m.faces.put_slot(slot, face.expect("made")));
+                    }
+                    ids
+                }
+            };
             one(list(lua, out)?)
         }
         "BatchSetValues" => {
@@ -2402,8 +2536,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             }
             if !matches!(a1, Value::Integer(_) | Value::Number(_)) {
                 let kind_name = match &a1 {
-                    Value::Table(t) if t.raw_len() > 0 => "Array",
-                    Value::Table(_) => "Dictionary",
+                    Value::Table(_) => "Array",
                     Value::Boolean(_) => "bool",
                     Value::String(_) => "string",
                     _ => a1.type_name(),

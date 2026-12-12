@@ -99,6 +99,13 @@ pub fn run_hook(lua: &Lua, name: &str, args: &[Value]) {
     }
 }
 
+/// Steps tweens immediately (used by client Play render step so `RenderStepped`/`PreRender`
+/// observe stepped values while tween signals wait until after `PreRender`).
+pub fn step_tweens_now(lua: &Lua, dt: f64) -> mlua::Result<()> {
+    let _s = rustudio_core::bench::scope("tween_step");
+    anim_tween::step(lua, dt)
+}
+
 /// The Animator's step: humanoids, tracks (anim_tracks.rs), then IKControls.
 fn animate(lua: &Lua, dt: f64) -> mlua::Result<()> {
     step_humanoids(lua, dt)?;

@@ -531,7 +531,62 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         | "ReportChatAbuse"
         | "SetChatStyle"
         | "SetLocalPlayerInfo" => none(),
-        "Chat" => none(),
+        "Chat" => {
+            // Right-to-left: color (ChatColor?), message (string), partOrCharacter (Instance in Workspace).
+            if let Some(cv) = args.get(3).filter(|v| !v.is_nil()) {
+                let ok = match cv {
+                    Value::UserData(u) => u
+                        .borrow::<crate::ltypes::LEnumItem>()
+                        .is_ok_and(|e| e.enum_type == "ChatColor"),
+                    Value::String(s) => s
+                        .to_str()
+                        .ok()
+                        .is_some_and(|t| crate::ltypes::LEnumItem::from_name("ChatColor", &t).is_some()),
+                    Value::Integer(n) => crate::ltypes::LEnumItem::from_value("ChatColor", *n as u32).is_some(),
+                    Value::Number(f) => {
+                        *f >= 0.0
+                            && f.fract() == 0.0
+                            && crate::ltypes::LEnumItem::from_value("ChatColor", *f as u32).is_some()
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    let ty = match cv {
+                        Value::Number(_) | Value::Integer(_) => "double".to_string(),
+                        Value::Boolean(_) => "bool".to_string(),
+                        Value::UserData(u) => u
+                            .borrow::<crate::ltypes::LEnumItem>()
+                            .map(|e| e.enum_type.clone())
+                            .unwrap_or_else(|_| crate::cmeta::lua_typeof(lua, cv)),
+                        _ => crate::cmeta::lua_typeof(lua, cv),
+                    };
+                    return Err(rt_err(format!("Unable to cast {ty} to ChatColor")));
+                }
+            }
+            let msg = match args.get(2) {
+                None | Some(Value::Nil) => return Err(rt_err("Argument 2 missing or nil")),
+                Some(v) => crate::runtime::string_param(lua, v, 2, true, args.len())?,
+            };
+            let part = match args.get(1) {
+                None | Some(Value::Nil) => return Err(rt_err("partOrCharacter must be non-nil")),
+                Some(v) => match opt_inst(v) {
+                    Some(r) => r,
+                    None => return Err(rt_err("Unable to cast value to Object")),
+                },
+            };
+            let in_ws = {
+                let w = world(lua)?;
+                let d = w.d();
+                d.workspace().is_some_and(|ws| part == ws || d.is_ancestor(ws, part))
+            };
+            if !in_ws {
+                return Err(rt_err("partOrCharacter must be in the Workspace"));
+            }
+            if msg.is_empty() {
+                return Err(rt_err("message must be non-empty"));
+            }
+            none()
+        }
         "ChatIsLoaded"
         | "SendEnableChatButtonClicked"
         | "SendEnableChatButtonShown"

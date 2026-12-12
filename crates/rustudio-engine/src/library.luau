@@ -31,9 +31,21 @@ function version() return "0.2.0 (rustudio)" end
 -- A plugin's thread (identity 5) also prints its asset id: -2 for a local
 -- plugin (measured in Studio 0.747).
 local rs_plugin_asset = __rs_plugin_asset
-function printidentity(prefix)
-    local id = rs_identity()
-    local label = if type(prefix) == "string" or type(prefix) == "number" then tostring(prefix) else "Current identity is"
+local rs_print_identity = __rs_print_identity or rs_identity
+function printidentity(...)
+    local id = rs_print_identity()
+    local n = select("#", ...)
+    local label
+    if n == 0 then
+        label = "Current identity is"
+    else
+        local last = select(n, ...)
+        if type(last) == "string" or type(last) == "number" then
+            label = tostring(last)
+        else
+            label = "(null)"
+        end
+    end
     print(label .. " " .. id)
     if id == 5 then print("Current asset id is " .. rs_plugin_asset()) end
 end
@@ -280,6 +292,9 @@ local user_features = {
     UserVRSkipOcclusionInFirstPerson = true,
 }
 function M.IsUserFeatureEnabled(self, name)
+    if type(name) == "table" then
+        error("Flag {} does not exist", 0)
+    end
     local v = user_features[name]
     if v == nil then error("Flag " .. tostring(name) .. " does not exist", 0) end
     return v
@@ -317,6 +332,12 @@ end
 ------------------------------------------------------------------- Debris
 function M.AddItem(self, item, lifetime)
     lifetime = tonumber(lifetime) or 10
+    if lifetime <= 0 then
+        if item and item.Parent ~= nil then
+            pcall(item.Destroy, item)
+        end
+        return
+    end
     delay(lifetime, function()
         if item and item.Parent ~= nil then
             pcall(item.Destroy, item)
@@ -1217,7 +1238,7 @@ local function cas_string_arg(v, idx, quiet)
     if t == "string" then return v end
     if t == "number" then return tostring(v) end
     if not quiet then
-        warn("argument #" .. idx .. " expects a string, but " .. typeof(v) .. " was passed")
+        __rs_warn_string_param(v, idx)
     end
     return cas_cast_text(v)
 end
@@ -2416,6 +2437,7 @@ __rs_run_render_steps = function(dt)
 end
 local render_seq = 0
 function M.BindToRenderStep(self, name, priority, fn)
+    name = if type(name) == "string" then name else tostring(name)
     render_seq += 1
     local p = if typeof(priority) == "EnumItem" then priority.Value else tonumber(priority)
     local ident = if __rs_get_identity then __rs_get_identity() else 2
@@ -2423,7 +2445,7 @@ function M.BindToRenderStep(self, name, priority, fn)
     local entry = { name = name, p = p or 0, n = render_seq, fn = fn, ident = ident, owner = owner, active = true }
     table.insert(render_steps, entry)
     render_sort()
-    if not render_conn then
+    if not render_conn and self:IsClient() then
         render_conn = self.RenderStepped:Connect(function(dt)
             if render_ran then
                 render_ran = false
@@ -2434,6 +2456,7 @@ function M.BindToRenderStep(self, name, priority, fn)
     end
 end
 function M.UnbindFromRenderStep(self, name)
+    name = if type(name) == "string" then name else tostring(name)
     local removed = 0
     for i = #render_steps, 1, -1 do
         if render_steps[i].name == name then
@@ -2721,6 +2744,7 @@ function M.__rs_install_params()
                 data.FilterType = Enum.RaycastFilterType.Exclude
                 data.FilterDescendantsInstances = {}
                 local idx_fn = function(_, key)
+                    if type(key) == "number" then key = tostring(key) end
                     if type(key) ~= "string" then
                         error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
                     end
@@ -2732,6 +2756,7 @@ function M.__rs_install_params()
                     return if filter_lists[key] then list_copy(v) else v
                 end
                 local newidx_fn = function(_, key, val)
+                    if type(key) == "number" then key = tostring(key) end
                     if type(key) ~= "string" then
                         error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
                     end
@@ -2849,15 +2874,17 @@ function M.__rs_install_params()
                 data[f[1]] = if type(f[2]) == "table" then {} else f[2]
             end
             local idx_fn = function(_, key)
+                if type(key) == "number" then key = tostring(key) end
                 if type(key) ~= "string" then
                     error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
                 end
                 if not known[key] then
-                    error(key .. " is not a valid member of CatalogSearchParams", 0)
+                    error("'" .. key .. "' is not a valid member of CatalogSearchParams", 0)
                 end
                 return data[key]
             end
             local newidx_fn = function(_, key, val)
+                if type(key) == "number" then key = tostring(key) end
                 if type(key) ~= "string" then
                     error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
                 end
