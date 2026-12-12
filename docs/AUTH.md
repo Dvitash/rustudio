@@ -25,6 +25,19 @@ sections were dead).
   cookie (SHA-256 with an app prefix), so a cookie change invalidates them.
 - The signed-in account also authorizes place saves and publishes.
 
+## Headless visual assets on Linux
+
+Headless runs stay signed out. For meshes, images and decals that anonymous
+delivery refuses, Rustudio reads `ROBLOX_ASSET_KEY` from the owner's private
+`~/.config/roblox/credentials.env` file. Only the Open Cloud asset delivery
+GET uses that key. The game does not receive it.
+
+`RUSTUDIO_LOCAL_ASSETS` overrides unversioned assets. Offline runs read local
+files and caches without looking up the key. Private downloads use a separate
+`private-visuals` folder under `RUSTUDIO_CACHE_DIR` or `~/.cache/rustudio`.
+It holds at most 2 GiB across 64 shards. Check `unresolved_assets` in the run
+result or session info for failed or unfinished requests.
+
 ## Where the cookie lives
 
 - Import source: `~/.config/rustudio/roblox-cookie` (macOS:
