@@ -255,6 +255,7 @@ impl RunHarness {
             "seconds": self.now(),
             "errors": errors,
             "warnings": warnings,
+            "unresolved_assets": rustudio_core::assets::unresolved_assets(&game.assets, &game.meshes, &game.textures),
             "frames": {
                 "count": ms.len(),
                 "mean_ms": mean,
