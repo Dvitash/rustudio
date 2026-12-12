@@ -390,6 +390,9 @@ side {
     /// the new GUI's scripts, in Studio's order.
     pub hold_character_scripts: bool,
     pub held: Vec<Ref>,
+    /// Play holds RunContext Client scripts until the join snapshot has
+    /// LocalPlayer and PlayerGui. Standalone runtimes have no join phase.
+    pub client_joined: bool,
     /// Terrain edited by scripts this frame (Terrain:Fill…): its voxels,
     /// written back to SmoothGrid once per step (runtime_ext::flush_terrain).
     pub terrain_edit: Option<(Ref, rustudio_core::terrain::Voxels)>,
@@ -543,7 +546,7 @@ impl World {
                                 })
                             })))
             }
-            (Side::Client, "Script") => ctx == 2,
+            (Side::Client, "Script") => self.client_joined && ctx == 2,
             (Side::Client, "LocalScript") => {
                 let lp =
                     d.find_child(root, "Players")
@@ -1737,6 +1740,7 @@ impl World {
             to_start: Vec::new(),
             hold_character_scripts: false,
             held: Vec::new(),
+            client_joined: true,
             terrain_edit: None,
             raw_names: rustc_hash::FxHashMap::default(),
         }

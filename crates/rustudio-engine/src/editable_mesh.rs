@@ -1656,8 +1656,9 @@ pub fn note_edit(m: &mut Mesh, name: &str, args: &MultiValue) {
         "SetUV" => j.uvs.push(id1),
         "SetColor" | "SetColorAlpha" => j.colors.push(id1),
         "BatchSetValues" => {
-            for id in ids_of(&arg(args, 1)) {
-                let id = id as u64;
+            let Some(Value::Table(ids)) = args.get(1) else { return };
+            for value in ids.sequence_values::<Value>().flatten() {
+                let id = idv(&value) as u64;
                 match parse(id as f64).map(|p| p.0) {
                     Some(K_VERTEX) => j.verts.push(id),
                     Some(K_NORMAL) => j.normals.push(id),
@@ -2216,28 +2217,39 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             if args.len() != 3 {
                 return Err(rt_err("BatchSetValues: expects 2 arguments (ids, values)"));
             }
-            if !matches!(a1, Value::Table(_)) {
+            let Value::Table(ids) = &a1 else {
                 return Err(rt_err("BatchSetValues: ids must be an array"));
-            }
-            if !matches!(a2, Value::Table(_)) {
-                return Err(rt_err("BatchSetValues: values must be an array"));
-            }
-            let ids = ids_of(&a1);
-            let vals: Vec<Value> = match &a2 {
-                Value::Table(t) => t.clone().sequence_values::<Value>().filter_map(Result::ok).collect(),
-                _ => Vec::new(),
             };
-            if ids.len() != vals.len() {
+            let Value::Table(values) = &a2 else {
+                return Err(rt_err("BatchSetValues: values must be an array"));
+            };
+            let n = ids.raw_len();
+            if n != values.raw_len() {
                 return Err(rt_err("Number of ids and values must match"));
             }
-            for (id, v) in ids.iter().zip(&vals) {
-                let kind = parse(*id).map(|p| p.0).unwrap_or(0);
-                let id = m.check(*id, if kind == 0 { K_VERTEX } else { kind })?;
+            for i in 1..=n {
+                let id = idv(&ids.raw_get::<Value>(i)?);
+                let kind = parse(id).map(|p| p.0).unwrap_or(0);
+                let id = m.check(id, if kind == 0 { K_VERTEX } else { kind })?;
+                let v = &values.raw_get::<Value>(i)?;
+                if v.is_nil() {
+                    return Err(rt_err("Number of ids and values must match"));
+                }
                 match kind {
                     K_VERTEX => m.verts.get_mut(id).expect("checked").p = v3(v).ok_or_else(|| rt_err("Vector3 expected"))?,
                     K_NORMAL => *m.normals.get_mut(id).expect("checked") = Normal { v: v3(v).ok_or_else(|| rt_err("Vector3 expected"))?, auto: false },
                     K_UV => *m.uvs.get_mut(id).expect("checked") = v2(v).ok_or_else(|| rt_err("Vector2 expected"))?,
-                    K_COLOR => m.colors.get_mut(id).expect("checked").0 = ud::<LColor3>(v).ok_or_else(|| rt_err("Color3 expected"))?.0,
+                    K_COLOR => {
+                        let slot = m.colors.get_mut(id).expect("checked");
+                        if let Some(c) = ud::<LColor3>(v) {
+                            slot.0 = c.0;
+                        } else if let Some(a) = num(v) {
+                            // Match SetColorAlpha's float storage, preserving RGB.
+                            slot.1 = a as f32;
+                        } else {
+                            return Err(rt_err("Color3 expected"));
+                        }
+                    }
                     _ => {
                         let vs = ids_of(v);
                         let mut ok = Vec::new();
@@ -3208,5 +3220,42 @@ mod skinned_file_tests {
         assert!(round.facs.contains_key(&jaw_drop));
         assert_eq!(round.correctives.len(), 1);
         assert_eq!(round.correctives[0].0, corr);
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    #[test]
+    fn batch_set_values_accepts_color3_and_alpha_numbers() {
+        use crate::runtime::{RunMode, Runtime, World};
+        use rustudio_core::doc::Document;
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local em = game:GetService("AssetService"):CreateEditableMesh()
+                local red = Color3.new(1, 0, 0)
+                local rgb = Color3.new(0.25, 0.5, 0.75)
+                local c1 = em:AddColor(red, 1)
+                local c2 = em:AddColor(red, 1)
+                local scalar = em:AddColor(red, 1)
+                em:SetColorAlpha(scalar, 0.5)
+                em:BatchSetValues({c1}, {0.5})
+                assert(em:GetColorAlpha(c1) == em:GetColorAlpha(scalar) and em:GetColor(c1) == red)
+                em:SetColorAlpha(scalar, 0.1)
+                em:BatchSetValues({c1, c2}, {rgb, 0.1})
+                assert(em:GetColor(c1) == rgb and em:GetColorAlpha(c1) == 0.5)
+                assert(em:GetColor(c2) == red and em:GetColorAlpha(c2) == em:GetColorAlpha(scalar))
+                em:BatchSetValues({c1, c2}, {0, rgb})
+                assert(em:GetColorAlpha(c1) == 0 and em:GetColor(c1) == rgb)
+                assert(em:GetColor(c2) == rgb and em:GetColorAlpha(c2) == em:GetColorAlpha(scalar))
+                assert(not pcall(function() em:BatchSetValues({c1}, {false}) end))
+                em:Destroy()
+                "#,
+            )
+            .exec()
+            .unwrap();
     }
 }

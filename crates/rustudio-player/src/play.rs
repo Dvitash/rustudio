@@ -1532,6 +1532,7 @@ fn new_side(mode: RunMode, side: Side, peer: bool, signal_mode: SignalMode) -> R
     let mut world = World::new(Document::empty(), mode);
     world.doc = None;
     world.side = side;
+    world.client_joined = side != Side::Client;
     world.has_peer = peer;
     world.signal_mode = signal_mode;
     Ok(SideState {
@@ -3841,7 +3842,6 @@ impl Game {
             let replicated: Vec<Ref> = map.c2s.keys().copied().collect();
             replicate::note_server_humanoids(rt, &replicated);
         });
-        let mut local = Vec::new();
         if let Some(cdoc) = self.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
             let root = cdoc.dom.root_ref();
             if let Some(players) = cdoc.find_child(root, "Players") {
@@ -3924,42 +3924,6 @@ impl Game {
             for r in ordered.into_iter().chain(rest) {
                 cdoc.dom.transfer_within(r, cplayer);
             }
-            // ReplicatedFirst's LocalScripts run before anything else on the
-            // client (Roblox docs, ReplicatedFirst; Studio Play agrees), so a
-            // loading cover they parent is already there when the
-            // PlayerScripts / PlayerGui scripts look for it.
-            local = client_scripts(
-                cdoc,
-                &[cdoc.find_child(root, "ReplicatedFirst"), Some(cplayer)],
-            );
-            // RunContext = Client Scripts run anywhere replicated (skip
-            // client-only CoreGui / CorePackages installed from the patch).
-            let services: Vec<Ref> = cdoc
-                .dom
-                .get_by_ref(root)
-                .map(|r| {
-                    r.children()
-                        .iter()
-                        .copied()
-                        .filter(|&c| {
-                            cdoc.dom
-                                .get_by_ref(c)
-                                .is_some_and(|i| i.class != "CoreGui" && i.class != "CorePackages")
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            for svc in services {
-                for i in cdoc.dom.descendants_of(svc) {
-                    if i.class == "Script"
-                        && rustudio_render::scene::enum_u32(cdoc.prop(i.referent(), "RunContext")) == Some(2)
-                        && script_enabled(cdoc, i.referent())
-                        && !local.contains(&i.referent())
-                    {
-                        local.push(i.referent());
-                    }
-                }
-            }
         }
         self.sync_view_size();
         match core {
@@ -4005,6 +3969,35 @@ impl Game {
             None => {}
         }
         self.with_side(Side::Client, |rt, _, _| {
+            let Some(mut w) = rt.world_mut() else { return };
+            let root = w.d().dom.root_ref();
+            let Some(players) = w.d().find_child(root, "Players") else { return };
+            if !matches!(w.d().prop(players, "LocalPlayer"), Some(Variant::Ref(p)) if p == cplayer)
+                || w.d().find_child(cplayer, "PlayerGui").is_none()
+            {
+                return;
+            }
+            w.client_joined = true;
+            // ReplicatedFirst precedes the player's scripts. Rescan the live
+            // tree here: scripts replicated before join were never queued.
+            let cd = w.d();
+            let first = cd.find_child(root, "ReplicatedFirst");
+            let mut local = client_scripts(cd, &[first, Some(cplayer)]);
+            for &svc in cd.dom.get_by_ref(root).expect("root").children() {
+                if Some(svc) == first || cd.dom.get_by_ref(svc)
+                    .is_some_and(|i| i.class == "CoreGui" || i.class == "CorePackages")
+                {
+                    continue;
+                }
+                for i in cd.dom.descendants_of(svc) {
+                    if i.class == "Script" && w.runs_here(i.referent())
+                        && !(svc == players && cd.is_ancestor(cplayer, i.referent()))
+                    {
+                        local.push(i.referent());
+                    }
+                }
+            }
+            drop(w);
             for r in local {
                 rt.start_collected(r);
             }
@@ -9275,6 +9268,95 @@ mod client_start_order_tests {
             "#),
             None
         );
+    }
+
+    #[test]
+    fn run_context_client_scripts_start_once_after_initial_and_late_join() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        let root = game.doc.dom.root_ref();
+        let rs = game.doc.find_child(root, "ReplicatedStorage").unwrap();
+        let storage = game.doc.find_child(root, "ServerStorage").unwrap();
+        let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
+        let pack = game.doc.find_child(root, "StarterPack").unwrap();
+        let client = |name: &str| InstanceBuilder::new("Script")
+            .with_name(name)
+            .with_property("RunContext", rbx_dom_weak::types::Enum::from_u32(2))
+            .with_property("Source", r#"
+                local lp = game:GetService("Players").LocalPlayer
+                if not lp or not lp:FindFirstChildOfClass("PlayerGui") then _G.early = script.Name end
+                _G.starts = _G.starts or {}
+                _G.starts[script] = (_G.starts[script] or 0) + 1
+            "#.to_string());
+        game.doc.dom.insert(rs, client("Existing"));
+        game.doc.dom.insert(storage, client("Dynamic"));
+        // The Backpack copy arrives during each join, including late joins.
+        game.doc.dom.insert(pack, client("InBackpack"));
+        game.doc.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", r#"
+            local copy = game:GetService("ServerStorage").Dynamic:Clone()
+            copy.Parent = game:GetService("ReplicatedStorage")
+        "#.to_string()));
+
+        game.start_play_multi(1, &mut (), false, None);
+        game.server_front();
+        game.replicate_now();
+        game.shown_front();
+        assert_eq!(game.run_luau_client(0, r#"
+            assert(game:GetService("ReplicatedStorage"):FindFirstChild("Dynamic"))
+            assert(not game:GetService("Players").LocalPlayer and not _G.starts)
+        "#), None);
+        game.finish_join_for_tests();
+        let joined = r#"
+            assert(not _G.early, _G.early)
+            local rs = game:GetService("ReplicatedStorage")
+            assert(_G.starts[rs.Existing] == 1, "existing script")
+            assert(_G.starts[rs.Dynamic] == 1, "server clone")
+            -- Backpacks replicate to other clients too. Each copy is its own script.
+            for _, player in game:GetService("Players"):GetPlayers() do
+                assert(_G.starts[player.Backpack.InBackpack] == 1, "backpack script")
+            end
+        "#;
+        assert_eq!(game.run_luau_client(0, joined), None);
+        let late = game.add_play_client(&mut ()).unwrap();
+        assert_eq!(game.run_luau_client(late, joined), None);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local copy = game:GetService("ServerStorage").Dynamic:Clone()
+            copy.Name = "AfterJoin"
+            copy.Parent = game:GetService("ReplicatedStorage")
+        "#), None);
+        tick(&mut game, 2);
+        for idx in [0, late] {
+            assert_eq!(game.run_luau_client(idx, joined), None);
+            assert_eq!(game.run_luau_client(idx, r#"
+                assert(_G.starts[game:GetService("ReplicatedStorage").AfterJoin] == 1)
+            "#), None);
+        }
+    }
+
+    #[test]
+    fn play_caps_frame_time_and_fires_heartbeat_before_render() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local rs = game:GetService("RunService")
+            _G.frames = {}
+            rs.Heartbeat:Connect(function(dt) table.insert(_G.frames, {"H", dt}) end)
+            rs.RenderStepped:Connect(function(dt) table.insert(_G.frames, {"R", dt}) end)
+        "#), None);
+        let ctx = egui::Context::default();
+        for dt in [0.25, 1.0 / 60.0] {
+            game.play_tick(&ctx, dt, &mut (), true, false);
+        }
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local f = _G.frames
+            assert(#f == 4)
+            for i, dt in {1/15, 1/60} do
+                local h, r = f[2*i-1], f[2*i]
+                assert(h[1] == "H" and r[1] == "R")
+                assert(math.abs(h[2] - dt) < 1e-6 and r[2] == h[2])
+            end
+        "#), None);
     }
 
     /// Studio Play: a ReplicatedFirst LocalScript runs before the

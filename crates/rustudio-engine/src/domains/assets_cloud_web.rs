@@ -206,10 +206,17 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let response=(|| {
                 if let Some(id)=id {
                     let bytes=if name=="LoadAssetVersion" {
-                        let config=rustudio_account::AccountConfig::load().map_err(|e|e.to_string())?;
-                        let c=rustudio_account::Client::open(config).map_err(|e|e.describe())?;
-                        let url=format!("https://assetdelivery.roblox.com/v1/asset/?assetversionid={id}&serverplaceid={place}&scriptinsert=1&clientinsert=0");
-                        let (status,bytes)=c.session.fetch_bytes(&url,true).map_err(|e|e.to_string())?;
+                        let session = match crate::runtime::domains::avatar::web::session() {
+                            Some(session) => session,
+                            None if rustudio_core::assets::offline() || std::env::var_os("RUSTUDIO_NO_SESSION").is_some() => {
+                                return Err("HTTP 401 (Unauthorized)".to_string());
+                            }
+                            None => {
+                                let config = rustudio_account::AccountConfig::load().map_err(|e| e.to_string())?;
+                                rustudio_account::Client::open(config).map_err(|e| e.describe())?.session
+                            }
+                        };
+                        let (status, bytes) = session.fetch_asset_version(id, place).map_err(|e| e.to_string())?;
                         if !(200..300).contains(&status){return Err(format!("HTTP {status}"))} bytes
                     } else { load::asset_bytes(id).map_err(|e|studio_asset_error(id,&e))? };
                     Ok(Reply::Asset(bytes,id))
