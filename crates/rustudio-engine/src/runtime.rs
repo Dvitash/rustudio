@@ -3862,14 +3862,9 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
     // as an Instance array through the weak cache instead of an mlua table
     // built one inst_value at a time.
     if m == "GetDescendants" && rt.method.core && (args.is_empty() || matches!(args, [NArg::Nil])) {
-        let d = w.d();
-        let refs: Vec<Ref> = if d.dom.root_ref() == r && security::hides_core_services(lua) {
-            descendants_skip_hidden(d, r)
-        } else {
-            d.dom.descendants_of(r).map(|i| i.referent()).filter(|x| *x != r).collect()
-        };
+        let refs = descendant_refs(lua, w.d(), r);
         rustudio_core::telemetry::touch(class, name);
-        return Some(Ok((child_result(&refs), true)));
+        return Some(Ok((Fv::Insts(refs), true)));
     }
     if rt.method.core && class_u == "Players" {
         let d = w.d();
@@ -8025,18 +8020,32 @@ fn arg_str_lua(lua: &Lua, args: &MultiValue, i: usize) -> mlua::Result<String> {
     string_param(lua, &v, i, true, args.len())
 }
 
-/// Descendants of `root` (DataModel), skipping hidden core services (`CoreGui`,
-/// `CorePackages`) and their subtrees so game scripts never see or walk them.
-fn descendants_skip_hidden(d: &Document, root: Ref) -> Vec<Ref> {
-    let mut out = Vec::new();
-    let Some(top) = d.dom.get_by_ref(root) else { return out };
-    for &c in top.children() {
-        let Some(ci) = d.dom.get_by_ref(c) else { continue };
-        if security::is_hidden_service_class(&ci.class) {
+/// GetDescendants follows a recursive GetChildren walk. Keep slices of
+/// pending siblings rather than copying every child into a second stack.
+/// Both the bulk namecall and the general method must use this order.
+fn descendant_refs(lua: &Lua, d: &Document, root: Ref) -> Vec<Ref> {
+    let Some(top) = d.dom.get_by_ref(root) else { return Vec::new() };
+    let hide_core = root == d.dom.root_ref() && security::hides_core_services(lua);
+    let mut siblings = top.children();
+    let mut out = Vec::with_capacity(siblings.len());
+    let mut pending = Vec::new();
+    loop {
+        let Some((&r, rest)) = siblings.split_first() else {
+            let Some(next) = pending.pop() else { break };
+            siblings = next;
+            continue;
+        };
+        siblings = rest;
+        let Some(node) = d.dom.get_by_ref(r) else { continue };
+        if hide_core && node.parent() == root && security::is_hidden_service_class(&node.class) {
             continue;
         }
-        for desc in d.dom.descendants_of(c) {
-            out.push(desc.referent());
+        out.push(r);
+        if !node.children().is_empty() {
+            if !siblings.is_empty() {
+                pending.push(siblings);
+            }
+            siblings = node.children();
         }
     }
     out
@@ -9486,16 +9495,7 @@ fn call_method_routed(
         }
         "GetDescendants" => {
             let w = world(lua)?;
-            let d = w.d();
-            let refs: Vec<Ref> = if d.dom.root_ref() == this && security::hides_core_services(lua) {
-                descendants_skip_hidden(d, this)
-            } else {
-                d.dom
-                    .descendants_of(this)
-                    .map(|i| i.referent())
-                    .filter(|r| *r != this)
-                    .collect()
-            };
+            let refs = descendant_refs(lua, w.d(), this);
             drop(w);
             one(Value::Table(list(lua, refs)?))
         }

@@ -748,16 +748,21 @@ unsafe fn push_instances(
                     world_checked = true;
                     world_ref = lua.app_data_ref::<World>();
                 }
-                let class = world_ref
-                    .as_ref()
-                    .and_then(|w| w.doc.as_ref().and_then(|d| d.class_any(r)))
-                    .unwrap_or_default();
+                // Match new_inst_ud: protected instances must go through
+                // access checks even on the first bulk read of a subtree.
+                let doc = world_ref.as_ref().and_then(|w| w.doc.as_ref());
+                let class = doc.and_then(|d| d.class_any(r)).unwrap_or_default();
+                let inline = if doc.is_some_and(|d| instance_access_denial(d, r).is_some()) {
+                    rbx_dom_weak::Ustr::default()
+                } else {
+                    class
+                };
                 // Create the same userdata as inst_value on the caller's
                 // stack and update the weak table and orphan collector.
                 let pushed = if !class.is_empty() && !is_instance_class(class) {
-                    lua.push_userdata_unref(l, LObj(r, class))
+                    lua.push_userdata_unref(l, LObj(r, inline))
                 } else {
-                    lua.push_userdata_unref(l, LInst(r, class))
+                    lua.push_userdata_unref(l, LInst(r, inline))
                 };
                 let pushed = match pushed {
                     Ok(p) => p,
@@ -1976,10 +1981,11 @@ unsafe fn fast_namecall(
                     }
                     ("GetDescendants", 1) => {
                         let rt = route(inline_class, name, atom);
-                        // Note: `services.rs` claims `("GetDescendants", "Instance")` solely
-                        // to skip hidden core services when `r == root_ref()`; for non-root
-                        // instances DFS pre-order is identical.
-                        if matches!(rt.disp, Disp::Method("GetDescendants", _)) && !rt.restricted {
+                        // Small non-root walks can return entirely from the
+                        // weak cache. Larger trees use the bulk native call.
+                        if matches!(rt.disp, Disp::Method("GetDescendants", _)) && !rt.restricted
+                            && rt.method.core && rt.method.domains == 0
+                        {
                             let mut out = [Ref::none(); 64];
                             let desc_len = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
                                 let d = w.d();
@@ -2527,6 +2533,42 @@ mod fast_traversal_tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
     use rustudio_core::{doc::Document, log::Level};
+
+    #[test]
+    fn large_descendant_reads_keep_identity_order_and_access_checks() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let root = d.insert(ws, InstanceBuilder::new("Folder").with_name("Tree"));
+        for i in 1..=80 {
+            let group = d.insert(root, InstanceBuilder::new("Folder").with_name(format!("Group{i}")));
+            d.insert(group, InstanceBuilder::new("MeshPart").with_name("Leaf"));
+        }
+        d.insert(root, InstanceBuilder::new("Folder").with_property("RobloxLocked", true));
+        let server = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let script = d.insert(server, InstanceBuilder::new("Script").with_property("Source", r#"
+            local root = workspace.Tree
+            local snapshot = root:GetDescendants()
+            assert(#snapshot == 161 and not pcall(function() return snapshot[161].Name end))
+            for i = 1, 80 do
+                local group, leaf = snapshot[i*2-1], snapshot[i*2]
+                assert(group.Name == 'Group' .. i and leaf:IsA('MeshPart') and leaf.Parent == group)
+            end
+            local other = root.GetDescendants(root)
+            assert(other ~= snapshot and rawequal(other[160], snapshot[160]))
+            snapshot[2].Parent = nil
+            snapshot[3] = nil
+            local now = root:GetDescendants()
+            assert(#now == 160 and rawequal(now[2], other[3]) and other[2].Parent == nil)
+            print('snapshot complete')
+        "#.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, s)| s.starts_with("snapshot complete")), "{out:?}");
+    }
 
     #[test]
     fn inline_class_probe_and_fast_traversal_match_studio() {

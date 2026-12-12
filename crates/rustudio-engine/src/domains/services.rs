@@ -607,7 +607,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("Close", "WebStreamClient"),
     ("GetEditorSource", "ScriptEditorService"),
     ("UpdateSourceAsync", "ScriptEditorService"),
-    ("GetDescendants", "Instance"),
     ("FindFirstChild", "DataModel"),
 ];
 
@@ -1022,38 +1021,6 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
     let me = arg(args, 0);
     match (owner, name) {
         // ---------------------------------------------------- Instance
-        ("Instance", "GetDescendants") => {
-            let refs: Vec<Ref> = {
-                let w = world(lua)?;
-                let d = w.d();
-                let skip_hidden = d.dom.root_ref() == this
-                    && crate::runtime::security::hides_core_services(lua);
-                let mut out = Vec::new();
-                let mut stack: Vec<Ref> = Vec::new();
-                if let Some(i) = d.dom.get_by_ref(this) {
-                    for &c in i.children().iter().rev() {
-                        if skip_hidden
-                            && d.dom.get_by_ref(c).is_some_and(|ci| {
-                                crate::runtime::security::is_hidden_service_class(&ci.class)
-                            })
-                        {
-                            continue;
-                        }
-                        stack.push(c);
-                    }
-                }
-                while let Some(r) = stack.pop() {
-                    out.push(r);
-                    if let Some(i) = d.dom.get_by_ref(r) {
-                        for &c in i.children().iter().rev() {
-                            stack.push(c);
-                        }
-                    }
-                }
-                out
-            };
-            ok(Value::Table(list(lua, refs)?))
-        }
         ("Instance", "QueryDescendants") => ok(Value::Table(query::query_descendants(lua, this, args)?)),
         ("Instance", _) => lcall(lua, name, args.clone()),
         ("IntConstrainedValue" | "DoubleConstrainedValue", "GetPropertyChangedSignal") => {
