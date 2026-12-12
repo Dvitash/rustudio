@@ -19866,19 +19866,58 @@ mod weld_offset_tests {
         assert_eq!(other, "");
     }
 
+    #[test]
+    fn offline_character_plays_a_replaced_idle_clip() {
+        // No external content: bind both idle choices to a local sequence.
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Rig"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid").with_child(InstanceBuilder::new("Animator")));
+        let animate = d.dom.insert(model, rustudio_core::default_scripts::built_in_animate(crate::rig::RigType::R6));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local seq = Instance.new("KeyframeSequence")
+            for _, time in {0, 1} do
+                Instance.new("Keyframe", seq).Time = time
+            end
+            local id = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
+            local rig = workspace.Rig
+            for _, clip in rig.Animate.idle:GetChildren() do clip.AnimationId = id end
+            rig.Humanoid.Animator.AnimationPlayed:Connect(function(track)
+                if track.Animation.AnimationId == id then print("configured idle played") end
+            end)
+        "#).exec().unwrap();
+        rt.run_script(animate);
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, text)| text.starts_with("configured idle played")), "{out:?}");
+    }
+
     /// Studio's R6 model from a description: PrimaryPart Head, with the
-    /// Animate LocalScript (when a Studio install gives the script).
+    /// Animate LocalScript ready for callers before parenting or replication.
     #[test]
     fn created_r6_model_is_studio_shaped() {
         let out = run(|_| {}, r#"
             local m = game:GetService("Players"):CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
             print("PRIMARY", m.PrimaryPart and m.PrimaryPart.Name)
-            print("ANIMATE", m:FindFirstChild("Animate") ~= nil)
+            local animate = m:WaitForChild("Animate", 0)
+            assert(animate and animate:IsA("LocalScript") and not m:FindFirstChild("Health"))
+            assert(m.Parent == nil and m.Humanoid.RootPart:FindFirstChildOfClass("Motor6D"))
+            assert(animate.PlayEmote:IsA("BindableFunction"))
+            local copy = m:Clone()
+            animate:Destroy()
+            assert(not m:FindFirstChild("Animate") and copy.Animate.walk.WalkAnim:IsA("Animation"))
+            local other = game:GetService("Players"):CreateHumanoidModelFromDescriptionAsync(
+                Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+            assert(other.Animate.swim.Swim:IsA("Animation"))
+            print("WEIGHT", other.Animate.idle.Animation1.Weight.Value)
         "#);
         assert_eq!(line(&out, "PRIMARY"), "Head", "{out:?}");
-        if rustudio_core::default_scripts::studio_dir().is_some() {
-            assert_eq!(line(&out, "ANIMATE"), "true", "{out:?}");
-        }
+        assert_eq!(line(&out, "WEIGHT"), "9", "{out:?}");
     }
 
     /// A HumanoidDescription's body part properties live in its
