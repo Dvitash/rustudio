@@ -825,6 +825,9 @@ pub const MODEL_PART_LISTS: usize = 32; // models whose BasePart lists PivotTo /
 pub const HANDLER_SPARE_THREADS: usize = 32; // finished signal-handler threads kept for reuse (chosen: a cache bound, no behaviour)
 pub const TELEPORT_MIN_STUDS: f32 = 0.5; // a script moving the HumanoidRootPart further than this teleports the character (estimated)
 
+/// Studio 0.750 textured mesh panels ignore image alpha at 0.01, blend at 0.010001.
+pub const MESH_TEXTURE_BLEND_THRESHOLD: f32 = 0.01;
+
 /// How much each Material darkens a part's colour in Studio's Future
 /// lighting (linear, per channel), measured on white cubes in offline Studio
 /// against SmoothPlastic: top and front faces agree within 0.01
@@ -1500,3 +1503,10 @@ mod tests {
         assert_eq!(service_class_for_name("NotAService"), None);
     }
 }
+
+// Studio 0.750 UIBackdropEffect and UIBlur presets (BETA-FEATURES-RE §3.3).
+pub const UI_BLUR_LIMIT: usize = 10;
+pub const UI_BLUR_AREA: f32 = 1.5;
+pub const UI_BLUR_SIGMA: [f32; 3] = [5., 10., 20.];
+pub const UI_BLUR_DOWN: f32 = 0.25;
+pub const UI_BLUR_UP: [[f32; 3]; 2] = [[0.15, 0.10, 0.10], [0.20; 3]];
