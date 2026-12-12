@@ -16469,6 +16469,7 @@ impl Runtime {
             world.orphans.insert(r);
             world.record(RepOp::Parent(r));
             world.dm().mark_tree(r);
+            crate::spatial_grid::on_reparent(&self.lua, world.d(), r, Some(workspace), None);
         }
         world.structure_changed = true;
         drop(world);

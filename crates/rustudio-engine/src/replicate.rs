@@ -1612,6 +1612,9 @@ fn arrive(
         w.structure_changed = true;
         if let Some(c) = copy.filter(|_| direct) {
             w.dm().mark_tree(c);
+            // Direct insertion bypasses the normal reparent hook. A single
+            // part cast could already hit this leaf, but grid queries missed it.
+            crate::spatial_grid::on_streamed_leaf(&client.lua, w.d(), c);
         }
         // A new instance: class, name, parent and every property.
         let bytes: u64 = new_refs
@@ -2537,6 +2540,38 @@ mod tests {
         assert_eq!(walked, 0.0, "{walked} parts walked for already-posed welds");
         let root: String = c.lua.load("return workspace.Map.P400.AssemblyRootPart.Name").eval().unwrap();
         assert_eq!(root, "Base");
+    }
+
+    #[test]
+    fn streamed_leaves_enter_an_already_queried_grid() {
+        let (server, client, mut map, player) = streaming_probe("grid");
+        client.lua.load("workspace:Raycast(Vector3.zero, Vector3.yAxis)").exec().unwrap();
+        server.lua.load(r#"
+            for i = 1, 5 do
+                local p = Instance.new("Part")
+                p.Name = "Panel" .. i
+                p.Anchored = true
+                p.Size = Vector3.new(2, 6, 2)
+                p.Position = Vector3.new(i * 4, 10, 0)
+                p.Parent = workspace
+            end
+        "#).exec().unwrap();
+        stream_at(&server, &client, &mut map, player, 1.0);
+        client.lua.load(r#"
+            local panels = {}
+            for i = 1, 5 do panels[i] = workspace["Panel" .. i] end
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Include
+            local origin, direction = Vector3.new(12, 10, 3), -3 * Vector3.zAxis
+            params.FilterDescendantsInstances = {panels[3]}
+            local direct = workspace:Raycast(origin, direction, params)
+            assert(direct and direct.Instance == panels[3])
+            params.FilterDescendantsInstances = panels
+            local hit = workspace:Raycast(origin, direction, params)
+            assert(hit and hit.Instance == direct.Instance and hit.Normal == Vector3.zAxis)
+            local nearby = workspace:GetPartBoundsInBox(panels[3].CFrame, Vector3.one)
+            assert(table.find(nearby, panels[3]))
+        "#).exec().unwrap();
     }
 
     #[test]

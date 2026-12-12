@@ -895,6 +895,17 @@ impl SpatialGrid {
         self.worlds.insert(root, wg);
     }
 
+    /// Queue a single entering part for the next query or physics step.
+    fn queue_part(&mut self, lua: &Lua, d: &Document, root: Ref, part: Ref) {
+        let hint = lua.app_data_ref::<crate::runtime::Cache>().and_then(|c| c.slot_of(part));
+        self.ensure_serial(part, hint);
+        self.holder.insert(part, root);
+        let wg = self.worlds.get_mut(&root).expect("entering an initialized grid");
+        let uid = wg.alloc_unit(vec![part], part, u32::from(is_anchored(d, part)));
+        wg.unit_of.insert(part, uid);
+        wg.set_place(uid, Place::Waits, true);
+    }
+
     fn ready_unit(&mut self, d: &Document, root: Ref, uid: u32) {
         let Some(wg) = self.worlds.get_mut(&root) else { return };
         let Some(u) = wg.units.get_mut(uid as usize).and_then(|x| x.as_mut()) else { return };
@@ -1241,6 +1252,18 @@ pub fn note_created(lua: &Lua, r: Ref) {
     }
 }
 
+/// A new replicated leaf cannot have existing client links. Only an already
+/// built grid needs updating; otherwise `ensure_world` will see it in the tree.
+pub(crate) fn on_streamed_leaf(lua: &Lua, d: &Document, part: Ref) {
+    let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
+    if sg.doc_id != d.id || sg.worlds.is_empty() {
+        return;
+    }
+    if let Some(root) = world_root_of(d, part).filter(|root| sg.worlds.contains_key(root)) {
+        sg.queue_part(lua, d, root, part);
+    }
+}
+
 /// Called from `set_parent_opts` right AFTER `d.reparent(r, new_parent)` and assembly pose.
 pub fn on_reparent(
     lua: &Lua,
@@ -1390,17 +1413,7 @@ pub fn on_reparent(
                 if sg.holder.get(&p) == Some(&nroot) {
                     continue;
                 }
-                let hint = lua
-                    .app_data_ref::<crate::runtime::Cache>()
-                    .and_then(|c| c.slot_of(p));
-                sg.ensure_serial(p, hint);
-                sg.holder.insert(p, nroot);
-                let anc = u32::from(is_anchored(d, p));
-                if let Some(wg) = sg.worlds.get_mut(&nroot) {
-                    let uid = wg.alloc_unit(vec![p], p, anc);
-                    wg.unit_of.insert(p, uid);
-                    wg.set_place(uid, Place::Waits, true);
-                }
+                sg.queue_part(lua, d, nroot, p);
                 let mut ready_links: Vec<(u64, Ref, Ref, Ref)> = Vec::new();
                 for &(j, p0, p1) in &newly_active {
                     if sg.active_links.contains_key(&j) {
