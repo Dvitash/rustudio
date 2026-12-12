@@ -282,6 +282,7 @@ impl Editor {
             "mode": self.mcp_mode(),
             "datamodel": self.mcp_datamodel(),
             "loading": self.place_loading(),
+            "unresolved_assets": rustudio_core::assets::unresolved_assets(&self.game.assets, &self.game.meshes, &self.game.textures),
             "unsaved_changes": doc.dirty(),
             "can_undo": doc.can_undo(),
             "instances": doc.dom.descendants().count(),
