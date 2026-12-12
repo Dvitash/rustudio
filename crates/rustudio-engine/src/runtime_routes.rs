@@ -328,7 +328,13 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         // Clear services bit (index 9 in NEWINDEXES) which only excludes Name on Lighting.
         ni_domains &= !(1 << 9);
     }
-    let ni_ext = domains::ext_newindex_claims(c, key) && !plain_gui_read;
+    // A plain read can still have a setter: Studio clamps these writes
+    // independently of the values accepted by a StyleRule.
+    let ni_ext = if plain_gui_read {
+        matches!(key, "AnchorPoint" | "BorderSizePixel" | "TextSize" | "ZIndex")
+    } else {
+        domains::ext_newindex_claims(c, key)
+    };
     let mname = match d {
         Disp::Method(m, _) => m,
         _ => key,

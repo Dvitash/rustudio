@@ -7095,11 +7095,7 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             // Folders (and the like) hold GUI objects without a box of their own.
             continue;
         }
-        let child_of = |p: Ref, cls: &str| {
-            d.dom
-                .get_by_ref(p)
-                .and_then(|i| i.children().iter().copied().find(|k| d.class_of(*k).is_some_and(|c| doc::is_a(&c, cls))))
-        };
+        let child_of = |p, cls| crate::gui::child_of_class(d, p, cls);
         let auto = rustudio_render::scene::enum_u32(crate::gui::eff_prop(d, x, "AutomaticSize")).unwrap_or(0);
         let u2 = |name: &str| match crate::gui::eff_prop(d, x, name) {
             Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
@@ -7733,7 +7729,7 @@ impl ReadLayout {
                 scroll: None,
             };
             let mut ui_scale = false;
-            for &r in d.dom.get_by_ref(parent).map_or(&[][..], |i| i.children()) {
+            let mut component = |r| {
                 match d.class_of(r).as_deref() {
                     Some("UIListLayout") => layout.list = true,
                     Some("UIGridLayout") => layout.grid = true,
@@ -7745,7 +7741,13 @@ impl ReadLayout {
                     }
                     _ => {}
                 }
+            };
+            for &r in d.dom.get_by_ref(parent).map_or(&[][..], |i| i.children()) {
+                component(r);
             }
+            crate::gui::with_style_modifiers(d, parent, |mods| {
+                for &r in mods { component(r); }
+            });
             layout
         })
     }

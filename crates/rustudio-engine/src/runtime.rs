@@ -1616,6 +1616,15 @@ fn sched(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, Sched>> {
         .ok_or_else(|| rt_err("scheduler missing"))
 }
 
+/// On entering or leaving style scope, even unchanged subscribed properties
+/// notify. Use the same connection order and waiter index as signal delivery.
+pub(crate) fn watched_style_props(lua: &Lua, r: Ref) -> mlua::Result<Vec<String>> {
+    let s = signals(lua)?;
+    Ok(s.conn_names.get(&r).into_iter().flatten()
+        .filter_map(|name| name.as_str().strip_prefix("StyledProp:").map(str::to_owned))
+        .collect())
+}
+
 fn signals(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, Signals>> {
     lua.app_data_mut::<Signals>()
         .ok_or_else(|| rt_err("signals missing"))
@@ -17941,6 +17950,70 @@ mod tests {
             assert(light:GetAttribute("BaseBrightness") == nil)
         "#);
         assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
+    }
+
+    #[test]
+    fn gui_setters_clamp_writes_but_not_style_values() {
+        let out = run(r#"
+            local label = Instance.new('TextLabel')
+            label.AnchorPoint = Vector2.new(-2, 3)
+            label.TextSize = 14.7
+            label.BorderSizePixel = 200
+            label.ZIndex = -2.5
+            assert(label.AnchorPoint == Vector2.new(0, 1))
+            assert(label.TextSize == 14 and label.BorderSizePixel == 100 and label.ZIndex == -2)
+            local gui = Instance.new('ScreenGui', workspace)
+            local styled = Instance.new('TextLabel', gui)
+            local sheet = Instance.new('StyleSheet', gui)
+            local rule = Instance.new('StyleRule', sheet)
+            rule.Selector = 'TextLabel'
+            rule:SetProperty('TextSize', 200)
+            Instance.new('StyleLink', gui).StyleSheet = sheet
+            task.wait()
+            task.wait()
+            assert(styled:GetStyled('TextSize') == 200 and styled.TextSize ~= 200)
+            print('clamps applied')
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("clamps applied")), "{out:?}");
+    }
+
+    #[test]
+    fn stylesheet_detached_modifiers_preserve_child_visibility_and_scope() {
+        let out = run(r#"
+            local storage = game:GetService('ReplicatedStorage')
+            local sheet = Instance.new('StyleSheet', storage)
+            local gui = Instance.new('ScreenGui', workspace)
+            local frame = Instance.new('Frame', gui)
+            frame.Size = UDim2.fromOffset(200, 200)
+            local added = 0
+            frame.ChildAdded:Connect(function() added += 1 end)
+            local rule = Instance.new('StyleRule', sheet)
+            rule.Selector = 'Frame::UISizeConstraint'
+            rule:SetProperty('MaxSize', Vector2.new(50, 40))
+            local paint = Instance.new('StyleRule', sheet)
+            paint.Selector = 'Frame'
+            paint:SetProperty('Rotation', 10)
+            local link = Instance.new('StyleLink', gui)
+            link.StyleSheet = sheet
+            local function settle() task.wait() task.wait() end
+            settle()
+            assert(frame:GetStyled('Rotation') == 10 and frame.AbsoluteSize == Vector2.new(50, 40))
+            assert(added == 0 and #frame:GetChildren() == 0 and not frame:FindFirstChildOfClass('UISizeConstraint'))
+            local real = Instance.new('UISizeConstraint', frame)
+            real.MaxSize = Vector2.new(30, 300)
+            settle()
+            assert(added == 1 and frame.AbsoluteSize == Vector2.new(30, 200))
+            local fires = 0
+            frame:GetStyledPropertyChangedSignal('Visible'):Connect(function() fires += 1 end)
+            gui.Parent = storage
+            settle()
+            assert(fires == 1 and frame:GetStyled('Rotation') == 0)
+            gui.Parent = workspace
+            settle()
+            assert(fires == 2 and frame:GetStyled('Rotation') == 10)
+            print('modifier scope')
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("modifier scope")), "{out:?}");
     }
 
     #[test]

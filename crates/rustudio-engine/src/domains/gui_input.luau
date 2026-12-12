@@ -81,8 +81,12 @@ local tracking = false
 local styles_dirty = true
 local sheets_dirty = true
 local links_dirty = true -- the StyleLinks or the trees they style changed: step_styles lists them again
-local sel_err_dirty = setmetatable({}, { __mode = "k" })
-local sel_err_all = false
+local rule_state = {
+    selector_dirty = setmetatable({}, { __mode = "k" }),
+    selectors_dirty = false,
+    parent = setmetatable({}, { __mode = "k" }),
+    revision = setmetatable({}, { __mode = "k" }),
+}
 __rs_styles_dirty = function()
     styles_dirty = true
 end
@@ -101,8 +105,9 @@ local function track(i)
             styles_dirty = true
             links_dirty = true
             if class == "StyleRule" then
-                sel_err_dirty[i] = true
+                rule_state.selector_dirty[i] = true
                 local p = i.Parent
+                rule_state.parent[i] = p
                 if p and p:IsA("StyleBase") then fire(p, "StyleRulesChanged") end
             end
         end
@@ -128,8 +133,10 @@ local function start_tracking()
                 styles_dirty = true
                 links_dirty = true
                 if cn == "StyleRule" then
-                    sel_err_dirty[i] = nil
-                    local p = i.Parent
+                    rule_state.selector_dirty[i] = nil
+                    -- The deferred removal arrives after Parent has changed.
+                    local p = rule_state.parent[i]
+                    rule_state.parent[i] = nil
                     if p and p:IsA("StyleBase") then fire(p, "StyleRulesChanged") end
                 end
             end
@@ -806,8 +813,8 @@ local function step_tools()
 end
 
 ------------------------------------------------------------ GuiObject state
-local function compute_gui_state(o)
-    if not o.Interactable then return Enum.GuiState.NonInteractable end
+local function compute_gui_state(o, interactable)
+    if not interactable then return Enum.GuiState.NonInteractable end
     local hovered, pressed = G.hover_state(o)
     if pressed then return Enum.GuiState.Press end
     if hovered then return Enum.GuiState.Hover end
@@ -816,7 +823,7 @@ end
 local last_gui_state = setmetatable({}, { __mode = "k" })
 local function check_gui_state(o)
     if not o or not pcall(function() return o.Parent end) then return end
-    local now = compute_gui_state(o)
+    local now = compute_gui_state(o, o.Interactable)
     if last_gui_state[o] ~= now then
         last_gui_state[o] = now
         changed(o, "GuiState")
@@ -824,7 +831,7 @@ local function check_gui_state(o)
 end
 M.check_gui_state = check_gui_state
 get["GuiObject.GuiState"] = function(o)
-    local now = compute_gui_state(o)
+    local now = compute_gui_state(o, o.Interactable)
     last_gui_state[o] = now
     return now
 end
@@ -832,8 +839,12 @@ set["GuiObject.Interactable"] = function(o, _, v)
     if type(v) ~= "boolean" then
         error("Unable to assign property Interactable. bool expected, got " .. typeof(v), 0)
     end
-    __rs_set_raw(o, "Interactable", v)
-    check_gui_state(o)
+    -- Studio queues the derived state before the property that caused it.
+    if o.Interactable ~= v then
+        last_gui_state[o] = compute_gui_state(o, v)
+        changed(o, "GuiState")
+        __rs_set_raw(o, "Interactable", v)
+    end
     return true
 end
 local sinks = setmetatable({}, { __mode = "k" })
@@ -2017,6 +2028,12 @@ local function copy(t)
     return o
 end
 do
+local function rule_changed(r)
+    props_gen += 1
+    rule_state.revision[r] = props_gen
+    styles_dirty = true
+end
+do
     -- Returns (ok, clear_silently, stored_val).
     local function check_style_value(v)
         if v == nil then return true, false, nil end
@@ -2056,8 +2073,7 @@ do
         local ok, clear, sv = check_style_value(v)
         if not ok then return end
         props_of(r)[name] = if clear then nil else sv
-        props_gen += 1
-        styles_dirty = true
+        rule_changed(r)
     end
     methods["StyleRule.SetProperties"] = function(r, t)
         if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
@@ -2067,8 +2083,7 @@ do
             if ok and not clear then p[tostring(k)] = sv end
         end
         rule_props[r] = p
-        props_gen += 1
-        styles_dirty = true
+        rule_changed(r)
     end
 end
 do
@@ -2089,11 +2104,11 @@ local function check_tween(v)
 end
 methods["StyleRule.GetDefaultPropertyTransition"] = function(r) return trans_of(r)["*"] end
 methods["StyleRule.SetDefaultPropertyTransition"] = function(r, v)
-    if check_tween(v) then trans_of(r)["*"] = norm_tween(v) props_gen += 1 styles_dirty = true end
+    if check_tween(v) then trans_of(r)["*"] = norm_tween(v) rule_changed(r) end
 end
 methods["StyleRule.GetPropertyTransitions"] = function(r) return copy(trans_of(r)) end
 methods["StyleRule.SetPropertyTransition"] = function(r, name, v)
-    if check_tween(v) then trans_of(r)[tostring(name)] = norm_tween(v) props_gen += 1 styles_dirty = true end
+    if check_tween(v) then trans_of(r)[tostring(name)] = norm_tween(v) rule_changed(r) end
 end
 methods["StyleRule.SetPropertyTransitions"] = function(r, t)
     if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
@@ -2102,8 +2117,8 @@ methods["StyleRule.SetPropertyTransitions"] = function(r, t)
         if check_tween(v) then o[tostring(k)] = norm_tween(v) end
     end
     rule_trans[r] = o
-    props_gen += 1
-    styles_dirty = true
+    rule_changed(r)
+end
 end
 end
 local rule_sel_err_cache = setmetatable({}, { __mode = "k" })
@@ -2407,6 +2422,8 @@ local SQ = {
     sp = {},
     qp = {},
     empty = {},
+    modifiers = {},
+    reached = setmetatable({}, { __mode = "k" }),
 }
 get["StyleQuery.IsActive"] = function(q)
     local cached = SQ.prev[q]
@@ -2426,7 +2443,6 @@ local pseudo_owner = setmetatable({}, { __mode = "k" }) -- pseudo child the shee
 local function get_prop(o, k) return o[k] end
 local function set_prop(o, k, v) o[k] = v end
 local function eq_val(a, b) return a == b end
-local function get_parent(o) return o.Parent end
 local function destroy_inst(o) o:Destroy() end
 local function lerp_styled(a, b, t)
     local ta = typeof(a)
@@ -2501,6 +2517,7 @@ local function step_style_transitions(dt)
     local delta = G.style_f32(dt)
     local ts_svc = nil
     local sync_si, sync_sk, sync_sv
+    local hosts
     for inst, map in style_tweens do
         local changed_props = nil
         local vals = styled[inst]
@@ -2547,7 +2564,14 @@ local function step_style_transitions(dt)
             end
         end
         if changed_props then
-            if SQ.defer then
+            local owner = pseudo_owner[inst]
+            if owner then
+                -- A pseudo transition notifies its host once per step, not
+                -- the host's individual property listeners.
+                local host = owner[1]
+                if not hosts then hosts = {} end
+                hosts[host] = pseudo_kids[host]
+            elseif SQ.defer then
                 table.insert(SQ.sp, { inst, changed_props })
             else
                 fire(inst, "StyledPropertiesChanged")
@@ -2560,15 +2584,17 @@ local function step_style_transitions(dt)
             style_tweens[inst] = nil
         end
     end
+    if hosts then
+        for host in hosts do
+            if SQ.defer then table.insert(SQ.sp, { host }) else fire(host, "StyledPropertiesChanged") end
+        end
+    end
     if sync_si then
-        G.style_sync_overlay(sync_si, sync_sk, sync_sv, nil, nil)
+        G.style_sync_overlay(sync_si, sync_sk, sync_sv, nil, nil, hosts)
     end
 end
 __rs_get_styled_signal = function(self, prop)
     return G.styled_prop_signal(self, prop)
-end
-local function tween_running(tw)
-    return tw ~= nil
 end
 local function is_default_prop(inst, k, cur)
     local cn = inst.ClassName
@@ -2612,27 +2638,16 @@ local function get_or_make_pseudo(parent, key)
     local pk = map and map[key]
     local cls, pname = string.match(key, "^([^#]+)#(.+)$")
     if not cls then cls = key end
-    if pk then
-        if pname then return pk end
-        local ok_p, pp = pcall(get_parent, pk)
-        if ok_p and pp == parent then return pk end
-        map[key] = nil
-    end
-    if not pname then
-        local existing = parent:FindFirstChildOfClass(cls)
-        if existing then return existing end
-    end
+    if pk then return pk end
     local ok_n, inst = pcall(Instance.new, cls)
     if not ok_n or not inst then return nil end
-    pcall(function()
-        inst.Name = pname or ("__rs_pseudo_" .. cls)
-        inst.Archivable = false
-        if not pname then
-            inst.Parent = parent
-        end
-    end)
+    -- Keep the component detached: scripts cannot enumerate it, and a real
+    -- modifier on the host takes precedence without becoming style-owned.
+    if pname then inst.Name = pname end
+    inst.Archivable = false
     pseudo_kids[parent] = pseudo_kids[parent] or {}
     pseudo_kids[parent][key] = inst
+    SQ.modifiers[parent] = pseudo_kids[parent]
     pseudo_owner[inst] = { parent, key }
     return inst
 end
@@ -2732,7 +2747,13 @@ local function set_want(c, inst)
             local tr = rule_trans[r]
             local def_tr = tr and tr["*"]
             local cls = inst.ClassName
+            local uniform = cls == "UICorner" and props.CornerRadius ~= nil
+                and (props.TopLeftRadius or props.TopRightRadius or props.BottomLeftRadius or props.BottomRightRadius)
+            if uniform then
+                log("warn", "StyleRule '" .. r.Name .. "': 'CornerRadius' and individual corner radius properties cannot be styled simultaneously. Use 'CornerRadius' for uniform corners or individual properties for per-corner control.")
+            end
             for k, v in props do
+                if uniform and k ~= "CornerRadius" and string.sub(k, -6) == "Radius" then continue end
                 local tk = G.style_prop_target(cls, k)
                 if not tk then continue end
                 local val = v
@@ -2748,12 +2769,15 @@ local function set_want(c, inst)
                     if ok_cast then
                         if not t then t = {} end
                         t[ck] = cval
+                        if uniform and ck == "CornerRadius" then
+                            t.TopLeftRadius, t.TopRightRadius = cval, cval
+                            t.BottomLeftRadius, t.BottomRightRadius = cval, cval
+                        end
                         local tw = (tr and tr[k]) or (tr and tr[ck]) or def_tr
+                        -- The last matching transition survives a later value-only rule.
                         if tw then
                             if not ttr then ttr = {} end
                             ttr[ck] = tw
-                        elseif ttr then
-                            ttr[ck] = nil
                         end
                     elseif ck ~= nil then
                         log("warn", "Failed to apply StyleRule property '" .. k .. "' from '" .. r.Name .. "': " .. tostring(ck))
@@ -2781,19 +2805,20 @@ local function check_one_sel_err(r)
     rule_sel_err_cache[r] = err
 end
 local function flush_sel_err()
-    if sel_err_all then
-        sel_err_all = false
-        table.clear(sel_err_dirty)
+    local dirty = rule_state.selector_dirty
+    if rule_state.selectors_dirty then
+        rule_state.selectors_dirty = false
+        table.clear(dirty)
         for r in tracked.StyleRule do
             check_one_sel_err(r)
         end
-    elseif next(sel_err_dirty) ~= nil then
-        for r in sel_err_dirty do
+    elseif next(dirty) ~= nil then
+        for r in dirty do
             if tracked.StyleRule[r] then
                 check_one_sel_err(r)
             end
         end
-        table.clear(sel_err_dirty)
+        table.clear(dirty)
     end
 end
 function step_styles(style_rev, w, h, hover_sig)
@@ -2849,15 +2874,15 @@ function step_styles(style_rev, w, h, hover_sig)
         watch_changed = changed
         if sc then sheets_dirty = true end
         if sr_all then
-            sel_err_all = true
+            rule_state.selectors_dirty = true
         elseif sr_list then
-            for _, r in sr_list do sel_err_dirty[r] = true end
+            for _, r in sr_list do rule_state.selector_dirty[r] = true end
         end
         note_dirty(changed, dr)
     end
     flush_sel_err()
     local links = tracked.StyleLink
-    if next(links) == nil and next(styled) == nil then
+    if next(links) == nil and next(styled) == nil and next(pseudo_kids) == nil then
         if next(watched_sheets) or next(match_cache) then
             table.clear(watched_sheets)
             table.clear(sheet_cache)
@@ -3010,29 +3035,6 @@ function step_styles(style_rev, w, h, hover_sig)
                 match_cache[al.link] = c
             end
             local tops = dirty_roots[root]
-            if tops then
-                -- A pseudo child the sheet made, destroyed or moved away: made again.
-                for _, t in tops do
-                    local own = pseudo_owner[t]
-                    local map = own and c.pseudo[own[1]]
-                    if map and map[own[2]] == t then
-                        local ok_p, pp = pcall(get_parent, t)
-                        if not (ok_p and pp == own[1]) then
-                            local rl = c.pk_rules[t]
-                            c.pk_rules[t] = nil
-                            set_want(c, t)
-                            cand[t] = true
-                            local pk = get_or_make_pseudo(own[1], own[2])
-                            map[own[2]] = pk
-                            if pk then
-                                c.pk_rules[pk] = rl
-                                set_want(c, pk)
-                                cand[pk] = true
-                            end
-                        end
-                    end
-                end
-            end
             local ch_i, ch_r, ph_h, ph_c, ph_r, nh = G.style_match_update(c.state, root, mm.specs, focused_list, tops, active_queries)
             c.need_hover = nh
             if nh then styles_need_hover = true end
@@ -3069,8 +3071,15 @@ function step_styles(style_rev, w, h, hover_sig)
                 end)
             end
             if c.props_gen ~= props_gen then
-                -- Rule properties or transitions changed: every want again.
+                -- A rule edit on an unrelated sheet must not recast this
+                -- sheet's values, repeat warnings or fire its callbacks.
+                local since = c.props_gen
                 c.props_gen = props_gen
+                local changed = false
+                for _, entry in mm.rules do
+                    if (rule_state.revision[entry.rule] or 0) > since then changed = true break end
+                end
+                if not changed then continue end
                 for inst in c.want do cand[inst] = true end
                 table.clear(c.want)
                 table.clear(c.want_tr)
@@ -3138,6 +3147,10 @@ function step_styles(style_rev, w, h, hover_sig)
         local last = style_targets[inst]
         local inst_tr = merged_tr[inst]
         local is_pseudo = pseudo_owner[inst] ~= nil
+        if is_pseudo then
+            local host = pseudo_owner[inst][1]
+            SQ.modifiers[host] = pseudo_kids[host]
+        end
         local changed_props = nil
         if props then
             if not vals then vals = {} styled[inst] = vals end
@@ -3191,7 +3204,7 @@ function step_styles(style_rev, w, h, hover_sig)
                     table.insert(sync_di, inst)
                     table.insert(sync_dk, k)
                     local ok_c, own_v = pcall(get_prop, inst, k)
-                    if is_pseudo and inst.Parent then
+                    if is_pseudo then
                         local cd = step_styles_defaults[inst.ClassName]
                         if cd and cd[k] then pcall(set_prop, inst, k, cd[k][1]) end
                     end
@@ -3208,6 +3221,20 @@ function step_styles(style_rev, w, h, hover_sig)
             if next(vals) == nil then
                 styled[inst] = nil
                 style_targets[inst] = nil
+            end
+        end
+        if not is_pseudo then
+            local inside = props ~= nil
+            if not inside then
+                for _, link in ran do
+                    local root = match_cache[link].root
+                    if inst == root or inst:IsDescendantOf(root) then inside = true break end
+                end
+            end
+            local previous = SQ.reached[inst]
+            SQ.reached[inst] = inside
+            if previous ~= nil and inside ~= previous then
+                changed_props = G.watched_style_props(inst)
             end
         end
         -- Fire StyledPropertiesChanged on every restyled instance, then individual signals.
@@ -3239,6 +3266,8 @@ function step_styles(style_rev, w, h, hover_sig)
         if pk and not kept then
             pcall(destroy_inst, pk)
             map[cls] = nil
+            SQ.modifiers[host] = map
+            pseudo_owner[pk] = nil
             styled[pk] = nil
             style_targets[pk] = nil
             merged[pk], merged_tr[pk] = nil, nil
@@ -3248,8 +3277,9 @@ function step_styles(style_rev, w, h, hover_sig)
             if next(map) == nil then pseudo_kids[host] = nil end
         end
     end
-    if sync_si or sync_di then
-        G.style_sync_overlay(sync_si, sync_sk, sync_sv, sync_di, sync_dk)
+    if sync_si or sync_di or next(SQ.modifiers) then
+        G.style_sync_overlay(sync_si, sync_sk, sync_sv, sync_di, sync_dk, SQ.modifiers)
+        table.clear(SQ.modifiers)
     end
     G.style_props_discard()
     table.clear(pending_dirty)
@@ -3257,9 +3287,6 @@ function step_styles(style_rev, w, h, hover_sig)
     for sheet in sheet_cache do
         if not watched_sheets[sheet] then sheet_cache[sheet] = nil end
     end
-    -- (the sheets' own marks from this restyle, pseudo children made, are
-    -- read by the next pass like any other; members joining a root are
-    -- added by style_watch_changed)
     if links_redone or rewatch then
         local tree_roots, sheet_roots = style_watch_roots(links)
         if rewatch or not (same_list(tree_roots, watched_tree) and same_list(sheet_roots, watched_sheet_list)) then

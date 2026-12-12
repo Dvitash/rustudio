@@ -9728,17 +9728,16 @@ mod client_start_order_tests {
             local s = _G.st
             assert(s.lab2:GetStyled("TextTransparency") == 0.75, "descendant of a retagged frame: " .. s.lab2:GetStyled("TextTransparency"))
             assert(s.lab:GetStyled("TextTransparency") == 0.75, "priority over nested: " .. s.lab:GetStyled("TextTransparency"))
-            local corner = s.c:FindFirstChildOfClass("UICorner")
-            assert(corner and corner.CornerRadius == UDim.new(0, 8), "pseudo child")
+            assert(s.c:FindFirstChildOfClass("UICorner") == nil)
+            assert(s.c:GetStyled("CornerRadius", "::UICorner") == UDim.new(0, 8), "pseudo style")
             s.c:RemoveTag("round")
             s.c.BackgroundTransparency = 0.875
         "#);
         tick(&mut game, 2);
         client(&mut game, r#"
             local s = _G.st
-            local corner = s.c:FindFirstChildOfClass("UICorner")
-            local state = "UICorner=" .. tostring(corner and corner.Name) .. " BackgroundTransparency=" .. s.c:GetStyled("BackgroundTransparency")
-            assert(corner == nil, "pseudo child removed: " .. state)
+            local state = "BackgroundTransparency=" .. s.c:GetStyled("BackgroundTransparency")
+            assert(not pcall(function() s.c:GetStyled("CornerRadius", "::UICorner") end), "pseudo style removed")
             assert(s.c:GetStyled("BackgroundTransparency") == 0.875, "script override: " .. state)
             s.plain:AddTag("card")
         "#);

@@ -2988,7 +2988,12 @@ impl Walk<'_, '_> {
         // every other stroke borders the box (ZIndex ascending).
         let mut text_stroke = None;
         let mut border_strokes: Vec<BorderStroke> = Vec::new();
-        for s in children(d, r) {
+        let strokes = crate::gui::with_style_modifiers(d, r, |mods| {
+            let mut kids = children(d, r);
+            kids.extend_from_slice(mods);
+            kids
+        });
+        for s in strokes {
             if d.class_of(s).is_none_or(|k| k != "UIStroke") || !boolp(d, s, "Enabled", true) {
                 continue;
             }

@@ -115,9 +115,21 @@ pub(crate) fn canvas_axis(
     let start = leading[0] * local + leading[1];
     let end = trailing[0] * local + trailing[1];
     let left = offset - start;
-    let right = (inset_bar.map_or(local, |bar| frame - bar) - offset) - end;
+    let far = inset_bar.map_or(local, |bar| frame - bar) - offset;
+    let right = far - end;
     let basis = (frame + left) - (frame - right);
-    (if basis < 0.0 { right * scale } else { -left * scale }, basis.abs())
+    // Studio resolves the origin against the distance between the unpadded
+    // edges. Sizing above instead pads each edge before subtracting. The two
+    // orders differ at fractional scales, even when both edges are positive.
+    let shift = if basis < 0.0 {
+        right
+    } else if leading[0] != 0.0 {
+        let span = (frame + offset) - (frame - far);
+        (leading[0] * span + leading[1]) - offset
+    } else {
+        -left
+    };
+    (shift * scale, basis.abs())
 }
 
 impl GuiBox {
@@ -285,7 +297,23 @@ impl Drop for ShareChannel {
 }
 
 /// Isolated StyleSheet-applied property values per instance Ref.
-pub type StyledPropMap = rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<rbx_dom_weak::Ustr, Variant>>;
+pub type StyledPropMap = rustc_hash::FxHashMap<Ref, StyledNode>;
+
+#[derive(Clone, Default)]
+pub struct StyledNode {
+    values: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, Variant>,
+    // Detached UI components participate in layout and paint, not in the
+    // script-visible hierarchy. Real components are considered first.
+    modifiers: Vec<Ref>,
+}
+
+pub(crate) fn with_style_modifiers<T>(d: &Document, host: Ref, f: impl FnOnce(&[Ref]) -> T) -> T {
+    ACTIVE_STYLED.with(|cell| {
+        let snap = cell.borrow();
+        let node = snap.as_ref().filter(|(id, _, _)| *id == d.id).and_then(|(_, _, map)| map.get(&host));
+        f(node.map_or(&[], |n| n.modifiers.as_slice()))
+    })
+}
 
 static STYLED_REV: [std::sync::atomic::AtomicU64; 3] = [
     std::sync::atomic::AtomicU64::new(0),
@@ -408,9 +436,10 @@ pub(crate) fn update_styled_props(
     doc_id: u64,
     sets: &[(Ref, rbx_dom_weak::Ustr, Variant)],
     dels: &[(Ref, Option<rbx_dom_weak::Ustr>)],
+    modifiers: Vec<(Ref, Vec<Ref>)>,
 ) {
     use std::sync::atomic::Ordering;
-    if sets.is_empty() && dels.is_empty() {
+    if sets.is_empty() && dels.is_empty() && modifiers.is_empty() {
         return;
     }
     let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
@@ -421,8 +450,8 @@ pub(crate) fn update_styled_props(
         match key {
             Some(k) => {
                 if let Some(m) = map.get_mut(&r) {
-                    m.remove(&k);
-                    if m.is_empty() {
+                    m.values.remove(&k);
+                    if m.values.is_empty() && m.modifiers.is_empty() {
                         map.remove(&r);
                     }
                 }
@@ -433,7 +462,14 @@ pub(crate) fn update_styled_props(
         }
     }
     for (r, k, v) in sets {
-        map.entry(*r).or_default().insert(*k, v.clone());
+        map.entry(*r).or_default().values.insert(*k, v.clone());
+    }
+    for (host, components) in modifiers {
+        if components.is_empty() && map.get(&host).is_none_or(|m| m.values.is_empty()) {
+            map.remove(&host);
+        } else {
+            map.entry(host).or_default().modifiers = components;
+        }
     }
     let doc_has = !map.is_empty();
     let doc_snap = if doc_has {
@@ -535,7 +571,7 @@ pub(crate) fn styled_override(d: &Document, r: Ref, name: &str) -> Option<Varian
         if *doc_id != d.id {
             return None;
         }
-        let props = map.get(&r)?;
+        let props = &map.get(&r)?.values;
         let styled_v = rbx_dom_weak::Ustr::from_existing(name)
             .and_then(|k| props.get(&k))
             .or_else(|| {
@@ -1268,9 +1304,10 @@ fn children(d: &Document, r: Ref) -> Vec<Ref> {
 }
 
 /// The first enabled child of a class (UI modifiers).
-fn child_of_class(d: &Document, r: Ref, class: &str) -> Option<Ref> {
-    d.dom.get_by_ref(r)?.children().iter().copied()
-        .find(|c| d.class_of(*c).is_some_and(|k| k == class) && boolp(d, *c, "Enabled", true))
+pub(crate) fn child_of_class(d: &Document, r: Ref, class: &str) -> Option<Ref> {
+    let enabled = |&c: &Ref| d.class_of(c).is_some_and(|k| k == class) && boolp(d, c, "Enabled", true);
+    d.dom.get_by_ref(r)?.children().iter().copied().find(enabled)
+        .or_else(|| with_style_modifiers(d, r, |mods| mods.iter().copied().find(enabled)))
 }
 
 fn name_of(d: &Document, r: Ref) -> String {
@@ -6138,6 +6175,17 @@ mod ui_fix_tests {
     use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint, NumberSequence, NumberSequenceKeypoint};
 
     #[test]
+    fn scrolling_frame_resolves_padding_origin_and_length_from_separate_edges() {
+        // Measured child origin under UIScale and fractional scroll at 1x, 1.5x and 2x.
+        for (density, y) in [(1.0, 286.154663), (1.5, 286.154663), (2.0, 286.654663)] {
+            let (shift, _) = canvas_axis(42.9, 223.79849, None, 21.71, 0.885, density, [0.029, 0.0], [0.0; 2]);
+            assert_eq!(301.66449 + shift, y);
+        }
+        let (_, width) = canvas_axis(102.2, 506.36002, None, 31.1, 1.3, 1.5, [0.031, 7.0], [0.0; 2]);
+        assert_eq!(width * 1.3, 481.5628357);
+    }
+
+    #[test]
     fn styled_by_doc_isolates_concurrent_documents() {
         let mut doc_a = Document::new_place();
         let mut doc_b = Document::new_place();
@@ -6147,8 +6195,8 @@ mod ui_fix_tests {
         let col_a = Variant::Color3(Color3::new(0.1, 0.2, 0.3));
         let col_b = Variant::Color3(Color3::new(0.8, 0.7, 0.6));
 
-        update_styled_props(doc_a.id, &[(frame_a, key, col_a.clone())], &[]);
-        update_styled_props(doc_b.id, &[(frame_b, key, col_b.clone())], &[]);
+        update_styled_props(doc_a.id, &[(frame_a, key, col_a.clone())], &[], Vec::new());
+        update_styled_props(doc_b.id, &[(frame_b, key, col_b.clone())], &[], Vec::new());
 
         {
             let _ga = enter_styled(doc_a.id);

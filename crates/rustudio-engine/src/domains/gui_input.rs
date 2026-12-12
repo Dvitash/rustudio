@@ -1529,7 +1529,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 VariantType::String => {
                     let text = match &val {
                         Value::String(s) => Some(s.to_str()?.to_string()),
-                        Value::Number(n) => Some(style_format_number_text(*n)),
+                        Value::Number(n) => Some(crate::runtime::cast_number_text(*n)),
                         Value::Integer(n) => Some(n.to_string()),
                         Value::Boolean(b) => Some(if *b { "true" } else { "false" }.to_string()),
                         _ => {
@@ -1686,6 +1686,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             signal(lua, r, &format!("StyledProp:{canon}"))
         })?,
     )?;
+    g.set("watched_style_props", lua.create_function(|lua, inst: Value| {
+        let Some(r) = opt_inst(&inst) else { return Ok(None) };
+        let props = crate::runtime::watched_style_props(lua, r)?;
+        if props.is_empty() { return Ok(None) }
+        lua.create_sequence_from(props).map(Some)
+    })?)?;
     // The StyleLinks that apply this restyle, as `{ link, sheet, root, covered }`:
     // a link with a StyleSheet, a Parent and in the DataModel. `covered` when
     // another link to the same sheet styles the same root (earlier in the
@@ -1710,8 +1716,22 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                             _ => return None,
                         };
                         let root = inst.parent();
-                        (root.is_some() && d.is_ancestor(dm, link) && d.is_ancestor(dm, sheet))
-                            .then_some((link, sheet, root))
+                        // The sheet can live in storage. Its link must be in a
+                        // styling tree (Studio's service-scope measurements).
+                        let mut top = root;
+                        while top != dm {
+                            let node = d.dom.get_by_ref(top)?;
+                            if node.parent() == dm {
+                                if !matches!(node.class.as_str(), "Workspace" | "Players" | "StarterGui" | "Lighting" | "CoreGui")
+                                    && !rustudio_core::doc::is_a(&node.class, "PluginGui")
+                                {
+                                    return None;
+                                }
+                                break;
+                            }
+                            top = node.parent();
+                        }
+                        d.is_ancestor(dm, sheet).then_some((link, sheet, root))
                     })
                     .collect();
                 let mut roots: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<Ref>> = Default::default();
@@ -1801,7 +1821,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "style_sync_overlay",
         lua.create_function(
             |lua,
-             (set_insts, set_keys, set_vals, del_insts, del_keys): (
+             (set_insts, set_keys, set_vals, del_insts, del_keys, hosts): (
+                Option<Table>,
                 Option<Table>,
                 Option<Table>,
                 Option<Table>,
@@ -1811,9 +1832,25 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 let mut sets: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
                 let mut dels: Vec<(Ref, Option<rbx_dom_weak::Ustr>)> = Vec::new();
                 let mut marks: Vec<rustudio_core::doc::Mark> = Vec::new();
+                let mut modifiers = Vec::new();
                 let doc_id = {
                     let w = world(lua)?;
                     let d = w.d();
+                    if let Some(hosts) = hosts {
+                        for pair in hosts.pairs::<Value, Table>() {
+                            let (host, map) = pair?;
+                            let Some(r) = opt_inst(&host) else { continue };
+                            let mut components = Vec::new();
+                            for pair in map.pairs::<mlua::String, Value>() {
+                                let (key, v) = pair?;
+                                if !key.as_bytes().contains(&b'#') {
+                                    if let Some(component) = opt_inst(&v) { components.push(component); }
+                                }
+                            }
+                            modifiers.push((r, components));
+                            marks.push(rustudio_core::doc::Mark::Tree(r));
+                        }
+                    }
                     if let (Some(insts), Some(keys), Some(vals)) = (set_insts, set_keys, set_vals) {
                         let n = insts.raw_len();
                         sets.reserve(n);
@@ -1879,8 +1916,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                     d.id
                 };
-                if !sets.is_empty() || !dels.is_empty() {
-                    crate::gui::update_styled_props(doc_id, &sets, &dels);
+                if !sets.is_empty() || !dels.is_empty() || !modifiers.is_empty() {
+                    crate::gui::update_styled_props(doc_id, &sets, &dels, modifiers);
                     if let Ok(mut w) = world(lua) {
                         crate::runtime::ext::note_styled_marks(&mut w, &marks);
                     }
@@ -3178,16 +3215,6 @@ fn style_format_g6(v: f64) -> String {
     } else {
         s.to_string()
     }
-}
-
-fn style_format_number_text(v: f64) -> String {
-    if !v.is_finite() {
-        return format!("{v}");
-    }
-    if v == 0.0 {
-        return "0".to_string();
-    }
-    format!("{v}")
 }
 
 #[cfg(test)]
