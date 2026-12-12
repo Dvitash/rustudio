@@ -190,6 +190,10 @@ impl Game {
         self.with_side(Side::Server, |rt, _, _| {
             let Some(rs) = srs else { return };
             if phase == 0 {
+                rt.advance_time(dt as f64);
+                if let Some(mut w) = rt.world_mut() {
+                    w.time_advanced_this_frame = true;
+                }
                 rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
             } else {
                 if !fixed {
@@ -218,6 +222,10 @@ impl Game {
             self.with_side(Side::Client, |rt, _, _| {
                 let Some(rs) = crs else { return };
                 if phase == 0 {
+                    rt.advance_time(dt as f64);
+                    if let Some(mut w) = rt.world_mut() {
+                        w.time_advanced_this_frame = true;
+                    }
                     rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
                 } else {
                     if !fixed {

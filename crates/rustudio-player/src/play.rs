@@ -258,6 +258,33 @@ impl PlaySession {
         }
     }
 
+    /// Sets parity/runtime flags (`RunService:IsStudio()`, `FFlagEnableLoadModule`)
+    /// across the server and every connected client's `World`.
+    pub fn set_world_flags(&mut self, is_studio: bool, load_module_enabled: bool, display_command_as_4: bool) {
+        let apply = |s: &mut SideState| {
+            if let Some(w) = s.world.as_mut() {
+                w.is_studio = is_studio;
+                w.load_module_enabled = load_module_enabled;
+                w.display_command_as_4 = display_command_as_4;
+            } else if let Some(mut w) = s.runtime.world_mut() {
+                w.is_studio = is_studio;
+                w.load_module_enabled = load_module_enabled;
+                w.display_command_as_4 = display_command_as_4;
+            }
+        };
+        if let Some(s) = self.server.as_mut() {
+            apply(s);
+        }
+        if let Some(c) = self.client.as_mut() {
+            apply(c);
+        }
+        for slot in self.client_slots.iter_mut().flatten() {
+            if let Some(c) = slot.side.as_mut() {
+                apply(c);
+            }
+        }
+    }
+
     /// (server, client) Luau VM heap bytes for mobile memory diagnostics.
     pub(crate) fn lua_memory_bytes(&self) -> (usize, usize) {
         let srv = self.server.as_ref().map_or(0, |x| x.runtime.lua.used_memory());
@@ -2675,9 +2702,16 @@ impl Game {
             let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
             for &(_, player, ref backpack, _) in &joining {
                 let joined = self.doc.dom.descendants_of(player).map(|i| i.referent()).collect();
+                let assigned_team = match self.doc.prop(player, "Team") {
+                    Some(Variant::Ref(t)) if t.is_some() => Some(t),
+                    _ => None,
+                };
                 let bp = backpack.clone();
                 self.with_side(Side::Server, |rt, _, _| {
                     if let Some(p) = players {
+                        if let Some(team) = assigned_team {
+                            rt.fire(team, "PlayerAdded", vec![rt.inst(player)]);
+                        }
                         rt.fire(p, "PlayerAdded", vec![rt.inst(player)]);
                         rt.notify_parent(player, Ref::none(), p, joined);
                     }
@@ -3643,25 +3677,14 @@ impl Game {
         // StarterPlayer.PlayerModule.InputSetup; a game's in ReplicatedStorage),
         // but not as templates in a container that copies them to players.
         if under.is_none() {
-            for name in ["ReplicatedStorage", "ReplicatedFirst", "StarterPlayer", "Lighting", "SoundService", "Teams", "Chat", "TextChatService", "Players"] {
+            for name in ["ReplicatedStorage", "ReplicatedFirst", "StarterPlayer", "StarterGui", "StarterPack", "ServerStorage", "Lighting", "SoundService", "Teams", "Chat", "TextChatService", "Players"] {
                 let Some(svc) = d.find_child(root, name) else { continue };
                 for i in d.dom.descendants_of(svc) {
                     let r = i.referent();
                     if i.class != "Script" || rustudio_render::scene::enum_u32(d.prop(r, "RunContext")) != Some(1) || !script_enabled(d, r) {
                         continue;
                     }
-                    let mut p = i.parent();
-                    let mut template = false;
-                    while let Some(a) = d.dom.get_by_ref(p) {
-                        if matches!(a.class.as_str(), "StarterPlayerScripts" | "StarterCharacterScripts") {
-                            template = true;
-                            break;
-                        }
-                        p = a.parent();
-                    }
-                    if !template {
-                        out.push(r);
-                    }
+                    out.push(r);
                 }
             }
         }
@@ -4763,6 +4786,9 @@ impl Game {
                     &scales,
                     humanoid,
                 );
+                if let Some(inst) = self.doc.dom.get_by_ref_mut(m) {
+                    inst.properties.insert(ustr("Archivable"), Variant::Bool(false));
+                }
                 // What the body is made of, for a report of a character that
                 // can't be seen (the Studio files' meshes or the stand-in blocks).
                 let (parts, meshes) = self
@@ -5068,11 +5094,11 @@ impl Game {
         self.with_side(Side::Server, |rt, _, _| {
             rt.fire(player, "CharacterAdded", vec![rt.inst(m)]);
             rt.notify_prop(player, "Character");
+            rt.spawn_global("__rs_character_appearance_loaded", vec![rt.inst(player), rt.inst(m)]);
             rt.notify_parent(m, Ref::none(), ws, spawned);
             if let Some(sp) = new_spawner {
                 rt.notify_parent(sp, Ref::none(), root, vec![sp]);
             }
-            rt.spawn_global("__rs_character_appearance_loaded", vec![rt.inst(player), rt.inst(m)]);
             rt.dispatch();
         });
         self.with_side(Side::Server, |rt, _, _| {
@@ -5540,7 +5566,7 @@ impl Game {
     /// NPC Humanoid death: emits `StateChanged(_, Dead)`, records `Dead` for
     /// `GetState()`, and breaks the model's joints when `BreakJointsOnDeath`
     /// is enabled (Roblox default: `true`).
-    pub(super) fn kill_npc(&mut self, humanoid: Ref) {
+    pub(super) fn kill_npc(&mut self, humanoid: Ref, allow_break: bool) {
         if !self.doc.exists(humanoid) {
             return;
         }
@@ -5580,13 +5606,15 @@ impl Game {
             self.doc.prop(humanoid, "EvaluateStateMachine"),
             Some(Variant::Bool(false))
         );
-        let break_joints = eval_on
+        let break_joints = allow_break
+            && eval_on
             && !matches!(
                 self.doc.prop(humanoid, "BreakJointsOnDeath"),
                 Some(Variant::Bool(false))
             );
         let sit_was = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)));
         let ps_was = matches!(self.doc.prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)));
+        let jump_was = matches!(self.doc.prop(humanoid, "Jump"), Some(Variant::Bool(true)));
         let health = match self.doc.prop(humanoid, "Health") {
             Some(Variant::Float32(v)) => v,
             Some(Variant::Float64(v)) => v as f32,
@@ -5604,12 +5632,18 @@ impl Game {
             if ps_was {
                 rt.apply_prop(humanoid, "PlatformStand", Variant::Bool(false));
             }
+            if jump_was {
+                rt.apply_prop(humanoid, "Jump", Variant::Bool(false));
+            }
         });
         if sit_was {
             self.record(RepOp::Prop(humanoid, "Sit".into()));
         }
         if ps_was {
             self.record(RepOp::Prop(humanoid, "PlatformStand".into()));
+        }
+        if jump_was {
+            self.record(RepOp::Prop(humanoid, "Jump".into()));
         }
         if !break_joints {
             if health != 0.0 {
@@ -5618,7 +5652,7 @@ impl Game {
                     rt.dispatch();
                 });
                 self.record(RepOp::Prop(humanoid, "Health".into()));
-            } else if sit_was || ps_was {
+            } else if sit_was || ps_was || jump_was {
                 self.with_side(Side::Server, |rt, _, _| {
                     rt.dispatch();
                 });
@@ -7334,6 +7368,7 @@ impl Game {
                 phase.fire_touches(rt, None);
                 phase.fire_humanoid_all(rt, None, false);
                 // Server NPC events already fired in PreAnimation right after npc_pre.
+                rt.advance_distributed_game_time();
                 if let Some(rs) = run_service {
                     if let Some(sim_dt) = post_simulation_dt(sim_frames, dt) {
                         rt.fire(rs, "PostSimulation", vec![Value::Number(sim_dt)]);
@@ -7525,8 +7560,6 @@ impl Game {
                     s.state_log.push("Dead".into());
                 }
                 self.kill_character();
-            } else {
-                self.kill_npc(h);
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -8175,6 +8208,7 @@ impl Game {
 
             // Finish the simulation half of the frame: PostSimulation -> task step -> Heartbeat.
             let d_val = || Value::Number(dt as f64);
+            rt.advance_distributed_game_time();
             if let Some(rs) = crs {
                 if let Some(sim_dt) = post_simulation_dt(phase.sim_frames, dt) {
                     rt.fire(rs, "PostSimulation", vec![Value::Number(sim_dt)]);
@@ -8410,10 +8444,12 @@ impl Game {
             }
             rt.dispatch();
 
-            // Render step: BindToRenderStep -> RenderStepped -> [dispatch] -> PreRender -> [dispatch].
+            // Render step (Studio 0.747 `render_step_order`):
+            // BindToRenderStep -> Tween step (held) -> Style pass (held) -> early MessageOut
+            // -> 1 deferred pass -> RenderStepped -> PreRender -> release tween+style signals
+            // -> full flush -> render-step MessageOut.
             if let Some(rs) = crs {
-                // RenderStepped runs after Heartbeat within the frame; a
-                // whole-frame delay started here is due one frame later.
+                let early_mark = rustudio_engine::runtime::domains::services::snapshot_client_msg_out(&rt.lua);
                 let saved_time = rt.world_mut().map(|mut w| {
                     let t = w.time;
                     w.time = t + 0.001;
@@ -8422,13 +8458,39 @@ impl Game {
                 if let Ok(run_bound) = rt.lua.globals().get::<mlua::Function>("__rs_run_render_steps") {
                     let _ = run_bound.call::<()>(d_val());
                 }
+                if let Some(mut w) = rt.world_mut() {
+                    w.hold_events = true;
+                    w.tweens_stepped_in_render = true;
+                }
+                let _ = rustudio_engine::runtime::domains::anim::step_tweens_now(&rt.lua, dt as f64);
+                let held_tween = rt
+                    .world_mut()
+                    .map(|mut w| {
+                        w.hold_events = false;
+                        std::mem::take(&mut w.held_events)
+                    })
+                    .unwrap_or_default();
                 rustudio_engine::runtime::domains::gui_input::restyle_dt(&rt.lua, dt as f64);
-                rt.dispatch();
+                rustudio_engine::runtime::domains::services::deliver_client_msg_out(&rt.lua, Some(early_mark));
+                rustudio_engine::runtime::domains::services::set_in_msg_out(&rt.lua, true);
+                rt.dispatch_rounds(1);
+                rustudio_engine::runtime::domains::services::set_in_msg_out(&rt.lua, false);
                 rt.fire(rs, "RenderStepped", vec![d_val()]);
-                rt.dispatch();
                 rt.fire(rs, "PreRender", vec![d_val()]);
+                if !held_tween.is_empty() {
+                    if let Some(mut w) = rt.world_mut() {
+                        w.events.extend(held_tween);
+                    }
+                }
                 rustudio_engine::runtime::domains::gui_input::flush_style_signals(&rt.lua);
                 rt.dispatch();
+                rustudio_engine::runtime::domains::services::deliver_client_msg_out(&rt.lua, None);
+                rustudio_engine::runtime::domains::services::set_in_msg_out(&rt.lua, true);
+                rt.dispatch();
+                rustudio_engine::runtime::domains::services::set_in_msg_out(&rt.lua, false);
+                if let Some(mut w) = rt.world_mut() {
+                    w.tweens_stepped_in_render = false;
+                }
                 if let (Some(t), Some(mut w)) = (saved_time, rt.world_mut()) {
                     w.time = t;
                 }
@@ -13155,9 +13217,9 @@ mod autoplay_sound_tests {
                 local seq = table.concat(_G.log, ",")
                 local expected = table.concat({
                     "PreAnimation", "Stepped", "PreSimulation", "PostSimulation", "Heartbeat",
-                    "InputBegan", "BindToRenderStep", "RenderStepped", "RenderSteppedDefer", "PreRender",
+                    "InputBegan", "BindToRenderStep", "RenderStepped", "PreRender", "RenderSteppedDefer",
                     "PreAnimation", "Stepped", "PreSimulation", "PostSimulation", "Heartbeat",
-                    "BindToRenderStep", "RenderStepped", "RenderSteppedDefer", "PreRender",
+                    "BindToRenderStep", "RenderStepped", "PreRender", "RenderSteppedDefer",
                 }, ",")
                 assert(seq == expected, "unexpected client step order:\n got: " .. seq .. "\nwant: " .. expected)
             "#),

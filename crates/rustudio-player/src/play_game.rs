@@ -1660,8 +1660,10 @@ impl Game {
             });
         }
         self.with_side(Side::Server, |rt, _, _| {
-            let m = rt.begin_tool_mouse();
-            rt.fire(tool, "Equipped", vec![m]);
+            if !rt.take_equipped_fired(tool) {
+                let m = rt.begin_tool_mouse();
+                rt.fire(tool, "Equipped", vec![m]);
+            }
         });
     }
 
@@ -1700,8 +1702,10 @@ impl Game {
             if !in_hand {
                 rt.apply_parent(tool, model);
             }
-            let m = rt.begin_tool_mouse();
-            rt.fire(tool, "Equipped", vec![m]);
+            if !rt.take_equipped_fired(tool) {
+                let m = rt.begin_tool_mouse();
+                rt.fire(tool, "Equipped", vec![m]);
+            }
         });
     }
 
@@ -2141,7 +2145,21 @@ impl Game {
                 self.with_side(Side::Server, |rt, _, _| rt.apply_parent(e.tool, bp));
             }
         }
-        self.fire_both(e.tool, "Unequipped");
+        let already = self
+            .with_side(Side::Server, |rt, _, _| rt.take_unequipped_fired(e.tool))
+            .unwrap_or(false);
+        if !already {
+            self.fire_both(e.tool, "Unequipped");
+        } else {
+            let ct = self.client_of(e.tool);
+            if let Some(ct) = ct {
+                self.with_side(Side::Client, |rt, _, _| {
+                    if !rt.take_unequipped_fired(ct) {
+                        rt.fire(ct, "Unequipped", Vec::new());
+                    }
+                });
+            }
+        }
         self.end_client_tool_mouse();
     }
 

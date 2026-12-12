@@ -43,6 +43,10 @@ pub(crate) struct Npc {
     had_neck: bool,
     /// Cached `(torso, head, joint)` for O(1) per-frame `RequiresNeck` check.
     neck_joint: Option<(Ref, Ref, Ref)>,
+    /// Whether this NPC has ever been seen alive (`Health > 0`) on a step.
+    lived: bool,
+    /// Sliding 2-frame window `[prev, cur]` of `Health > 0` for `BreakJointsOnDeath`.
+    healthy: [bool; 2],
     parts: Vec<Ref>,
     /// was read from changed (`Npcs::journal`).
     view: Option<NpcView>,
@@ -297,6 +301,8 @@ impl Game {
                 jump: false,
                 had_neck: false,
                 neck_joint: None,
+                lived: false,
+                healthy: [false, false],
                 parts: parts.clone(),
                 view: None,
                 rest: None,
@@ -427,16 +433,21 @@ impl Game {
                 None
             };
             let has_neck = found_neck.is_some();
-            let lost_neck = if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
+            let (lost_neck, lived, was_healthy) = if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
                 let lost = requires_neck && n.had_neck && !has_neck;
                 n.had_neck = has_neck;
                 n.neck_joint = found_neck;
-                lost
+                if health > 0.0 {
+                    n.lived = true;
+                }
+                let prev_healthy = n.healthy[1];
+                n.healthy = [prev_healthy, health > 0.0];
+                (lost, n.lived, prev_healthy)
             } else {
-                false
+                (false, false, false)
             };
-            if (health <= 0.0 || lost_neck) && !dead_disabled {
-                self.kill_npc(humanoid);
+            if ((lived && health <= 0.0) || lost_neck) && !dead_disabled {
+                self.kill_npc(humanoid, was_healthy);
                 continue;
             }
             if matches!(
@@ -581,6 +592,7 @@ impl Game {
         // Humanoids whose Jump latch the state machine used up this frame.
         let mut jump_spent: Vec<Ref> = Vec::new();
         let mut sit_spent: Vec<Ref> = Vec::new();
+        let mut ps_spent: Vec<Ref> = Vec::new();
         for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused) in sensed.into_iter().flatten() {
             let h_props = self.doc.dom.get_by_ref(humanoid).map(|i| &i.properties);
             let f = |name: rbx_dom_weak::Ustr, d: f32| match h_props.and_then(|p| p.get(&name)) {
@@ -650,8 +662,13 @@ impl Game {
                 sit_spent.push(humanoid);
                 s.npcs.events.push(NpcEvent::Prop(humanoid, "Sit"));
             }
+            let unstand_jump = jump && platform && n.hum.state == State::PlatformStanding;
+            if unstand_jump {
+                ps_spent.push(humanoid);
+                s.npcs.events.push(NpcEvent::Prop(humanoid, "PlatformStand"));
+            }
             let sit_eff = sit && !unseat_jump && !is_off("Seated");
-            let platform_eff = platform && !is_off("PlatformStanding");
+            let platform_eff = platform && !unstand_jump && !is_off("PlatformStanding");
             let (in_water, submerged) = if is_off("Swimming") {
                 (false, false)
             } else {
@@ -721,13 +738,20 @@ impl Game {
                 n.hum.frame_enabled(&inp, |st| !is_off(st.enum_name())).changed
             };
             if want_die {
-                self.kill_npc(humanoid);
+                let was_healthy = n.healthy[1];
+                self.kill_npc(humanoid, was_healthy);
                 continue;
             }
-            // Humanoid.Jump is a latch, not a held input: Studio clears it to
-            // false as the jump starts (Jumping), transitions into Freefall, or
-            // lands (Landed).
-            if jump_prop && matches!(change, Some((_, State::Jumping | State::Landed | State::Freefall))) {
+            if matches!(change, Some((_, State::PlatformStanding))) && sit && !unseat_jump {
+                sit_spent.push(humanoid);
+                s.npcs.events.push(NpcEvent::Prop(humanoid, "Sit"));
+            }
+            if matches!(change, Some((_, State::Seated))) && platform && !unstand_jump {
+                ps_spent.push(humanoid);
+                s.npcs.events.push(NpcEvent::Prop(humanoid, "PlatformStand"));
+            }
+            // Humanoid.Jump is a latch cleared on any state transition.
+            if jump_prop && change.is_some() {
                 jump_spent.push(humanoid);
                 s.npcs.events.push(NpcEvent::Prop(humanoid, "Jump"));
             }
@@ -823,6 +847,13 @@ impl Game {
             }
             self.doc.mark_prop(humanoid, ustr("Sit"));
             self.record(RepOp::Prop(humanoid, "Sit".into()));
+        }
+        for humanoid in ps_spent {
+            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+                inst.properties.insert(ustr("PlatformStand"), Variant::Bool(false));
+            }
+            self.doc.mark_prop(humanoid, ustr("PlatformStand"));
+            self.record(RepOp::Prop(humanoid, "PlatformStand".into()));
         }
     }
 

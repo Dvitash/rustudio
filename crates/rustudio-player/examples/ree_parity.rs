@@ -556,15 +556,60 @@ fn run_edit_probe(code: &str, opts: &ProbeOpts, wall_limit: Duration) -> (Vec<St
     (lines, done, err)
 }
 
+fn make_parity_device(id: &str, name: &str, form: rustudio_core::devices::Form, platform: rustudio_core::devices::Platform, size: [u32; 2], display_size: rustudio_core::devices::DisplaySize) -> rustudio_player::device_view::DeviceView {
+    let dev = rustudio_core::devices::Device {
+        id: id.to_string(),
+        name: name.to_string(),
+        form,
+        platform,
+        tier: None,
+        memory_mb: 8192,
+        size,
+        ppi: 96.0,
+        resolution_scale: 1.0,
+        safe_portrait: Default::default(),
+        safe_landscape: Default::default(),
+        keyboard_height: [0, 0],
+        frame: None,
+        quality: 17,
+        display_size,
+        custom: false,
+    };
+    let panel = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(size[0] as f32, size[1] as f32));
+    rustudio_player::device_view::DeviceView::layout(
+        panel,
+        &dev,
+        rustudio_core::devices::Orientation::Landscape,
+        rustudio_player::device_view::Scaling::ActualResolution,
+        Default::default(),
+        96.0,
+        1.0,
+    )
+}
+
 fn configure_game_for_opts(game: &mut Game, opts: &ProbeOpts) {
+    use rustudio_core::devices::{DisplaySize, Form, Platform};
     game.fixed_dt = Some(1.0 / 60.0);
     game.show_core_gui = false;
     if opts.device.as_deref() == Some("phone") {
         game.viewport_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(844.0, 390.0));
+        game.device = Some(make_parity_device("parity_phone", "Phone", Form::Phone, Platform::Ios, [844, 390], DisplaySize::Small));
+    } else if opts.topbar.as_deref() == Some("gamepad") {
+        game.viewport_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        game.device = Some(make_parity_device("parity_gamepad", "Gamepad", Form::Console, Platform::XboxOne, [1280, 720], DisplaySize::Medium));
     } else if opts.device.as_deref() == Some("desktop") || opts.rendered {
         game.viewport_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
     } else if opts.topbar.is_some() {
         game.viewport_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+    }
+}
+
+fn apply_world_opts(game: &mut Game, opts: &ProbeOpts) {
+    let is_studio = opts.studio.unwrap_or(true);
+    let load_mod = opts.flag.as_deref() == Some("FFlagEnableLoadModule");
+    let cmd4 = opts.identity == Some(security::COMMAND);
+    if let Some(p) = game.play.as_mut() {
+        p.set_world_flags(is_studio, load_mod, cmd4);
     }
 }
 
@@ -589,7 +634,7 @@ fn run_single_probe(
     rustudio_core::sim_clock::set_active(opts.timeout.is_none());
     let started = Instant::now();
     let mut game = Game::new(None);
-    game.doc = make_parity_doc(false, false, mode == Mode::Server, false);
+    game.doc = make_parity_doc(opts.physics_on, opts.joints_off, mode == Mode::Server, false);
     configure_game_for_opts(&mut game, &opts);
 
     let ident = opts.identity.unwrap_or(security::GAME);
@@ -600,11 +645,13 @@ fn run_single_probe(
             // Roblox Studio server captures run as a Script in a play session
             // with a connected player (matching `Players:GetPlayers()[1]`).
             game.start_play_multi_joined_with_user_ids(&[1]);
+            apply_world_opts(&mut game, &opts);
             game.log.clear();
             game.run_luau_as(Side::Server, &code, ident)
         }
         Mode::Client => {
             game.start_play_joined();
+            apply_world_opts(&mut game, &opts);
             // Let the initial character spawn settle before launching the probe
             // (matches Roblox Studio's playing client, where the character and
             // default camera have already spawned before the probe runs).
@@ -663,7 +710,7 @@ fn run_loopback_probe(
         extra_dummy,
     );
 
-    let include_baseplate = name == "character_tools" || name == "character_spawn";
+    let include_baseplate = opts.physics_on || name == "character_tools" || name == "character_spawn";
     rustudio_core::sim_clock::set_active(opts.timeout.is_none());
     let started = Instant::now();
     let mut game = Game::new(None);
@@ -696,6 +743,7 @@ fn run_loopback_probe(
     } else {
         game.start_play_multi_joined_with_user_ids(&user_ids);
     }
+    apply_world_opts(&mut game, &opts);
 
     let mut lines = Vec::new();
     let mut done = false;
@@ -905,6 +953,7 @@ impl WorkerProc {
             .env("RUSTUDIO_OFFLINE", "1")
             .env("RUSTUDIO_CORE_SCRIPTS", "0")
             .env("RUSTUDIO_LOCAL_DATASTORE", "1")
+            .env("RUSTUDIO_NO_HOST_GAMEPADS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

@@ -110,8 +110,13 @@ pub struct Frame {
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Gamepads {
     pub fn new() -> Self {
+        let host = if std::env::var_os("RUSTUDIO_NO_HOST_GAMEPADS").is_some() {
+            None
+        } else {
+            Gilrs::new().ok()
+        };
         Self {
-            host: Gilrs::new().ok(),
+            host,
             ..Self::default()
         }
     }
