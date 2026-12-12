@@ -27,6 +27,48 @@ use glam::{Vec2, Vec3};
 use crate::mesh;
 use crate::texture::{self, Rgba};
 
+#[cfg(target_os = "linux")]
+mod headless;
+static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called by both native entry points before starting workers or account checks.
+#[cfg(target_os = "linux")]
+pub fn start_headless() {
+    std::env::set_var("RUSTUDIO_NO_SESSION", "1");
+    HEADLESS.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn headless_run() -> bool {
+    HEADLESS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Include requests from scripts and client-only objects, not just the server document.
+pub fn unresolved_assets(store: &AssetStore, meshes: &MeshCache, textures: &TextureCache) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if !headless_run() {
+        return out;
+    }
+    let status = CONTENT_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, &state) in status.iter() {
+        let Some(number) = id.strip_prefix("rbxassetid://") else { continue };
+        let why = meshes.state(id).and_then(Result::err)
+            .or_else(|| textures.state(id).and_then(Result::err))
+            .or_else(|| store.why_not(id))
+            .or_else(|| match state {
+                1 => Some("still downloading".into()),
+                3 => {
+                    let asset = number.split('?').next()?.parse().ok()?;
+                    Some(refused(asset).unwrap_or_else(|| if offline() { offline_unavailable(asset) } else { "not fetched".into() }))
+                }
+                _ => None,
+            });
+        if let Some(why) = why {
+            out.insert(id.clone(), why);
+        }
+    }
+    out
+}
+
 // Shared by render, audio and script preload requests. 0 = None, 1 = Loading,
 // 2 = Success, 3 = Failure; keys use one canonical asset URI.
 static CONTENT_STATUS: std::sync::LazyLock<Mutex<HashMap<String, u8>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -211,12 +253,9 @@ pub fn cached_bytes(id: &str, doc_dir: Option<&std::path::Path>) -> Option<Vec<u
     }
     if let Some(a) = asset_ref(id) {
         if let Some(b) = local_asset(a.id) {
-            return Some(b.to_vec());
-        }
-        if let Some(b) = read_cache_file(&cache_path(a)) {
             return Some(b);
         }
-        return None;
+        return read_asset_cache(a);
     }
     let p = resolve(id, doc_dir)?;
     std::fs::read(p).ok()
@@ -2047,7 +2086,7 @@ pub fn wait_for_session(max: std::time::Duration) -> bool {
 /// Whether an asset can be had: already on disk, or a session can fetch it
 /// (never in offline mode: there the cache and the local store are all).
 pub fn reachable(id: u64) -> bool {
-    cache_path(AssetRef { id, version: None }).exists()
+    cache_hit(AssetRef { id, version: None })
         || local_asset_path(id).is_some()
         || (!offline() && session_client().is_some())
 }
@@ -2075,11 +2114,16 @@ pub fn remote_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
 }
 
 fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
+    fetch_ref(AssetRef { id, version: None }, local)
+}
+
+fn fetch_ref(a: AssetRef, local: bool) -> Result<Arc<Vec<u8>>, String> {
+    let id = a.id;
+    let local = local && a.version.is_none();
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
         return Ok(b);
     }
-    let a = AssetRef { id, version: None };
-    if let Some(b) = read_cache_file(&cache_path(a)) {
+    if let Some(b) = local.then(|| explicit_override(a)).flatten().or_else(|| read_asset_cache(a)) {
         return Ok(Arc::new(b));
     }
     // The upload ledger's source files first (the person's own uploads);
@@ -2097,11 +2141,15 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
             None => Err(offline_unavailable(id)),
         };
     }
-    let fetched = match refused(id) {
+    let fetched = match a.version.is_none().then(|| refused(id)).flatten() {
         Some(why) => Err(why),
         None => download_shared(a, || {
-            if let Some(b) = read_cache_file(&cache_path(a)) {
+            if let Some(b) = read_asset_cache(a) {
                 return Ok(b);
+            }
+            #[cfg(target_os = "linux")]
+            if headless_run() {
+                return headless::download(a);
             }
             let b = download_asset_bytes(id)?;
             write_cache(a, &b);
@@ -2117,6 +2165,35 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
             Err(e)
         }
     }
+}
+
+fn explicit_override(a: AssetRef) -> Option<Vec<u8>> {
+    if headless_run() && a.version.is_none() && std::env::var_os("RUSTUDIO_LOCAL_ASSETS").is_some() {
+        return local_store_path(a.id).and_then(|path| std::fs::read(path).ok());
+    }
+    None
+}
+
+fn read_asset_cache(a: AssetRef) -> Option<Vec<u8>> {
+    if let Some(bytes) = read_cache_file(&cache_path(a)) {
+        return Some(bytes);
+    }
+    #[cfg(target_os = "linux")]
+    if headless_run() {
+        return headless::read(a);
+    }
+    None
+}
+
+fn cache_hit(a: AssetRef) -> bool {
+    if cache_path(a).metadata().is_ok_and(|m| m.len() > 0) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if headless_run() {
+        return headless::cached(a);
+    }
+    false
 }
 
 /// Reads a non-empty cached asset file (empty files from interrupted writes
@@ -2269,10 +2346,10 @@ impl AssetDownloads {
         }
     }
 
-    fn acquire(&self, ready_at: Instant) -> DownloadPermit<'_> {
+    fn acquire(&self, ready_at: Instant, limit: usize) -> DownloadPermit<'_> {
         let mut state = self.state.lock().unwrap();
         loop {
-            if state.active == MAX_ASSET_DOWNLOADS {
+            if state.active >= limit {
                 state = self.changed.wait(state).unwrap();
                 continue;
             }
@@ -2301,7 +2378,7 @@ impl AssetDownloads {
     ) -> Result<T, AssetDownloadError> {
         let mut ready_at = Instant::now();
         for attempt in 0..=self.backoff.len() {
-            let mut permit = self.acquire(ready_at);
+            let mut permit = self.acquire(ready_at, MAX_ASSET_DOWNLOADS);
             let result = download();
             let Err(AssetDownloadError::Transient {
                 status,
@@ -2727,6 +2804,10 @@ fn download_public_batched(id: u64) -> DownloadResult {
             RESOLVED_LOCATIONS.insert(key, loc.clone());
             CDN_DOWNLOADS.retry(|| public_download_location(id, &loc))
         }
+        // A public rate limit must not park all headless workers before
+        // they can try the independently authorized delivery endpoint.
+        #[cfg(target_os = "linux")]
+        None if headless_run() => headless::public_single(id),
         None => ASSET_DOWNLOADS.retry(|| public_asset_typed(id)),
     }
 }
@@ -2805,7 +2886,9 @@ pub fn prescan_document_assets(_doc: &crate::doc::Document) {}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn prescan_document_assets(doc: &crate::doc::Document) {
-    if offline() || std::env::var_os("RUSTUDIO_NO_PRESCAN").is_some() {
+    // Headless shots only need what the view and scripts request. Resolving
+    // whole storage folders first exhausts the anonymous batch quota.
+    if offline() || headless_run() || std::env::var_os("RUSTUDIO_NO_PRESCAN").is_some() {
         return;
     }
     let all = collect_document_asset_refs(doc);
@@ -3131,6 +3214,9 @@ fn content_blocking_inner(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String>
         return Ok(b);
     }
     if let Some(a) = asset_ref(id) {
+        if headless_run() && a.version.is_some() {
+            return fetch_ref(a, true);
+        }
         return public_cached(a.id);
     }
     match resolve(id, None) {
@@ -3185,6 +3271,10 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
         return Fetch::Ready(b);
     }
+    let a = AssetRef { id, version: None };
+    if let Some(bytes) = explicit_override(a) {
+        return Fetch::Ready(Arc::new(bytes));
+    }
     let is_permanent = |e: &str| {
         e.contains("HTTP 403")
             || e.contains("HTTP 404")
@@ -3221,9 +3311,8 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         Some(PrefetchState::Pending) => return Fetch::Pending,
         None => {}
     }
-    let a = AssetRef { id, version: None };
     // (a local store file isn't "on disk" here: Roblox's copy comes first)
-    if cache_path(a).exists() || ledger_path(id).is_some() {
+    if cache_hit(a) || ledger_path(id).is_some() {
         drop(g);
         let res = public_cached(id);
         if let Ok(mut g) = PREFETCH_STATES.lock() {
@@ -4126,7 +4215,7 @@ impl AssetStore {
         if self.pending.contains(&a) {
             return Fetch::Pending;
         }
-        if let Some(b) = read_cache_file(&cache_path(a)) {
+        if let Some(b) = explicit_override(a).or_else(|| read_asset_cache(a)) {
             let b = Arc::new(b);
             self.insert_memory(a, b.clone());
             return Fetch::Ready(b);
@@ -4195,8 +4284,12 @@ impl AssetStore {
             schedule(Priority::Needed, move || {
                 let result = download_shared(a, || {
                     // (a preload may have cached it while this job queued)
-                    if let Some(bytes) = read_cache_file(&cache_path(a)) {
+                    if let Some(bytes) = read_asset_cache(a) {
                         return Ok(bytes);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if headless_run() {
+                        return headless::download(a);
                     }
                     // Copy the session out so downloads run side by side.
                     let downloader =
@@ -7663,7 +7756,7 @@ pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
                 Some(a) => crate::studio_vfs::read_rbx_asset(a.id)
                     .map(|b| (*b).clone())
                     .or_else(|| local_asset(a.id))
-                    .or_else(|| std::fs::read(cache_path(a)).ok()),
+                    .or_else(|| read_asset_cache(a)),
                 None => resolve(id, None).and_then(|p| std::fs::read(p).ok()),
             });
     let tris = bytes.and_then(|b| mesh::parse(&b).ok()).map(|m| {
@@ -7715,7 +7808,7 @@ pub fn mesh_colored_triangles(id: &str) -> Option<Vec<([Vec3; 3], Option<[f32; 3
             Some(a) => crate::studio_vfs::read_rbx_asset(a.id)
                 .map(|b| (*b).clone())
                 .or_else(|| local_asset(a.id))
-                .or_else(|| std::fs::read(cache_path(a)).ok()),
+                .or_else(|| read_asset_cache(a)),
             None => resolve(id, None).and_then(|p| std::fs::read(p).ok()),
         })?;
     let m = mesh::parse(&bytes).ok()?;
