@@ -2640,6 +2640,13 @@ local SQ = {
     empty = {},
     modifiers = {},
     reached = setmetatable({}, { __mode = "k" }),
+    -- Instances with active styles (GetStyled's selector reads): in a link's
+    -- reach at its full pass (`full`), or matched by a rule since
+    -- (`matched`); `full_seen`: each running link's sheet and rule count at
+    -- the last pass (a new link, another sheet or a rule gone: a full pass).
+    full = setmetatable({}, { __mode = "k" }),
+    matched = setmetatable({}, { __mode = "k" }),
+    full_seen = {},
     lastp = {}, -- active query → { parent, name } it gated at the last pass
     again = false, -- a query changed at the last pass: match again now
 }
@@ -2857,6 +2864,7 @@ local function get_or_make_pseudo(parent, key)
     local cls, pname = string.match(key, "^([^#]+)#(.+)$")
     if not cls then cls = key end
     if pk then return pk end
+    if cls == "UITableLayout" then return nil end
     local ok_n, inst = pcall(Instance.new, cls)
     if not ok_n or not inst then return nil end
     -- Keep the component detached: scripts cannot enumerate it, and a real
@@ -2871,6 +2879,10 @@ local function get_or_make_pseudo(parent, key)
 end
 local function inst_has_active_styles(inst)
     if styled[inst] or pseudo_kids[inst] then return true end
+    -- (one that entered a link's reach since its full pass, matched by no
+    -- rule since, has none: REE style_pseudo_edges "active entered | M
+    -- active | U none", "reach Frame that entered reach since")
+    if not (SQ.full[inst] or SQ.matched[inst]) then return false end
     if active_links then
         for _, al in active_links do
             if inst == al.root or inst:IsDescendantOf(al.root) then return true end
@@ -2985,6 +2997,7 @@ local function set_want(c, inst)
         c.want[inst], c.want_tr[inst] = nil, nil
         return
     end
+    if a then SQ.matched[inst] = true end
     local rules, rank, tok, sheets = mm.rules, mm.rank, mm.tok, mm.sheets
     if #list > 1 then
         if list == a or list == b then list = table.clone(list) end
@@ -3388,6 +3401,10 @@ function step_styles(style_rev, w, h, hover_sig)
                     local map = c.pseudo[host]
                     local pk = map and map[cls]
                     if rl then
+                        -- (a rule for its pseudo-instance matches the host,
+                        -- made or not: REE style_unstyled "pseudo
+                        -- UITableLayout ... not found")
+                        SQ.matched[host] = true
                         if not pk then
                             pk = get_or_make_pseudo(host, cls)
                             if pk then
@@ -3445,6 +3462,20 @@ function step_styles(style_rev, w, h, hover_sig)
         for _, al in active_links do table.insert(now, al.link) end
         rule_state.links_moved = not same_list(now, rule_state.links_seen or {})
         rule_state.links_seen = now
+    end
+    do
+        local seen = {}
+        for _, al in active_links do
+            local n = #sheet_rules(al.sheet).rules
+            local prev = SQ.full_seen[al.link]
+            if not prev or prev[1] ~= al.sheet or n < prev[2] then
+                local root = al.root
+                SQ.full[root] = true
+                for _, d in root:GetDescendants() do SQ.full[d] = true end
+            end
+            seen[al.link] = { al.sheet, n }
+        end
+        SQ.full_seen = seen
     end
     if rule_state.links_moved or not same_list(ran, last_ran) then
         -- Another link order merges differently: every want again.
