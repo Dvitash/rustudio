@@ -128,7 +128,7 @@ impl PlayerApp {
         if game.is_playing() {
             let step = game.play_step(dt);
             if game.fixed_dt.is_some() {
-                *self.run.play_game_time.get_or_insert(0.0) += step;
+                *self.run.play_game_time.get_or_insert(0.0) += f64::from(step);
             }
             let _scope = rustudio_core::bench::scope("play_tick");
             game.play_tick(&ctx, step, &mut self.host, true, self.run.input.shift);
