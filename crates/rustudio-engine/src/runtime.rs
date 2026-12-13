@@ -5618,6 +5618,11 @@ fn set_parent_opts(
                     w.full_name(new_parent)
                 )));
             }
+            if !security::internal(lua) && domains::services::settings::in_settings_tree(w.d(), new_parent) {
+                // (REE tools/parity/expected/global_settings_tree.txt "add root
+                // error Not allowed to add that under settings")
+                return Err(rt_err("Not allowed to add that under settings"));
+            }
             let Some(p_inst) = w.d().dom.get_by_ref(new_parent) else {
                 return Err(rt_err("The new parent no longer exists"));
             };
@@ -7404,7 +7409,9 @@ fn newindex_routed(
                 .dom
                 .get_by_ref(r)
                 .is_some_and(|i| w.name_bytes(r, i.name.as_bytes()) == capped);
-            if same {
+            // (a settings service keeps its name: REE global_settings_tree
+            // "rename services GameSettings=ok Game Options")
+            if same || domains::services::settings::is_settings_service(w.d(), r) {
                 return Ok(());
             }
             let s = match valid_utf8 {
@@ -9288,10 +9295,25 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             .get_by_ref(r)
             .map(|i| (i.parent(), i.name.clone()))
             .unwrap_or((Ref::none(), String::new()));
-        if is_class_parent_locked(&class_str, old == root, security::internal(lua)) {
+        if is_class_parent_locked(&class_str, is_service_root(w.d(), old), security::internal(lua)) {
             // Destroy words it apart from a Parent write (Studio 0.747: REE
-            // hierarchy "destroy-service", global_settings_tree).
+            // hierarchy "destroy-service", global_settings_tree "destroy child
+            // error The Parent property of Lua is locked").
             return Err(rt_err(format!("The Parent property of {inst_name} is locked")));
+        }
+        // (its services are destroyed first: the first refuses, REE
+        // global_settings_tree "root error The Parent property of Game
+        // Options is locked")
+        if is_service_root(w.d(), r) {
+            let locked = w.d().dom.get_by_ref(r).and_then(|i| {
+                i.children().iter().find_map(|&c| {
+                    let ci = w.d().dom.get_by_ref(c)?;
+                    is_class_parent_locked(ci.class.as_str(), true, security::internal(lua)).then(|| ci.name.clone())
+                })
+            });
+            if let Some(name) = locked {
+                return Err(rt_err(format!("The Parent property of {name} is locked")));
+            }
         }
         let is_service = doc::is_service(&class_str);
         let inst_locked = old.is_some()
@@ -10093,6 +10115,13 @@ fn call_method_routed(
             if matches!(class, "StarterPlayerScripts" | "StarterCharacterScripts") {
                 let full = world(lua)?.full_name(this);
                 return Err(rt_err(format!("{full} cannot be cloned")));
+            }
+            {
+                let w = world(lua)?;
+                if domains::services::settings::in_settings_tree(w.d(), this) {
+                    let name = w.d().dom.get_by_ref(this).map(|i| i.name.clone()).unwrap_or_default();
+                    return Err(rt_err(format!("{name} cannot be cloned")));
+                }
             }
             if omitted_from_clone(class)
                 || matches!(

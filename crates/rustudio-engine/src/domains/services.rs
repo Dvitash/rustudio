@@ -3390,7 +3390,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         "ClientFeaturesInitialized" if class == "AvatarChatService" => Value::Boolean(true),
         "Active" if class == "VideoCaptureService" => Value::Boolean(false),
         "CameraID" if class == "VideoCaptureService" => s(lua, "")?,
-        "VideoCaptureEnabled" if class == "GameSettings" => Value::Boolean(false),
         "Version" if class == "CoreGui" => Value::Integer(2),
         "FrameNumber" if class == "RunService" => return Err(capability("read", key, "InternalTest")),
         // Plugins and the command bar read it (measured in Studio: Stopped in

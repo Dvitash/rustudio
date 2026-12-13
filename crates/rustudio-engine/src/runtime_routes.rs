@@ -1321,6 +1321,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                             || (w.side == Side::Server && w.has_peer)
                             || w.watches_class(class)
                             || doc::is_a(class.as_str(), "BasePart")
+                            || domains::services::settings::is_settings_service_class(class.as_str())
                         {
                             return false;
                         }
@@ -1433,7 +1434,8 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         if new_parent.is_some() {
                             let Some(pinst) = d.dom.get_by_ref(new_parent) else { return false };
                             if w.destroyed.contains(&new_parent)
-                                || matches!(pinst.class.as_str(), "StyleSheet" | "StyleRule" | "StyleLink")
+                                || matches!(pinst.class.as_str(), "StyleSheet" | "StyleRule" | "StyleLink" | "GlobalSettings" | "UserSettings")
+                                || domains::services::settings::is_settings_service(d, new_parent)
                             {
                                 return false;
                             }
