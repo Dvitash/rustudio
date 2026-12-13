@@ -1052,7 +1052,10 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
                 store_prop(lua, h, "Jump", Variant::Bool(false))?;
             }
             if to == "Dead" {
-                if health > 0.0 {
+                // (a client's Dead leaves Health as it is: REE humanoid_states
+                // "to Dead ... Running  100 Dead", humanoid_death; a
+                // server's takes it to 0)
+                if health > 0.0 && side == Side::Server {
                     store_prop(lua, h, "Health", Variant::Float32(0.0))?;
                     world(lua)?.fire(h, "HealthChanged", vec![Value::Number(0.0)]);
                 }
