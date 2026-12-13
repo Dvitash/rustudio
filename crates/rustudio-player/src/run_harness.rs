@@ -36,7 +36,7 @@ pub struct RunHarness {
     /// Play's simulated seconds since it started, when frames step a fixed dt
     /// (RUSTUDIO_FIXED_DT): then the harness clock is this one, so a run's shots
     /// and exit come at the same game time however loaded the machine is.
-    pub play_game_time: Option<f32>,
+    pub play_game_time: Option<f64>,
     /// Frame times (ms) since Play started, for the fidelity report.
     pub frame_ms: Vec<f32>,
     pub last_frame: Option<Instant>,
@@ -118,7 +118,7 @@ impl RunHarness {
     pub fn now(&self) -> Option<f32> {
         if self.from_play {
             if self.play_started.is_some() && self.play_game_time.is_some() {
-                return self.play_game_time;
+                return self.play_game_time.map(|t| t as f32);
             }
             self.play_started.map(|t| rustudio_core::sim_clock::since(t).as_secs_f32())
         } else {
@@ -382,41 +382,25 @@ impl RunHarness {
         ctx: &egui::Context,
         extra_shots: impl FnOnce(&egui::ColorImage, &std::path::Path, &mut Vec<PathBuf>),
     ) -> Option<&'static str> {
-        let Some(path) = self.screenshot.clone() else {
+        let base = self.screenshot.as_ref()?;
+        if !self.shots.is_empty() && self.shot_next == self.shots.len() {
             return None;
-        };
-        let now = self.now();
-        // `--shots`: the next timed shot, else the single one.
-        let multi = self.shot_next < self.shots.len();
-        let due = if multi {
-            now.is_some_and(|t| t >= self.shots[self.shot_next])
-        } else if !self.shots.is_empty() {
-            false
-        } else {
-            match self.shot_after {
-                Some(s) => now.is_some_and(|t| t >= s),
-                None => game.frame_no >= mech::SCREENSHOT_FRAMES,
-            }
-        };
-        let path = if multi {
-            let t = self.shots[self.shot_next];
-            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            path.with_file_name(format!("{stem}-{t}s.png"))
-        } else {
-            path
-        };
-        if due && !self.screenshot_requested {
-            self.screenshot_requested = true;
-            game.write_asset_report();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
-        let shot = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } if self.screenshot_requested => Some(image.clone()),
-                _ => None,
-            })
-        });
-        if let Some(image) = shot {
+        let path_for = |t: f32| {
+            let stem = base.file_stem().unwrap_or_default().to_string_lossy();
+            base.with_file_name(format!("{stem}-{t}s.png"))
+        };
+        // egui returns the previous frame's pixels. Retire that request before
+        // checking whether this frame also needs a screenshot.
+        if self.screenshot_requested {
+            let image = ctx.input(|i| {
+                i.raw.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            })?;
+            let multi = !self.shots.is_empty();
+            let path = if multi { path_for(self.shots[self.shot_next]) } else { base.clone() };
             // RUSTUDIO_SAVE_PLACE=FILE.rbxl: Workspace and Lighting as drawn
             // at the first shot, for offline repros of a played map
             // (without PackageLinks, whose PackageContent a server sends
@@ -498,16 +482,33 @@ impl RunHarness {
                 }
             }
             rustudio_core::telemetry::flush();
-            if multi {
-                self.shot_next += 1;
-                self.screenshot_requested = false;
+            self.screenshot_requested = false;
+            if !multi {
+                return Some("shots");
+            }
+            self.shot_next += 1;
+            if self.shot_next == self.shots.len() {
+                return Some("shots");
+            }
+        }
+        let timed = self.shots.get(self.shot_next).copied();
+        let due = match timed.or(self.shot_after) {
+            Some(s) => self.now().is_some_and(|t| {
+                // Allow half a microsecond for the capture tool's six decimal
+                // places and one float rounding step for the harness clock.
+                t >= s || (rustudio_core::sim_clock::on() && s <= t.next_up() + 0.5e-6)
+            }),
+            None => game.frame_no >= mech::SCREENSHOT_FRAMES,
+        };
+        if due {
+            self.screenshot_requested = true;
+            game.write_asset_report();
+            if let Some(t) = timed {
+                let path = path_for(t);
                 self.write_frame_times(&path);
                 game.write_cursor_state(&path);
-                if self.shot_next < self.shots.len() {
-                    return None;
-                }
             }
-            return Some("shots");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
         if self.shot_after.is_none()
             && self.shots.is_empty()
@@ -591,17 +592,18 @@ impl RunHarness {
     /// FILE.frames.json beside a shot: frame times since Play started.
     fn write_frame_times(&self, shot: &std::path::Path) {
         let mut ms = self.frame_ms.clone();
-        if ms.is_empty() {
+        if self.play_started.is_none() {
             return;
         }
-        let mean = ms.iter().sum::<f32>() / ms.len() as f32;
+        // A shot at Play start has a frame index but no timing samples yet.
+        let mean = (!ms.is_empty()).then(|| ms.iter().sum::<f32>() / ms.len() as f32);
         ms.sort_by(|a, b| a.total_cmp(b));
-        let p99 = ms[((ms.len() as f32 * 0.99) as usize).min(ms.len() - 1)];
+        let p99 = ms.get((ms.len() as f32 * 0.99) as usize);
         let body = serde_json::json!({
             "frames": ms.len(),
             "mean_ms": mean,
             "p99_ms": p99,
-            "fps": 1000.0 / mean.max(1e-3),
+            "fps": mean.map(|ms| 1000.0 / ms.max(1e-3)),
         });
         let _ = std::fs::write(shot.with_extension("frames.json"), body.to_string());
     }
