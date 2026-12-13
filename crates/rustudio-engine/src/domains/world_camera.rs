@@ -108,7 +108,15 @@ fn near_plane(lua: &Lua, cam: Ref) -> mlua::Result<f32> {
 fn viewport_raw(lua: &Lua, cam: Ref) -> mlua::Result<(f32, f32)> {
     if !has_screen(lua, cam)? {
         let replaced = with_cams(lua, |st| st.replaced.contains(&cam))?;
-        return Ok(if replaced { (800.0, 600.0) } else { (1.0, 1.0) });
+        // (a replacement on a client with a window has the window's size
+        // at once: REE camera_current_screen "made Made1[Workspace 1920
+        // 1080 -0.5]"; a headless one 800 x 600)
+        if !replaced {
+            return Ok((1.0, 1.0));
+        }
+        if !(world(lua)?.input.view_size[0] > 0.0) {
+            return Ok((800.0, 600.0));
+        }
     }
     let v = world(lua)?.input.view_size;
     if v[0] > 0.0 && v[1] > 0.0 {
