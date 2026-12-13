@@ -237,7 +237,7 @@ mod tests {
     fn setup(local: bool) -> Lua {
         let lua = Lua::new();
         lua.load(r#"
-__rs_lua_methods={}; game={PlaceId=0};clock=0;task={wait=function()end}
+__rs_lua_methods={}; game={PlaceId=0,GetService=function()return {IsServer=function()return true end}end};clock=0;task={wait=function()end}
 function create(class)return setmetatable({ClassName=class},{__index=function(_,k)return __rs_lua_methods[k]end})end
 function register(obj,pages)obj.pages=pages end
 function now()return clock end
@@ -331,7 +331,7 @@ for i=1,998 do h:GetAsync('missing')end;assert(not pcall(h.GetAsync,h,'missing')
     fn memory_capacity_tracks_eight_day_population_peak() {
         let lua = setup(true);
         lua.load(r#"
-local people={};function game:GetService()return {GetPlayers=function()return people end}end
+local people={};function game:GetService()return {GetPlayers=function()return people end,IsServer=function()return true end}end
 for i=1,100 do people[i]=i end
 local h=service:GetHashMap('population');for i=1,4 do h:SetAsync(tostring(i),string.rep('x',32760),3888000)end
 people={};clock=1;h:SetAsync('kept','yes',3888000)
