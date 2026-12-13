@@ -27,6 +27,7 @@ use rustudio_core::math::Xform;
 use crate::ltypes::*;
 use crate::runtime::domains::geometry::nav::LPathWaypoint;
 use crate::runtime::domains::services::reflect::LCaps;
+use crate::runtime::domains::web_social::user::DomainUser;
 use crate::runtime::editable::LContent;
 use crate::runtime::{LInst, World, inst_value, rt_err};
 
@@ -110,6 +111,10 @@ pub enum Xfer {
     Content(Box<XferContent>),
     Random(LRandom),
     TweenInfo(Box<LTweenInfo>),
+    /// A `User`: its domain type, domain id, id and the Roblox user id it
+    /// stands for (0 when none), all of which cross (REE
+    /// tools/parity/expected/loopback/user_remotes.txt).
+    User(Box<(u8, i64, i64, i64)>),
 }
 
 // Keep `Xfer` compact (≤ 32 bytes on 64-bit, half the previous 64-byte size)
@@ -649,6 +654,12 @@ fn export_userdata(v: &Value, u: &AnyUserData) -> mlua::Result<Xfer> {
     if tid == TypeId::of::<LRandom>() {
         return Ok(u.borrow::<LRandom>().map(|x| Xfer::Random(*x)).unwrap_or(Xfer::Nil));
     }
+    if tid == TypeId::of::<DomainUser>() {
+        return Ok(u
+            .borrow::<DomainUser>()
+            .map(|x| Xfer::User(Box::new((x.kind, x.domain, x.id, x.user_id))))
+            .unwrap_or(Xfer::Nil));
+    }
     if tid == TypeId::of::<LCaps>() {
         return Ok(u
             .borrow::<LCaps>()
@@ -835,6 +846,10 @@ pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Re
         }
         Xfer::Random(r) => ud(lua.create_userdata(*r)?),
         Xfer::TweenInfo(t) => ud(lua.create_userdata(t.as_ref().clone())?),
+        Xfer::User(x) => {
+            let (kind, domain, id, user_id) = **x;
+            ud(lua.create_userdata(DomainUser { id, kind, domain, user_id })?)
+        }
     })
 }
 
@@ -853,6 +868,12 @@ const fn varint_bytes(n: usize) -> usize {
     } else {
         5
     }
+}
+
+/// Bytes of a 64-bit varint (7 bits a byte).
+#[inline]
+const fn varint_bytes_u64(n: u64) -> usize {
+    if n == 0 { 1 } else { (64 - n.leading_zeros() as usize).div_ceil(7) }
 }
 
 /// True when `cf.rot` is one of the 24 axis-aligned basis rotations (compressed
@@ -949,6 +970,12 @@ fn wire_xfer_bytes_inner(x: &Xfer, compress_buffers: bool) -> usize {
             }
         }
         Xfer::TweenInfo(_) => 16,
+        // tag, domain type, then the domain id, id and user id as zigzag
+        // varints (REE user_remotes "over by": 5 for small ids, 19 for 2^53)
+        Xfer::User(x) => {
+            let zigzag = |n: i64| varint_bytes_u64(((n << 1) ^ (n >> 63)) as u64);
+            2 + zigzag(x.1) + zigzag(x.2) + zigzag(x.3)
+        }
     }
 }
 
