@@ -4510,29 +4510,36 @@ local function start_dialog_ui()
     local pg = p and p:FindFirstChildOfClass("PlayerGui")
     if not pg then return end
     dialog_ui_started = true
+    -- The dialog UI is CoreGui's, never in the player's PlayerGui (REE
+    -- loopback/clients_private "PlayerGui={Folder:Marker1}").
+    local cg = svc("CoreGui")
+    if not cg then return end
     dialog_added, dialog_removed = Instance.new("BindableEvent"), Instance.new("BindableEvent")
-    -- RobloxGui stand-in: Studio's has ControlFrame.BottomLeftControl at
-    -- (0, 0, 1, -46), 130 × 46.
-    local rg = Instance.new("ScreenGui")
-    rg.Name = "RobloxGui"
-    rg.ResetOnSpawn = false
-    rg.DisplayOrder = 100000
-    local cf = Instance.new("Frame")
-    cf.Name = "ControlFrame"
-    cf.Size = UDim2.fromScale(1, 1)
-    cf.BackgroundTransparency = 1
-    cf.Parent = rg
-    local bl = Instance.new("Frame")
-    bl.Name = "BottomLeftControl"
-    bl.Position = UDim2.new(0, 0, 1, -46)
-    bl.Size = UDim2.fromOffset(130, 46)
-    bl.BackgroundTransparency = 1
-    bl.Parent = cf
+    -- CoreGui's RobloxGui, else a stand-in: Studio's has
+    -- ControlFrame.BottomLeftControl at (0, 0, 1, -46), 130 × 46.
+    local rg = cg:FindFirstChild("RobloxGui")
+    if not (rg and rg:FindFirstChild("ControlFrame")) then
+        rg = Instance.new("ScreenGui")
+        rg.Name = "RobloxGui"
+        rg.ResetOnSpawn = false
+        rg.DisplayOrder = 100000
+        local cf = Instance.new("Frame")
+        cf.Name = "ControlFrame"
+        cf.Size = UDim2.fromScale(1, 1)
+        cf.BackgroundTransparency = 1
+        cf.Parent = rg
+        local bl = Instance.new("Frame")
+        bl.Name = "BottomLeftControl"
+        bl.Position = UDim2.new(0, 0, 1, -46)
+        bl.Size = UDim2.fromOffset(130, 46)
+        bl.BackgroundTransparency = 1
+        bl.Parent = cf
+        rg.Parent = cg
+    end
     local holder = Instance.new("ScreenGui")
     holder.Name = "DialogBubbles"
     holder.ResetOnSpawn = false
-    holder.Parent = pg
-    rg.Parent = pg
+    holder.Parent = cg
     local rrs = {}
     local remote = {}
     function remote:FireServer(dialog, on)
