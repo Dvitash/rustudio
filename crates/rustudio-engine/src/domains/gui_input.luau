@@ -2982,14 +2982,14 @@ function step_styles(style_rev, w, h, hover_sig)
                 end
             end
             local act = compute_query_active(q)
+            -- (IsActive starts false: a query that holds at its first check
+            -- fires too, REE style_extras "no link anywhere".)
             if (prev == true) ~= act then
-                if prev ~= nil then
-                    if SQ.defer then
-                        table.insert(SQ.qp, q)
-                    else
-                        fire(q, "Changed", "IsActive")
-                        fire(q, "Changed:IsActive")
-                    end
+                if SQ.defer then
+                    table.insert(SQ.qp, q)
+                else
+                    fire(q, "Changed", "IsActive")
+                    fire(q, "Changed:IsActive")
                 end
                 styles_dirty = true
             end
