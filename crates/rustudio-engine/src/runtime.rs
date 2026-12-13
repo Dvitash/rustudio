@@ -19642,7 +19642,9 @@ mod tests {
 
         for class_name in &api.class_order {
             let class = &api.classes[class_name];
-            if !class.creatable {
+            // (a class a game script cannot make: AnimationPlayer, whose
+            // members 0.750 opened while Instance.new stays RobloxScript)
+            if !class.creatable || security::has_create_restriction(class_name) {
                 continue;
             }
             for prop_name in &class.order {
