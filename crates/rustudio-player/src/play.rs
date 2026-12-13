@@ -5912,6 +5912,60 @@ impl Game {
         }
     }
 
+    /// The order a death breaks `joints` (the model's, in its tree order):
+    /// part by part in the tree's order, each part's joints in its list,
+    /// JointInstances before WeldConstraints, where a joint that goes takes
+    /// itself out of the other part's list by moving that list's last into
+    /// its place (REE src/world/parts.rs break_model_joints;
+    /// tools/parity/expected/loopback/humanoid_replication.txt "removing
+    /// RootJoint, Right Hip, Neck, Left Hip").
+    fn death_joint_order(&self, model: Ref, joints: &[Ref]) -> Vec<Ref> {
+        let ends = |j: Ref| {
+            ["Part0", "Part1"].map(|k| match self.doc.prop(j, k) {
+                Some(Variant::Ref(p)) if p.is_some() => p,
+                _ => Ref::none(),
+            })
+        };
+        let mut lists: HashMap<Ref, Vec<Ref>> = HashMap::default();
+        for weld in [false, true] {
+            for &j in joints {
+                if self.doc.class_of(j).is_some_and(|c| c == "WeldConstraint") != weld {
+                    continue;
+                }
+                for p in ends(j).into_iter().filter(|p| p.is_some()) {
+                    let list = lists.entry(p).or_default();
+                    if !list.contains(&j) {
+                        list.push(j);
+                    }
+                }
+            }
+        }
+        let mut order = Vec::with_capacity(joints.len());
+        for part in self.doc.dom.descendants_of(model).map(|i| i.referent()) {
+            let Some(taken) = lists.get(&part).cloned() else { continue };
+            for j in taken {
+                if order.contains(&j) {
+                    continue;
+                }
+                order.push(j);
+                for p in ends(j) {
+                    if let Some(list) = lists.get_mut(&p) {
+                        if let Some(at) = list.iter().position(|&x| x == j) {
+                            list.swap_remove(at);
+                        }
+                    }
+                }
+            }
+        }
+        // (joints joined to no part of the model go last, as they were)
+        for &j in joints {
+            if !order.contains(&j) {
+                order.push(j);
+            }
+        }
+        order
+    }
+
     /// NPC Humanoid death: emits `StateChanged(_, Dead)`, records `Dead` for
     /// `GetState()`, and breaks the model's joints when `BreakJointsOnDeath`
     /// is enabled (Roblox default: `true`).
@@ -6024,7 +6078,7 @@ impl Game {
             .map(|i| i.referent())
             .collect();
         if !motors.is_empty() || health != 0.0 {
-            let detach_list = motors.clone();
+            let detach_list = self.death_joint_order(model, &motors);
             self.with_side(Side::Server, |rt, _, _| {
                 for m in detach_list {
                     let _ = rustudio_engine::runtime::set_parent(&rt.lua, m, Ref::none());
