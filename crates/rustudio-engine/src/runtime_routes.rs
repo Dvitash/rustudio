@@ -1035,6 +1035,7 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
                     if !keep_zero && w.abs_seen.get(&r) != Some(&b) {
                         w.abs_seen.insert(r, b);
                     }
+                    super::server_gui::note_read(w, r);
                     Some(b)
                 })
                 .flatten();

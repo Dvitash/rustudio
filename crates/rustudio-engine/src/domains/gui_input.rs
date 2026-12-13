@@ -2319,6 +2319,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     g.set(
+        "server_laid_size",
+        lua.create_function(|lua, v: Value| {
+            let s = match opt_inst(&v) {
+                Some(r) => crate::runtime::server_gui::laid_size(&*world(lua)?, r),
+                None => [0.0; 2],
+            };
+            Ok(Value::UserData(lua.create_userdata(LVector2(glam::Vec2::new(s[0], s[1])))?))
+        })?,
+    )?;
+    g.set(
         "focus_events",
         lua.create_function(|lua, ()| {
             let evs = {

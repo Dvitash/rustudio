@@ -6142,11 +6142,34 @@ fn text_face(font: &FaceKey) -> Option<(&'static egui::Context, FontFamily, f32)
     Some((ctx, family, em))
 }
 
+thread_local! {
+    static TEXT_UNMEASURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Text measures as nothing in reads until the guard drops: a play server
+/// lays its GUI out without measuring text (REE server gui_server "text 80
+/// 10 ... automatic 0 0 @ 5 100 0 0"; `runtime::server_gui`).
+pub(crate) fn text_unmeasured() -> TextUnmeasured {
+    TextUnmeasured(TEXT_UNMEASURED.with(|c| c.replace(true)))
+}
+
+pub(crate) struct TextUnmeasured(bool);
+
+impl Drop for TextUnmeasured {
+    fn drop(&mut self) {
+        let was = self.0;
+        TEXT_UNMEASURED.with(|c| c.set(was));
+    }
+}
+
 /// `Walk::measure_text` outside the walk, with the walk's faces.
 struct FaceText;
 
 impl walk::AutoText for FaceText {
     fn measure_text(&mut self, d: &Document, r: Ref, wrap: f32, scale: f32, clip: f32) -> egui::Vec2 {
+        if TEXT_UNMEASURED.with(|c| c.get()) {
+            return egui::Vec2::ZERO;
+        }
         let mut text = text_prop(d, r, "Text");
         if text.is_empty() && d.class_of(r).is_some_and(|c| c == "TextBox") {
             text = text_prop(d, r, "PlaceholderText");

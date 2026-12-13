@@ -45,6 +45,8 @@ mod actor_scheduler;
 
 #[path = "runtime_ext.rs"]
 pub mod ext;
+#[path = "runtime_server_gui.rs"]
+pub mod server_gui;
 #[path = "stubs.rs"]
 pub mod stubs;
 #[path = "editable.rs"]
@@ -585,6 +587,8 @@ side {
     pub(crate) pivot_cache: std::cell::Cell<(Ref, u64, Xform)>,
     /// 1-entry cache for offline `GuiBase2d.AbsoluteSize/Position/Rotation` when `gui_layout_gen == 0`.
     pub(crate) abs_fast_cache: Option<(Ref, u64, [u32; 2], ext::DeviceInput, u64, ext::AbsBox)>,
+    /// A play server's GUI layout on demand (`server_gui`).
+    pub(crate) server_gui: server_gui::ServerGui,
     /// The simulated device and its pad as scripts last saw them
     /// (`ext::fire_device_changes`), and a CurrentScreenOrientation change
     /// due next frame.
@@ -2201,6 +2205,7 @@ impl World {
             device_seen: None,
             pivot_cache: std::cell::Cell::new((Ref::none(), u64::MAX, Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY })),
             abs_fast_cache: None,
+            server_gui: Default::default(),
             pad_seen: None,
             orientation_due: false,
             kbm_seen: None,
@@ -15943,6 +15948,14 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             self.resume_ended_child_waits();
         }
         drop(_st);
+        // A play server lays out the GUI trees scripts read after the
+        // frame's waits, so the style pass that takes their changes sees the
+        // layout (REE server style_queries "min half the gui ... active
+        // true"); its Changed handlers run with the deferred work
+        // (`server_gui`).
+        if let Err(e) = server_gui::step(lua) {
+            report(lua, &e);
+        }
         // On the server a timer's style changes are visible to its deferred
         // work, not to code still running inside that timer.
         let server_styles = lua.app_data_ref::<World>().is_some_and(|w| w.side == Side::Server && w.mode == RunMode::Play);

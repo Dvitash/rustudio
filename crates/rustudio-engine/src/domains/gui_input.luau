@@ -2472,11 +2472,10 @@ local function query_active(q, screen)
     return true
 end
 -- A query is active against its GuiBase2d parent's size while inside the
--- DataModel. A server's queries see a GUI no script has read as 0, 0 (REE
--- server style_queries "Small max 50 in F | active true", "Wide min 150, F
--- 160x50 | active false", every AspectRatioRange holds); a server lays a
--- tree out once a script reads it ("min half the gui ... active true"),
--- which rustudio does not track yet, so a server's queries always see 0, 0.
+-- DataModel. A server's queries see the size its last frame's layout gave
+-- (REE server style_queries: a GUI no script has read is 0, 0, "Small max 50
+-- in F | active true", "Wide min 150, F 160x50 | active false"; once a script
+-- read the tree, "min half the gui ... active true"; `runtime::server_gui`).
 local query_server_only
 local function compute_query_active(q)
     local parent = q.Parent
@@ -2485,7 +2484,7 @@ local function compute_query_active(q)
         local rs = svc("RunService")
         query_server_only = rs:IsServer() and not rs:IsClient()
     end
-    return query_active(q, if query_server_only then Vector2.zero else parent.AbsoluteSize)
+    return query_active(q, if query_server_only then G.server_laid_size(parent) else parent.AbsoluteSize)
 end
 
 local NO_TOKEN = {}

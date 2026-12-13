@@ -6884,6 +6884,9 @@ fn abs_memo_holds(w: &World, m: &AbsMemo) -> bool {
 /// time.)
 pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
     let _styled = crate::gui::enter_styled(w.d().id);
+    // (a play server measures no text: AutomaticSize grows by none, REE
+    // server gui_server "text 80 10 ... automatic 0 0 @ 5 100")
+    let _untexted = super::server_gui::on_demand(w).then(crate::gui::text_unmeasured);
     abs_scan(w);
     if w.input.gui_layout_gen == 0 {
         return abs_compute(w, r, None);
@@ -8552,6 +8555,9 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
                 Some(Variant::Vector2(v)) => ([0.0, 0.0], [v.x, v.y]),
                 _ => ([0.0, 0.0], [800.0, 600.0]),
             },
+            // A server has no camera to project one with: 0 x 0 (REE server
+            // gui_server "billboard 0 0 @ 0 0 frame 30 30 @ 3 4").
+            "BillboardGui" if super::server_gui::on_demand(w) && !w.input.gui_layout.contains_key(&r) => ([0.0; 2], [0.0; 2]),
             // A BillboardGui's canvas comes from its drawn camera projection
             // once rendered; before first draw, use pixel Size or screen.
             "BillboardGui" => {
@@ -8895,6 +8901,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 // (what the script saw: a later layout that differs fires Changed)
                 w.abs_seen.insert(r, b);
             }
+            super::server_gui::note_read(&mut w, r);
             b
         };
         return Ok(Some(match key {
@@ -8924,6 +8931,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         let size = {
             let mut w = world(lua)?;
             let size = content_size_now(&mut w, r);
+            super::server_gui::note_read(&mut w, r);
             // (what the script saw: a later layout that differs fires Changed)
             w.abs_seen.insert(r, AbsBox { pos: [0.0; 2], size, rot: 0.0 });
             size
@@ -8965,6 +8973,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             // REE gui_server, style_values, text_fit's --server note); the
             // edit DataModel measures it.
             let t = if w.side == Side::Server && w.mode != crate::runtime::RunMode::Edit { [0.0; 2] } else { text_bounds_read(&mut w, r) };
+            super::server_gui::note_read(&mut w, r);
             // (what the script saw: a later layout that differs fires Changed)
             if w.text_listening.contains(&r) {
                 w.text_seen.insert(r, t);
