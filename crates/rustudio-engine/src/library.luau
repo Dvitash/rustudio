@@ -2512,7 +2512,10 @@ function M.GetPartsObscuringTarget(self, ...)
     if type(points) ~= "table" or (#points == 0 and next(points) ~= nil) then
         error("Unable to cast " .. cas_cast_name(points) .. " to Array", 0)
     end
-    -- Parts hit between the camera and each point (Invisicam).
+    -- Parts hit between the camera and each point (Invisicam): the ray again
+    -- from the camera past every part it found, so parts tied with one (a
+    -- coincident face) are listed too, in the order the ray takes its ties
+    -- (REE grid_order "ties ... obscuring A,C,B").
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = clean_ignore
@@ -2520,12 +2523,12 @@ function M.GetPartsObscuringTarget(self, ...)
     local from = self.CFrame.Position
     for _, p in points do
         if typeof(p) ~= "Vector3" then continue end
-        local origin = from
-        for _ = 1, 16 do
-            local r = workspace:Raycast(origin, p - origin, params)
-            if not r then break end
-            if not seen[r.Instance] then seen[r.Instance] = true; table.insert(out, r.Instance) end
-            origin = r.Position + (p - origin).Unit * 0.01
+        while true do
+            local r = workspace:Raycast(from, p - from, params)
+            if not r or seen[r.Instance] then break end
+            seen[r.Instance] = true
+            table.insert(out, r.Instance)
+            params:AddToFilter(r.Instance)
         end
     end
     return out
