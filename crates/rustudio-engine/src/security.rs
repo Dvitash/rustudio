@@ -1680,7 +1680,7 @@ fn maybe_restricted(key: &str) -> bool {
 /// checked by the prelude's Signal.
 pub fn index_hook(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Option<Value>> {
     if !maybe_restricted(key) {
-        return Ok(None);
+        return lower_alias_gate(lua, r, key);
     }
     let (class, _) = inst_class(lua, r)?;
     let Some(rule) = rule(class.as_str(), key) else { return Ok(None) };
@@ -1762,8 +1762,9 @@ fn event_check(lua: &Lua, (inst, name, verb): (LInst, String, String)) -> mlua::
     checked(lua, r.map(|_| MultiValue::new()))
 }
 
-/// A restricted method as a script sees it: an unnamed C function that
-/// checks whoever calls it, then calls the real member.
+/// A restricted method as a script sees it: a C function named after the
+/// method (`debug.info(f, "n")`, REE tools/parity/expected/selection_terrain.txt
+/// `sel Get`) that checks whoever calls it, then calls the real member.
 fn gate(lua: &Lua, rule: &'static Rule, key: &str) -> mlua::Result<Function> {
     let cache_key = format!("{}.{}", rule.class, key);
     let cache: Table = match lua.named_registry_value::<Table>("rs_sec_gates") {
@@ -1793,9 +1794,53 @@ fn gate(lua: &Lua, rule: &'static Rule, key: &str) -> mlua::Result<Function> {
         })();
         checked(lua, r)
     })?;
-    let f = crate::cmeta::wrap(lua, inner, true)?;
+    let f = crate::cmeta::wrap_named_with(lua, key, inner, true)?;
     cache.raw_set(cache_key, f.clone())?;
     Ok(f)
+}
+
+/// `inst.getPlatform`: a key whose first letter is lower case reaches the
+/// capitalized method when the class has no member of its own by that name,
+/// so a restricted method is gated under its own name and is the same
+/// function (`Selection.get` is `Selection.Get`, `UserInputService.getPlatform`
+/// is `GetPlatform`; `Selection.remove` stays Instance's `remove`: REE
+/// tools/parity/expected/selection_terrain.txt, user_input_platform.txt).
+fn lower_alias_gate(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Option<Value>> {
+    let (class, _) = inst_class(lua, r)?;
+    let mut buf = [0u8; 64];
+    let Some((cap, rule)) = lower_alias_rule(class.as_str(), key, &mut buf) else { return Ok(None) };
+    if check(lua, "call", cap, None, rule.read).is_ok() {
+        return Ok(None);
+    }
+    gate(lua, rule, cap).map(|f| Some(Value::Function(f)))
+}
+
+/// Whether `class.key` is such a lower-case name of a restricted method (the
+/// member routes mark it restricted so the index hook sees it).
+pub fn lower_alias_restricted(class: &str, key: &str) -> bool {
+    lower_alias_rule(class, key, &mut [0u8; 64]).is_some()
+}
+
+/// The capitalized name (in `buf`) and restricted method rule `key` reaches.
+fn lower_alias_rule<'a>(class: &str, key: &str, buf: &'a mut [u8; 64]) -> Option<(&'a str, &'static Rule)> {
+    let bytes = key.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_lowercase) || bytes.len() > buf.len() {
+        return None;
+    }
+    buf[..bytes.len()].copy_from_slice(bytes);
+    buf[0] = buf[0].to_ascii_uppercase();
+    let cap = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+    if !maybe_restricted(cap) {
+        return None;
+    }
+    let rule = rule(class, cap)?;
+    if rule.not_scriptable || !matches!(rule.kind, MKind::Function) {
+        return None;
+    }
+    if rustudio_core::api::get().is_some_and(|api| api.lookup(class, key).is_some()) {
+        return None;
+    }
+    Some((cap, rule))
 }
 
 /// Globals for the prelude and library (captured into locals there, then

@@ -258,7 +258,8 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         acts: ext::write_acts(c, canon) || domains::write_acts(c, canon),
     });
     let mut domains_bits = domains::claims(c, key);
-    let restricted = security::restricted_names().is_some_and(|n| n.contains(key)) && security::rule(c, key).is_some();
+    let restricted = (security::restricted_names().is_some_and(|n| n.contains(key)) && security::rule(c, key).is_some())
+        || security::lower_alias_restricted(c, key);
     // Exclude verified false-positive literal matches from build.rs member_claims
     // (plain reflected properties that no domain/ext `prop_get` or `newindex` answers).
     let plain_basepart_read = c != "Terrain" && doc::is_a(c, "BasePart")

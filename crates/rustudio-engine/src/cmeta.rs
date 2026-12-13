@@ -354,11 +354,16 @@ pub fn wrap(lua: &Lua, inner: Function, checked: bool) -> mlua::Result<Function>
 /// `mlua::Error` failures into clean Roblox-style string errors without
 /// leaking `"runtime error: ..."` or mlua stack tracebacks into `pcall`.
 pub fn wrap_named(lua: &Lua, name: &str, inner: Function) -> mlua::Result<Function> {
+    wrap_named_with(lua, name, inner, false)
+}
+
+/// `wrap_named`, with `wrap`'s `checked` convention for `inner`.
+pub fn wrap_named_with(lua: &Lua, name: &str, inner: Function, checked: bool) -> mlua::Result<Function> {
     let errtext = error_text(lua)?;
     let cname = CString::new(name).unwrap_or_default();
     unsafe {
         lua.exec_raw::<Function>(
-            (inner, errtext, false, Value::Nil, false, Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil),
+            (inner, errtext, checked, Value::Nil, false, Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil),
             |l| {
                 ffi::lua_pushcclosurek(l, meta_trampoline, cname.as_ptr(), 10, None);
             },
