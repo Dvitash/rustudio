@@ -9425,9 +9425,15 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             }
         }
         ("Humanoid", "WalkToPoint") => {
-            if let Some(p) = opt_ud::<LVector3>(value) {
-                world(lua)?.requests.move_to.push((r, p.0));
+            let Some(p) = opt_ud::<LVector3>(value) else { return Ok(false) };
+            // The point it already holds (the origin when never set) changes
+            // nothing and starts no walk (REE tools/parity/expected/humanoid_move_to.txt:
+            // "WalkToPoint the same").
+            let held = rustudio_render::scene::vec3_of(world(lua)?.d().prop(r, "WalkToPoint")).unwrap_or(Vec3::ZERO);
+            if held == p.0 {
+                return Ok(true);
             }
+            world(lua)?.requests.move_to.push((r, p.0));
             Ok(false)
         }
         // GUI property clamps (matching Roblox studio style_clamps parity).
