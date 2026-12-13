@@ -157,13 +157,16 @@ end
 for _,class in {'MemoryStoreHashMap','MemoryStoreSortedMap'} do
     local sorted=class=='MemoryStoreSortedMap'
     wrap(class,'GetAsync',function(self,k) key(k);consume(1);task.wait();local d=data(self);local r=d[k];if not r then return nil end;if sorted then return copy(r.value),r.sortKey end;return copy(r.value) end)
-    wrap(class,'SetAsync',function(self,k,v,ttl,sk) key(k);expiration(ttl);local value=copy(v);sortKey(sk);consume(1);task.wait();local d=data(self);local existed=d[k]~=nil;put(d,k,value,ttl,sorted and sk or nil,class);return existed end)
+    -- (the nesting check first: remote_xfer::check_nesting, REE table_depth
+    -- "sortedmap-set deepest 300", "sortedmap-update deepest 295")
+    wrap(class,'SetAsync',function(self,k,v,ttl,sk) key(k);expiration(ttl);__rs_nesting(v,1);local value=copy(v);sortKey(sk);consume(1);task.wait();local d=data(self);local existed=d[k]~=nil;put(d,k,value,ttl,sorted and sk or nil,class);return existed end)
     wrap(class,'RemoveAsync',function(self,k) key(k);consume(1);task.wait();local d=data(self);d[k]=nil end)
     wrap(class,'UpdateAsync',function(self,k,fn,ttl)
         key(k);expiration(ttl);if type(fn)~='function' then error('Unable to cast value to Function',0) end;consume(1);task.wait()
         while true do
             local d=data(self);local before=d[k];local ok,v,sk=pcall(fn,before and copy(before.value),before and before.sortKey);if not ok then error('TransformCallbackFailed: Failed to invoke transformation function.',0)end
             if v==nil then return nil end
+            __rs_nesting(v,6)
             consume(1);if d[k]==before then put(d,k,v,ttl,sorted and sk or nil,class);if sorted then return copy(v),sk end;return copy(v) end
         end
     end)
@@ -203,7 +206,7 @@ wrap('MemoryStoreHashMap','ListItemsAsync',function(self,n)
 end)
 wrap('MemoryStoreQueue','AddAsync',function(self,v,ttl,priority)
     expiration(ttl);priority=priority or 0;if type(priority)~='number' or priority~=priority or math.abs(priority)==math.huge then error('InvalidRequest: Invalid priority.',0) end
-    local value=copy(v);consume(1);task.wait();local d=data(self);serial+=1;local bytes=valueBytes(value);reserve(d,serial,bytes,'MemoryStoreQueue');d[serial]={value=value,bytes=bytes,priority=priority,sequence=serial,expires=now()+expiration(ttl),invisibleUntil=0}
+    __rs_nesting(v,1);local value=copy(v);consume(1);task.wait();local d=data(self);serial+=1;local bytes=valueBytes(value);reserve(d,serial,bytes,'MemoryStoreQueue');d[serial]={value=value,bytes=bytes,priority=priority,sequence=serial,expires=now()+expiration(ttl),invisibleUntil=0}
 end)
 wrap('MemoryStoreQueue','ReadAsync',function(self,n,allOrNothing,timeout)
     count(n,100);timeout=timeout or -1;if type(timeout)~='number' or timeout~=timeout or timeout< -1 then error('InvalidRequest: Invalid wait timeout.',0) end
@@ -237,7 +240,7 @@ mod tests {
     fn setup(local: bool) -> Lua {
         let lua = Lua::new();
         lua.load(r#"
-__rs_lua_methods={}; game={PlaceId=0,GetService=function()return {IsServer=function()return true end}end};clock=0;task={wait=function()end}
+__rs_lua_methods={}; game={PlaceId=0,GetService=function()return {IsServer=function()return true end}end};clock=0;task={wait=function()end};function __rs_nesting()end
 function create(class)return setmetatable({ClassName=class},{__index=function(_,k)return __rs_lua_methods[k]end})end
 function register(obj,pages)obj.pages=pages end
 function now()return clock end

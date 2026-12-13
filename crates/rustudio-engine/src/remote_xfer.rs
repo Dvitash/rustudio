@@ -744,6 +744,41 @@ pub fn export(v: &Value) -> mlua::Result<Xfer> {
     export_inner(v, 1, true, &mut active, &mut tally)
 }
 
+/// The stack-height and cycle checks alone, as a data store, a memory store
+/// or MessagingService makes them before looking at what the tables hold:
+/// the outermost table sits at slot `height` (1 for SetAsync, so an array 300
+/// deep and a dictionary 150; 6 for an UpdateAsync callback's result; 4 for
+/// PublishAsync: REE table_depth "datastore-set deepest 300", "datastore-
+/// update deepest 295", "messaging deepest 297", "datastore-set-function-
+/// then-deep error Max lua stack size reached", "sortedmap-ring error tables
+/// cannot be cyclic").
+pub fn check_nesting(v: &Value, height: usize) -> mlua::Result<()> {
+    fn walk(v: &Value, height: usize, root: bool, active: &mut Vec<usize>) -> mlua::Result<()> {
+        let Value::Table(t) = v else { return Ok(()) };
+        if !root && height > MAX_TABLE_DEPTH {
+            return Err(rt_err("Max lua stack size reached"));
+        }
+        let id = t.to_pointer() as usize;
+        if active.contains(&id) {
+            return Err(rt_err("tables cannot be cyclic"));
+        }
+        active.push(id);
+        let len = t.raw_len();
+        if len >= 1 {
+            for i in 1..=len {
+                walk(&t.raw_get::<Value>(i)?, height + 1, false, active)?;
+            }
+        } else {
+            for pair in t.clone().pairs::<Value, Value>() {
+                walk(&pair?.1, height + 2, false, active)?;
+            }
+        }
+        active.pop();
+        Ok(())
+    }
+    walk(v, height, true, &mut Vec::new())
+}
+
 /// Converts a sequence of Lua remote arguments, reusing one stack-allocated
 /// `ActiveTables` across all arguments.
 pub fn export_args<'a>(it: impl Iterator<Item = &'a Value>) -> mlua::Result<Vec<Xfer>> {
