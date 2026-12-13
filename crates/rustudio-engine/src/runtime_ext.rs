@@ -8321,7 +8321,11 @@ fn content_size_now(w: &mut World, r: Ref) -> [f32; 2] {
 
 fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
     let d = w.d();
-    let screen = if w.input.view_size[0] > 0.0 {
+    // A server has no window: its ScreenGuis lay out on 800 x 600 (Studio
+    // 0.747, REE gui_server).
+    let screen = if w.side == Side::Server {
+        [800.0, 600.0]
+    } else if w.input.view_size[0] > 0.0 {
         w.input.view_size
     } else {
         [1265.0, 836.0]
@@ -8339,10 +8343,27 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
         // ignores it), a SurfaceGui its CanvasSize.
         // (no top bar in the edit DataModel: a ScreenGui there, in CoreGui
         // or StarterGui, is the whole view: )
-        let inset = if w.mode == crate::runtime::RunMode::Edit { 0.0 } else { mech::GUI_TOP_INSET };
+        let inset = if w.mode == crate::runtime::RunMode::Edit || w.side == Side::Server { 0.0 } else { mech::GUI_TOP_INSET };
         // A plugin's dock widget: its panel's content, 0 x 0 while closed.
         if doc::is_a(&i.class, "PluginGui") {
             return ([0.0, 0.0], w.input.gui_layout.get(&r).filter(|_| matches!(d.prop(r, "Enabled"), Some(Variant::Bool(true)))).map_or([0.0, 0.0], |b| b.size));
+        }
+        // A ScreenGui no player sees (outside every PlayerGui and CoreGui, or
+        // any on a server) lays out on a bare 800 x 600 screen with no inset
+        // (Studio 0.747: REE gui_server, gui_layout "loose", path2d).
+        if i.class == "ScreenGui" && w.mode != crate::runtime::RunMode::Edit {
+            let mut shown = false;
+            let mut cur = i.parent();
+            while let Some(p) = d.dom.get_by_ref(cur) {
+                if matches!(p.class.as_str(), "PlayerGui" | "CoreGui") {
+                    shown = true;
+                    break;
+                }
+                cur = p.parent();
+            }
+            if w.side == Side::Server || !shown {
+                return ([0.0, 0.0], [800.0, 600.0]);
+            }
         }
         return match i.class.as_str() {
             // None on a device with a notch: the whole screen, under it
