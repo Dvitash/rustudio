@@ -964,7 +964,11 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             }
         }
         if next.is_none() && cur_state != "Dead" {
-            if ((lived && health <= 0.0) || lost_neck) && !dead_disabled && (moves || side == Side::Server) {
+            // A server kills the Humanoids it does not simulate too, but only
+            // with a root part: one with none stays alive at 0 health
+            // (REE tools/parity/expected/humanoid_root.txt).
+            let decides = moves || (side == Side::Server && root.is_some());
+            if ((lived && health <= 0.0) || lost_neck) && !dead_disabled && decides {
                 next = Some("Dead");
             } else if root.is_some() {
                 if jump_set
@@ -1147,33 +1151,14 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
         }
         "TakeDamage" => {
             let amount = hum_float_arg(lua, args, 1)?;
-            let (server_rootless, protected, old_h) = {
+            // A server's Humanoid with no root part takes damage as a client's
+            // does: unclamped, a ForceField protecting only from a root part up,
+            // no Died (REE tools/parity/expected/humanoid_damage.txt, both modes).
+            let (protected, old_h) = {
                 let w = world(lua)?;
                 let d = w.d();
-                let rootless = w.side == Side::Server && hum_root(d, this).is_none();
-                (rootless, hum_protected(d, this), hum_health(d, this))
+                (hum_protected(d, this), hum_health(d, this))
             };
-            if server_rootless {
-                // Preserve existing server rootless unit tests (runtime.rs).
-                let shielded = {
-                    let w = world(lua)?;
-                    let d = w.d();
-                    d.dom.get_by_ref(this).map(|i| i.parent())
-                        .is_some_and(|p| d.find_child(p, "ForceField").is_some())
-                };
-                if !shielded && old_h > 0.0 {
-                    let next = (old_h - amount).clamp(0.0, hum_max_health(world(lua)?.d(), this));
-                    store_prop(lua, this, "Health", Variant::Float32(next))?;
-                    if next != old_h {
-                        world(lua)?.fire(this, "HealthChanged", vec![Value::Number(f64::from(next))]);
-                        if next <= 0.0 {
-                            world(lua)?.died.push(this);
-                            world(lua)?.fire(this, "Died", vec![]);
-                        }
-                    }
-                }
-                return Ok(MultiValue::new());
-            }
             if !protected {
                 let hurt = old_h - amount;
                 let changed = if hurt.is_nan() && old_h.is_nan() { false } else { hurt != old_h };
@@ -1463,13 +1448,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
     match (class, key) {
         ("Humanoid", "Health") => {
-            let server_rootless = {
-                let w = world(lua)?;
-                w.side == Side::Server && hum_root(w.d(), r).is_none()
-            };
-            if server_rootless {
-                return Ok(false);
-            }
             let n = match value {
                 Value::Number(v) => *v as f32,
                 Value::Integer(v) => *v as f32,
@@ -1493,13 +1471,6 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             Ok(true)
         }
         ("Humanoid", "MaxHealth") => {
-            let server_rootless = {
-                let w = world(lua)?;
-                w.side == Side::Server && hum_root(w.d(), r).is_none()
-            };
-            if server_rootless {
-                return Ok(false);
-            }
             let n = match value {
                 Value::Number(v) => *v as f32,
                 Value::Integer(v) => *v as f32,

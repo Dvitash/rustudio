@@ -21531,7 +21531,12 @@ mod weld_offset_tests {
             ),
         );
         let bandit = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Bandit"));
-        d.dom.insert(bandit, InstanceBuilder::new("Humanoid").with_name("Humanoid"));
+        // A rootless Humanoid does not die from damage (REE humanoid_damage):
+        // with its state machine off, ChangeState(Dead) kills it at once.
+        d.dom.insert(
+            bandit,
+            InstanceBuilder::new("Humanoid").with_name("Humanoid").with_property("EvaluateStateMachine", false),
+        );
         let reg = d.dom.insert(
             bandit,
             InstanceBuilder::new("Script").with_name("Reg").with_property(
@@ -21565,7 +21570,7 @@ mod weld_offset_tests {
                 local H = require(game.ServerScriptService.Handler)
                 wait(0.05)
                 -- Kill #1
-                workspace.Bandit.Humanoid:TakeDamage(999)
+                workspace.Bandit.Humanoid:ChangeState(Enum.HumanoidStateType.Dead)
                 wait(0.25)
                 local count1 = 0
                 for _, c in ipairs(workspace:GetChildren()) do
@@ -21577,7 +21582,7 @@ mod weld_offset_tests {
                 local leaksAfterWait = H.leaks
                 local bg2 = Bg.ticks
                 -- Kill #2 (verifies respawned bandit still respawns once)
-                workspace.Bandit.Humanoid:TakeDamage(999)
+                workspace.Bandit.Humanoid:ChangeState(Enum.HumanoidStateType.Dead)
                 wait(0.25)
                 local count2 = 0
                 for _, c in ipairs(workspace:GetChildren()) do
@@ -21800,57 +21805,6 @@ mod weld_offset_tests {
         assert_eq!(line(&out, "INVOKE"), "1 0", "{out:?}");
         assert_eq!(line(&out, "YIELD_REQ"), "none YIELD_OK", "{out:?}");
         assert_eq!(line(&out, "RENDER_STEP"), "true 0 true 1 1", "{out:?}");
-    }
-
-    #[test]
-    fn humanoid_died_and_health_changed_do_not_refire_when_already_dead() {
-        let mut d = Document::new_place();
-        let ws = d.find_child(d.dom.root_ref(), "Workspace").unwrap();
-        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
-        let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Bandit"));
-        let hum = d.dom.insert(
-            model,
-            InstanceBuilder::new("Humanoid")
-                .with_name("Humanoid")
-                .with_property("MaxHealth", 60.0f32)
-                .with_property("Health_XML", 60.0f32),
-        );
-        let script = d.dom.insert(
-            sss,
-            InstanceBuilder::new("Script").with_name("Test").with_property(
-                "Source",
-                r#"
-                local h = workspace.Bandit.Humanoid
-                local died, changed = 0, {}
-                h.Died:Connect(function() died += 1 end)
-                h.HealthChanged:Connect(function(v) table.insert(changed, v) end)
-
-                -- Same value write does not fire HealthChanged
-                h.Health = 60
-                -- Non-lethal hit
-                h:TakeDamage(25)
-                -- Lethal hit
-                h:TakeDamage(100)
-                -- Extra hits / writes on the dead corpse must not re-fire Died or HealthChanged
-                h:TakeDamage(100)
-                h:TakeDamage(-25)
-                h.Health = 0
-                h.Health = -50
-
-                print("HUM", died, #changed, changed[1], changed[2], h.Health)
-                "#
-                .to_string(),
-            ),
-        );
-        let rt = Runtime::new().unwrap();
-        rt.enter(World::new(d, RunMode::Play));
-        rt.bind_globals().unwrap();
-        rt.run_script(script);
-        rt.dispatch();
-        let w = rt.leave();
-        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
-        assert_eq!(line(&w.output, "HUM"), "1 2 35 0 0", "{:?}", w.output);
-        assert_eq!(w.died, vec![hum]);
     }
 
     #[test]
