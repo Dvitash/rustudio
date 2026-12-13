@@ -14315,7 +14315,13 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     if t.is_empty() || matches!(t.front(), Some(Value::Nil)) {
                         Ok(Value::Number(rustudio_core::sim_clock::epoch_secs().floor()))
                     } else {
-                        orig.call::<Value>(t)
+                        // (its argument errors carry the caller's position, as
+                        // Luau's own: REE engine_functions "pcall os.time error
+                        // @367: invalid argument #1 to 'time'")
+                        orig.call::<Value>(t).map_err(|e| match e {
+                            mlua::Error::RuntimeError(m) => rt_err(format!("{}{m}", crate::cmeta::LOCATED)),
+                            other => other,
+                        })
                     }
                 })?;
                 os.set("time", crate::cmeta::wrap_named(lua, "time", time_wrapped)?)?;
