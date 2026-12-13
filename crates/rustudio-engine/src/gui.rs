@@ -1159,6 +1159,10 @@ pub struct Gui {
     /// document (an image still loading, a caret, particles, the 3D view
     /// behind a UIBlur…): that GUI is walked again next frame.
     no_cache: Option<&'static str>,
+    /// The last `family` lookup stood in egui's default font for a face still
+    /// loading or not usable until the next pass: what text it lays out is
+    /// drawn this frame but not measured for scripts (`Walk::text`).
+    face_pending: bool,
     /// Images the current walk drew without (still downloading, decoding,
     /// or waiting for a decode slot), with the object that asked for each.
     walk_waits: Vec<(String, Ref)>,
@@ -3470,13 +3474,16 @@ impl Gui {
     }
 
     /// The egui family for a font (Studio's file for the nearest available
-    /// face); egui's default font until the file has been added (next frame).
+    /// face); egui's default font until the file has been added (next frame),
+    /// with `face_pending` set while that default stands in for a face that
+    /// is loading or being added.
     fn family(
         &mut self,
         ctx: &egui::Context,
         store: &mut AssetStore,
         font: &(String, u32, bool),
     ) -> FontFamily {
+        self.face_pending = false;
         // face_file stats every face's file: once per face, not per text
         // object per frame (60 µs each, most of Place B's GUI walk). A face
         // not here yet is looked for again a second later.
@@ -3508,7 +3515,10 @@ impl Gui {
         if let Some(name) = self.fonts.get(&path) {
             let fam = FontFamily::Name(name.clone().into());
             let ready = ctx.fonts(|f| f.definitions().families.contains_key(&fam));
-            if !ready { self.no_cache = Some("font not ready"); }
+            if !ready {
+                self.no_cache = Some("font not ready");
+                self.face_pending = true;
+            }
             return if ready { fam } else { FontFamily::Proportional };
         }
         if self.fonts_failed.contains(&path) {
@@ -3518,6 +3528,7 @@ impl Gui {
             Fetch::Ready(b) => b,
             Fetch::Pending => {
                 self.no_cache = Some("font loading");
+                self.face_pending = true;
                 return FontFamily::Proportional;
             }
             Fetch::Unavailable(_) => {
@@ -3529,6 +3540,7 @@ impl Gui {
         };
         let name = format!("rbx:{path}");
         register_font_ligatures(&name, &bytes);
+        register_face_bytes(&name, &bytes);
         let family = FontFamily::Name(name.clone().into());
         ctx.add_font(egui::epaint::text::FontInsert::new(
             &name,
@@ -3556,6 +3568,7 @@ impl Gui {
         text_fonts_changed();
         // (the face is used from the next frame)
         self.no_cache = Some("font added");
+        self.face_pending = true;
         FontFamily::Proportional
     }
 
@@ -5585,6 +5598,71 @@ fn register_font_ligatures(family_name: &str, bytes: &[u8]) {
     guard.get_or_insert_with(HashMap::new).insert(family_name.to_string(), ligs);
 }
 
+/// Font bytes of the faces `Gui::family` added, by family name, for their
+/// ellipsis' hinted advance (`hinted_ellipsis_px`).
+static FACE_BYTES: std::sync::Mutex<Option<HashMap<String, Arc<Vec<u8>>>>> = std::sync::Mutex::new(None);
+/// `hinted_ellipsis_px` by family name and whole device px text size.
+static HINTED_ELLIPSIS: std::sync::Mutex<Option<HashMap<(String, i64), Option<f32>>>> = std::sync::Mutex::new(None);
+
+fn register_face_bytes(family_name: &str, bytes: &Arc<Vec<u8>>) {
+    let mut guard = FACE_BYTES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(family_name.to_string(), bytes.clone());
+}
+
+/// How many whole device px TextTruncate's ellipsis advances by in `family`
+/// at text size `ts` (logical px). Roblox draws whole-pixel text, and the
+/// ellipsis advances by FreeType's hinted advance rather than its rounded
+/// one (RUR native/src/engine/text/layout.rs `TextEngine::ellipsis`:
+/// SourceSansPro at 30 px is 24 px where the advance rounds to 23; with it,
+/// truncated = the kept word's TextBounds + this advance in 159 of 159
+/// samples of data/studio/whole/ellipsis-1x.json). None for a face this has
+/// no bytes of or without U+2026: the caller's rounded advance then.
+pub(crate) fn hinted_ellipsis_px(family: &FontFamily, ts: f32, ppp: f32) -> Option<f32> {
+    let FontFamily::Name(name) = family else { return None };
+    // (the whole px size epaint lays Studio text out at, `studio_pixel_size`)
+    let px = ((ts * ppp + 1e-3).floor() as i64).max(1);
+    let key = (name.to_string(), px);
+    if let Some(found) = HINTED_ELLIPSIS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+        return *found;
+    }
+    let bytes = FACE_BYTES.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(name.as_ref())?.clone();
+    let advance = hinted_ellipsis(&bytes, px);
+    HINTED_ELLIPSIS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, advance);
+    advance
+}
+
+/// The hinted advance of a font's U+2026 at whole px size `px`, loaded as a
+/// Roblox client loads glyphs (RUR native/src/glyphs/r_interface_glyph.c): a
+/// size of px + 1 over the hhea line height (ascender − descender + line
+/// gap), FreeType's default hinting (the font's own TrueType bytecode), and
+/// the auto-hinter for TrueType outlines without bytecode (no fpgm, or
+/// maxSizeOfInstructions 0).
+fn hinted_ellipsis(bytes: &[u8], px: i64) -> Option<f32> {
+    use skrifa::outline::pen::NullPen;
+    use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, SmoothMode, Target};
+    use skrifa::raw::{types::Tag, TableProvider};
+    use skrifa::{instance::LocationRef, instance::Size, FontRef, MetadataProvider};
+    let font = FontRef::new(bytes).ok()?;
+    let glyph = font.charmap().map(0x2026u32)?;
+    let hhea = font.hhea().ok()?;
+    let height = f64::from(hhea.ascender().to_i16()) - f64::from(hhea.descender().to_i16()) + f64::from(hhea.line_gap().to_i16());
+    if height <= 0.0 {
+        return None;
+    }
+    let ppem = ((px + 1) as f64 * f64::from(font.head().ok()?.units_per_em()) / height) as f32;
+    let bytecode = font.table_data(Tag::new(b"fpgm")).is_some()
+        && font.maxp().ok().and_then(|m| m.max_size_of_instructions()).unwrap_or(0) > 0;
+    let engine = if font.table_data(Tag::new(b"glyf")).is_some() && !bytecode { Engine::Auto(None) } else { Engine::Interpreter };
+    let options = HintingOptions {
+        engine,
+        target: Target::Smooth { mode: SmoothMode::Normal, symmetric_rendering: true, preserve_linear_metrics: false },
+    };
+    let outlines = font.outline_glyphs();
+    let instance = HintingInstance::new(&outlines, Size::new(ppem), LocationRef::default(), options).ok()?;
+    let metrics = outlines.get(glyph)?.draw(DrawSettings::hinted(&instance, false), &mut NullPen).ok()?;
+    metrics.advance_width.map(f32::round)
+}
+
 pub(super) fn apply_font_ligatures<'a>(family: &FontFamily, text: &'a str) -> Cow<'a, str> {
     let FontFamily::Name(name) = family else { return Cow::Borrowed(text) };
     let guard = FONT_LIGATURES.lock().unwrap_or_else(|e| e.into_inner());
@@ -5663,6 +5741,7 @@ impl StandaloneFonts {
         }
         let name = format!("rbx:local:{id}");
         register_font_ligatures(&name, &bytes);
+        register_face_bytes(&name, &std::sync::Arc::new(bytes.clone()));
         let fam = FontFamily::Name(name.clone().into());
         self.defs.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
         let mut chain = Vec::with_capacity(1 + self.fallback_keys.len());
@@ -6015,10 +6094,11 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
     // TextTruncate AtEnd on an unwrapped plain line: the cut the walk draws.
     if !wrapped && !scaled && !rich && !text.contains('\n') && enum_u32(eff_prop(d, r, "TextTruncate")) == Some(1) {
         if let Some((dots, _)) = read_layout("\u{2026}", ts, line_height, ui_scale, legacy_scale, f32::INFINITY, false, &font) {
-            match walk::at_end_cut(&g, dots.rect.width(), size[0], ppp) {
+            let ellipsis = dots.job.sections.first().map_or((dots.rect.width() * ppp).round(), |s| walk::ellipsis_px(&s.format, dots.rect.width(), ppp));
+            match walk::at_end_cut(&g, ellipsis, size[0], ppp) {
                 Some(c) => w = c.width,
                 // (a box narrower than the ellipsis shows nothing)
-                None if (size[0].max(0.0) * ppp).floor() < (dots.rect.width() * ppp).round() && w > size[0] => w = 0.0,
+                None if (size[0].max(0.0) * ppp).floor() < ellipsis && w > size[0] => w = 0.0,
                 None => {}
             }
         }

@@ -2097,9 +2097,28 @@ impl Walk<'_, '_> {
             return egui::vec2(0.0, size);
         }
         let family = self.gui.family(self.ctx, self.input.store, &font);
+        let lh = num(d, r, "LineHeight", 1.0);
+        // A face still loading or added this frame (egui's default font stands
+        // in for it until the next pass): measured as a script's read measures
+        // it, so the first frame's AutomaticSize is the face's.
+        let read_measure = |text: &str| {
+            let plain = if !rich && !is_placeholder && max_vis >= 0 { textbox::limit_visible_graphemes(text, max_vis) } else { text };
+            read_layout(plain, size, lh, scale, legacy_scale, wrap_width(wrap.max(1.0), rich, ppp), rich, &font).map(|(g, custom)| {
+                let h = if custom && (lh - 1.0).abs() < 1e-4 {
+                    text_bound(g.rect.height())
+                } else {
+                    text_bound(text_rows_height(g.rows.len(), size, lh))
+                };
+                egui::vec2(if is_placeholder { 0.0 } else { text_bound(g.rect.width()) }, h)
+            })
+        };
+        if self.gui.face_pending {
+            if let Some(v) = read_measure(&text) {
+                return v;
+            }
+        }
         let k = self.em_per_size(&family);
         note_text_face(self.ctx, &font, &family, k);
-        let lh = num(d, r, "LineHeight", 1.0);
         let mut job = LayoutJob::default();
         let mut has_custom_size = false;
         if rich {
@@ -2124,6 +2143,11 @@ impl Walk<'_, '_> {
                     (family.clone(), k)
                 } else {
                     let fam = self.gui.family(self.ctx, self.input.store, &rf);
+                    if self.gui.face_pending {
+                        if let Some(v) = read_measure(&text) {
+                            return v;
+                        }
+                    }
                     let em = self.em_per_size(&fam);
                     note_text_face(self.ctx, &rf, &fam, em);
                     (fam, em)
@@ -4044,13 +4068,14 @@ impl Walk<'_, '_> {
     /// width (RUR native/src/engine/text/layout.rs `TextEngine::ellipsis`, from
     /// tools/studio/layout-probe-ellipsis3.luau on a Roblox 0.746 client:
     /// round(kept pen) + the ellipsis advance). None while the layout waits
-    /// for the frame's text budget.
-    fn at_end_galley(&mut self, mut job: LayoutJob, box_width: f32, ppp: f32) -> Option<Arc<egui::Galley>> {
+    /// for the frame's text budget; with the cut, the width it shows (the
+    /// ellipsis' hinted advance is not the one epaint lays out).
+    fn at_end_galley(&mut self, mut job: LayoutJob, box_width: f32, ppp: f32) -> Option<(Arc<egui::Galley>, Option<f32>)> {
         let ctx = self.ctx;
         job.wrap = egui::text::TextWrapping { max_width: f32::INFINITY, ..Default::default() };
         let whole = self.gui.text_fit.layout(ctx, job.clone())?;
         if job.sections.is_empty() || (whole.rect.width() * ppp).round() <= (box_width.max(0.0) * ppp).floor() {
-            return Some(whole);
+            return Some((whole, None));
         }
         let format = job.sections[0].format.clone();
         let mut dots_job = job.clone();
@@ -4062,12 +4087,13 @@ impl Walk<'_, '_> {
         cut.text.clear();
         cut.sections.clear();
         // (a box narrower than the ellipsis shows nothing)
-        if let Some(c) = at_end_cut(&whole, dots.rect.width(), box_width, ppp) {
+        let shown = at_end_cut(&whole, ellipsis_px(&format, dots.rect.width(), ppp), box_width, ppp);
+        if let Some(c) = &shown {
             let bytes = job.text.char_indices().nth(c.keep).map_or(job.text.len(), |(b, _)| b);
             cut.append(&job.text[..bytes], 0.0, format.clone());
             cut.append("\u{2026}", c.lead, format);
         }
-        self.gui.text_fit.layout(ctx, cut)
+        Some((self.gui.text_fit.layout(ctx, cut)?, Some(shown.map_or(0.0, |c| c.width))))
     }
 
     /// Text with its font, size (TextScaled, UITextSizeConstraint), wrapping,
@@ -4118,6 +4144,9 @@ impl Walk<'_, '_> {
         let max_vis = num(d, r, "MaxVisibleGraphemes", -1.0) as i32;
         let font = font_of(d, r);
         let family = self.gui.family(self.ctx, self.input.store, &font);
+        // (a face still loading or added this frame: egui's default font
+        // draws in its place, and scripts measure the face itself, `pending`)
+        let mut pending = self.gui.face_pending;
         // Disable RichText while a TextBox is actively focused for editing.
         let rich = boolp(d, r, "RichText", false) && !(is_textbox && focused);
         let wrapped = boolp(d, r, "TextWrapped", false);
@@ -4134,7 +4163,9 @@ impl Walk<'_, '_> {
         let alpha = me.alpha;
         let ui_scale = me.scale;
         let em_per_size = self.em_per_size(&family);
-        note_text_face(self.ctx, &font, &family, em_per_size);
+        if !pending {
+            note_text_face(self.ctx, &font, &family, em_per_size);
+        }
         let mut runs = if rich {
             let mut rlist = rich_runs(&text);
             if !is_placeholder && max_vis >= 0 {
@@ -4162,7 +4193,11 @@ impl Walk<'_, '_> {
                 } else {
                     let fam = self.gui.family(self.ctx, self.input.store, &rf);
                     let em = self.em_per_size(&fam);
-                    note_text_face(self.ctx, &rf, &fam, em);
+                    if self.gui.face_pending {
+                        pending = true;
+                    } else {
+                        note_text_face(self.ctx, &rf, &fam, em);
+                    }
                     let r_it = matches!(&fam, FontFamily::Name(n) if n.contains("Italic") || n.contains("Oblique"))
                         || (rf.2 && fam != family);
                     let h_b = rf.1 >= 600 && (font.1 >= 600 || fam != family);
@@ -4294,6 +4329,8 @@ impl Walk<'_, '_> {
             }
         }
         size = safe_font_size(size);
+        // (TruncateAtEnd's cut: the width it shows, `at_end_galley`)
+        let mut at_end_width = None;
         let galley = if fitted.is_none() {
             None
         } else {
@@ -4307,7 +4344,10 @@ impl Walk<'_, '_> {
                     }
                 })
             } else if trunc_mode == 1 && !wrapped && !scaled && !rich && !text.contains('\n') {
-                self.at_end_galley(build(size, false), rect.width(), ppp)
+                self.at_end_galley(build(size, false), rect.width(), ppp).map(|(g, w)| {
+                    at_end_width = w;
+                    g
+                })
             } else {
                 self.gui.text_fit.layout(ctx, build(size, wrapped || scaled))
             }
@@ -4601,7 +4641,7 @@ impl Walk<'_, '_> {
                 &text_down,
             );
         }
-        let full_w = text_bound(galley.rect.width());
+        let full_w = text_bound(at_end_width.unwrap_or(galley.rect.width()));
         let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());
         // (TextFits compares the text as laid out; TextBounds reads it rounded up)
         let raw_h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
@@ -4634,7 +4674,9 @@ impl Walk<'_, '_> {
         } else {
             (full_w, full_h)
         };
-        (Some([tb_w, tb_h]), fits)
+        // (drawn in a stand-in font: a TextBounds read measures the face, as
+        // it would before the walk drew it, `gui::text_bounds_now`)
+        (if pending { None } else { Some([tb_w, tb_h]) }, fits)
     }
 
     /// A ViewportFrame: the renderer draws its parts (vf_render.rs, through
@@ -4804,15 +4846,25 @@ fn flex_ratios(d: &Document, f: Ref) -> (f32, f32) {
     }
 }
 
+/// The whole device px TextTruncate's ellipsis advances by after text laid
+/// out in `format`, whose ellipsis alone lays out `dots` logical px wide: its
+/// hinted advance (`gui::hinted_ellipsis_px`), else that width rounded.
+pub(super) fn ellipsis_px(format: &egui::TextFormat, dots: f32, ppp: f32) -> f32 {
+    format
+        .studio_text_size
+        .and_then(|ts| crate::gui::hinted_ellipsis_px(&format.font_id.family, ts, ppp))
+        .unwrap_or_else(|| (dots * ppp).round())
+}
+
 /// TextTruncate AtEnd on an unwrapped plain line laid out whole as `whole`
-/// (one row) in a box `box_width` logical px wide, beside an ellipsis laid out
-/// `dots` logical px wide: None when the line fits the whole device px the box
-/// holds (`floor(box px)`, as Roblox's plain text) or the box is narrower than
-/// the ellipsis; else what it keeps (`at_end_keep`) and the width shown: the
-/// kept text to its whole-px pen, then the ellipsis as a pen of its own. The
-/// walk draws that cut (`Walk::at_end_galley`) and a TextBounds read before
-/// drawing measures it (`gui::text_bounds_now`).
-pub(super) fn at_end_cut(whole: &egui::Galley, dots: f32, box_width: f32, ppp: f32) -> Option<AtEndCut> {
+/// (one row) in a box `box_width` logical px wide, beside an ellipsis that
+/// advances `ellipsis` device px (`ellipsis_px`): None when the line fits the
+/// whole device px the box holds (`floor(box px)`, as Roblox's plain text) or
+/// the box is narrower than the ellipsis; else what it keeps (`at_end_keep`)
+/// and the width shown: the kept text to its whole-px pen, then the ellipsis
+/// as a pen of its own. The walk draws that cut (`Walk::at_end_galley`) and a
+/// TextBounds read before drawing measures it (`gui::text_bounds_now`).
+pub(super) fn at_end_cut(whole: &egui::Galley, ellipsis: f32, box_width: f32, ppp: f32) -> Option<AtEndCut> {
     let row = whole.rows.first()?;
     let limit = (box_width.max(0.0) * ppp).floor();
     // Whole-px pen positions (kerning included), so the kept text is as wide
@@ -4830,7 +4882,7 @@ pub(super) fn at_end_cut(whole: &egui::Galley, dots: f32, box_width: f32, ppp: f
             a
         })
         .collect();
-    let ellipsis = (dots * ppp).round();
+    let ellipsis = ellipsis.round();
     if last <= limit || limit < ellipsis {
         return None;
     }
@@ -4839,7 +4891,7 @@ pub(super) fn at_end_cut(whole: &egui::Galley, dots: f32, box_width: f32, ppp: f
     let exact = keep.checked_sub(1).map_or(0.0, |i| (row.glyphs[i].pos.x - x0 + row.glyphs[i].advance_width) * ppp);
     // (the kept text's own TextBounds: its pen rounded up to a whole px)
     let kept = (exact - 1e-3).ceil().max(0.0);
-    Some(AtEndCut { keep, lead: (kept - exact) / ppp, width: (kept + dots * ppp) / ppp })
+    Some(AtEndCut { keep, lead: (kept - exact) / ppp, width: (kept + ellipsis) / ppp })
 }
 
 /// What `at_end_cut` keeps of a line: `keep` characters, then the ellipsis
