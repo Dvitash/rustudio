@@ -8795,7 +8795,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     if key == "TextBounds" && matches!(class, "TextLabel" | "TextButton" | "TextBox") {
         let t = {
             let mut w = world(lua)?;
-            let t = text_bounds_read(&mut w, r);
+            // A server lays text out unmeasured: (0, 0) (Studio 0.747, REE
+            // gui_server, style_values, text_fit's --server note).
+            let t = if w.side == Side::Server { [0.0; 2] } else { text_bounds_read(&mut w, r) };
             // (what the script saw: a later layout that differs fires Changed)
             if w.text_listening.contains(&r) {
                 w.text_seen.insert(r, t);

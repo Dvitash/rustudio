@@ -543,6 +543,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     // Here rather than in gui_input.luau: a game's marquee polls it on
     // 277 labels every 0.5 s.)
     if key == "TextFits" && matches!(class, "TextLabel" | "TextButton" | "TextBox") {
+        // A server measures no text and answers false (REE gui_server).
+        if world(lua)?.side == crate::runtime::Side::Server {
+            return Ok(Some(Value::Boolean(false)));
+        }
         let drawn = world(lua)?.input.gui_layout.get(&r).and_then(|b| b.text.filter(|t| !(t[0] < 0.0)).map(|_| b.text_fits));
         if let Some(fits) = drawn {
             return Ok(Some(Value::Boolean(fits)));
