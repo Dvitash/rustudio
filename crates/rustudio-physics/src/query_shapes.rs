@@ -802,6 +802,9 @@ pub fn sweep_part(
     size: Vec3,
     kind: u8,
 ) -> Option<(f32, Vec3, Vec3)> {
+    // A truss is swept as its box (REE query_wedges "sphere T down -0.75 T
+    // pos 340.100 101.000 297.000").
+    let kind = if kind == TRUSS { BOX } else { kind };
     // Boxes exactly: parry's GJK cast drifts on big parts (a 0.4 sphere met
     // Laser Tag's 121×5×381 FLOOR up to 0.29 studs early at a grazing angle,
     // where Studio is exact).

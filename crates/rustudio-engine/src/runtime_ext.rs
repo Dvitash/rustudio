@@ -3617,7 +3617,7 @@ fn cast_swept_once(
                         return;
                     };
                     if kind == rustudio_physics::query_shapes::BOX
-                        && p.shape == rustudio_physics::query_shapes::BOX
+                        && matches!(p.shape, rustudio_physics::query_shapes::BOX | rustudio_physics::query_shapes::TRUSS)
                         && !p.mesh
                     {
                         let a = CastBox {
