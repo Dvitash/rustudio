@@ -5326,6 +5326,13 @@ pub(crate) fn table_key_name(lua: &Lua, table: &mlua::Table, k: &Value) -> mlua:
             let ok = matches!(it.next(), Some(Value::Boolean(true)));
             let first = it.next().unwrap_or(Value::Nil);
             if !ok {
+                // (a table or nil it raised is raised as itself: REE
+                // tools/parity/expected/table_keys.txt "json tostring error
+                // table: error the table raised: true")
+                if !matches!(first, Value::String(_) | Value::Integer(_) | Value::Number(_)) {
+                    lua.set_named_registry_value("__rs_raw_err", first)?;
+                    return Err(rt_err(crate::cmeta::RAW_ERROR));
+                }
                 let err_fn: mlua::Function = g.get("error")?;
                 let _: () = err_fn.call((first, 0))?;
                 return Err(rt_err("error"));
@@ -5390,9 +5397,16 @@ pub(crate) fn table_key_type_tag(k: &Value) -> String {
     }
 }
 
-fn table_key_type_tag_lua(lua: &Lua, k: &Value) -> String {
+pub(crate) fn table_key_type_tag_lua(lua: &Lua, k: &Value) -> String {
     if let Value::UserData(_) = k {
-        let tf = crate::cmeta::lua_typeof(lua, k);
+        let mut tf = crate::cmeta::lua_typeof(lua, k);
+        if tf == "userdata" {
+            // (the library's params types answer typeof themselves: REE
+            // tools/parity/expected/table_keys.txt "<RaycastParams>")
+            if let Ok(Value::String(s)) = lua.globals().get::<mlua::Function>("typeof").and_then(|f| f.call::<Value>(k.clone())) {
+                tf = s.to_string_lossy();
+            }
+        }
         if !tf.is_empty() && tf != "userdata" {
             return match tf.as_str() {
                 "EnumItem" => "token".into(),

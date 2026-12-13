@@ -11387,7 +11387,7 @@ pub(crate) mod table_copy {
                                         return Err(e);
                                     }
                                 };
-                                let tag = ext::table_key_type_tag(&k);
+                                let tag = ext::table_key_type_tag_lua(lua, &k);
                                 format!("<{tag}> ({text})")
                             }
                         };

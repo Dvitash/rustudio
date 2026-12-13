@@ -448,7 +448,9 @@ fn key_to_bytes(lua: &Lua, k: &Value) -> mlua::Result<Box<[u8]>> {
         }
         _ => {
             let text = crate::runtime::table_copy::raw_tostring_key(lua, k)?;
-            let tag = crate::runtime::ext::table_key_type_tag(k);
+            // (typeof names a script-made datatype: REE tools/parity/expected/
+            // table_keys.txt "key RaycastParams: fire ... <RaycastParams>")
+            let tag = crate::runtime::ext::table_key_type_tag_lua(lua, k);
             Ok(format!("<{tag}> ({text})").into_bytes().into_boxed_slice())
         }
     }
