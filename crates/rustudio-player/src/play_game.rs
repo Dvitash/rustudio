@@ -1406,9 +1406,12 @@ impl Game {
             if sp.and_then(|sp| map.s2c.get(&sp).copied()) != cp {
                 return false;
             }
-            let m = rt.begin_tool_mouse();
-            rt.fire(ct, "Equipped", vec![m]);
-            rt.dispatch();
+            // (the copy's own move fired it already: once only)
+            if !rt.take_equipped_fired(ct) {
+                let m = rt.begin_tool_mouse();
+                rt.fire(ct, "Equipped", vec![m]);
+                rt.dispatch();
+            }
             true
         });
         if told == Some(true) {

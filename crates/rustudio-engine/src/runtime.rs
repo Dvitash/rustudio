@@ -408,6 +408,9 @@ side {
     pub layout_left: (u64, rustc_hash::FxHashMap<Ref, [f32; 4]>),
     /// Tools whose `Equipped`/`Unequipped` was already fired synchronously in `set_parent_opts`.
     pub equipped_fired: rustc_hash::FxHashSet<Ref>,
+    /// Tools whose Equipped was heard since their last Unequipped
+    /// (`fire_at_seq`, signal_timing::deliver).
+    pub tools_equipped: rustc_hash::FxHashSet<Ref>,
     pub unequipped_fired: rustc_hash::FxHashSet<Ref>,
     /// Drop deferred signal fires during a growth-cut round (`deferred_fanout_shape`).
     pub drop_deferred: bool,
@@ -1193,7 +1196,12 @@ impl Sched {
                 continue;
             }
             let key = t.thread.ptr_usize();
-            if self.thread_states.get(&key).is_some_and(|(_, eid)| *eid == id) {
+            // (a task.delay coming due on a thread that cannot run, dead or
+            // raised, leaves it "delayed": REE callback_threads
+            // "refused-states", "delay-wait")
+            if self.thread_states.get(&key).is_some_and(|(_, eid)| *eid == id)
+                && !(t.args.is_some() && !t.legacy && unsafe { cannot_run(key as *mut mlua::ffi::lua_State) })
+            {
                 self.thread_states.remove(&key);
             }
             return Some((id, t));
@@ -1254,8 +1262,6 @@ impl Sched {
 struct Conn {
     id: u64,
     func: Function,
-    /// Cached `script` of `func`'s environment (for zero-lookup pooled handler dispatch).
-    f_script: Option<Ref>,
     owner: Option<Ref>,
     once: bool,
     /// The connecting thread's identity: handlers run at it (security.rs).
@@ -1267,6 +1273,12 @@ struct Conn {
     /// Connected with ConnectParallel: in an Actor's VM the handler starts
     /// in the parallel phase.
     parallel: bool,
+    /// The thread its last run returned on, for its next run (shared by the
+    /// list's copies: runtime_signals::conn_thread).
+    kept: std::rc::Rc<std::cell::Cell<Option<Thread>>>,
+    /// The connecting thread (its address): a new handler thread takes the
+    /// memory category it has then.
+    connector: usize,
 }
 
 /// Maximum pre-connect invocations buffered per `(RemoteEvent, event)` before
@@ -2110,6 +2122,7 @@ impl World {
             destroyed_trees: Default::default(),
             layout_left: Default::default(),
             equipped_fired: Default::default(),
+            tools_equipped: Default::default(),
             unequipped_fired: Default::default(),
             drop_deferred: false,
             hold_events: false,
@@ -2467,6 +2480,17 @@ impl World {
         actor_scheduler::multicast(self, r, name, &args);
         if name == "Changed" || name.starts_with("Tag") {
             domains::services::on_fire(self, r, name, &args);
+        }
+        // (a Tool is equipped from its Equipped, as its handlers hear it, to
+        // its Unequipped: replay_equipped; signal_timing::deliver)
+        match name {
+            "Equipped" if !self.listening.contains(&r) => {
+                self.tools_equipped.insert(r);
+            }
+            "Unequipped" => {
+                self.tools_equipped.remove(&r);
+            }
+            _ => {}
         }
         // Nobody connected to anything on this instance: nothing to queue.
         if !self.listening.contains(&r) {
@@ -7667,6 +7691,7 @@ fn set_attr(lua: &Lua, r: Ref, name: &str, var: Option<Variant>) -> mlua::Result
 }
 
 pub(crate) fn set_callback(lua: &Lua, r: Ref, key: &str, value: Value) -> mlua::Result<()> {
+    callback_written(lua, r);
     let ident = security::current(lua);
     let mut c = cache(lua)?;
     match value {
@@ -8531,6 +8556,18 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
         a.retain(|th| !thread_runs_any(lua, th, set));
     }
     retain_invokes(lua, |th| !thread_runs_any(lua, th, set));
+    let module_waits = lua.app_data_mut::<ModuleWaits>().map(|mut w| std::mem::take(&mut w.0));
+    if let Some(mut waits) = module_waits {
+        for list in waits.values_mut() {
+            list.retain(|th| !thread_runs_any(lua, th, set));
+        }
+        if let Some(mut w) = lua.app_data_mut::<ModuleWaits>() {
+            for (k, mut v) in std::mem::take(&mut w.0) {
+                waits.entry(k).or_default().append(&mut v);
+            }
+            w.0 = waits;
+        }
+    }
     // Disconnect Lua-side signals (LuaSignal: InputObject.Changed /
     // GetPropertyChangedSignal) owned by any stopped script.
     let slots: Vec<u32> = set
@@ -8543,6 +8580,10 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
         }
     }
 }
+
+/// The threads waiting for modules' chunks to end, by chunk thread address.
+#[derive(Default)]
+struct ModuleWaits(rustc_hash::FxHashMap<usize, Vec<Thread>>);
 
 fn retain_invokes(lua: &Lua, mut keep: impl FnMut(&Thread) -> bool) {
     let mut waiting = match lua.app_data_mut::<Invokes>() {
@@ -11159,7 +11200,7 @@ end
 -- These are the main VM's; an Actor's VM has its own (globals_parity.rs
 -- actor_vm), where a module runs again.
 local loaded_by, loading_by = {}, {}
-local req_parent = {}
+local starting = {}
 local asset_modules, asset_loading = {}, {}
 local NIL_RESULT = newproxy(false) -- a module that returned nil, cached
 local FAILED = newproxy(false) -- a module whose code raised
@@ -11304,68 +11345,59 @@ local function require_impl(m, script)
     if v == FAILED then error("Requested module experienced an error while loading", 0) end
     if v == BAD_RET then error("Module code did not return exactly one value", 0) end
     if v ~= nil then return (if v == NIL_RESULT then nil else v) end
-    if loading[m] then
-        -- Another script is still loading it (the module yielded): wait for
-        -- that, like Roblox. Walk req_parent to detect direct or indirect cycles.
-        -- Roblox checks only that: its cycle check walks the requires running
-        -- on the caller's own stack, and a caller of a module still loading
-        -- elsewhere joins its waiters and yields, with no check of what that
-        -- load waits on: two threads each waiting on the other's module wait
-        -- for ever there too [verified: matches Roblox; inferred: the entry
-        -- is popped when the module's run returns, finished or yielded].
-        local cur = running()
-        while cur do
-            if cur == loading[m] then error("Requested module was required recursively", 0) end
-            cur = req_parent[cur]
-        end
-        while loading[m] do task.wait() end
-        v = loaded[m]
-        if v == BAD_RET then error("Module code did not return exactly one value", 0) end
-        if v ~= nil and v ~= FAILED then return (if v == NIL_RESULT then nil else v) end
-        error("Requested module experienced an error while loading", 0)
-    end
-    local ok_load, f = pcall(rs_load_module, m, vm)
-    if not ok_load then
-        loaded[m] = FAILED
-        rs_output("syntax_error", tostring(f))
-        error("Requested module experienced an error while loading", 0)
-    end
-    local done, ok, ret_n, ret_val, mod_tb = false, false, 0, nil, nil
-    local loader
-    loader = rs_module_thread(m, function()
-        local memoryCategory = __ac_scene_mem_begin(m)
-        local res = table.pack(xpcall(f, function(err)
-            mod_tb = debug.traceback(nil, 2)
-            return err
-        end))
-        __ac_scene_mem_restore(memoryCategory)
-        ok, ret_n, ret_val = res[1], res.n, res[2]
-        if not ok then
-            -- The module's own error and stack trace go to Output; the requirer gets
-            -- Studio's generic message, and so does every later require of it.
+    -- Another thread's load of it: a load in the chain of loads starting now
+    -- (chunks' first runs, each nested in the require that started it)
+    -- raises, any other is waited for, for ever if its chunk never ends, as
+    -- in Studio (REE engine_threads "cycle-yield", "spawn-in-chunk",
+    -- "coroutine-yield").
+    local loader = loading[m]
+    if loader then
+        if starting[loader] then error("Requested module was required recursively", 0) end
+        can_yield("thread is not yieldable")
+        __rs_module_wait(loader, false)
+        while loading[m] == loader do yield() end
+    else
+        local ok_load, f = pcall(rs_load_module, m, vm)
+        if not ok_load then
             loaded[m] = FAILED
-            rs_output("module_error", tostring(ret_val), mod_tb)
-        elseif ret_n == 2 then
-            -- One value, which may be nil (a types-only module ends `return nil`).
-            loaded[m] = if ret_val == nil then NIL_RESULT else ret_val
-        else
-            loaded[m] = BAD_RET
+            rs_output("syntax_error", tostring(f))
+            error("Requested module experienced an error while loading", 0)
         end
-        done = true
-        loading[m] = nil
-        req_parent[loader] = nil
-    end)
-    loading[m] = loader
-    req_parent[loader] = running()
-    task.spawn(loader)
-    if not done then
-        while not done do task.wait() end
+        -- Its chunk runs on a thread of its own whose bottom it is; its
+        -- error is logged as that thread's, its requirers get Studio's
+        -- generic message, as every later require does.
+        loader = rs_module_thread(m, f)
+        local function ended(ok, ...)
+            local n = select("#", ...)
+            if not ok then
+                loaded[m] = FAILED
+            elseif n == 1 then
+                -- One value, which may be nil (a types-only module ends `return nil`).
+                local v = ...
+                loaded[m] = if v == nil then NIL_RESULT else v
+            else
+                loaded[m] = BAD_RET
+            end
+            loading[m] = nil
+            -- (its requirers at once, the first first: "wake-module")
+            __rs_module_wake(loader)
+        end
+        loading[m] = loader
+        starting[loader] = true
+        local res = table.pack(__rs_run_chunk(loader, ended))
+        starting[loader] = nil
+        if res[1] == 2 then
+            can_yield("thread is not yieldable")
+            __rs_module_wait(loader, true)
+            while loading[m] == loader do yield() end
+        else
+            ended(res[1] == 1, table.unpack(res, 2, res.n))
+        end
     end
-    if not ok then
-        error("Requested module experienced an error while loading", 0)
-    end
-    if ret_n ~= 2 then error("Module code did not return exactly one value", 0) end
-    return ret_val
+    v = loaded[m]
+    if v == FAILED or v == nil then error("Requested module experienced an error while loading", 0) end
+    if v == BAD_RET then error("Module code did not return exactly one value", 0) end
+    return (if v == NIL_RESULT then nil else v)
 end
 -- One require for every script, as Studio's: the requiring script for a
 -- path is read from the calling function's environment by
@@ -11463,43 +11495,22 @@ function __rs_invoke_callback(cb, ident, owner, ...)
     error(res[2], 0)
 end
 local rs_copy_invoke = __rs_copy_invoke
-function __rs_run_invoke_cb(cb, ident, owner, ...)
-    local args = table.pack(...)
-    local done, ok, res, yielded = false, false, nil, false
-    local waiter = nil
-    local co = coroutine.create(function()
-        local prev_id, prev_owner = rs_push_ctx(ident, owner)
-        local r = table.pack(xpcall(function()
-            return cb(table.unpack(args, 1, args.n))
-        end, function(e)
-            if not yielded then
-                local is_str = type(e) == "string" or type(e) == "number"
-                local log_msg = if is_str then tostring(e) else "Error occurred, no output from Luau."
-                __rs_report_callback_error(log_msg, coroutine.running())
-            end
-            return e
-        end))
-        rs_restore_ctx(prev_id, prev_owner)
-        ok = r[1]
-        res = r
-        done = true
-        if waiter then
-            local w = waiter
-            waiter = nil
-            task.spawn(w)
-        end
-    end)
-    coroutine.resume(co)
-    if not done then
-        yielded = true
+local rs_run_own = __rs_run_own
+-- Runs target's callback `key` on its own thread (runtime.rs run_own): true
+-- and the packed (true, results...) once it returns, else false and the
+-- error's text. A callback that yields holds its caller until a resumption
+-- by the scheduler ends it.
+function __rs_run_invoke_cb(target, key, ...)
+    local res = table.pack(rs_run_own(target, key, ...))
+    if res[1] == 2 then
         can_yield("thread is not yieldable")
-        waiter = running()
-        yield()
+        res = table.pack(yield())
+    else
+        res[1] = res[1] == 1
     end
-    if not ok then
+    if not res[1] then
         local e = res[2]
-        local caller_msg = if type(e) == "string" or type(e) == "number" then tostring(e) else ""
-        return false, caller_msg
+        return false, if type(e) == "string" or type(e) == "number" then tostring(e) else ""
     end
     return true, res
 end
@@ -11507,8 +11518,8 @@ function __rs_lua_methods.Invoke(self, ...)
     member(self, "BindableFunction", "Invoke")
     local n = select("#", ...)
     local args = table.pack(rs_copy_invoke(n + 1, ...))
-    local cb, ident, owner = __rs_wait_callback(self, "OnInvoke")
-    local ok, res = __rs_run_invoke_cb(cb, ident, owner, table.unpack(args, 1, args.n))
+    __rs_wait_callback(self, "OnInvoke")
+    local ok, res = __rs_run_invoke_cb(self, "OnInvoke", table.unpack(args, 1, args.n))
     if not ok then
         error(res, 0)
     end
@@ -11532,6 +11543,108 @@ return inst_index, inst_newindex, wrap
 "##;
 
 // ---------------------------------------------------------------- runtime
+
+
+/// The threads of callbacks (OnInvoke, OnServerInvoke, OnClientInvoke), as a
+/// 0.747 client and server run them (REE engine_threads "invoke-threads",
+/// "invoke-setter", callback_threads; `run_own`).
+#[derive(Default)]
+struct CallbackThreads {
+    /// Callback writes so far.
+    writes: u64,
+    /// Each instance's last callback write, as `writes` counted it.
+    written: rustc_hash::FxHashMap<Ref, u64>,
+    /// By instance: the callback its last run returned from and that run's
+    /// thread.
+    kept: rustc_hash::FxHashMap<Ref, (Function, Thread)>,
+    /// By instance: the thread that set its callback (its address).
+    setters: rustc_hash::FxHashMap<Ref, usize>,
+}
+
+/// A callback member of `r` was written (the same function again too): the
+/// thread a run kept goes to no later run, nor does a run's going on now.
+fn callback_written(lua: &Lua, r: Ref) {
+    if lua.app_data_ref::<CallbackThreads>().is_none() {
+        lua.set_app_data(CallbackThreads::default());
+    }
+    let Some(mut t) = lua.app_data_mut::<CallbackThreads>() else { return };
+    t.writes += 1;
+    let at = t.writes;
+    t.written.insert(r, at);
+    t.kept.remove(&r);
+    t.setters.insert(r, lua.current_thread().to_pointer() as usize);
+}
+
+/// `__rs_run_own(target, key, ...)`: runs `target`'s callback `key` with
+/// the arguments, as a client runs it (REE engine_threads, callback_threads,
+/// loopback/remote_callback_threads):
+/// - on a thread of its own whose bottom it is (`debug.info(2)` in it is
+///   nil), the invoking thread "normal" while it runs;
+/// - on the thread its last run on `target` returned on, when no write of
+///   `target`'s callback came since that run began, else a new one;
+/// - with the memory category the thread that set the callback has now;
+/// - an error it raises before it yields is reported with its own frames.
+///
+/// Answers `1, results...` when it returned, `0, error` when it raised and
+/// `2` when it yielded: the running thread then gets `true, results...` or
+/// `false, error` when a resumption by the scheduler ends it (`await_end`).
+fn run_own(lua: &Lua, args: MultiValue) -> mlua::Result<MultiValue> {
+    let mut it = args.into_iter();
+    let target = it.next().and_then(|v| opt_inst(&v)).ok_or_else(|| rt_err("run_own: bad target"))?;
+    let key = match it.next() {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => return Err(rt_err("run_own: bad key")),
+    };
+    let Some((f, ident, owner)) = cache(lua)?.callbacks.get(&(target, key)).cloned() else {
+        return Ok(MultiValue::from_iter([Value::Integer(0), Value::Nil]));
+    };
+    if lua.app_data_ref::<CallbackThreads>().is_none() {
+        lua.set_app_data(CallbackThreads::default());
+    }
+    let (kept, began, setter) = {
+        let mut t = lua.app_data_mut::<CallbackThreads>().expect("callback threads");
+        (t.kept.remove(&target), t.writes, t.setters.get(&target).copied())
+    };
+    let reused = kept.and_then(|(kf, th)| (kf == f && th.status() == ThreadStatus::Finished).then_some(th));
+    let fresh = reused.is_none();
+    let th = match reused {
+        Some(th) => th,
+        None => {
+            let th = domains::assets_cloud::scene::create_thread(lua, f.clone())?;
+            security::set_fresh(&th, ident);
+            security::set_script(lua, &th, owner);
+            th
+        }
+    };
+    if let Some(setter) = setter {
+        crate::globals_parity::copy_memory_category(setter, th.to_pointer() as usize);
+    }
+    let call: Vec<Value> = it.collect();
+    let (st, results) = resume_nested(lua, &th, (!fresh).then_some(&f), &call, false);
+    match st {
+        mlua::ffi::LUA_OK => {
+            let mut t = lua.app_data_mut::<CallbackThreads>().expect("callback threads");
+            if t.written.get(&target).is_none_or(|&at| at <= began) {
+                t.kept.insert(target, (f, th));
+            }
+            Ok(std::iter::once(crate::lua_int(1)).chain(results).collect())
+        }
+        mlua::ffi::LUA_YIELD => {
+            // (a caller that cannot wait is refused: nothing resumes it later)
+            if unsafe { lua.exec_raw_lua(|raw| mlua::ffi::lua_isyieldable(raw.state())) } != 0 {
+                await_end(lua, &th, Awaiter::Invoke(lua.current_thread()));
+            }
+            Ok(MultiValue::from_iter([crate::lua_int(2)]))
+        }
+        _ => {
+            report_frames(lua, &unsafe { lua.exec_raw_lua(|raw| {
+                mlua::ffi::lua_pushvalue(th.state(), -1);
+                raw.rs_pop_error(th.state(), mlua::ffi::LUA_ERRRUN)
+            }) }, thread_frames(lua, &th));
+            Ok(std::iter::once(crate::lua_int(0)).chain(results).collect())
+        }
+    }
+}
 
 /// `getmetatable` of every bridge object answers "The metatable is locked",
 /// as in Studio: one throwaway object of each type.
@@ -11997,11 +12110,36 @@ fn install_udim2_tween_hooks(lua: &Lua, lm: &Table) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Whether thread `co` has ended (returned with nothing left on its stack,
+/// or raised).
+///
+/// # Safety
+/// `co` is a live thread.
+unsafe fn cannot_run(co: *mut mlua::ffi::lua_State) -> bool {
+    unsafe {
+        matches!(
+            mlua::ffi::lua_costatus(mlua::ffi::lua_mainthread(co), co),
+            mlua::ffi::LUA_COFIN | mlua::ffi::LUA_COERR
+        )
+    }
+}
+
+/// Whether `th` is suspended (neither running, normal nor dead): task.delay
+/// and task.defer refuse arguments for any other, as task.spawn does (REE
+/// callback_threads "args").
+fn thread_suspended(lua: &Lua, th: &Thread) -> bool {
+    th.status() == ThreadStatus::Resumable
+        && unsafe {
+            lua.exec_raw_lua(|raw| mlua::ffi::lua_costatus(raw.state(), th.state())) == mlua::ffi::LUA_COSUS
+        }
+}
+
 fn thread_arg(lua: &Lua, v: Option<Value>, func: &str, pos: usize) -> mlua::Result<(Thread, bool)> {
     match v {
         Some(Value::Function(f)) => {
-            let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+            let th = domains::assets_cloud::scene::create_thread(lua, f.clone())?;
             actor_vm::inherit(lua, &th)?;
+            crate::globals_parity::inherit_env(lua, &th, &f);
             Ok((th, false))
         }
         Some(Value::Thread(t)) => Ok((t, true)),
@@ -12545,6 +12683,7 @@ impl Runtime {
                     return Ok(th);
                 }
             }
+            SPAWN_RESUME.set(was_thread);
             crate::script_profiler::with_entry(
                 crate::script_profiler::EntryKind::Spawn,
                 || (None, None),
@@ -12565,6 +12704,7 @@ impl Runtime {
                 {
                     ffi::luaL_checkstack(l, 3, std::ptr::null());
                     let co = ffi::lua_newthread(l);
+                    crate::globals_parity::inherit_thread_env(l, 1);
                     ffi::luaL_checkstack(co, n + 2, std::ptr::null());
                     for i in 1..=n {
                         ffi::lua_xpush(l, co, i);
@@ -12620,17 +12760,21 @@ impl Runtime {
         task.set("spawn", task_spawn_fn)?;
         let task_defer = lua.create_function(|lua, args: Variadic<Value>| {
             let mut it = args.into_iter();
-            let (th, _) = thread_arg(lua, it.next(), "defer", 1)?;
+            let (th, was_thread) = thread_arg(lua, it.next(), "defer", 1)?;
             if let Some(st) = sched(lua)?.thread_state(&th) {
                 return Err(rt_err(format!(
                     "Cannot call task.defer on a thread that is already '{st}' in the task library"
                 )));
             }
+            let rest: Vec<Value> = it.collect();
+            if was_thread && !rest.is_empty() && !thread_suspended(lua, &th) {
+                return Err(rt_err("cannot defer non-suspended coroutine with arguments"));
+            }
             let point = DeferPoint::at(&*world(lua)?);
             if point.depth > signal_timing::MAX_REENTRANCY {
                 signal_timing::reject_defer(lua);
             } else {
-                sched(lua)?.push_deferred(th.clone(), it.collect(), point);
+                sched(lua)?.push_deferred(th.clone(), rest, point);
             }
             Ok(th)
         })?;
@@ -12652,6 +12796,7 @@ impl Runtime {
                 if let Some(point) = point {
                     ffi::luaL_checkstack(l, 3, std::ptr::null());
                     let co = ffi::lua_newthread(l);
+                    crate::globals_parity::inherit_thread_env(l, 1);
                     ffi::lua_xpush(l, co, 1);
                     let slot = Lua::rs_fast_app_mut::<SLOT_SCHED, Sched, _>(l, |s| {
                         let slot = s.alloc_slot();
@@ -12697,14 +12842,18 @@ impl Runtime {
                     )));
                 }
             };
-            let (th, _) = thread_arg(lua, it.next(), "delay", 2)?;
+            let (th, was_thread) = thread_arg(lua, it.next(), "delay", 2)?;
             if let Some(st) = sched(lua)?.thread_state(&th) {
                 return Err(rt_err(format!(
                     "Cannot call task.delay on a thread that is already '{st}' in the task library"
                 )));
             }
+            let rest: Vec<Value> = it.collect();
+            if was_thread && !rest.is_empty() && !thread_suspended(lua, &th) {
+                return Err(rt_err("cannot delay non-suspended coroutine with arguments"));
+            }
             let now = world(lua)?.time;
-            sched(lua)?.schedule(now, t, th.clone(), Some(it.collect()), false);
+            sched(lua)?.schedule(now, t, th.clone(), Some(rest), false);
             Ok(th)
         })?;
         let task_delay_wrap = crate::cmeta::wrap_named(lua, "delay", task_delay)?;
@@ -12722,6 +12871,7 @@ impl Runtime {
                     if let Some(now) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.time) {
                         ffi::luaL_checkstack(l, 3, std::ptr::null());
                         let co = ffi::lua_newthread(l);
+                        crate::globals_parity::inherit_thread_env(l, 2);
                         ffi::lua_xpush(l, co, 2);
                         let slot = Lua::rs_fast_app_mut::<SLOT_SCHED, Sched, _>(l, |s| {
                             let slot = s.alloc_slot();
@@ -12919,85 +13069,33 @@ impl Runtime {
             Ok(out)
         })?;
         g.set("__rs_copy_invoke", crate::cmeta::wrap_named(lua, "__rs_copy_invoke", rs_copy_invoke)?)?;
+        g.set("__rs_run_own", lua.create_function(run_own)?)?;
+        g.set("__rs_run_chunk", lua.create_function(run_chunk)?)?;
+        // The threads waiting for a module's chunk to end, by its thread (the
+        // first requirer first); a stopped script's leave (stop_script_callbacks).
         g.set(
-            "__rs_report_callback_error",
-            lua.create_function(|lua, (msg, co): (String, Thread)| {
-                let mut frames = thread_frames(lua, &co);
-                if frames.is_empty() {
-                    if let Some((path, line)) = error_origin(&msg) {
-                        frames.push((path.to_string(), line, None));
-                    }
+            "__rs_module_wait",
+            lua.create_function(|lua, (loader, first): (Thread, bool)| {
+                if lua.app_data_ref::<ModuleWaits>().is_none() {
+                    lua.set_app_data(ModuleWaits::default());
                 }
-                let combined = if frames.is_empty() {
-                    msg.clone()
+                let mut waits = lua.app_data_mut::<ModuleWaits>().expect("module waits");
+                let list = waits.0.entry(loader.to_pointer() as usize).or_default();
+                let me = lua.current_thread();
+                if first {
+                    list.insert(0, me);
                 } else {
-                    let mut s = format!("{msg}\n    Stack Begin");
-                    for (path, line, func) in &frames {
-                        match func {
-                            Some(f) => s.push_str(&format!("\n    Script '{path}', Line {line} - function {f}")),
-                            None => s.push_str(&format!("\n    Script '{path}', Line {line}")),
-                        }
-                    }
-                    s.push_str("\n    Stack End");
-                    s
-                };
-                let target = {
-                    let Some(mut w) = lua.app_data_mut::<World>() else { return Ok(()) };
-                    w.output.push((Level::Error, combined));
-                    w.doc.as_ref().and_then(|d| {
-                        let root = d.dom.root_ref();
-                        let sc = d.find_child(root, "ScriptContext")?;
-                        if !w.listening.contains(&sc) {
-                            return None;
-                        }
-                        let path = match error_origin(&msg) {
-                            Some((p, _)) => p,
-                            None => frames.first().map(|f| f.0.as_str()).unwrap_or(""),
-                        };
-                        let mut cur = root;
-                        let mut found = !path.is_empty();
-                        for name in path.split('.') {
-                            let next = d
-                                .dom
-                                .get_by_ref(cur)
-                                .and_then(|parent| {
-                                    parent
-                                        .children()
-                                        .iter()
-                                        .copied()
-                                        .find(|&c| d.dom.get_by_ref(c).is_some_and(|ch| ch.name == name))
-                                })
-                                .or_else(|| d.find_child(cur, name));
-                            match next {
-                                Some(c) => cur = c,
-                                None => {
-                                    found = false;
-                                    break;
-                                }
-                            }
-                        }
-                        Some((sc, found.then_some(cur)))
-                    })
-                };
-                if let Some((sc, script)) = target {
-                    let trace: String = frames
-                        .iter()
-                        .map(|(path, line, func)| match func {
-                            Some(f) => format!("{path}, line {line} - function {f}\n"),
-                            None => format!("{path}, line {line}\n"),
-                        })
-                        .collect();
-                    let args = vec![
-                        Value::String(lua.create_string(&msg)?),
-                        Value::String(lua.create_string(&trace)?),
-                        match script {
-                            Some(s) => inst_value(lua, s)?,
-                            None => Value::Nil,
-                        },
-                    ];
-                    if let Some(mut w) = lua.app_data_mut::<World>() {
-                        w.fire(sc, "Error", args);
-                    }
+                    list.push(me);
+                }
+                Ok(())
+            })?,
+        )?;
+        g.set(
+            "__rs_module_wake",
+            lua.create_function(|lua, loader: Thread| {
+                let list = lua.app_data_mut::<ModuleWaits>().and_then(|mut w| w.0.remove(&(loader.to_pointer() as usize)));
+                for th in list.unwrap_or_default() {
+                    resume(lua, &th, Vec::new());
                 }
                 Ok(())
             })?,
@@ -13102,6 +13200,9 @@ impl Runtime {
                     }
                 }
                 let uname = sig_key_name(lua, &name);
+                if replay_equipped(lua, (inst.0, uname), None, Some(&th)) {
+                    return Ok(());
+                }
                 let (id, item_changed, touch) = {
                     let mut s = signals(lua)?;
                     s.next_id += 1;
@@ -13233,7 +13334,17 @@ impl Runtime {
                             f.environment().as_ref().is_none_or(|fe| fe != e)
                         })
                     };
-                    list.push(Conn { id, func: f, f_script, owner, once, ident: security::current(lua), env, parallel: parallel == Some(true) });
+                    list.push(Conn {
+                        id,
+                        func: f,
+                        owner,
+                        once,
+                        ident: security::current(lua),
+                        env,
+                        parallel: parallel == Some(true),
+                        kept: Default::default(),
+                        connector: lua.current_thread().to_pointer() as usize,
+                    });
                     s.note_connection(&key, owner);
                     if first {
                         s.note_name(inst.0, uname);
@@ -13253,6 +13364,7 @@ impl Runtime {
                     w.note_listener(inst.0, true);
                     w.note_actor_listener(inst.0, &name, id);
                 }
+                replay_equipped(lua, (inst.0, uname), Some(id), None);
                 Ok(LConn {
                     key: (inst.0, uname),
                     id,
@@ -15403,7 +15515,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                                     restart_budget(lua);
                                 }
                                 let st = ffi::lua_resume(co, cur, nargs, &mut nres);
-                                if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
+                                if ended_for_awaiter(raw, co, st, true) {
+                                } else if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
                                     ffi::lua_settop(co, 0);
                                 } else {
                                     batch_errors.push((co, raw.rs_pop_error(co, st)));
@@ -15439,6 +15552,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 for (co, err) in batch_errors {
                     report_frames(lua, &err, thread_frames_state(lua, co));
                 }
+                hand_on_ends(lua);
                 let Some((tid, t)) = slow_one.take() else { break };
                 if t.legacy && budgeted && started.elapsed() >= LEGACY_TIMER_BUDGET {
                     if let Ok(mut s) = sched(lua) {
@@ -16034,7 +16148,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                                 if cs == ffi::LUA_COSUS {
                                     let mut nres: std::ffi::c_int = 0;
                                     let st = ffi::lua_resume(co, cur, 0, &mut nres);
-                                    if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
+                                    if ended_for_awaiter(raw, co, st, true) {
+                                    } else if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
                                         ffi::lua_settop(co, 0);
                                     } else {
                                         batch_errors.push((co, raw.rs_pop_error(co, st)));
@@ -16061,6 +16176,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     for (co, err) in batch_errors {
                         report_frames(lua, &err, thread_frames_state(lua, co));
                     }
+                    hand_on_ends(lua);
                     if !done_slots.is_empty() {
                         unsafe {
                             lua.with_app_data_mut::<Sched, _>(|s| {
@@ -16282,7 +16398,9 @@ fn resume_state(lua: &Lua, co: *mut mlua::ffi::lua_State, args: Vec<Value>) {
             }
             let mut nres: std::ffi::c_int = 0;
             let st = ffi::lua_resume(co, cur, nargs, &mut nres);
-            if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
+            if ended_for_awaiter(raw, co, st, true) {
+                None
+            } else if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
                 ffi::lua_settop(co, 0);
                 None
             } else {
@@ -16290,6 +16408,7 @@ fn resume_state(lua: &Lua, co: *mut mlua::ffi::lua_State, args: Vec<Value>) {
             }
         })
     };
+    hand_on_ends(lua);
     if outermost {
         end_budget(lua);
     }
@@ -16631,7 +16750,6 @@ pub(crate) const SLOT_SCHED: usize = 3;
 pub(crate) const SLOT_REENTRY: usize = 4;
 pub(crate) const SLOT_BUDGET: usize = 5;
 pub(crate) const SLOT_CHILD_INDEX: usize = 6;
-pub(crate) const SLOT_FAST_POOL: usize = 7;
 
 /// Starts the script timeout budget if not already active; returns `true` if outermost.
 #[inline]
@@ -16804,7 +16922,17 @@ pub(crate) unsafe fn connect_signal_fast(
             let arc = s.conns.entry(key).or_default();
             let list = std::sync::Arc::make_mut(arc);
             let first = list.is_empty();
-            list.push(Conn { id, func: f, f_script, owner, once, ident, env, parallel: false });
+            list.push(Conn {
+                id,
+                func: f,
+                owner,
+                once,
+                ident,
+                env,
+                parallel: false,
+                kept: Default::default(),
+                connector: l as usize,
+            });
             s.note_connection(&key, owner);
             if first {
                 s.note_name(r, uname);
@@ -16826,6 +16954,7 @@ pub(crate) unsafe fn connect_signal_fast(
             w.note_listener(r, true);
             w.note_actor_listener(r, name, id);
         });
+        replay_equipped(Lua::get_or_init_from_ptr(l), key, Some(id), None);
         if mlua::ffi::lua_checkstack(l, 2) == 0 {
             return false;
         }
@@ -16835,6 +16964,67 @@ pub(crate) unsafe fn connect_signal_fast(
             crate::ltypes::CONN_TAG,
         ) as *mut LConn;
         p.write_unaligned(LConn { key, id });
+    }
+    true
+}
+
+/// Whether Tool `r` is equipped where it is: in a model in the Workspace that
+/// holds a Humanoid, with a Handle part unless it requires none (the rule
+/// `set_parent` fires Equipped by).
+fn tool_equipped_now(d: &Document, r: Ref) -> bool {
+    if !d.class_of(r).is_some_and(|c| doc::is_a(&c, "Tool")) {
+        return false;
+    }
+    let Some(model) = d.dom.get_by_ref(r).map(|i| i.parent()).filter(|m| m.is_some()) else { return false };
+    let holds_humanoid = d.class_of(model).is_some_and(|c| doc::is_a(&c, "Model"))
+        && d.dom.get_by_ref(model).is_some_and(|mi| {
+            mi.children().iter().any(|&ch| d.class_of(ch).is_some_and(|kc| doc::is_a(&kc, "Humanoid")))
+        });
+    let in_ws = d.workspace().is_some_and(|ws| d.is_ancestor(ws, model));
+    let handle_ok = matches!(d.prop(r, "RequiresHandle"), Some(Variant::Bool(false)))
+        || d.dom.get_by_ref(r).is_some_and(|ti| {
+            ti.children().iter().any(|&ch| d.dom.get_by_ref(ch).is_some_and(|hi| hi.name == "Handle" && doc::is_a(&hi.class, "BasePart")))
+        });
+    holds_humanoid && in_ws && handle_ok
+}
+
+/// A Tool's Equipped heard while the tool is equipped: the handler connected
+/// now (connection `id`) or the thread about to wait (`waiter`) gets it once
+/// at the next resumption point, with the Mouse; the handlers connected
+/// before do not again (REE services/tools.rs "Equipped", loopback/
+/// character_equipped). True when it was queued so.
+fn replay_equipped(lua: &Lua, key: (Ref, rbx_dom_weak::Ustr), id: Option<u64>, waiter: Option<&Thread>) -> bool {
+    if key.1 != rustudio_core::ukey!("Equipped") {
+        return false;
+    }
+    let Some(mouse) = world(lua)
+        .ok()
+        .and_then(|w| (w.tools_equipped.contains(&key.0) && tool_equipped_now(w.d(), key.0)).then_some(w.input.tool_mouse))
+    else {
+        return false;
+    };
+    let args = vec![mouse.and_then(|m| inst_value(lua, m).ok()).unwrap_or(Value::Nil)];
+    let queued = (|| -> mlua::Result<()> {
+        let th = match (id, waiter) {
+            (_, Some(th)) => th.clone(),
+            (Some(id), None) => {
+                let mut pending = Some(args.clone());
+                lua.create_thread(lua.create_function_mut(move |lua, ()| {
+                    if let Some(args) = pending.take() {
+                        signal_timing::run_connection(lua, &key, id, args);
+                    }
+                    Ok(())
+                })?)?
+            }
+            (None, None) => return Ok(()),
+        };
+        let point = DeferPoint::at(&*world(lua)?);
+        sched(lua)?.push_deferred(th, if waiter.is_some() { args } else { Vec::new() }, point);
+        Ok(())
+    })();
+    if let Err(e) = queued {
+        report(lua, &e);
+        return false;
     }
     true
 }
@@ -16874,6 +17064,7 @@ pub fn close_pending(lua: &Lua) -> bool {
 /// Resumes a coroutine under the script timeout, routing errors to Output.
 pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
     use mlua::ffi;
+    let spawned = SPAWN_RESUME.replace(false);
     let co = th.state();
     let costatus = unsafe {
         lua.exec_raw_lua(|raw| ffi::lua_costatus(raw.state(), co))
@@ -16941,6 +17132,9 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
                 }
                 let mut nres: std::ffi::c_int = 0;
                 let st = ffi::lua_resume(co, cur, nargs, &mut nres);
+                if ended_for_awaiter(raw, co, st, !spawned) {
+                    return ffi::LUA_YIELD;
+                }
                 if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
                     ffi::lua_settop(co, 0);
                 }
@@ -16968,8 +17162,26 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
             })
         }
     } else {
-        th.resume::<()>(MultiValue::from_vec(args))
+        match th.resume::<MultiValue>(MultiValue::from_vec(args)) {
+            Ok(_) if !AWAITING.get() || th.status() == ThreadStatus::Resumable => Ok(()),
+            r => {
+                let outcome = match &r {
+                    Ok(vals) => std::iter::once(Value::Boolean(true)).chain(vals.iter().cloned()).collect(),
+                    Err(e) => vec![Value::Boolean(false), lua.create_string(describe_error(e)).map_or(Value::Nil, Value::String)],
+                };
+                match take_awaiter(lua, vm_key(lua), th.to_pointer() as usize) {
+                    Some(awaiter) => {
+                        if let Some(mut a) = lua.app_data_mut::<Awaits>() {
+                            a.ended.push((awaiter, outcome));
+                        }
+                        Ok(())
+                    }
+                    None => r.map(|_| ()),
+                }
+            }
+        }
     };
+    hand_on_ends(lua);
     if core.is_some() {
         CORE_RESUMING.set(false);
     }
@@ -16997,6 +17209,256 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
         report_frames(lua, &e, thread_frames(lua, th));
     }
 }
+
+/// What awaits a thread's end (`await_end`).
+enum Awaiter {
+    /// An Invoke's caller: resumed with the outcome at the deferred point
+    /// after the one the end queues work at.
+    Invoke(Thread),
+    /// A module's load: called with the outcome at once, the end's error
+    /// reported first as the thread's (`run_chunk`).
+    Call(Function, Thread),
+}
+
+/// What awaits threads' ends (`await_end`), per VM: these hold its values.
+#[derive(Default)]
+struct Awaits {
+    /// By thread state address.
+    awaited: rustc_hash::FxHashMap<usize, Awaiter>,
+    /// Ends taken for their awaiters (`take_end`), handed on by `hand_on_ends`.
+    ended: Vec<(Awaiter, Vec<Value>)>,
+}
+
+thread_local! {
+    /// Whether any VM on this thread may await an end (the scheduler's
+    /// check per end).
+    static AWAITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Threads the collector destroyed while something may await ends
+    /// (security::userthread, where nothing may touch Lua), by VM (its
+    /// callbacks address), dropped from its `Awaits` at its next use.
+    static AWAITED_DEAD: std::cell::RefCell<rustc_hash::FxHashMap<usize, Vec<usize>>> = Default::default();
+    /// task.spawn is resuming a thread it was given (`take_end`).
+    static SPAWN_RESUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `awaiter` gets `th`'s outcome, `(true, results...)` or `(false, error)`,
+/// when a resumption by the scheduler ends it (returns or raises; a
+/// coroutine.resume that ends it does not count, as in Studio: REE
+/// callback_threads "native ... later invoker=suspended", engine_threads
+/// "coroutine-yield after nil suspended"). An Invoke's caller goes on after
+/// the work its callback deferred (REE engine_threads "wake-invoke
+/// callback-ends callback-deferred invoker", callback_threads "spawn2"), a
+/// module's requirers at once ("wake-module").
+fn await_end(lua: &Lua, th: &Thread, awaiter: Awaiter) {
+    if lua.app_data_ref::<Awaits>().is_none() {
+        lua.set_app_data(Awaits::default());
+    }
+    drop_dead_awaited(lua, vm_key(lua));
+    if let Some(mut a) = lua.app_data_mut::<Awaits>() {
+        a.awaited.insert(th.to_pointer() as usize, awaiter);
+    }
+    AWAITING.set(true);
+}
+
+/// A destroyed thread (security::userthread): no Lua access here.
+pub(crate) fn awaited_thread_died(vm: usize, thread: usize) {
+    if AWAITING.get() {
+        AWAITED_DEAD.with(|d| d.borrow_mut().entry(vm).or_default().push(thread));
+    }
+}
+
+/// `lua`'s VM as security::userthread names it (its callbacks address).
+fn vm_key(lua: &Lua) -> usize {
+    unsafe { lua.exec_raw_lua(|raw| mlua::ffi::lua_callbacks(raw.state())) as usize }
+}
+
+fn drop_dead_awaited(lua: &Lua, vm: usize) {
+    if AWAITED_DEAD.with(|d| d.borrow().is_empty()) {
+        return;
+    }
+    let Some(dead) = AWAITED_DEAD.with(|d| d.borrow_mut().remove(&vm)) else { return };
+    let gone: Vec<Awaiter> = match lua.app_data_mut::<Awaits>() {
+        Some(mut a) => dead.iter().filter_map(|t| a.awaited.remove(t)).collect(),
+        None => Vec::new(),
+    };
+    drop(gone);
+}
+
+fn take_awaiter(lua: &Lua, vm: usize, th: usize) -> Option<Awaiter> {
+    drop_dead_awaited(lua, vm);
+    lua.app_data_mut::<Awaits>()?.awaited.remove(&th)
+}
+
+/// After a scheduler resumption of `co` ended it with `st` (not a yield):
+/// true when its end went to its awaiter (`await_end`), its results or error
+/// taken off its stack, so the caller neither clears nor reports it.
+///
+/// # Safety
+/// `raw` is the running state's, `co` a thread of its VM that just ended.
+#[inline(always)]
+unsafe fn ended_for_awaiter(raw: &mlua::state::RawLua, co: *mut mlua::ffi::lua_State, st: std::ffi::c_int, leave: bool) -> bool {
+    st != mlua::ffi::LUA_YIELD && AWAITING.get() && unsafe { take_end(raw, co, st, leave) }
+}
+
+/// `ended_for_awaiter`: what it returned is copied for the awaiter and, with
+/// `leave` (or for a module's chunk), left on its stack as well, so it reads
+/// "suspended" after, as a deferred or a timer's resumption leaves it;
+/// task.spawn's clears it ("dead": REE callback_threads "defer later ...
+/// callback=suspended", engine_threads "invoke-wait ... status=suspended",
+/// "slow-done ... chunk=suspended").
+#[cold]
+#[inline(never)]
+unsafe fn take_end(raw: &mlua::state::RawLua, co: *mut mlua::ffi::lua_State, st: std::ffi::c_int, leave: bool) -> bool {
+    let lua = raw.rs_lua();
+    let vm = unsafe { mlua::ffi::lua_callbacks(raw.state()) } as usize;
+    let Some(awaiter) = take_awaiter(lua, vm, co as usize) else {
+        return false;
+    };
+    let leave = leave || matches!(awaiter, Awaiter::Call(..));
+    let out = unsafe { take_outcome(raw, co, st, leave) };
+    if let Some(mut a) = lua.app_data_mut::<Awaits>() {
+        a.ended.push((awaiter, out));
+    }
+    true
+}
+
+/// `(ok, results...)` of thread `co` that ended with `st`, its results left
+/// on its stack with `leave`.
+///
+/// # Safety
+/// As `take_end`.
+unsafe fn take_outcome(raw: &mlua::state::RawLua, co: *mut mlua::ffi::lua_State, st: std::ffi::c_int, leave: bool) -> Vec<Value> {
+    use mlua::ffi;
+    let cur = raw.state();
+    let mut out = Vec::new();
+    unsafe {
+        let n = if st == ffi::LUA_OK { ffi::lua_gettop(co) } else { 1 };
+        ffi::luaL_checkstack(cur, n + 1, std::ptr::null());
+        if leave || st != ffi::LUA_OK {
+            for i in 1..=n {
+                ffi::lua_xpush(co, cur, ffi::lua_gettop(co) - n + i);
+            }
+        } else {
+            ffi::lua_xmove(co, cur, n);
+        }
+        out.resize(n as usize + 1, Value::Nil);
+        for slot in out[1..].iter_mut().rev() {
+            *slot = raw.pop_value();
+        }
+    }
+    out[0] = Value::Boolean(st == mlua::ffi::LUA_OK);
+    out
+}
+
+/// Hands each end `take_end` took to its awaiter: an Invoke's caller by a
+/// deferred step that defers its resumption with the outcome, a module's
+/// load at once.
+fn hand_on_ends(lua: &Lua) {
+    if !AWAITING.get() {
+        return;
+    }
+    let ended = match lua.app_data_mut::<Awaits>() {
+        Some(mut a) if !a.ended.is_empty() => std::mem::take(&mut a.ended),
+        _ => return,
+    };
+    for (awaiter, outcome) in ended {
+        match awaiter {
+            Awaiter::Invoke(caller) => {
+                let mut pending = Some((caller, outcome));
+                let hop = lua.create_function_mut(move |lua, ()| {
+                    if let Some((caller, outcome)) = pending.take() {
+                        let point = DeferPoint::at(&*world(lua)?);
+                        sched(lua)?.push_deferred(caller, outcome, point);
+                    }
+                    Ok(())
+                });
+                let queued = hop.and_then(|f| lua.create_thread(f)).and_then(|th| {
+                    let point = DeferPoint::at(&*world(lua)?);
+                    sched(lua)?.push_deferred(th, Vec::new(), point);
+                    Ok(())
+                });
+                if let Err(e) = queued {
+                    report(lua, &e);
+                }
+            }
+            Awaiter::Call(done, th) => {
+                if matches!(outcome.first(), Some(Value::Boolean(false))) {
+                    report_ended(lua, &th);
+                }
+                if let Err(e) = done.call::<()>(MultiValue::from_vec(outcome)) {
+                    report(lua, &e);
+                }
+            }
+        }
+    }
+}
+
+/// Reports the error thread `th` raised (still on its stack) as an uncaught
+/// error, with its frames (REE engine_threads "err-deep": the raising line).
+fn report_ended(lua: &Lua, th: &Thread) {
+    let co = th.state();
+    let err = unsafe {
+        lua.exec_raw_lua(|raw| {
+            mlua::ffi::lua_pushvalue(co, -1);
+            raw.rs_pop_error(co, mlua::ffi::LUA_ERRRUN)
+        })
+    };
+    report_frames(lua, &err, errored_thread_frames(lua, th));
+}
+
+/// Resumes thread `th` nested in the running thread's resumption (it is
+/// "normal" meanwhile), `f` first back at the bottom of a returned one, with
+/// `args`: its status and what it returned (left on its stack with `leave`,
+/// else taken off) or raised (left on its stack).
+fn resume_nested(lua: &Lua, th: &Thread, f: Option<&Function>, args: &[Value], leave: bool) -> (std::ffi::c_int, Vec<Value>) {
+    let co = th.state();
+    // SAFETY: `co` is `th`, suspended (new, yielded) or returned (dead, its
+    // stack empty) and getting `f` back at its bottom.
+    unsafe {
+        lua.exec_raw_lua(|raw| {
+            use mlua::ffi;
+            let cur = raw.state();
+            ffi::luaL_checkstack(co, args.len() as std::ffi::c_int + 4, std::ptr::null());
+            if let Some(f) = f {
+                ffi::lua_xpush(Lua::rs_ref_thread(cur), co, f.rs_ref_index());
+            }
+            for v in args {
+                let _ = raw.push_value(v);
+                ffi::lua_xmove(cur, co, 1);
+            }
+            let mut nres: std::ffi::c_int = 0;
+            let st = ffi::lua_resume(co, cur, args.len() as std::ffi::c_int, &mut nres);
+            if st == ffi::LUA_YIELD {
+                ffi::lua_settop(co, 0);
+                return (st, Vec::new());
+            }
+            let mut out = take_outcome(raw, co, st, leave);
+            out.remove(0);
+            (st, out)
+        })
+    }
+}
+
+/// `__rs_run_chunk(thread, done)`: a module's chunk, `thread`'s bottom, run
+/// nested in its requirer's resumption. Answers `1, results...` when it
+/// returned (they stay on its stack: "chunk ... after=suspended"), `0,
+/// error` when it raised (reported as its thread's), `2` when it yielded:
+/// `done(ok, ...)` then runs when a resumption by the scheduler ends it.
+fn run_chunk(lua: &Lua, (th, done): (Thread, Function)) -> mlua::Result<MultiValue> {
+    let (st, out) = resume_nested(lua, &th, None, &[], true);
+    match st {
+        mlua::ffi::LUA_OK => Ok(std::iter::once(crate::lua_int(1)).chain(out).collect()),
+        mlua::ffi::LUA_YIELD => {
+            await_end(lua, &th, Awaiter::Call(done, th.clone()));
+            Ok(MultiValue::from_iter([crate::lua_int(2)]))
+        }
+        _ => {
+            report_ended(lua, &th);
+            Ok(std::iter::once(crate::lua_int(0)).chain(out).collect())
+        }
+    }
+}
+
 /// Keep the collector’s incoming counts and owner edges in sync.
 fn set_prop_ref(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, target: Option<Ref>) {
     if let Some(edges) = w.prop_ref_edges.get_mut(&r) {
@@ -17351,7 +17813,7 @@ function __rs_serve_client_invoke(remote, id, ...)
         if remote.Parent == nil then return end
         cb, ident, owner = __rs_get_callback(remote, "OnClientInvoke")
     end
-    local ok, res = __rs_run_invoke_cb(cb, ident, owner, ...)
+    local ok, res = __rs_run_invoke_cb(remote, "OnClientInvoke", ...)
     if ok then
         __rs_invoke_reply(id, true, nil, table.unpack(res, 2, res.n))
     else
@@ -17367,7 +17829,7 @@ function __rs_serve_invoke(remote, player, id, ...)
         if remote.Parent == nil then return end
         cb, ident, owner = __rs_get_callback(remote, "OnServerInvoke")
     end
-    local ok, res = __rs_run_invoke_cb(cb, ident, owner, player, ...)
+    local ok, res = __rs_run_invoke_cb(remote, "OnServerInvoke", player, ...)
     if ok then
         __rs_invoke_reply(id, true, player, table.unpack(res, 2, res.n))
     else
@@ -19371,12 +19833,12 @@ mod tests {
         assert!(has("bad false"), "{out:?}");
     }
 
-    /// Handler threads are reused only when nothing can tell: a thread a
-    /// handler stored (coroutine.running) stays its own and dead, an error
-    /// or a yield inside a handler leaves later handlers and the yielded
-    /// one unaffected.
+    /// A connection's handler runs on the thread its last run returned on,
+    /// as Roblox's does (REE engine_threads "handler-threads"): a run that
+    /// raised or yielded leaves the next one a new thread, and an error or
+    /// a yield leaves later handlers and the yielded one unaffected.
     #[test]
-    fn reused_handler_threads_are_invisible() {
+    fn handler_threads_are_kept_while_runs_return() {
         let out = run(r#"
             local be = Instance.new("BindableEvent")
             local kept, order = {}, {}
@@ -19386,19 +19848,19 @@ mod tests {
                 if k == "yield" then task.wait() table.insert(order, "resumed") end
                 table.insert(order, k)
             end)
-            for _, k in {"plain", "keep", "plain", "err", "plain", "keep", "yield", "plain", "plain"} do
+            for _, k in {"plain", "keep", "plain", "err", "plain", "keep", "keep", "yield", "plain", "plain"} do
                 be:Fire(k)
             end
             task.wait()
             task.wait()
-            print("kept " .. #kept .. " " .. tostring(kept[1] ~= kept[2]) .. " "
+            print("kept " .. #kept .. " " .. tostring(kept[1] ~= kept[2]) .. " " .. tostring(kept[2] == kept[3]) .. " "
                 .. coroutine.status(kept[1]) .. " " .. coroutine.status(kept[2]))
             print("order " .. table.concat(order, ","))
             print("main " .. tostring(coroutine.running() ~= nil))
         "#);
         let has = |want: &str| out.iter().any(|(_, s)| s.starts_with(want));
-        assert!(has("kept 2 true dead dead"), "{out:?}");
-        assert!(has("order plain,keep,plain,plain,keep,plain,plain,resumed,yield"), "{out:?}");
+        assert!(has("kept 3 true true dead dead"), "{out:?}");
+        assert!(has("order plain,keep,plain,plain,keep,keep,plain,plain,resumed,yield"), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.contains("boom")), "{out:?}");
         assert!(has("main true"), "{out:?}");
     }

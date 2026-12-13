@@ -905,7 +905,7 @@ pub const QUERY_GRID_CELL: f32 = 16.0; // studs: spatial grid cell for Raycast /
 pub const QUERY_GRID_MAX_CELLS: usize = 512; // parts spanning more cells than this are always tested
 pub const QUERY_GRID_SCAN_CELLS: usize = 4096; // queries covering more cells than this scan every part
 pub const MODEL_PART_LISTS: usize = 32; // models whose BasePart lists PivotTo / GetBoundingBox keep at once (chosen: a cache bound, no behaviour)
-pub const HANDLER_SPARE_THREADS: usize = 32; // finished signal-handler threads kept for reuse (chosen: a cache bound, no behaviour)
+pub const HANDLER_SPARE_THREADS: usize = 32; // finished BindToRenderStep threads kept for reuse (chosen: a cache bound, no behaviour)
 pub const TELEPORT_MIN_STUDS: f32 = 0.5; // a script moving the HumanoidRootPart further than this teleports the character (estimated)
 
 /// Studio 0.750 textured mesh panels ignore image alpha at 0.01, blend at 0.010001.

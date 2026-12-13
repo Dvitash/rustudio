@@ -84,6 +84,20 @@ pub(crate) fn inherit_memory_category(parent_ptr: usize, child_ptr: usize) {
     });
 }
 
+/// Gives thread `to` the memory category thread `from` has now (or none).
+#[inline]
+pub(crate) fn copy_memory_category(from: usize, to: usize) {
+    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+        return;
+    }
+    match get_memory_category(from) {
+        Some(tag) => {
+            set_memory_category(to, tag);
+        }
+        None => forget_memory_category(to),
+    }
+}
+
 #[inline]
 pub(crate) fn forget_memory_category(thread_ptr: usize) {
     if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
@@ -137,6 +151,96 @@ pub(crate) unsafe fn current_thread_env_at(
             _ => None,
         }
     }
+}
+
+/// A new thread takes its creator's `getfenv(0)` environment, as a Luau
+/// thread takes its parent's globals (REE thread_globals "A task.spawn in M
+/// A", "A's child of a setfenv(0) thread: T"): recorded for the thread on
+/// `parent`'s stack top when it differs from that of the function at
+/// `fn_idx` (the thread's bottom, whose environment it reads otherwise).
+///
+/// # Safety
+/// `parent` is the running thread, the new thread on its stack top and its
+/// function at `fn_idx` (a positive index).
+pub(crate) unsafe fn inherit_thread_env(parent: *mut ffi::lua_State, fn_idx: c_int) {
+    unsafe {
+        if ffi::lua_checkstack(parent, 4) == 0 || lua_rsthreadenv(parent) == 0 {
+            return;
+        }
+        ffi::lua_getfenv(parent, fn_idx);
+        let same = ffi::lua_rawequal(parent, -1, -2) != 0;
+        ffi::lua_pop(parent, 1);
+        if same {
+            ffi::lua_pop(parent, 1);
+            return;
+        }
+        ffi::lua_getfield(parent, ffi::LUA_REGISTRYINDEX, c"rs_thread_envs".as_ptr());
+        if ffi::lua_istable(parent, -1) != 0 {
+            ffi::lua_pushvalue(parent, -3);
+            ffi::lua_pushvalue(parent, -3);
+            ffi::lua_rawset(parent, -3);
+        }
+        ffi::lua_pop(parent, 2);
+    }
+}
+
+/// coroutine.create's and coroutine.wrap's C functions (`note_coroutine_makers`).
+static CO_MAKERS: [std::sync::atomic::AtomicUsize; 2] =
+    [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
+
+/// Remembers the library's coroutine.create and coroutine.wrap, before
+/// anything wraps them, for [`inherit_if_coroutine`].
+pub fn note_coroutine_makers(lua: &Lua) -> mlua::Result<()> {
+    let co: Table = lua.globals().raw_get("coroutine")?;
+    for (slot, name) in CO_MAKERS.iter().zip(["create", "wrap"]) {
+        let f: Function = co.raw_get(name)?;
+        let ptr = unsafe { lua.exec_raw::<usize>(&f, |l| {
+            let p = ffi::lua_tocfunction(l, -1).map_or(0, |p| p as usize);
+            ffi::lua_pop(l, 1);
+            ffi::lua_pushnumber(l, p as f64);
+        }) }?;
+        slot.store(ptr, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// [`inherit_thread_env`] for a thread coroutine.create or wrap is making on
+/// `parent` (its function their argument #1). Luau's `userthread` hook calls
+/// it inside `lua_newthread` for every new thread; the engine's own threads
+/// (handlers, callbacks, scripts) set theirs where it makes them.
+///
+/// # Safety
+/// As `inherit_thread_env`, from that hook.
+pub(crate) unsafe fn inherit_if_coroutine(parent: *mut ffi::lua_State) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (create, wrap) = (CO_MAKERS[0].load(Relaxed), CO_MAKERS[1].load(Relaxed));
+    if create == 0 {
+        return;
+    }
+    unsafe {
+        if ffi::lua_checkstack(parent, 1) == 0 {
+            return;
+        }
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        if ffi::lua_getinfo(parent, 0, c"f".as_ptr(), &mut ar) == 0 {
+            return;
+        }
+        let f = ffi::lua_tocfunction(parent, -1).map_or(0, |p| p as usize);
+        ffi::lua_pop(parent, 1);
+        if (f == create || f == wrap) && ffi::lua_type(parent, 1) == ffi::LUA_TFUNCTION {
+            inherit_thread_env(parent, 1);
+        }
+    }
+}
+
+/// [`inherit_thread_env`] for `th`, a thread the running thread made from `f`
+/// (task.spawn, task.defer, task.delay, spawn, delay given a function).
+pub fn inherit_env(lua: &Lua, th: &Thread, f: &Function) {
+    let Some(env) = current_thread_env(lua) else { return };
+    if f.environment().is_some_and(|e| e == env) {
+        return;
+    }
+    set_thread_env(lua, th, Some(&env));
 }
 
 /// Records (or clears) the Roblox-visible `getfenv(0)` environment for `th`
@@ -374,11 +478,13 @@ unsafe extern "C-unwind" fn loadstring(l: *mut ffi::lua_State) -> c_int {
             src_bytes.to_vec()
         };
         let chunk_name = String::from_utf8_lossy(&chunk_bytes).into_owned();
-        // Capture the caller's environment before compiling.
+        // The chunk's environment: the thread's (getfenv(0), its script's or
+        // what setfenv(0) gave it: REE thread_globals "A-T loadstring in M:
+        // chunk env T"), else the caller's.
         let mut ar: ffi::lua_Debug = std::mem::zeroed();
         let mut level = 1;
-        let mut has_env = false;
-        while ffi::lua_getinfo(l, level, c"sf".as_ptr(), &mut ar) != 0 {
+        let mut has_env = ffi::lua_checkstack(l, 2) != 0 && lua_rsthreadenv(l) != 0;
+        while !has_env && ffi::lua_getinfo(l, level, c"sf".as_ptr(), &mut ar) != 0 {
             let lua_fn = !ar.what.is_null()
                 && CStr::from_ptr(ar.what).to_bytes() != b"C"
                 && !ar.source.is_null()
