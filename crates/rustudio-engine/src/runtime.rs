@@ -15182,6 +15182,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
 
     pub fn fire(&self, r: Ref, name: &str, args: Vec<Value>) {
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
+            // (a server's tween step goes ahead of Heartbeat's handlers:
+            // domains::anim::hook_before)
+            if let Some(h) = domains::anim::hook_before(w.side, name) {
+                w.queue_hook(r, name, h, args.first().cloned().unwrap_or(Value::Nil));
+            }
             // A native frame step that follows this RunService event
             // (TweenService, Animator: domains::anim::hook_after).
             let hook = if name == "PreRender" && w.tweens_stepped_in_render {

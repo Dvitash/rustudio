@@ -4,15 +4,14 @@
 //! Studio: TweenService steps (profiler "TweenService") inside the UI
 //! layout update (before "UpdateUILayouts"), so a
 //! client steps its tweens right after the PreRender handlers with the render
-//! frame's dt; a server (no render) steps them after Heartbeat with
-//! Heartbeat's dt (probes t_order / studio_t_order_*.txt). The generic
-//! stepper `updateGenericTweens`: drops dead entries, moves
-//! the tweens Played since the last step into the active list (Studio
-//! for each: a newer tween takes over the properties it shares with older
-//! ones; an older one left with none is Cancelled), then steps the list
-//! from the back (float dt) and swap-removes the ones that
-//! finished. So tweens finishing in the same step fire Completed in reverse
-//! Play order.
+//! frame's dt; a server (no render) steps them as Heartbeat fires, its
+//! handlers reading the step's values (REE tween, server). The generic
+//! stepper `updateGenericTweens` (`Tweens`): Play() puts a tween last in the
+//! list, taking over the properties it shares with the listed tweens of its
+//! instance (one left with none leaves the list and is Cancelled at the next
+//! step's start); a step runs those cancellations, then steps the list from
+//! the back (float dt) and swap-removes the ones that finished. So tweens
+//! finishing in the same step fire Completed in reverse Play order.
 //!
 //! Per tween (measured with probes):
 //! - Play from Begin / Completed / Cancelled starts over: Delayed while
@@ -37,7 +36,6 @@
 
 use std::collections::HashMap;
 
-use glam::{Mat3, Quat};
 use mlua::{Lua, Value};
 use rbx_dom_weak::types::{Ref, Variant};
 
@@ -90,12 +88,48 @@ pub struct Tween {
     rep: i32,
 }
 
+/// The stepped list, as REE tween_order measured it: stepped from its end;
+/// Play() takes a tween out of its place (the list's last taking it) and
+/// puts it last; a step takes a tween out where it reaches it cancelled or
+/// completed (the last taking its place); a paused one keeps its place; a
+/// tween that loses its last property to another's Play() is taken out at
+/// that Play() and cancelled at the next step's start (`pending_cancel`).
 #[derive(Default)]
 pub struct Tweens {
     pub all: rustc_hash::FxHashMap<Ref, Tween>,
     active: Vec<Ref>,
-    to_add: Vec<Ref>,
+    /// Each listed tween's index in `active`.
+    slot: rustc_hash::FxHashMap<Ref, usize>,
+    /// The listed tweens of each instance (a Play's takeover scans these).
+    by_inst: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
+    pending_cancel: Vec<Ref>,
     steps: u64,
+}
+
+impl Tweens {
+    fn push(&mut self, r: Ref, inst: Ref) {
+        self.slot.insert(r, self.active.len());
+        self.active.push(r);
+        self.by_inst.entry(inst).or_default().push(r);
+    }
+
+    /// Takes `r` out of the list, the last taking its place.
+    fn take_out(&mut self, r: Ref) {
+        let Some(i) = self.slot.remove(&r) else { return };
+        self.active.swap_remove(i);
+        if let Some(&moved) = self.active.get(i) {
+            self.slot.insert(moved, i);
+        }
+        if let Some(inst) = self.all.get(&r).map(|tw| tw.inst) {
+            let emptied = self.by_inst.get_mut(&inst).map(|list| {
+                list.retain(|x| *x != r);
+                list.is_empty()
+            });
+            if emptied == Some(true) {
+                self.by_inst.remove(&inst);
+            }
+        }
+    }
 }
 
 fn tweens(lua: &Lua) -> mlua::AppDataRefMut<'_, Tweens> {
@@ -209,8 +243,16 @@ fn lerp(lua: &Lua, a: &Value, b: &Value, k: f64, int: bool) -> mlua::Result<Valu
         return LVector3(v).into_lua(lua);
     }
     if let (Some(x), Some(y)) = (ud::<LCFrame>(a), ud::<LCFrame>(b)) {
-        let q = Quat::from_mat3(&x.0.rot).slerp(Quat::from_mat3(&y.0.rot), kf);
-        return LCFrame(rustudio_core::math::Xform { pos: x.0.pos.lerp(y.0.pos, kf), rot: Mat3::from_quat(q) }).into_lua(lua);
+        // CFrame:Lerp's own float32 math (REE tween_order "cframe Linear
+        // rot=lerp half=lerp ... far=lerp").
+        use rustudio_core::math::cf32;
+        let pos = glam::Vec3::new(
+            cf32::lerp(x.0.pos.x, y.0.pos.x, kf),
+            cf32::lerp(x.0.pos.y, y.0.pos.y, kf),
+            cf32::lerp(x.0.pos.z, y.0.pos.z, kf),
+        );
+        let rot = cf32::mat3_of(cf32::lerp_rotation(&cf32::rot_of(&x.0.rot), &cf32::rot_of(&y.0.rot), kf));
+        return LCFrame(rustudio_core::math::Xform { pos, rot }).into_lua(lua);
     }
     if let (Some(x), Some(y)) = (ud::<LColor3>(a), ud::<LColor3>(b)) {
         return LColor3([0, 1, 2].map(|i| x.0[i] + (y.0[i] - x.0[i]) * kf)).into_lua(lua);
@@ -460,9 +502,39 @@ fn play(lua: &Lua, me: Value) -> mlua::Result<bool> {
         }
     }
     tw.me = Some(me);
-    if !t.active.contains(&r) && !t.to_add.contains(&r) {
-        t.to_add.push(r);
+    let (inst, keys): (Ref, Vec<String>) = (tw.inst, tw.goals.iter().map(|g| g.0.clone()).collect());
+    // The listed tweens of the same instance give up the properties this one
+    // plays (REE tween_order "override-c", "override-paused"); one left with
+    // none leaves the list now and is cancelled at the next step's start
+    // (keeping its goals for a Play of its own before then: "pause-override-
+    // resume-same"); a cancelled one still listed just leaves it
+    // ("override-cancelled-same").
+    let others: Vec<Ref> = t.by_inst.get(&inst).map(|l| l.iter().copied().filter(|o| *o != r).collect()).unwrap_or_default();
+    for o in others {
+        let Some(old) = t.all.get_mut(&o) else { continue };
+        let live = matches!(old.state, State::Playing | State::Delayed | State::Paused);
+        let kept: Vec<bool> = old.goals.iter().map(|g| !keys.contains(&g.0)).collect();
+        if kept.iter().all(|k| *k) {
+            continue;
+        }
+        if kept.iter().any(|k| *k) {
+            if live {
+                let mut it = kept.iter();
+                old.goals.retain(|_| *it.next().unwrap_or(&true));
+                if let Some(s) = old.starts.as_mut() {
+                    let mut it = kept.iter();
+                    s.retain(|_| *it.next().unwrap_or(&true));
+                }
+            }
+            continue;
+        }
+        t.take_out(o);
+        if live {
+            t.pending_cancel.push(o);
+        }
     }
+    t.take_out(r);
+    t.push(r, inst);
     Ok(true)
 }
 
@@ -691,7 +763,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
 }
 
 fn step_tweens(lua: &Lua, dt: f64) -> mlua::Result<()> {
-    let adding = {
+    let pending = {
         let mut t = tweens(lua);
         t.steps += 1;
         // Tween instances the collector freed (not playing, unreferenced).
@@ -700,69 +772,33 @@ fn step_tweens(lua: &Lua, dt: f64) -> mlua::Result<()> {
             let d = w.d();
             t.all.retain(|r, tw| tw.me.is_some() || d.dom.get_by_ref(*r).is_some());
         }
-        if t.active.is_empty() && t.to_add.is_empty() {
+        if t.active.is_empty() && t.pending_cancel.is_empty() {
             return Ok(());
         }
-        std::mem::take(&mut t.to_add)
+        std::mem::take(&mut t.pending_cancel)
     };
-    // New tweens take over the properties they share with older ones.
-    // (Only an older tween of the same instance can lose properties: the
-    // active list by instance, in its order, instead of a scan of every
-    // active tween for every new one. a large test place's rain scripts create tweens
-    // for many parts every frame.)
-    let mut by_inst: Option<rustc_hash::FxHashMap<Ref, Vec<Ref>>> = None;
-    for r in adding {
-        let cancelled: Vec<Ref> = {
+    // The tweens another's Play() took every property from are cancelled
+    // first (REE tween_order "override-c fedcba xccedfba"), even one played
+    // again since ("pause-override-resume-same ... sCaCa").
+    for o in pending {
+        let fire = {
             let mut t = tweens(lua);
-            let Some(new) = t.all.get(&r) else { continue };
-            let (inst, keys): (Ref, Vec<String>) = (new.inst, new.goals.iter().map(|g| g.0.clone()).collect());
-            let by_inst = by_inst.get_or_insert_with(|| {
-                let mut m: rustc_hash::FxHashMap<Ref, Vec<Ref>> = Default::default();
-                for &o in &t.active {
-                    if let Some(tw) = t.all.get(&o) {
-                        m.entry(tw.inst).or_default().push(o);
-                    }
+            match t.all.get_mut(&o) {
+                Some(tw) if matches!(tw.state, State::Playing | State::Delayed | State::Paused) => {
+                    tw.state = State::Cancelled;
+                    tw.elapsed = 0.0;
+                    tw.me = None;
+                    true
                 }
-                m
-            });
-            let same: Vec<Ref> = by_inst.get(&inst).cloned().unwrap_or_default();
-            let mut out = Vec::new();
-            for o in same {
-                if o == r {
-                    continue;
-                }
-                let Some(old) = t.all.get_mut(&o) else { continue };
-                if old.inst != inst || !matches!(old.state, State::Playing | State::Delayed) {
-                    continue;
-                }
-                let before = old.goals.len();
-                let mut i = 0;
-                old.goals.retain(|g| {
-                    let keep = !keys.contains(&g.0);
-                    if let Some(s) = old.starts.as_mut() {
-                        if !keep && i < s.len() {
-                            s.remove(i);
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    keep
-                });
-                if old.goals.is_empty() && before > 0 {
-                    old.state = State::Cancelled;
-                    old.me = None;
-                    out.push(o);
-                }
+                _ => false,
             }
-            t.active.push(r);
-            by_inst.entry(inst).or_default().push(r);
-            out
         };
-        for o in cancelled {
+        if fire {
             completed(lua, o, State::Cancelled)?;
         }
     }
-    // Back to front; a finished tween's slot takes the last one.
+    // Back to front; a finished tween's slot takes the last one, a paused
+    // one keeps its place (REE tween_order "pause-c fedcba fedba cedfba").
     let mut i = tweens(lua).active.len();
     while i > 0 {
         i -= 1;
@@ -772,16 +808,12 @@ fn step_tweens(lua: &Lua, dt: f64) -> mlua::Result<()> {
         };
         if !step_one(lua, r, dt)? {
             let mut t = tweens(lua);
-            if i < t.active.len() && t.active[i] == r {
-                t.active.swap_remove(i);
-            } else if let Some(j) = t.active.iter().position(|x| *x == r) {
-                t.active.swap_remove(j);
+            if t.all.get(&r).is_some_and(|tw| tw.state == State::Paused) {
+                continue;
             }
+            t.take_out(r);
             if let Some(tw) = t.all.get_mut(&r) {
-                if tw.state != State::Paused {
-                    tw.me = None;
-                }
-                // A paused tween keeps its Lua value until resumed or freed.
+                tw.me = None;
             }
         }
     }

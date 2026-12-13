@@ -60,8 +60,8 @@ pub mod anim_retarget;
 
 /// Native steps queued among the frame's RunService events
 /// (`Runtime::fire`), run at their place in the signal queue: Studio steps
-/// TweenService after the client's PreRender handlers (the server's
-/// Heartbeat ones) and the Animator after the PreAnimation handlers.
+/// TweenService after the client's PreRender handlers and the Animator
+/// after the PreAnimation handlers.
 pub const HOOK_TWEEN: &str = "\0tween";
 pub const HOOK_ANIMATE: &str = "\0animate";
 
@@ -70,6 +70,16 @@ pub fn hook_after(side: Side, event: &str) -> Option<&'static str> {
     match event {
         "PreAnimation" => Some(HOOK_ANIMATE),
         "PreRender" if side == Side::Client => Some(HOOK_TWEEN),
+        _ => None,
+    }
+}
+
+/// The frame hook queued ahead of a RunService event's handlers: a server
+/// steps its tweens as Heartbeat fires, so the handlers read this step's
+/// values and the step's Changed / Completed run after them (REE tween,
+/// server: "hb1=mm ... hb6=ee,completed ... at hb6").
+pub fn hook_before(side: Side, event: &str) -> Option<&'static str> {
+    match event {
         "Heartbeat" if side != Side::Client => Some(HOOK_TWEEN),
         _ => None,
     }
