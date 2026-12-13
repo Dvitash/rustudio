@@ -191,6 +191,13 @@ egui-wgpu = { path = "vendor/egui-wgpu" }
 # session, their GUIs walked again every frame (round 3). And
 # TextFormat::outline (text/font.rs, text_layout.rs, marked rustudio): each
 # glyph's outline stroked instead of filled, a text UIStroke (gui_walk.rs).
+# Studio text jobs (TextFormat::studio_text_size, marked rustudio) lay out at
+# Roblox's whole device px size, floor(size x pixels per point)
+# (font.rs studio_pixel_size), and keep their wrap width as given
+# (fonts.rs layout_internal) instead of rounding it to whole points: Roblox
+# wraps at floor(box device px) (gui_walk.rs wrap_width), which at device
+# scale 1.5 is a third of a point, so no width rustudio passes survives the
+# rounding (RUR layout-autotext-linefit, a Roblox 0.747 client at 1.5x).
 epaint = { path = "vendor/epaint" }
 # egui_dock 0.21.1 + a pop-out button next to each tab's close × (TabViewer::
 # show_pop_out_button / on_pop_out, marked rustudio): src/panels.rs.
