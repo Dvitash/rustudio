@@ -188,6 +188,14 @@ fn ud<T: 'static + Clone>(v: &Value) -> Option<T> {
     }
 }
 
+/// A float component's step: a + (b - a) * k in float32, the product
+/// taken from the double alpha (REE src/services/tween.rs lerp_float), so
+/// a server's flushing mode makes a product below the smallest normal
+/// float zero (REE tween_subnormal "x between false").
+fn lerp_f32(a: f32, b: f32, k: f64) -> f32 {
+    a + (f64::from(b - a) * k) as f32
+}
+
 /// start → goal at k (in Lua values). `int`: the property holds an integer.
 fn lerp(lua: &Lua, a: &Value, b: &Value, k: f64, int: bool) -> mlua::Result<Value> {
     use mlua::IntoLua;
@@ -197,7 +205,8 @@ fn lerp(lua: &Lua, a: &Value, b: &Value, k: f64, int: bool) -> mlua::Result<Valu
         return Ok(Value::Number(if int { v.round() } else { v }));
     }
     if let (Some(x), Some(y)) = (crate::ltypes::v3_opt(a), crate::ltypes::v3_opt(b)) {
-        return LVector3(x.0.lerp(y.0, kf)).into_lua(lua);
+        let v = glam::Vec3::new(lerp_f32(x.0.x, y.0.x, k), lerp_f32(x.0.y, y.0.y, k), lerp_f32(x.0.z, y.0.z, k));
+        return LVector3(v).into_lua(lua);
     }
     if let (Some(x), Some(y)) = (ud::<LCFrame>(a), ud::<LCFrame>(b)) {
         let q = Quat::from_mat3(&x.0.rot).slerp(Quat::from_mat3(&y.0.rot), kf);
@@ -207,7 +216,7 @@ fn lerp(lua: &Lua, a: &Value, b: &Value, k: f64, int: bool) -> mlua::Result<Valu
         return LColor3([0, 1, 2].map(|i| x.0[i] + (y.0[i] - x.0[i]) * kf)).into_lua(lua);
     }
     if let (Some(x), Some(y)) = (ud::<LVector2>(a), ud::<LVector2>(b)) {
-        return LVector2(x.0.lerp(y.0, kf)).into_lua(lua);
+        return LVector2(glam::Vec2::new(lerp_f32(x.0.x, y.0.x, k), lerp_f32(x.0.y, y.0.y, k))).into_lua(lua);
     }
     let udim = |p: LUDim, q: LUDim| LUDim {
         scale: p.scale + (q.scale - p.scale) * kf,
