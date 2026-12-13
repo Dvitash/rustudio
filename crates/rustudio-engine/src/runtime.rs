@@ -6091,8 +6091,14 @@ fn fire_parent_signals_slice_ex(
     if (w.listening.contains(&old) || w.listening.contains(&new_parent))
         && w.d().dom.get_by_ref(r).is_some_and(|i| i.class == "StyleRule")
     {
+        // (InsertStyleRule / SetStyleRules fire their sheet's once
+        // themselves: `__rs_style_batch` names that sheet meanwhile.)
+        let batch = lua.globals().raw_get::<Value>("__rs_style_batch").ok().as_ref().and_then(opt_inst);
         for owner in [old, new_parent] {
-            if w.listening.contains(&owner) && w.d().dom.get_by_ref(owner).is_some_and(|i| doc::is_a(&i.class, "StyleBase")) {
+            if batch != Some(owner)
+                && w.listening.contains(&owner)
+                && w.d().dom.get_by_ref(owner).is_some_and(|i| doc::is_a(&i.class, "StyleBase"))
+            {
                 w.fire(owner, "StyleRulesChanged", vec![]);
             }
         }

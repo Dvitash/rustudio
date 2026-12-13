@@ -431,6 +431,7 @@ const LUA_WRITES: &[(&str, &str)] = &[
     ("GuiService", "SelectedObject"),
     ("GuiService", "SelectedCoreObject"),
     ("UserInputService", "ModalEnabled"),
+    ("StyleRule", "Priority"),
     ("GuiService", "CoreGuiNavigationEnabled"),
     ("GuiService", "SendCoreUiNotification"),
     ("GuiObject", "InputSink"),

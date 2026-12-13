@@ -2129,28 +2129,78 @@ get["StyleRule.SelectorError"] = function(r)
     return ""
 end
 
-local function rules_of(base)
-    local list, idx = {}, {}
-    for i, c in base:GetChildren() do
-        if c:IsA("StyleRule") then table.insert(list, c) idx[c] = i end
+-- A StyleBase's rules: its StyleRule children, except "strays": rules that
+-- were already its children when SetStyleRules listed them again. Those
+-- stay children with their new Priority, but leave the sheet's list and
+-- style nothing until they are parented again (Studio 0.747, REE
+-- style_api_edges "rules", style_cascade "set old + new" / "set empty").
+local rules_of
+do
+local stray = setmetatable({}, { __mode = "k" }) -- rule → the base it strays in
+local function make_stray(rule, base)
+    stray[rule] = base
+    rule:GetPropertyChangedSignal("Parent"):Once(function()
+        if stray[rule] == base then stray[rule] = nil end
+    end)
+end
+-- (Rules in Folders under the base count as its own, in the Folder's place:
+-- REE style_nesting "folder rules".)
+function rules_of(base)
+    local list, idx, n = {}, {}, 0
+    local function scan(node)
+        for _, c in node:GetChildren() do
+            if c:IsA("StyleRule") then
+                if stray[c] ~= base then
+                    n += 1
+                    table.insert(list, c)
+                    idx[c] = n
+                end
+            elseif c.ClassName == "Folder" then
+                scan(c)
+            end
+        end
     end
+    scan(base)
     table.sort(list, function(a, b)
         if a.Priority ~= b.Priority then return a.Priority < b.Priority end
         return idx[a] < idx[b]
     end)
     return list
 end
+-- InsertStyleRule and SetStyleRules change rules and fire the base's
+-- StyleRulesChanged once per call, if anything changed; the reparent and
+-- Priority hooks leave `__rs_style_batch`'s base to them meanwhile.
+local function style_batch(base, f)
+    local prev = __rs_style_batch
+    __rs_style_batch = base
+    local ok, changed = pcall(f)
+    __rs_style_batch = prev
+    if not ok then error(changed, 0) end
+    styles_dirty = true
+    sheets_dirty = true
+    if changed then fire(base, "StyleRulesChanged") end
+end
+set["StyleRule.Priority"] = function(rule, _, v)
+    local p = rule.Parent
+    if type(v) == "number" and v ~= rule.Priority and p and p:IsA("StyleBase") and __rs_style_batch ~= p then
+        fire(p, "StyleRulesChanged")
+    end
+    return false
+end
 methods["StyleBase.GetStyleRules"] = function(base) return rules_of(base) end
 methods["StyleBase.InsertStyleRule"] = function(base, rule, priority)
     if not isa(rule, "StyleRule") then
         error("InsertStyleRule(): Expected StyleRule, got nil", 0)
     end
-    if priority ~= nil then rule.Priority = tonumber(priority) or 0 end
-    local already = (rule.Parent == base)
-    rule.Parent = base
-    styles_dirty = true
-    sheets_dirty = true
-    if already then fire(base, "StyleRulesChanged") end
+    style_batch(base, function()
+        local changed = false
+        if priority ~= nil then
+            local p = tonumber(priority) or 0
+            if rule.Priority ~= p then rule.Priority = p changed = true end
+        end
+        if rule.Parent ~= base then rule.Parent = base changed = true end
+        return changed
+    end)
 end
 methods["StyleBase.SetStyleRules"] = function(base, rules)
     if type(rules) ~= "table" then error("Expected table argument, got " .. typeof(rules), 0) end
@@ -2165,21 +2215,31 @@ methods["StyleBase.SetStyleRules"] = function(base, rules)
             error("Expected StyleRule at index " .. (i - 1) .. ", got " .. got, 0)
         end
     end
-    local existing = rules_of(base)
-    if #existing > 0 then log("warn", "Unparenting existing styles in SetStyles().") end
-    local keep = {}
-    for i = 1, n do keep[rules[i]] = true end
-    for _, r in existing do
-        if not keep[r] then r.Parent = nil end
-    end
-    for i = 1, n do
-        local r = rules[i]
-        r.Priority = i - 1
-        r.Parent = base
-    end
-    styles_dirty = true
-    sheets_dirty = true
-    fire(base, "StyleRulesChanged")
+    style_batch(base, function()
+        local changed = false
+        local keep = {}
+        for i = 1, n do keep[rules[i]] = true end
+        local unparented = false
+        for _, r in rules_of(base) do
+            if not keep[r] then r.Parent = nil unparented = true end
+        end
+        if unparented then
+            log("warn", "Unparenting existing styles in SetStyles().")
+            changed = true
+        end
+        for i = 1, n do
+            local r = rules[i]
+            if r.Priority ~= i - 1 then r.Priority = i - 1 changed = true end
+            if r.Parent == base then
+                make_stray(r, base)
+            else
+                r.Parent = base
+                changed = true
+            end
+        end
+        return changed
+    end)
+end
 end
 methods["StyleSheet.GetDerives"] = function(s)
     local derives, idx = {}, {}
