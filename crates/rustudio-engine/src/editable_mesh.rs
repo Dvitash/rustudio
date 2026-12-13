@@ -152,7 +152,12 @@ impl<T> Slab<T> {
     }
     fn remove(&mut self, id: u64) -> Option<T> {
         let s = self.slot(id)?;
-        self.order.retain(|x| *x as usize != s);
+        // (the last listed takes the removed one's place: REE
+        // editable_mesh_queries "closest-order ... {1:4,1:2,1:3}" after
+        // RemoveUnused took 1:1)
+        if let Some(at) = self.order.iter().position(|x| *x as usize == s) {
+            self.order.swap_remove(at);
+        }
         self.free.push(s as u32);
         self.items[s].take()
     }
@@ -1657,21 +1662,26 @@ impl Mesh {
         Ok((fid, k))
     }
 
-    /// Corners using attribute `id` in LIFO face order (adapted from `roblox-engine-emulator`).
+    /// Corners using attribute `id`, the latest made or changed first
+    /// (`corner_stamps`; equal stamps: the newer face, then the later
+    /// corner first) (REE editable_mesh_queries "s3 2:5 ... v{1:3,1:2,1:1}",
+    /// "s4 2:5 f{5:2,5:1,5:1,5:1} ... v{1:2,1:3,1:2,1:1}", "s3 4:2
+    /// F{5:1,5:2}").
     fn attr_corners_lifo(&self, id: u64) -> Vec<(u64, u64)> {
         let Some((kind, _, _)) = parse(id as f64) else { return vec![] };
         let Some(which) = attr_slot(kind) else { return vec![] };
-        let faces: Vec<(u64, &Face)> = self.faces.iter().collect();
-        let mut out = Vec::new();
-        for (fid, f) in faces.into_iter().rev() {
+        let mut found: Vec<(u64, usize, usize, u64, u64)> = Vec::new();
+        for (rank, (fid, f)) in self.faces.iter().enumerate() {
             let l = corner_list(f, which);
-            for k in (0..l.len()).rev() {
+            for k in 0..l.len() {
                 if l[k] == id {
-                    out.push((fid, f.v[k]));
+                    let v = f.v[k];
+                    found.push((self.corner_stamps.get(&(fid, v)).copied().unwrap_or(0), rank, k, fid, v));
                 }
             }
         }
-        out
+        found.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
+        found.into_iter().map(|(_, _, _, fid, v)| (fid, v)).collect()
     }
 
     fn vertex_corners(&self, v: u64, which: usize) -> Vec<u64> {
