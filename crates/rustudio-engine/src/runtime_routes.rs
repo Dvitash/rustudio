@@ -1313,7 +1313,10 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                             return true;
                         }
                         let parent = inst.parent();
+                        // (a listened parent: a WaitForChild there may wait
+                        // for the new name)
                         if w.listening.contains(&r)
+                            || w.listening.contains(&parent)
                             || w.item_changed
                             || (w.side == Side::Server && w.has_peer)
                             || w.watches_class(class)
@@ -1698,7 +1701,12 @@ unsafe fn fast_namecall(
                             }
                         }
                     }
-                    ("WaitForChild", 2) | ("WaitForChild", 3) if ffi::lua_type(l, 2) == ffi::LUA_TSTRING => {
+                    // (a timeout of 0 or less raises even with the child
+                    // there: left to the Lua method)
+                    ("WaitForChild", 2) | ("WaitForChild", 3)
+                        if ffi::lua_type(l, 2) == ffi::LUA_TSTRING
+                            && !(n == 3 && ffi::lua_type(l, 3) == ffi::LUA_TNUMBER && !(ffi::lua_tonumber(l, 3) > 0.0)) =>
+                    {
                         let rt = route(inline_class, name, atom);
                         if matches!(rt.disp, Disp::LuaMethod("WaitForChild", _))
                             && !rt.restricted

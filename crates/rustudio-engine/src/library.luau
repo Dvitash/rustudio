@@ -330,19 +330,44 @@ do
 end
 
 ------------------------------------------------------------------- Debris
+-- Items are destroyed at one engine step right after the task.wait /
+-- task.delay resumptions and before their deferred pass, in order of due
+-- time; a lifetime of 0 or less at the next step (Roblox 0.747: REE
+-- waiter_expiry "lifetime 0 from ...", "debris order"). The runtime calls
+-- __rs_debris_step at that step while items are queued.
+local debris, debris_seq, debris_steps = {}, 0, 0
+local function debris_step()
+    debris_steps += 1
+    local due = {}
+    local kept = {}
+    for _, e in debris do
+        if e.step < debris_steps and e.at <= e.clock() then
+            table.insert(due, e)
+        else
+            table.insert(kept, e)
+        end
+    end
+    debris = kept
+    if #debris == 0 then __rs_debris_step = nil end
+    table.sort(due, function(a, b)
+        if a.at ~= b.at then return a.at < b.at end
+        return a.seq < b.seq
+    end)
+    for _, e in due do
+        local item = e.item
+        if item.Parent ~= nil then
+            pcall(item.Destroy, item)
+        end
+    end
+end
 function M.AddItem(self, item, lifetime)
     lifetime = tonumber(lifetime) or 10
-    if lifetime <= 0 then
-        if item and item.Parent ~= nil then
-            pcall(item.Destroy, item)
-        end
-        return
-    end
-    delay(lifetime, function()
-        if item and item.Parent ~= nil then
-            pcall(item.Destroy, item)
-        end
-    end)
+    if not item then return end
+    -- (the game's clock while it runs; an edit session's time() stays 0)
+    local clock = if game:GetService("RunService"):IsRunning() then time else os.clock
+    debris_seq += 1
+    table.insert(debris, { item = item, at = clock() + math.max(lifetime, 0), clock = clock, seq = debris_seq, step = debris_steps })
+    __rs_debris_step = debris_step
 end
 
 ------------------------------------------------------------- TweenService

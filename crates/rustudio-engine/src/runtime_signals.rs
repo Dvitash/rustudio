@@ -1596,55 +1596,88 @@ mod tests {
         assert_eq!(line(&out, "SEEN"), "first");
     }
 
-    /// A play frame's resumption points as Game::play_tick drives them: task
-    /// waits and delays (one deferred round), Heartbeat (the rest), then the
-    /// legacy queue after Heartbeat, whose deferred work runs to the end.
-    #[test]
-    fn legacy_queue_resumes_after_heartbeat_with_a_full_flush() {
+    /// Runs `src` as a deferred-mode server Script through `frames` play
+    /// frames as Game::play_tick drives them: task waits and delays (one
+    /// deferred round), Heartbeat (the rest), then the legacy queue.
+    fn run_frames(src: &str, frames: usize) -> Vec<(Level, String)> {
         let mut d = Document::new_place();
         let root = d.dom.root_ref();
         let ws = d.find_child(root, "Workspace").unwrap();
         d.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior2"), Variant::Enum(DomEnum::from_u32(2)));
         let sss = d.find_child(root, "ServerScriptService").unwrap();
-        let s = d.dom.insert(
-            sss,
-            InstanceBuilder::new("Script").with_name("T").with_property(
-                "Source",
-                r#"
-                local log = {}
-                local function chain(tag)
-                    table.insert(log, tag)
-                    task.defer(function()
-                        table.insert(log, tag .. "1")
-                        task.defer(function()
-                            table.insert(log, tag .. "2")
-                            if tag == "l" then print("ORDER", table.concat(log, " ")) end
-                        end)
-                    end)
-                end
-                game:GetService("RunService").Heartbeat:Connect(function() table.insert(log, "|") end)
-                task.wait()
-                task.spawn(function() task.wait() chain("t") end)
-                task.spawn(function() wait() chain("l") end)
-                "#
-                .to_string(),
-            ),
-        );
+        let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", src.to_string()));
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(d, RunMode::Run));
         rt.bind_globals().unwrap();
         rt.run_script(s);
         let rs = rt.world_mut().and_then(|w| w.d().find_child(root, "RunService")).expect("RunService");
         let dt = 1.0 / 60.0;
-        for _ in 0..10 {
+        for _ in 0..frames {
             rt.step_tasks(dt);
             rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt)]);
             rt.resume_legacy(dt);
         }
-        let out = rt.leave().output;
+        rt.leave().output
+    }
+
+    /// The legacy queue resumes after Heartbeat, and the work it defers runs
+    /// to the end there; a task wait's deferred work gets one round before
+    /// Heartbeat.
+    #[test]
+    fn legacy_queue_resumes_after_heartbeat_with_a_full_flush() {
+        let out = run_frames(
+            r#"
+            local log = {}
+            local function chain(tag)
+                table.insert(log, tag)
+                task.defer(function()
+                    table.insert(log, tag .. "1")
+                    task.defer(function()
+                        table.insert(log, tag .. "2")
+                        if tag == "l" then print("ORDER", table.concat(log, " ")) end
+                    end)
+                end)
+            end
+            game:GetService("RunService").Heartbeat:Connect(function() table.insert(log, "|") end)
+            task.wait()
+            task.spawn(function() task.wait() chain("t") end)
+            task.spawn(function() wait() chain("l") end)
+            "#,
+            10,
+        );
         // (the wait() made at frame F's task point is due after frame F+1's
         // Heartbeat: the legacy clock reads a frame ahead)
         assert_eq!(line(&out, "ORDER"), "| t t1 | t2 l l1 l2", "{out:?}");
+    }
+
+    /// A WaitForChild that a delay's child ends resumes after Heartbeat, at
+    /// the legacy queue's point and before the legacy waits due there
+    /// (Roblox 0.747: REE waiter_expiry "added at delay").
+    #[test]
+    fn wait_for_child_resumes_first_at_the_legacy_point() {
+        let out = run_frames(
+            r#"
+            local log = {}
+            game:GetService("RunService").Heartbeat:Connect(function() table.insert(log, "|") end)
+            local p = Instance.new("Folder")
+            p.Parent = workspace
+            task.wait()
+            task.spawn(function() table.insert(log, "wfc=" .. p:WaitForChild("C").Name) end)
+            task.spawn(function() wait() table.insert(log, "legacy") end)
+            task.delay(0, function()
+                local c = Instance.new("Folder")
+                c.Name = "C"
+                c.Parent = p
+                table.insert(log, "add")
+            end)
+            task.wait()
+            task.wait()
+            task.wait()
+            print("ORDER", table.concat(log, " "))
+            "#,
+            10,
+        );
+        assert_eq!(line(&out, "ORDER"), "| add | wfc=C legacy |", "{out:?}");
     }
 
     /// Threads deferred to one flush share the script timeout's time: the

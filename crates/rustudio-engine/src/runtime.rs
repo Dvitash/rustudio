@@ -656,8 +656,6 @@ struct ChildWait {
 enum ChildWaitTimeout {
     None,
     After(f64),
-    /// Not a number: the waiter fails on it when woken, so it's woken.
-    Invalid,
 }
 
 
@@ -755,6 +753,15 @@ struct Sched {
     /// WaitForChild calls still waiting (`ChildWait::id`).
     child_waits: HashSet<u64>,
     next_child_wait: u64,
+    /// Each waiting WaitForChild's thread (`ChildWait::id`), for its resume.
+    wfc_threads: rustc_hash::FxHashMap<u64, Thread>,
+    /// WaitForChild waits that ended (a child took the name, or the timeout
+    /// passed) with their answers: their threads resume at the legacy
+    /// queue's point, first there (`Runtime::resume_ended_child_waits`).
+    wfc_ended: Vec<(u64, Value)>,
+    wfc_ended_ids: HashSet<u64>,
+    /// Each waiting WaitForChild's parent and name (`child_wait_named`).
+    wfc_targets: rustc_hash::FxHashMap<u64, (Ref, String)>,
     drop_deferred: bool,
     /// Set while the legacy queue (wait / delay / spawn) runs after
     /// Heartbeat: its clock already reads the next frame's time, `dt` ahead
@@ -991,9 +998,15 @@ impl Sched {
                 self.timer_heap.push(TimerHeapKey { at: t.at, id });
             }
         }
-        self.ready
-            .make_contiguous()
-            .sort_by(|(_, a), (_, b)| b.legacy.cmp(&a.legacy).then_with(|| a.at.total_cmp(&b.at)));
+        // (WaitForChild checks after the waits and delays: a child one adds
+        // still answers a wait timing out then, REE waiter_expiry "beside a
+        // timeout, added at delay-after")
+        self.ready.make_contiguous().sort_by(|(_, a), (_, b)| {
+            b.legacy
+                .cmp(&a.legacy)
+                .then_with(|| a.child_wait.is_some().cmp(&b.child_wait.is_some()))
+                .then_with(|| a.at.total_cmp(&b.at))
+        });
     }
 
     fn pop_ready(&mut self, freed_slots_out: &mut Vec<i32>) -> Option<(u64, Timer)> {
@@ -3901,7 +3914,9 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
     // child (or a FindFirstChild a domain or gate takes) goes to Lua.
     if let Disp::LuaMethod("WaitForChild", _) = rt.disp {
         let Some(NArg::Str(child, _)) = args.first() else { return None };
-        if rt.restricted || args.len() > 2 || !routes::find_first_child_core(class_u) {
+        // (a timeout is checked in Lua first: 0 or less raises even with
+        // the child there)
+        if rt.restricted || args.len() > 1 || !routes::find_first_child_core(class_u) {
             return None;
         }
         drop(w);
@@ -6159,6 +6174,13 @@ fn fire_parent_signals_slice_ex(
     let pname = if needs_property { Value::String(lua.create_string("Parent")?) } else { Value::Nil };
     let parent = if ancestry.is_empty() { Value::Nil } else { inst_value(lua, new_parent)? };
     domains::services::note_collection_event(lua, "move", r, Some("Parent"));
+    // (a WaitForChild on the new parent for this child's name ends now)
+    if sched(lua).is_ok_and(|s| !s.wfc_targets.is_empty()) {
+        let name = world(lua)?.d().dom.get_by_ref(r).map(|i| i.name.clone());
+        if let Some(name) = name {
+            child_wait_named(lua, new_parent, r, &name);
+        }
+    }
     let mut w = world(lua)?;
     // A rule's owner changes at reparent time. Waiting for a class-watch
     // callback would put this signal a full round behind the Parent write.
@@ -7133,6 +7155,14 @@ fn newindex_routed(
             w.record(RepOp::Name(r));
             drop(w);
             domains::services::note_collection_event(lua, "prop", r, Some("Name"));
+            // (a child renamed to a name a WaitForChild on its parent waits
+            // for ends that wait now)
+            if sched(lua).is_ok_and(|s| !s.wfc_targets.is_empty()) {
+                let at = world(lua)?.d().dom.get_by_ref(r).map(|i| (i.parent(), i.name.clone()));
+                if let Some((parent, name)) = at {
+                    child_wait_named(lua, parent, r, &name);
+                }
+            }
             return Ok(());
         }
         "Parent" => {
@@ -10233,7 +10263,7 @@ fn call_method_routed(
 
 /// Lua side of the runtime: everything that yields, plus the signal type.
 const PRELUDE: &str = r##"
-local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, rs_module_thread, rs_push_ctx, rs_restore_ctx, rs_child_wait, rs_child_wait_done, rs_cast_str = ...
+local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, rs_module_thread, rs_push_ctx, rs_restore_ctx, rs_child_wait, rs_child_wait_done, rs_child_wait_end, rs_cast_str = ...
 local yield, running = coroutine.yield, coroutine.running
 -- A wait where the thread can't yield (called through an engine call: a
 -- GetCore handler run from Rust) fails as the yield would, before it is
@@ -10571,6 +10601,16 @@ local member = __rs_member_check
 local WAIT_WARN_AFTER = 5
 function __rs_lua_methods.WaitForChild(self, name, timeout)
     name = rs_cast_str(name)
+    -- A timeout of 0 or less (or NaN) raises, even with the child there; a
+    -- timeout that isn't a number waits without one (Roblox 0.747: REE
+    -- waiter_expiry "timeout 0", "timeout string").
+    if type(timeout) == "number" then
+        if not (timeout > 0) then
+            error("illegal argument #2 (timeOut must be greater than 0)", 0)
+        end
+    else
+        timeout = nil
+    end
     local c = self:FindFirstChild(name)
     if c then return c end
     can_yield("thread is not yieldable")
@@ -10582,37 +10622,27 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
         src, line = debug.info(lvl, "sl")
         lvl += 1
     until src == nil or (src ~= "[C]" and not string.find(src, "rustudio.", 1, true))
-    -- The waiting thread resumes when the child is added, from that
-    -- ChildAdded, so it runs before the handlers of anything added after
-    -- it, as Roblox's event-driven WaitForChild does. (Polled once a frame,
-    -- it ran after them: a game's tool controller equips the first tool
-    -- whose handler is built; one tool's handler waits on its ToolWeld,
-    -- which arrives in the batch that also brings a second tool, and the
-    -- second tool was equipped instead.) A tick each frame still checks the
-    -- name (a renamed child), the timeout and the warning: natively
-    -- (rs_child_wait, the scheduler's `child_wait_tick`), waking this thread
-    -- only when one of them is due. A Lua ticker woke it every frame to look:
-    -- two thread resumes a frame for each call still waiting, and Roblox's
-    -- CoreScripts keep ~15 waits that never end.
-    local thread, armed = coroutine.running(), false
+    -- The wait ends when a child comes in with the name (its ChildAdded
+    -- here, the child it had then is the answer) or, at the engine step
+    -- after the frame's waits and delays, when a child has been renamed to
+    -- it or the timeout has passed (the scheduler's `child_wait_tick`). The
+    -- thread then resumes at the next legacy wait / delay / spawn
+    -- resumptions, first there, in the order the waits began (Roblox 0.747:
+    -- REE waiter_expiry). The tick wakes it early only for the warning.
+    local thread = coroutine.running()
     local key = tostring(name)
-    local function wake()
-        if armed and coroutine.status(thread) == "suspended" then
-            armed = false
-            task.spawn(thread)
-        end
-    end
+    local tick
     local added = self.ChildAdded:Connect(function(child)
-        if child.Name == key then wake() end
+        if child.Name == key then rs_child_wait_end(tick, child) end
     end)
-    local tick = rs_child_wait(self, key, thread, start, timeout, WAIT_WARN_AFTER, added)
+    tick = rs_child_wait(self, key, thread, start, timeout, WAIT_WARN_AFTER, added)
     while true do
-        armed = true
-        coroutine.yield()
-        c = self:FindFirstChild(name)
-        if c then break end
-        if timeout and time() - start >= timeout then break end
-        if not timeout and not warned and time() - start >= WAIT_WARN_AFTER then
+        local got, ended = coroutine.yield()
+        if ended == true then
+            c = got
+            break
+        end
+        if ended == false and not warned then
             warned = true
             rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. tostring(name) .. "\")'", debug.traceback(nil, 2), line)
         end
@@ -12323,24 +12353,36 @@ impl Runtime {
         // rs_child_wait_done when the wait ends.
         let rs_child_wait = lua.create_function(
             |lua, (inst, key, th, start, timeout, warn_after, conn): (LInst, String, Thread, f64, Value, f64, Value)| {
+                // (the prelude passes a number or nil: a timeout of 0 or less
+                // raised there, and any other value waits without one)
                 let timeout = match timeout {
-                    Value::Nil | Value::Boolean(false) => ChildWaitTimeout::None,
                     Value::Number(n) => ChildWaitTimeout::After(n),
                     Value::Integer(n) => ChildWaitTimeout::After(n as f64),
-                    _ => ChildWaitTimeout::Invalid,
+                    _ => ChildWaitTimeout::None,
                 };
                 let now = world(lua)?.time;
                 let mut s = sched(lua)?;
                 s.next_child_wait += 1;
                 let id = s.next_child_wait;
                 s.child_waits.insert(id);
+                s.wfc_threads.insert(id, th.clone());
+                s.wfc_targets.insert(id, (inst.0, key.clone()));
                 let cw = ChildWait { id, parent: inst.0, key, start, timeout, warn_after, warned: false, conn };
                 s.schedule_child_wait(now, th, Box::new(cw));
                 Ok(id)
             },
         )?;
+        // A child with the name came in: the wait ends with it.
+        let rs_child_wait_end = lua.create_function(|lua, (id, child): (u64, Value)| {
+            end_child_wait(lua, id, child);
+            Ok(())
+        })?;
         let rs_child_wait_done = lua.create_function(|lua, id: u64| {
-            sched(lua)?.child_waits.remove(&id);
+            let mut s = sched(lua)?;
+            s.child_waits.remove(&id);
+            s.wfc_threads.remove(&id);
+            s.wfc_ended_ids.remove(&id);
+            s.wfc_targets.remove(&id);
             Ok(())
         })?;
         let rs_wait_signal =
@@ -12620,6 +12662,7 @@ impl Runtime {
                 rs_restore_ctx,
                 rs_child_wait,
                 rs_child_wait_done,
+                rs_child_wait_end,
                 rs_cast_str,
             ))?;
         // Roblox's are C functions, and Adonis checks (crates/rustudio-engine/src/cmeta.rs); the
@@ -14316,10 +14359,16 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     pub fn resume_legacy(&self, dt: f64) {
         let lua = &self.lua;
         self.close_open_point();
+        // (ended WaitForChild waits first, then the legacy waits due)
+        let resumed = self.resume_ended_child_waits();
         let Some((now, realtime)) = lua.app_data_ref::<World>().map(|w| (w.time, w.realtime)) else { return };
         let fixed_step = !realtime && fixed_dt_env();
         if let Ok(mut s) = sched(lua) {
             if s.legacy_count == 0 {
+                drop(s);
+                if resumed {
+                    self.dispatch();
+                }
                 return;
             }
             s.legacy_lookahead = dt;
@@ -14329,6 +14378,27 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if let Ok(mut s) = sched(lua) {
             s.legacy_lookahead = 0.0;
         }
+    }
+
+    /// Resumes the threads of WaitForChild waits that ended, in the order
+    /// the waits began, each with its answer (the child, or nil at the
+    /// timeout). Returns whether any ran.
+    fn resume_ended_child_waits(&self) -> bool {
+        let lua = &self.lua;
+        let ended = match sched(lua) {
+            Ok(mut s) if !s.wfc_ended.is_empty() => {
+                let mut v = std::mem::take(&mut s.wfc_ended);
+                v.sort_by_key(|e| e.0);
+                v.into_iter().filter_map(|(id, answer)| s.wfc_threads.get(&id).cloned().map(|th| (th, answer))).collect::<Vec<_>>()
+            }
+            _ => return false,
+        };
+        for (th, answer) in &ended {
+            if th.status() == ThreadStatus::Resumable {
+                resume_thread_timed(lua, th, vec![answer.clone(), Value::Boolean(true)]);
+            }
+        }
+        !ended.is_empty()
     }
 
     /// Runs domain step, pending dispatches, and due timers using the current frame time.
@@ -14363,6 +14433,18 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         let _st = rustudio_core::bench::scope("rt_timers");
         self.resume_due_timers(now, realtime, fixed_step, which);
         actor_scheduler::timers(lua, dt);
+        // The engine step after the waits and delays: Debris items due
+        // (library.luau), before the timers' deferred pass.
+        if let Ok(Some(f)) = lua.globals().raw_get::<Option<Function>>("__rs_debris_step") {
+            if let Err(e) = f.call::<()>(()) {
+                report(lua, &e);
+            }
+        }
+        // (no legacy point after Heartbeat here: ended WaitForChild waits
+        // resume now)
+        if which == Due::All {
+            self.resume_ended_child_waits();
+        }
         drop(_st);
         // On the server a timer's style changes are visible to its deferred
         // work, not to code still running inside that timer.
@@ -14401,6 +14483,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             s.step += 1;
         }
         self.resume_due_timers(now, realtime, !realtime && fixed_dt_env(), Due::All);
+        self.resume_ended_child_waits();
     }
 
     /// Resumes the waits and delays due at `now` (`which` of them).
@@ -15578,40 +15661,44 @@ fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
     }
 }
 
-/// One frame's tick of a WaitForChild still waiting (`ChildWait`), run where
-/// the prelude's Lua ticker ran (a timer due each frame): resumes the waiting
-/// thread only when what it checks on waking is due (the child there by name,
-/// the timeout passed, the warning's time come) instead of resuming a ticker
-/// and the waiter every frame, then ticks again next frame while it waits.
-/// A waiter that died waiting (task.cancel, an error) loses its ChildAdded
-/// connection, as the ticker disconnected it.
+/// One frame's tick of a WaitForChild still waiting (`ChildWait`), at the
+/// engine step right after the frame's waits and delays (sorted last among
+/// them): a child that took the name since (one renamed to it, which the
+/// ChildAdded listener misses) ends the wait with that child, else a passed
+/// timeout ends it with nil; the thread resumes at the legacy queue's point
+/// (`Runtime::resume_ended_child_waits`, Roblox 0.747: REE waiter_expiry).
+/// The warning's time wakes the waiter to warn. A waiter that died waiting
+/// (task.cancel, an error) loses its ChildAdded connection.
 fn child_wait_tick(lua: &Lua, th: Thread, mut cw: Box<ChildWait>) {
     if !sched(lua).is_ok_and(|s| s.child_waits.contains(&cw.id)) {
         return;
     }
     let dead = |th: &Thread| matches!(th.status(), ThreadStatus::Finished | ThreadStatus::Error);
-    if th.status() == ThreadStatus::Resumable {
+    let ended = sched(lua).is_ok_and(|s| s.wfc_ended_ids.contains(&cw.id));
+    if !ended && th.status() == ThreadStatus::Resumable {
         let Ok((time, edit)) = world(lua).map(|w| (w.time, w.mode == RunMode::Edit)) else { return };
         // (time() as the waiter reads it: 0 in the edit DataModel)
         let elapsed = if edit { 0.0 } else { time } - cw.start;
-        let warn = matches!(cw.timeout, ChildWaitTimeout::None) && !cw.warned && elapsed >= cw.warn_after;
-        let due = warn
-            || match cw.timeout {
-                ChildWaitTimeout::After(t) => elapsed >= t,
-                ChildWaitTimeout::Invalid => true,
-                ChildWaitTimeout::None => false,
-            }
-            // (FindFirstChild as the waiter calls it: at its identity, which
-            // decides whether a hidden service answers on `game`; an error
-            // is the waiter's to raise)
-            || security::with_main_identity(lua, security::of(&th), || find_named_child(lua, cw.parent, &cw.key))
-                .map_or(true, |c| c.is_some());
-        if due {
-            cw.warned |= warn;
+        // (FindFirstChild as the waiter calls it: at its identity, which
+        // decides whether a hidden service answers on `game`)
+        let found = security::with_main_identity(lua, security::of(&th), || find_named_child(lua, cw.parent, &cw.key))
+            .ok()
+            .flatten();
+        let answer = match found {
+            Some(c) => Some(inst_value(lua, c).unwrap_or(Value::Nil)),
+            None => match cw.timeout {
+                ChildWaitTimeout::After(t) if elapsed >= t => Some(Value::Nil),
+                _ => None,
+            },
+        };
+        if let Some(answer) = answer {
+            end_child_wait(lua, cw.id, answer);
+        } else if matches!(cw.timeout, ChildWaitTimeout::None) && !cw.warned && elapsed >= cw.warn_after {
+            cw.warned = true;
             crate::script_profiler::with_entry(
                 crate::script_profiler::EntryKind::Timer,
                 || (None, None),
-                || resume_thread_timed(lua, &th, Vec::new()),
+                || resume_thread_timed(lua, &th, vec![Value::Nil, Value::Boolean(false)]),
             );
         }
     }
@@ -15621,6 +15708,9 @@ fn child_wait_tick(lua: &Lua, th: Thread, mut cw: Box<ChildWait>) {
     }
     if dead(&th) {
         s.child_waits.remove(&cw.id);
+        s.wfc_threads.remove(&cw.id);
+        s.wfc_ended_ids.remove(&cw.id);
+        s.wfc_targets.remove(&cw.id);
         drop(s);
         let _ = match &cw.conn {
             Value::UserData(u) => mlua::ObjectLike::call_method::<()>(u, "Disconnect", ()),
@@ -15631,6 +15721,34 @@ fn child_wait_tick(lua: &Lua, th: Thread, mut cw: Box<ChildWait>) {
     }
     let Ok(now) = world(lua).map(|w| w.time) else { return };
     s.schedule_child_wait(now, th, cw);
+}
+
+/// A child that comes in under `parent` with `name`, or takes it there, ends
+/// the WaitForChild waits for that name at once: the answer stays the child
+/// it had then, renamed or moved later (Roblox 0.747: REE waiter_expiry
+/// "add-then-rename", "add-then-remove").
+pub(crate) fn child_wait_named(lua: &Lua, parent: Ref, child: Ref, name: &str) {
+    let ids: Vec<u64> = match sched(lua) {
+        Ok(s) => s.wfc_targets.iter().filter(|(_, (p, k))| *p == parent && k == name).map(|(id, _)| *id).collect(),
+        Err(_) => return,
+    };
+    if ids.is_empty() {
+        return;
+    }
+    let v = inst_value(lua, child).unwrap_or(Value::Nil);
+    for id in ids {
+        end_child_wait(lua, id, v.clone());
+    }
+}
+
+/// Ends a WaitForChild wait with `answer` (once): its thread resumes at the
+/// legacy queue's point, in the order the waits began.
+fn end_child_wait(lua: &Lua, id: u64, answer: Value) {
+    if let Ok(mut s) = sched(lua) {
+        if s.child_waits.contains(&id) && s.wfc_ended_ids.insert(id) {
+            s.wfc_ended.push((id, answer));
+        }
+    }
 }
 
 /// Fixed AppData slot indices for O(1) VM-thread access via `Lua::rs_fast_app_*`.
@@ -18197,12 +18315,12 @@ mod tests {
         assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
     }
 
-    /// WaitForChild resumes from the child's arrival, before the handlers
-    /// of what is added after it in the same step: the gun's handler, waiting
-    /// on its ToolWeld, finishes before the knife's, which comes whole right
-    /// after (a game that equips whichever tool's handler is built first).
-    /// Polled once a frame, the knife's ran first. The timeout and a
-    /// renamed child still end the wait.
+    /// A WaitForChild ends when the child comes in, but its thread resumes
+    /// later, at the next wait / delay / spawn resumptions (Roblox 0.747: REE
+    /// waiter_expiry): a knife that arrives whole in the same step as the
+    /// gun's awaited ToolWeld finishes its handler first. The timeout and a
+    /// renamed child still end the wait; a timeout of 0 or less raises, even
+    /// with the child there.
     #[test]
     fn wait_for_child_resumes_when_the_child_arrives() {
         let out = run(r#"
@@ -18237,11 +18355,15 @@ mod tests {
             f.Parent = workspace
             task.delay(0.1, function() f.Name = "Renamed" end)
             print("renamed " .. workspace:WaitForChild("Renamed").Name)
+            print("zero " .. tostring(select(2, pcall(workspace.WaitForChild, workspace, "Renamed", 0))))
+            print("nan " .. tostring(select(2, pcall(workspace.WaitForChild, workspace, "Nope", 0 / 0))))
         "#);
         let has = |want: &str| out.iter().any(|(_, s)| s.starts_with(want));
-        assert!(has("order Gun,Knife "), "{out:?}");
+        assert!(has("order Knife,Gun "), "{out:?}");
         assert!(has("timeout nil "), "{out:?}");
         assert!(has("renamed Renamed "), "{out:?}");
+        assert!(has("zero illegal argument #2 (timeOut must be greater than 0) "), "{out:?}");
+        assert!(has("nan illegal argument #2 (timeOut must be greater than 0) "), "{out:?}");
     }
 
     /// The last handler leaving an instance stops it being listened to
