@@ -8458,6 +8458,18 @@ fn newindex_routed(
         }
         return Ok(());
     }
+    // RunContext: a LocalScript's write is cast and changes nothing; a
+    // Script's change fires Source's Changed before its own (REE
+    // identity_four "changed Source=Enum.RunContext.Legacy source signal
+    // RunContext=Enum.RunContext.Legacy signal", "local changed 0").
+    if canon == "RunContext" && matches!(class, "LocalScript" | "Script") {
+        if class == "LocalScript" {
+            return Ok(());
+        }
+        if world(lua)?.d().prop(r, "RunContext").as_ref() != Some(&v) {
+            fire_changed(lua, r, "Source")?;
+        }
+    }
     let enabling = canon == "Disabled"
         && matches!(v, Variant::Bool(false))
         && matches!(class, "Script" | "LocalScript");
