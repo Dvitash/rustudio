@@ -271,6 +271,7 @@ impl Peer {
             |id| s.map.parked_generation(id),
         );
         proxy.authored_poses.clear();
+        wire::insert_events(&mut changes, std::mem::take(&mut proxy.sound_events));
         let departures = s.map.take_departures();
         if self.joined {
             changes.extend(departures.into_iter().map(wire::Change::Departure));

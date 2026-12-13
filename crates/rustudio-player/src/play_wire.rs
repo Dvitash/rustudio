@@ -103,6 +103,9 @@ pub(super) enum Change {
     Remove(Ref),
     Park(Ref, u64),
     Departure(replicate::Departure),
+    /// A Sound event (Played, Paused, Resumed, Stopped) the server's method
+    /// fired: the guest's copy fires it too (`RepOp::Event`).
+    Event(Ref, String),
     Terrain(
         Ref,
         Vec<[i32; 3]>,
@@ -360,6 +363,24 @@ impl Publisher {
         }
         out
     }
+}
+
+/// The Sound events replication carries (`Change::Event`).
+const SOUND_EVENTS: [&str; 4] = ["Played", "Paused", "Resumed", "Stopped"];
+
+/// Puts a publication's Sound events after the instances it makes or moves
+/// and before its property writes, so a guest's Sound fires Played before
+/// its Playing changes, as a local client's does (REE
+/// tools/parity/expected/loopback/sound_replication.txt).
+pub(super) fn insert_events(changes: &mut Vec<Change>, events: Vec<(Ref, &'static str)>) {
+    if events.is_empty() {
+        return;
+    }
+    let at = changes
+        .iter()
+        .position(|c| !matches!(c, Change::Create { .. } | Change::Parent(..) | Change::Refresh(..)))
+        .unwrap_or(changes.len());
+    changes.splice(at..at, events.into_iter().map(|(r, name)| Change::Event(r, name.to_string())));
 }
 
 fn builder(id: Ref, class: String, name: String, props: Vec<(String, Variant)>) -> InstanceBuilder {
@@ -637,6 +658,14 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
                 ops.push(RepOp::Parent(id));
             }
             Change::Departure(event) => departures.push(event),
+            Change::Event(id, name) => {
+                let Some(&event) = SOUND_EVENTS.iter().find(|e| **e == name) else {
+                    return Err("Invalid Play event".into());
+                };
+                if d.dom.get_by_ref(id).is_some() {
+                    ops.push(RepOp::Event(id, event));
+                }
+            }
             Change::Remove(id) | Change::Park(id, _) => {
                 if id == d.dom.root_ref() {
                     return Err("Invalid Play removal".into());
@@ -702,6 +731,35 @@ mod tests {
             }
             assert_eq!(mirror.prop(part, "CFrame"), Some(Variant::CFrame(cf)));
         }
+    }
+
+    /// A Sound's events reach the guest in order, ahead of the property
+    /// writes of the same publication, also for a Sound made in it.
+    #[test]
+    fn sound_events_cross_the_wire_before_their_property_writes() {
+        let mut host = scene();
+        let root = host.dom.root_ref();
+        let old = host.dom.insert(root, InstanceBuilder::new("Sound"));
+        let mut publisher = Publisher::default();
+        let mut mirror = copy(&mut host, &mut publisher);
+        let new = host.dom.insert(root, InstanceBuilder::new("Sound"));
+        host.mark_tree(new);
+        host.set_prop_live(old, ustr("Playing"), Variant::Bool(true));
+        let mut changes = publisher.changes(&mut host);
+        insert_events(&mut changes, vec![(old, "Played"), (new, "Played"), (old, "Paused")]);
+        let delta = apply(&mut mirror, decode(&encode(&changes).unwrap()).unwrap(), &mut TerrainMirror::default()).unwrap();
+        assert_eq!(
+            delta.ops,
+            [
+                RepOp::Parent(new),
+                RepOp::Event(old, "Played"),
+                RepOp::Event(new, "Played"),
+                RepOp::Event(old, "Paused"),
+                RepOp::Prop(old, "Playing".into()),
+            ]
+        );
+        let bad = vec![Change::Event(old, "Destroying".into())];
+        assert!(apply(&mut mirror, bad, &mut TerrainMirror::default()).is_err());
     }
 
     #[test]

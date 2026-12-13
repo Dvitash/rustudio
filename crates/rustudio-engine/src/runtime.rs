@@ -202,6 +202,9 @@ pub struct PlayPeer {
     /// No update is distinct from an explicit stop of all tracks.
     pub tracks: Option<(Ref, Vec<crate::anim_replicate::ClientTrackSnap>)>,
     pub attributes: HashMap<Ref, HashSet<String>>,
+    /// The Sound events (Played, Paused, Resumed, Stopped) replication fired
+    /// on this replica, in order, for the guest (`RepOp::Event`).
+    pub sound_events: Vec<(Ref, &'static str)>,
     /// Preserve the distinction between explicit property writes and
     /// batched solver motion across the filtered document journal.
     pub authored_poses: HashSet<Ref>,
@@ -2137,8 +2140,14 @@ impl World {
                 }
             }
             self.rep.push(op);
-        } else if let (Some(peer), RepOp::Attr(r, key)) = (&mut self.play_peer, op) {
-            peer.attributes.entry(r).or_default().insert(key);
+        } else if let Some(peer) = &mut self.play_peer {
+            match op {
+                RepOp::Attr(r, key) => {
+                    peer.attributes.entry(r).or_default().insert(key);
+                }
+                RepOp::Event(r, name) => peer.sound_events.push((r, name)),
+                _ => {}
+            }
         }
     }
 
@@ -17307,6 +17316,8 @@ impl Runtime {
         if let Ok(s) = lua.create_string(&sid) {
             w.fire(r, name, vec![Value::String(s)]);
         }
+        // (a networked guest's replica gets it next: PlayPeer::sound_events)
+        w.record(RepOp::Event(r, name));
     }
 
     /// Replication: reparents as the server did (fires ChildAdded etc.).
