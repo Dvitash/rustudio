@@ -171,8 +171,14 @@ end
 get["GuiService.ReducedMotionEnabled"] = function()
     return (__rs_user_game_settings and __rs_user_game_settings.ReducedMotion) == true
 end
--- Medium on a desktop; a simulated device's own size (measured per device).
+-- Medium on a desktop; a simulated device's own size (measured per device);
+-- Small on a server, which has no screen (REE server style_queries "device
+-- ... Enum.DisplaySize.Small").
 get["GuiService.ViewportDisplaySize"] = function()
+    local rs = svc("RunService")
+    if rs:IsServer() and not rs:IsClient() then
+        return Enum.DisplaySize.Small
+    end
     local _, _, _, _, _, _, _, _, _, size = G.device()
     return Enum.DisplaySize[size]
 end
@@ -2465,11 +2471,21 @@ local function query_active(q, screen)
     end
     return true
 end
--- A query is active against its GuiBase2d parent's size while inside the DataModel.
+-- A query is active against its GuiBase2d parent's size while inside the
+-- DataModel. A server's queries see a GUI no script has read as 0, 0 (REE
+-- server style_queries "Small max 50 in F | active true", "Wide min 150, F
+-- 160x50 | active false", every AspectRatioRange holds); a server lays a
+-- tree out once a script reads it ("min half the gui ... active true"),
+-- which rustudio does not track yet, so a server's queries always see 0, 0.
+local query_server_only
 local function compute_query_active(q)
     local parent = q.Parent
     if not parent or not parent:IsA("GuiBase2d") or not q:IsDescendantOf(game) then return false end
-    return query_active(q, parent.AbsoluteSize)
+    if query_server_only == nil then
+        local rs = svc("RunService")
+        query_server_only = rs:IsServer() and not rs:IsClient()
+    end
+    return query_active(q, if query_server_only then Vector2.zero else parent.AbsoluteSize)
 end
 
 local NO_TOKEN = {}
@@ -2587,6 +2603,8 @@ local SQ = {
     empty = {},
     modifiers = {},
     reached = setmetatable({}, { __mode = "k" }),
+    lastp = {}, -- active query → { parent, name } it gated at the last pass
+    again = false, -- a query changed at the last pass: match again now
 }
 get["StyleQuery.IsActive"] = function(q)
     local cached = SQ.prev[q]
@@ -3054,18 +3072,38 @@ function step_styles(style_rev, w, h, hover_sig)
     -- Build active StyleQuery map from the previous pass's state (Roblox applies
     -- newly activated StyleQuery rules on the following style pass).
     local active_queries = SQ.empty
-    if next(tracked.StyleQuery) ~= nil then
+    -- (a query that flipped at the last pass changes the matches now: REE
+    -- style_queries "a frame later 0.75 0 active true")
+    local rematch = SQ.again
+    if rematch then
+        SQ.again = false
+        styles_dirty = true
+    end
+    if next(tracked.StyleQuery) ~= nil or next(SQ.lastp) ~= nil then
         active_queries = {}
+        local function gate(at)
+            local m = active_queries[at[1]]
+            if not m then m = {} active_queries[at[1]] = m end
+            m[at[2]] = true
+        end
+        -- (an active query still gates the parent and name it had at the
+        -- last pass, gone, moved or renamed since: REE style_queries "Small
+        -- max 200 in L | ... at the pass 0.25 0.5", "renamed Other | ... at
+        -- the pass 0.75 0 | a frame later 0 0")
+        for q, at in SQ.lastp do
+            if not tracked.StyleQuery[q] then
+                gate(at)
+                -- (IsActive keeps its last answer out of the DataModel: REE
+                -- style_edit_places "moved out of the DataModel ... query true")
+                SQ.lastp[q] = nil
+                styles_dirty = true
+                SQ.again = true
+            end
+        end
         for q in tracked.StyleQuery do
             local prev = SQ.prev[q]
-            if prev == true then
-                local p = q.Parent
-                if p then
-                    local m = active_queries[p]
-                    if not m then m = {} active_queries[p] = m end
-                    m[q.Name] = true
-                end
-            end
+            local at = SQ.lastp[q]
+            if at then gate(at) end
             local act = compute_query_active(q)
             -- (IsActive starts false: a query that holds at its first check
             -- fires too, REE style_extras "no link anywhere".)
@@ -3077,8 +3115,20 @@ function step_styles(style_rev, w, h, hover_sig)
                     fire(q, "Changed:IsActive")
                 end
                 styles_dirty = true
+                SQ.again = true
             end
             SQ.prev[q] = act
+            local p = act and q.Parent or nil
+            if p then
+                local name = q.Name
+                if not at or at[1] ~= p or at[2] ~= name then
+                    SQ.lastp[q] = { p, name }
+                    styles_dirty = true
+                    SQ.again = true
+                end
+            elseif at then
+                SQ.lastp[q] = nil
+            end
         end
     end
     local need = styles_dirty
@@ -3092,7 +3142,7 @@ function step_styles(style_rev, w, h, hover_sig)
     end
     -- Roots whose matches may have changed since the last restyle, each
     -- with the instances under it that changed (`true`: all of them).
-    local dirty_roots, dirty_all = {}, false
+    local dirty_roots, dirty_all = {}, rematch
     local function note_dirty(changed, dr)
         if changed then links_dirty = true end
         if dr == true then dirty_all = true elseif dr then dirty_roots = dr end
