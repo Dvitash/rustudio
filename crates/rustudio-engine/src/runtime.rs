@@ -14094,10 +14094,17 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 security::set_thread_script_slot(lua, &th, owner);
                 match th.resume::<Value>(call_args) {
                     Ok(v) => Ok(MultiValue::from_iter([Value::Boolean(true), v])),
-                    Err(e) => Ok(MultiValue::from_iter([
-                        Value::Boolean(false),
-                        Value::String(lua.create_string(error_message(&e))?),
-                    ])),
+                    // (reported here with the handler's own frames, so
+                    // ScriptContext.Error has its trace whatever it raised:
+                    // REE context_actions "rebind | Error boom | trace true")
+                    Err(e) => {
+                        report_frames(lua, &e, errored_thread_frames(lua, &th));
+                        Ok(MultiValue::from_iter([
+                            Value::Boolean(false),
+                            Value::String(lua.create_string(error_message(&e))?),
+                            Value::Boolean(true),
+                        ]))
+                    }
                 }
             })?,
         )?;

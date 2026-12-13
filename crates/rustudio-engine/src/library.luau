@@ -1785,12 +1785,12 @@ local function fire_cas(self, ev, ...)
 end
 local function cas_run_callback(a, name, state, io)
     if type(a.fn) ~= "function" then return false end
-    local ok, r = rs_call_action(a.ident, a.owner or 0, a.fn, name, state, io)
+    local ok, r, reported = rs_call_action(a.ident, a.owner or 0, a.fn, name, state, io)
     if not ok then
         local msg = type(r) == "string" and r or ""
         local raw_err = if string.match(msg, "^table: 0x%x+$") then "Error occurred, no output from Luau." else msg
         local suffix = if raw_err == "Error occurred, no output from Luau." then "" else raw_err
-        task.spawn(function() error(raw_err, 0) end)
+        if not reported then task.spawn(function() error(raw_err, 0) end) end
         if M.__rs_log_error then
             M.__rs_log_error("ContextActionService: Unexpected error while invoking callback: " .. suffix)
         end
