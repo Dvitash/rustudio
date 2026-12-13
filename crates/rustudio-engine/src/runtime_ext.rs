@@ -3655,8 +3655,18 @@ fn cast_swept_once(
             }
             t
         };
-        if t < 0.0 || t >= len || best.is_some_and(|(bt, ..)| t >= bt) {
+        if t < 0.0 || t >= len {
             return;
+        }
+        if let Some((bt, bp, ..)) = *best {
+            // An exact tie: a ray takes the part filed at the lower grid
+            // level (a client's ray walks the levels from the bottom up); a
+            // shape's cast the first its walk meets (REE grid_order "ties, A
+            // level 1 (top level with B), B level 0: ray B sphere A").
+            let level = |r: Ref| crate::spatial_grid::filed_level(lua, d, root, r).unwrap_or(u8::MAX);
+            if t > bt || (t == bt && (swept || level(p.r) >= level(bp.r))) {
+                return;
+            }
         }
         if !filtered(p.r) {
             *best = Some((t, *p, normal, touch));

@@ -1737,3 +1737,33 @@ pub fn take_in_all(lua: &Lua, d: &Document) {
         sg.take_in(d, root);
     }
 }
+
+/// The grid level `part`'s unit is filed at in `root`'s grid.
+pub fn filed_level(lua: &Lua, d: &Document, root: Ref, part: Ref) -> Option<u8> {
+    let sg = lua.app_data_ref::<SpatialGrid>()?;
+    if sg.doc_id != d.id {
+        return None;
+    }
+    let wg = sg.worlds.get(&root)?;
+    match wg.units.get(*wg.unit_of.get(&part)? as usize)?.as_ref()?.place {
+        Place::Filed(f) => Some(f.level),
+        _ => None,
+    }
+}
+
+/// Calls `f` with each part `root`'s grid has filed (not those waiting),
+/// taking nothing in.
+pub fn for_filed_parts(lua: &Lua, d: &Document, root: Ref, mut f: impl FnMut(Ref)) {
+    let Some(sg) = lua.app_data_ref::<SpatialGrid>() else { return };
+    if sg.doc_id != d.id {
+        return;
+    }
+    let Some(wg) = sg.worlds.get(&root) else { return };
+    for u in wg.units.iter().flatten() {
+        if u.place != Place::Waits {
+            for &p in &u.parts {
+                f(p);
+            }
+        }
+    }
+}
