@@ -840,7 +840,7 @@ fn fire_hum_state_events(lua: &Lua, hum: Ref, from: &'static str, to: &'static s
             "Jumping" => Some("Jumping"),
             "Swimming" => Some("Swimming"),
             "Freefall" => Some("FreeFalling"),
-            "Running" => Some("Running"),
+            "Running" | "RunningNoPhysics" => Some("Running"),
             "Climbing" => Some("Climbing"),
             "Seated" => Some("Seated"),
             "PlatformStanding" => Some("PlatformStanding"),
@@ -1050,7 +1050,14 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
                 }
             }
         }
-        let _ = fresh;
+        // (a new Humanoid's first step with nothing else to do: from
+        // RunningNoPhysics, where it was born, to Running, an anchored rig
+        // with FallingDown off too; GetState read Running before. REE
+        // humanoid_states "birth free", "birth, FallingDown off")
+        // (a server's free rig is its NPC simulation's: play_npc.rs)
+        if next.is_none() && fresh && cur_state == "Running" && root.is_some() && (side == Side::Client || !owned) {
+            fire_hum_state_events(lua, h, "RunningNoPhysics", "Running")?;
+        }
         if let Some(to) = next {
             if (cur_state == "Seated" || to == "Dead") && sit_set {
                 store_prop(lua, h, "Sit", Variant::Bool(false))?;
@@ -1140,11 +1147,15 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                     with_hums(lua, |st| st.kept.get(&this).and_then(|k| k.unevaluated).unwrap_or("FallingDown"))?
                 } else if !hum_in_workspace(d, this) {
                     drop(w);
+                    // (a request made before it left goes with it: REE
+                    // humanoid_states "out and in again")
+                    world(lua)?.requests.change_state.retain(|(h, _)| *h != this);
                     with_hums(lua, |st| {
                         if let Some(k) = st.kept.get_mut(&this) {
                             k.was_in_ws = false;
                             k.fresh = true;
                             k.state = None;
+                            k.asked = None;
                         }
                     })?;
                     "None"
