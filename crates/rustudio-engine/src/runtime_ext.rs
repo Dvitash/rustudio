@@ -11928,10 +11928,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 // Studio's call yields until the mesh is in.
                 .or_else(|| rustudio_core::assets::content_blocking(&content).ok().map(|b| b.to_vec()))
                 .and_then(|b| rustudio_core::mesh::parse(&b).ok());
+            // (a mesh that does not load is refused, before any part: Studio
+            // 0.747, content_ids "CreateMeshPartAsync RBXASSETID://4848 false"
+            // with "Failed to load mesh asset.")
+            if editable_src.is_none() && parsed_mesh.is_none() && !on_insert {
+                return Err(rt_err(format!("Failed to load mesh asset. {content}")));
+            }
+            // (a flat mesh's thin axis is 0.001, as from an EditableMesh:
+            // Studio 0.747, data_model_content "mesh-part … Vector3(2 3 0.001)")
             let size = editable_size.unwrap_or_else(|| {
                 parsed_mesh
                     .as_ref()
-                    .map(|m| (m.max - m.min).max(Vec3::splat(0.05)))
+                    .map(|m| (m.max - m.min).max(Vec3::splat(0.001)))
                     .unwrap_or(Vec3::ONE)
             });
             // AssetService takes an options table (CollisionFidelity,

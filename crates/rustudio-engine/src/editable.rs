@@ -1324,6 +1324,17 @@ pub fn mesh_part_source(c: &Content) -> Option<mlua::Result<(String, Vec3)>> {
     if !is_editable_mesh(r) {
         return Some(Err(rt_err("CreateMeshPartAsync: the object is not an EditableMesh")));
     }
+    // (the box over every vertex, a face's or not, may span 2048 studs on
+    // an axis and no more: Studio 0.748, mesh_extents "2049x520x520 error",
+    // "2112x520x520 loose error", "2048x520x2048 ok")
+    let extent = with(|s| {
+        let m = lock(s.meshes.get(&r)?);
+        let (lo, hi) = m.verts.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), (_, v)| (lo.min(v.p), hi.max(v.p)));
+        Some(hi - lo)
+    });
+    if extent.is_some_and(|e| e.max_element() > 2048.0) {
+        return Some(Err(rt_err("Mesh extents size too large. Maximum is (2048, 2048, 2048).")));
+    }
     let (id, lo, hi) = snapshot(r)?;
     if hi.cmplt(lo).any() || lo == hi && lo == Vec3::ZERO && hi == Vec3::ZERO {
         return Some(Err(rt_err("CreateMeshPartAsync: the EditableMesh has no faces")));
