@@ -609,7 +609,10 @@ fn make_parity_device(id: &str, name: &str, form: rustudio_core::devices::Form, 
         name: name.to_string(),
         form,
         platform,
-        tier: None,
+        // (a phone has a tier: one without is a TV, which has a gamepad;
+        // REE style_devices "gamepad false")
+        tier: matches!(form, rustudio_core::devices::Form::Phone | rustudio_core::devices::Form::Tablet)
+            .then_some(rustudio_core::devices::Tier::MidRange),
         memory_mb: 8192,
         size,
         ppi: 96.0,
