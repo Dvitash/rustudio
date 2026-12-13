@@ -90,6 +90,9 @@ pub struct Graph {
     next_stamp: u64,
     part_stamp: HashMap<Ref, u64>,
     joint_stamp: HashMap<Ref, u64>,
+    /// Per-joint age (stamped when the graph first sees it, never renewed):
+    /// the order several joints claim one unanchored part in.
+    joint_age: HashMap<Ref, u64>,
     /// Part → its own mass (`part_mass`), kept until the part changes (its
     /// CFrame and velocities aside) or moves in the tree.
     masses: std::cell::RefCell<HashMap<Ref, rustudio_physics::solver::mass::PartMass>>,
@@ -387,6 +390,7 @@ fn build(d: &Document) -> Graph {
                 let rec = joint_rec(d, wr, r, kind, cstr);
                 g.next_stamp += 1;
                 g.joint_stamp.insert(r, g.next_stamp);
+                g.joint_age.insert(r, g.next_stamp);
                 if let Some((a, b)) = rec.edge {
                     g.best.entry(a).or_insert(r);
                     g.best.entry(b).or_insert(r);
@@ -577,7 +581,7 @@ impl Graph {
                 let Some(rec) = self.recs.get(&j) else { continue };
                 let Some((a, b)) = rec.edge else { continue };
                 let (Some(&ia), Some(&ib)) = (index.get(&a), index.get(&b)) else { continue };
-                let st = self.joint_stamp.get(&j).copied().unwrap_or(0);
+                let st = self.joint_age.get(&j).or_else(|| self.joint_stamp.get(&j)).copied().unwrap_or(0);
                 order.push((rec.rank, std::cmp::Reverse(st), ia, ib));
             }
         }
@@ -711,10 +715,12 @@ impl Graph {
                     // age: stamped when first seen (made and given its parts,
                     // in a world or not), kept as it is re-pointed, moved or
                     // given a Part1 later (REE tools/parity/expected/assembly_roots.txt:
-                    // "fan-parented", "fan-part1").
-                    if !self.joint_stamp.contains_key(&j) {
+                    // "fan-parented", "fan-part1"). Its place in a part's
+                    // walk is renewed as it links anew (part_connected.txt
+                    // "parent-order").
+                    if !self.joint_age.contains_key(&j) {
                         self.next_stamp += 1;
-                        self.joint_stamp.insert(j, self.next_stamp);
+                        self.joint_age.insert(j, self.next_stamp);
                     }
                     if let Some(wr) = joint_world_root(d, j) {
                         let rec = joint_rec(d, wr, j, kind, inst.class.as_str());
@@ -722,6 +728,10 @@ impl Graph {
                         if let Some((a, b)) = rec.edge {
                             dp.insert(a);
                             dp.insert(b);
+                        }
+                        if !same(old, new) || !self.joint_stamp.contains_key(&j) {
+                            self.next_stamp += 1;
+                            self.joint_stamp.insert(j, self.next_stamp);
                         }
                         self.add_rec(j, rec);
                     }
