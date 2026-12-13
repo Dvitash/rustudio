@@ -278,6 +278,8 @@ pub struct Tracks {
     activation_count: u64,
     all: rustc_hash::FxHashMap<Ref, Track>,
     seqs: rustc_hash::FxHashMap<String, Rc<Seq>>,
+    /// Clip id → the Animator step it was first asked for in (`load`).
+    first_asked: rustc_hash::FxHashMap<String, u64>,
     /// Rig → cached animation bindings, refreshed when its topology changes.
     animated: rustc_hash::FxHashMap<Ref, RigBindings>,
     /// The order in which rigs began posing.
@@ -999,17 +1001,36 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
             return Ok((None, true));
         }
     }
+    let asset = numeric_asset_id(id);
+    let registered = asset.is_some()
+        && lua
+            .globals()
+            .get::<Function>("__rs_anim_registered")
+            .and_then(|f| f.call::<Value>(id))
+            .is_ok_and(|v| !matches!(v, Value::Nil));
+    // (an asset's clip first asked for arrives an Animator step or more
+    // later: REE animation_writes "length at load 0 ... after a frame or
+    // more true"; one an Animator outside the DataModel asks for does not
+    // come: animation_stepping "rig outside length 0". A sequence registered
+    // here, and an id no asset has, are at once.)
+    if asset.is_some() && !registered {
+        let mut t = tracks(lua);
+        let steps = t.steps;
+        match t.first_asked.get(id) {
+            None => {
+                t.first_asked.insert(id.to_string(), steps);
+                return Ok((None, true));
+            }
+            Some(&at) if at == steps => return Ok((None, true)),
+            Some(_) => {}
+        }
+    }
     let _s = rustudio_core::bench::scope("anim_seq_load");
     let started = rustudio_core::time::Instant::now();
     // Fast path for downloaded numeric animation assets: decode and parse
     // KeyframeSequences completely on the asset worker thread without copying
     // thousands of Pose instances into WeakDom or constructing Lua tables.
-    if let Some(n) = numeric_asset_id(id) {
-        let registered = lua
-            .globals()
-            .get::<Function>("__rs_anim_registered")
-            .and_then(|f| f.call::<Value>(id))
-            .is_ok_and(|v| !matches!(v, Value::Nil));
+    if let Some(n) = asset {
         if !registered {
             match rustudio_core::assets::public_prefetch(n) {
                 rustudio_core::assets::Fetch::Pending if !rbx_dom_weak::deterministic() => return Ok((None, true)),
@@ -1332,12 +1353,9 @@ const END_FADE: f64 = 0.3;
 // ----------------------------------------------------------------- step
 
 /// One track's time / weight / events; returns whether it poses its rig.
-fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
-    let (pending, mut inputs) = {
-        let t = tracks(lua);
-        let Some(st) = t.all.get(&r) else { return Ok(None) };
-        (st.pending.clone(), st.graph.as_ref().and_then(|node| node.pending_inputs()))
-    };
+/// Track `r`'s clip, if it is still on its way: in, once `load` has it.
+fn take_arrival(lua: &Lua, r: Ref) -> mlua::Result<()> {
+    let pending = tracks(lua).all.get(&r).and_then(|st| st.pending.clone());
     if let Some(id) = pending {
         let (seq, still) = load(lua, &id)?;
         let mut resolve = None;
@@ -1346,7 +1364,6 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
             if let Some(seq) = &seq {
                 st.seq = Some(seq.clone());
                 st.graph = GraphPlayback::new(seq, &id);
-                inputs = st.graph.as_ref().and_then(|node| node.pending_inputs());
                 st.rm_cache = None;
                 if !st.looped_set {
                     st.looped = seq.looped;
@@ -1376,6 +1393,16 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
             receive_graph(lua, &inst_value(lua, r)?, &id, &overrides, None)?;
         }
     }
+    Ok(())
+}
+
+fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
+    take_arrival(lua, r)?;
+    let inputs = {
+        let t = tracks(lua);
+        let Some(st) = t.all.get(&r) else { return Ok(None) };
+        st.graph.as_ref().and_then(|node| node.pending_inputs())
+    };
     if let Some(inputs) = inputs {
         // Each input resolves independently. Never recurse into another
         // graph or seek the other branch when a delayed source arrives.
@@ -2487,6 +2514,14 @@ fn under_world_root(d: &rustudio_core::doc::Document, r: Ref) -> bool {
     false
 }
 
+/// Whether `rig` holds a joint an Animator poses (a Motor6D or another
+/// JointInstance, a Bone, an AnimationConstraint).
+fn has_joint(d: &rustudio_core::doc::Document, rig: Ref) -> bool {
+    d.dom.descendants_of(rig).any(|i| {
+        matches!(i.class.as_str(), "Bone" | "AnimationConstraint") || rustudio_core::doc::is_a(i.class.as_str(), "JointInstance")
+    })
+}
+
 fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()> {
     let _animator = rustudio_core::bench::scope("animator");
     let advance = rustudio_core::bench::scope("anim_tracks_advance");
@@ -2558,16 +2593,30 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
     // rig → tracks posing it, in step order.
     for &r in &order {
         if only_owner.is_none() {
-            let owner = tracks(lua).all.get(&r).map_or_else(Ref::none, |s| s.owner);
+            let (owner, rig) = tracks(lua).all.get(&r).map_or((Ref::none(), Ref::none()), |s| (s.owner, s.rig));
             let stepped = match in_world.get(&owner) {
                 Some(&on) => on,
                 None => {
-                    let on = owner.is_none() || under_world_root(world(lua)?.d(), owner);
+                    // (nor one whose rig has no joint to pose: its tracks
+                    // stay at 0 with no weight, REE animation_stepping
+                    // "workspace no joints ... moved false ... weight 0")
+                    let on = owner.is_none() || {
+                        let w = world(lua)?;
+                        let d = w.d();
+                        under_world_root(d, owner) && (rig.is_none() || has_joint(d, rig))
+                    };
                     in_world.insert(owner, on);
                     on
                 }
             };
             if !stepped {
+                // (its clip still comes while the Animator is in the
+                // DataModel: REE animation_stepping "replicated storage
+                // length 4.30000019 moved false")
+                let waits = tracks(lua).all.get(&r).is_some_and(|s| s.pending.is_some());
+                if waits && world(lua).is_ok_and(|w| w.d().is_ancestor(w.d().dom.root_ref(), owner)) {
+                    take_arrival(lua, r)?;
+                }
                 continue;
             }
         }
@@ -3283,8 +3332,10 @@ fn set(lua: &Lua, (me, key, value): (Value, String, Value)) -> mlua::Result<bool
             // an unlooped one clamps to it (REE tools/parity/expected/animation_writes.txt).
             st.time = match st.seq.as_ref() {
                 // Preserve requested seek position while the KeyframeSequence is
-                // still decoding so mirrored/replicated tracks don't reset to 0.
-                None => v.max(0.0),
+                // still decoding so mirrored/replicated tracks don't reset to 0;
+                // it reads back as written (REE animation_writes "set before
+                // arrival ok -0.30000001192092896").
+                None => v as f32 as f64,
                 Some(seq) if seq.length <= 0.0 => v as f32 as f64,
                 Some(seq) if st.looped => f64::from((v as f32).rem_euclid(seq.length as f32)),
                 Some(seq) => f64::from((v as f32).clamp(0.0, seq.length as f32)),
@@ -3318,7 +3369,10 @@ fn playing(lua: &Lua, owner: Value) -> mlua::Result<Table> {
 fn keyframe_time(lua: &Lua, (me, name): (Value, String)) -> mlua::Result<Value> {
     let Some(r) = me_ref(&me) else { return Ok(Value::Nil) };
     let t = tracks(lua);
-    let Some(q) = t.all.get(&r).and_then(|s| s.seq.as_ref()) else { return Ok(Value::Nil) };
+    let Some(st) = t.all.get(&r) else { return Ok(Value::Nil) };
+    // (a clip not yet in has no keyframes to look up either: REE
+    // animation_writes "time of keyframe before error Invalid operation")
+    let Some(q) = st.seq.as_ref() else { return Ok(Value::Boolean(false)) };
     if q.curve {
         return Ok(Value::Boolean(false));
     }
