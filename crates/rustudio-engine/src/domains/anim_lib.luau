@@ -2,7 +2,7 @@
 -- Every behaviour here was measured in Roblox Studio in an offline Studio
 -- (2026-11-07); checks/parity/anim.md has the notes. Loaded once per Lua
 -- state with (create, fire, setbin); returns (methods, props, writes).
-local create, fire, setbin = ...
+local create, fire, setbin, empty_value_key = ...
 local A = {}
 
 local function is_array_tbl(t)
@@ -380,7 +380,7 @@ local VC = {}
 function VC.GetKeys() return {} end
 function VC.GetKeyAtIndex(self, index)
     toint(index, "int", 1)
-    return ValueCurveKey.new(0, nil, Enum.KeyInterpolationMode.Constant)
+    return empty_value_key()
 end
 function VC.GetKeyIndicesAtTime(self, t) tofloat(t, 1); return {} end
 function VC.GetValueAtTime(self, t) tofloat(t, 1); return nil end
