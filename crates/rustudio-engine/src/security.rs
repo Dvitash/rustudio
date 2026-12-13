@@ -76,9 +76,10 @@ const SANDBOX: [(u8, &str); 4] = [
 /// (RobloxEngine).
 fn legacy_granted(id: u8) -> u8 {
     match id {
-        // WritePlayer for the command bar is unmeasured (harness tests make
-        // Players); game scripts measured without it.
-        COMMAND => PLUGIN | LOCAL_USER | WRITE_PLAYER,
+        // The command bar holds no WritePlayer (REE identity_four "new Player
+        // error The current thread cannot create 'Player' (lacking capability
+        // WritePlayer)").
+        COMMAND => PLUGIN | LOCAL_USER,
         CORE | BUILTIN_PLUGIN => PLUGIN | LOCAL_USER | WRITE_PLAYER | ROBLOX_SCRIPT,
         // Measured for a plugin: settings(), PluginManager, CoreGui,
         // StudioService, RobloxLocked, GetDebugId (Plugin) are granted;

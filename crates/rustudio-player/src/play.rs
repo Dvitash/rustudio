@@ -11330,7 +11330,9 @@ mod client_start_order_tests {
         // Negative test IDs skip asynchronous account avatar lookups.
         game.start_play_multi_joined(1);
         tick(&mut game, 30);
-        assert_eq!(game.run_luau(Side::Server, r#"
+        // (CoreScript identity: the command bar holds no WritePlayer to make
+        // a Player, REE identity_four)
+        assert_eq!(game.run_luau_as(Side::Server, r#"
             local p = game.Players:GetPlayers()[1]
             assert(not Instance.new("Player"):HasAppearanceLoaded())
             assert(p:HasAppearanceLoaded(), tostring(p.Character) .. " appearance not ready")
@@ -11342,7 +11344,7 @@ mod client_start_order_tests {
                 table.insert(_G.ready, "ready=" .. tostring(c == p.Character and p:HasAppearanceLoaded()))
             end)
             p:LoadCharacter()
-        "#), None);
+        "#, rustudio_engine::runtime::security::CORE), None);
         tick(&mut game, 30);
         assert_eq!(game.run_luau(Side::Server, r#"
             assert(table.concat(_G.ready, ",") == "add=false,ready=true", table.concat(_G.ready, ","))

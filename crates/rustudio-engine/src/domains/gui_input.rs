@@ -3368,7 +3368,9 @@ mod prompt_ui_tests {
         let flags = rustudio_core::client_flags::Flags::parse(overrides).unwrap();
         let rules = rt.lua.create_function(move |lua, ()| prompt_rules(lua, Some(&flags))).unwrap();
         module(&rt.lua).unwrap().set("prompt_rules", rules).unwrap();
-        let (p, a, b): (Value, Value, Value) = security::with_main_identity(&rt.lua, security::COMMAND, || {
+        // (CoreScript identity: the command bar holds no WritePlayer to make
+        // Players, REE identity_four)
+        let (p, a, b): (Value, Value, Value) = security::with_main_identity(&rt.lua, security::CORE, || {
             rt.lua.load(r#"
                 local function actor(name)
                     local player = Instance.new("Player")

@@ -2804,8 +2804,9 @@ mod tests {
         };
         let old = session();
         let new = session();
-        // (command-bar identity: a game script can't create a Player)
-        crate::runtime::security::with_main_identity(&old.lua, crate::runtime::security::COMMAND, || {
+        // (CoreScript identity: neither a game script nor the command bar may
+        // create a Player, REE identity_four "new Player error ... WritePlayer")
+        crate::runtime::security::with_main_identity(&old.lua, crate::runtime::security::CORE, || {
             old.lua
                 .load(
                     r#"
