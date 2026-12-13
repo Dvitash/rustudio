@@ -567,7 +567,7 @@ local function run_binds_classic(list, dt_frame)
 			local period = 1 / b.hz
 			if b.acc + 1e-6 >= period then
 				b.acc = math.min(b.acc - period, period)
-				task.spawn(b.fn, period)
+				__rs_run_bound(nil, b.ident, 0, b.binder, b.fn, period)
 			end
 		end
 	end
@@ -591,10 +591,10 @@ end
 -- same frequency, the binding made later first (Studio 0.749: six
 -- frequencies bound Hz60 to Hz1 ran Hz60 to Hz1; two Hz60 bindings ran the
 -- second first; the two rules together are inferred from those runs), with
--- deltaTime = period / 60. Each runs in its own thread like
--- task.spawn: an error is reported like a script's and the binding stays
--- (measured), a yield lets the others run, a Disconnect inside stops the next
--- call (measured).
+-- deltaTime = period / 60. Each runs at once on a thread of its own, one
+-- a call that returned left (`__rs_run_bound`): an error is reported like a
+-- script's and the binding stays (measured), a yield lets the others run, a
+-- Disconnect inside stops the next call (measured).
 function M.run_binds(kind, frame)
 	last_frame = frame
 	local list = binds[kind]
@@ -615,7 +615,7 @@ function M.run_binds(kind, frame)
 	end)
 	for _, b in due do
 		if b.conn.Connected then
-			task.spawn(b.fn, b.every / 60)
+			__rs_run_bound(nil, b.ident, 0, b.binder, b.fn, b.every / 60)
 		end
 	end
 end
@@ -659,6 +659,9 @@ local function bind(self, kind, fname, fn, freq, priority)
 	local b = {
 		fn = fn, hz = hz, priority = p, seq = bind_seq, acc = 1 / hz, conn = conn,
 		every = rs.sim_period(fv), from = last_frame + 1,
+		-- (each call runs on a pooled thread in its binder's memory category:
+		-- Runtime's `BoundThreads`)
+		ident = if __rs_get_identity then __rs_get_identity() else 2, binder = __rs_running(),
 	}
 	local list = binds[kind]
 	table.insert(list, b)

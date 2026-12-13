@@ -1598,7 +1598,8 @@ mod tests {
 
     /// Runs `src` as a deferred-mode server Script through `frames` play
     /// frames as Game::play_tick drives them: task waits and delays (one
-    /// deferred round), Heartbeat (the rest), then the legacy queue.
+    /// deferred round), Heartbeat (the rest), the legacy queue, then the
+    /// BindToRenderStep functions.
     fn run_frames(src: &str, frames: usize) -> Vec<(Level, String)> {
         let mut d = Document::new_place();
         let root = d.dom.root_ref();
@@ -1616,8 +1617,40 @@ mod tests {
             rt.step_tasks(dt);
             rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt)]);
             rt.resume_legacy(dt);
+            let render: mlua::Function = rt.lua.globals().get("__rs_run_render_steps").unwrap();
+            render.call::<()>(dt).unwrap();
         }
         rt.leave().output
+    }
+
+    /// BindToRenderStep calls share pooled threads: a call that returned
+    /// leaves its thread to the next, even one the script holds; a call that
+    /// yields keeps it; each starts in its binder's memory category (Roblox
+    /// 0.747: REE render_step_threads).
+    #[test]
+    fn bound_calls_reuse_the_threads_returned_calls_left() {
+        let out = run_frames(
+            r#"
+            local seen, cats, n = {}, {}, 0
+            debug.setmemorycategory("binder")
+            game:GetService("RunService"):BindToRenderStep("t", 1, function()
+                n += 1
+                if n > 4 then return end
+                table.insert(seen, coroutine.running())
+                table.insert(cats, debug.getmemorycategory())
+                debug.setmemorycategory("inside")
+                if n == 2 then task.wait() end
+            end)
+            for _ = 1, 8 do task.wait() end
+            local ids = {}
+            for _, th in seen do
+                ids[#ids + 1] = tostring(table.find(seen, th))
+            end
+            print("BOUND", table.concat(ids, " "), table.concat(cats, " "))
+            "#,
+            12,
+        );
+        assert_eq!(line(&out, "BOUND"), "1 1 3 3 binder binder binder binder", "{out:?}");
     }
 
     /// The legacy queue resumes after Heartbeat, and the work it defers runs

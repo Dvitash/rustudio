@@ -2446,11 +2446,7 @@ local function run_render_steps(dt)
     local snap = render_order
     for _, e in snap do
         if e.active then
-            if rs_spawn_with_identity then
-                rs_spawn_with_identity(e.name, e.ident, 0, e.fn, dt)
-            else
-                task.spawn(e.fn, dt)
-            end
+            __rs_run_bound(e.name, e.ident, 0, e.binder, e.fn, dt)
         end
     end
 end
@@ -2467,7 +2463,7 @@ function M.BindToRenderStep(self, name, priority, fn)
     local p = if typeof(priority) == "EnumItem" then priority.Value else tonumber(priority)
     local ident = if __rs_get_identity then __rs_get_identity() else 2
     local owner = if rs_get_script_owner then rs_get_script_owner(fn) else 0
-    local entry = { name = name, p = p or 0, n = render_seq, fn = fn, ident = ident, owner = owner, active = true }
+    local entry = { name = name, p = p or 0, n = render_seq, fn = fn, ident = ident, owner = owner, active = true, binder = __rs_running() }
     table.insert(render_steps, entry)
     render_sort()
     if not render_conn and self:IsClient() then

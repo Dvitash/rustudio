@@ -658,6 +658,14 @@ enum ChildWaitTimeout {
     After(f64),
 }
 
+/// The threads RunService's bound callbacks (BindToRenderStep,
+/// BindToSimulation, BindToAnimation) run on: a call that returns leaves its
+/// thread for the next call of any binding, even one a script holds
+/// (`coroutine.running`) or the task library has scheduled; one that yields
+/// or errors keeps it (Roblox 0.747: REE render_step_threads, "ids 1 1 2 2").
+#[derive(Default)]
+struct BoundThreads(Vec<Thread>);
+
 
 /// Thread handle stored in `Sched`: either a standard `mlua::Thread` or a
 /// zero-allocation raw `lua_State` anchored in registry table `"rs_sched_threads"`
@@ -13618,6 +13626,81 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 );
                 Ok(())
             })?,
+        )?;
+        // The running thread, without handing it out as `coroutine.running`
+        // does (a binding's binder, for its memory category).
+        g.set("__rs_running", lua.create_function(|lua, ()| Ok(lua.current_thread()))?)?;
+        // RunService:BindToRenderStep / BindToSimulation / BindToAnimation
+        // calls (library.luau, services.luau): on a pooled thread
+        // (`BoundThreads`), starting in the binder's memory category.
+        g.set(
+            "__rs_run_bound",
+            lua.create_function(
+                |lua,
+                 (name, ident, owner, binder, f, args): (
+                    Value,
+                    Option<u8>,
+                    Option<u32>,
+                    Option<Thread>,
+                    Function,
+                    MultiValue,
+                )| {
+                    let spare = lua.app_data_mut::<BoundThreads>().and_then(|mut p| p.0.pop());
+                    let th = match spare {
+                        Some(th) => {
+                            // SAFETY: `th` is a reset thread of this VM; the
+                            // function and the running thread's globals move
+                            // onto its stack, as lua_newthread sets one up.
+                            unsafe {
+                                lua.exec_raw::<()>((th.clone(), f), |l| {
+                                    let t = mlua::ffi::lua_tothread(l, -2);
+                                    mlua::ffi::lua_xmove(l, t, 1);
+                                    mlua::ffi::lua_pushvalue(l, mlua::ffi::LUA_GLOBALSINDEX);
+                                    mlua::ffi::lua_xmove(l, t, 1);
+                                    mlua::ffi::lua_replace(t, mlua::ffi::LUA_GLOBALSINDEX);
+                                })
+                            }?;
+                            th
+                        }
+                        None => lua.create_thread(f)?,
+                    };
+                    security::set_thread(&th, ident.unwrap_or(security::GAME));
+                    security::set_thread_script_slot(lua, &th, owner.unwrap_or(0));
+                    let ptr = th.to_pointer() as usize;
+                    match binder.and_then(|b| crate::globals_parity::get_memory_category(b.to_pointer() as usize)) {
+                        Some(cat) => {
+                            crate::globals_parity::set_memory_category(ptr, cat);
+                        }
+                        None => crate::globals_parity::forget_memory_category(ptr),
+                    }
+                    let call_args: Vec<Value> = args.into_iter().collect();
+                    crate::script_profiler::with_entry(
+                        crate::script_profiler::EntryKind::Event,
+                        || {
+                            let label = match &name {
+                                Value::String(s) => format!("BindToRenderStep:{}", s.to_string_lossy()),
+                                _ => "BindToSimulation".to_owned(),
+                            };
+                            (None, Some(label))
+                        },
+                        || resume(lua, &th, call_args),
+                    );
+                    if th.status() == ThreadStatus::Finished {
+                        // SAFETY: a finished thread is inactive with only its
+                        // base frame: lua_resetthread empties it as new.
+                        unsafe { mlua::ffi::lua_resetthread(th.state()) };
+                        if lua.app_data_ref::<BoundThreads>().is_none() {
+                            lua.set_app_data(BoundThreads::default());
+                        }
+                        if let Some(mut p) = lua.app_data_mut::<BoundThreads>() {
+                            if p.0.len() < rustudio_core::mech::HANDLER_SPARE_THREADS {
+                                p.0.push(th);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?,
         )?;
         // Engine-owned values that scripts may only read (Humanoid.MoveDirection
         // from Humanoid:Move): set from the library, read-only or not.
