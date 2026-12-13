@@ -3179,6 +3179,11 @@ fn validate_prop_changed_signal(lua: &Lua, r: Ref, class: &str, p: &str) -> mlua
         return Err(rt_err(format!("{p} is not a valid property name.")));
     }
     security::index_hook(lua, r, p)?;
+    // (Sound.Pitch signals under its own name, before PlaybackSpeed: REE
+    // sound_pitch "signals Pitch,PlaybackSpeed")
+    if p == "Pitch" && class == "Sound" {
+        return Ok("Pitch".to_string());
+    }
     Ok(desc.map_or(p, |(c, _, _)| c).to_string())
 }
 
@@ -6993,6 +6998,12 @@ fn store_prop_in_world(
         if part_phys_changed {
             w.fire(r, "Changed", vec![Value::String(lua.create_string("CurrentPhysicalProperties")?)]);
             w.fire(r, "Changed:CurrentPhysicalProperties", vec![]);
+        }
+        // (PlaybackSpeed's deprecated twin Pitch changes first: REE
+        // sound_pitch "Changed Pitch,PlaybackSpeed")
+        if name == "PlaybackSpeed" && w.d().class_of(r).is_some_and(|c| c == "Sound") {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string("Pitch")?)]);
+            w.fire(r, "Changed:Pitch", vec![]);
         }
         w.property_changed(r, name, pname);
         // (a Content property's legacy string view changes with it: REE
