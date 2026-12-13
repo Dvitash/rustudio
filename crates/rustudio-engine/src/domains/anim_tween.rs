@@ -665,6 +665,19 @@ fn step_one(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<bool> {
 /// The frame's tween step (frame hook `\0tween`): Studio's
 /// updateGenericTweens.
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+    // A server steps its tweens in its scripts' float mode, so a value
+    // passing below the smallest normal number is written as zero; a client
+    // steps them in its render step, keeping it (float_mode; REE
+    // tween_subnormal "number between false").
+    let server = world(lua).is_ok_and(|w| w.side != Side::Client);
+    if server {
+        crate::float_mode::flushed(|| step_tweens(lua, dt))
+    } else {
+        crate::float_mode::default_mode(|| step_tweens(lua, dt))
+    }
+}
+
+fn step_tweens(lua: &Lua, dt: f64) -> mlua::Result<()> {
     let adding = {
         let mut t = tweens(lua);
         t.steps += 1;

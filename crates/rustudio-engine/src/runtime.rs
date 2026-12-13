@@ -11556,45 +11556,6 @@ pub fn luau_flags() {
     });
 }
 
-/// RAII guard that enables x86-64 SSE flush-to-zero (FTZ=1, DAZ=0, MXCSR bit 15)
-/// while Luau scripts compile and execute, matching Roblox's float environment
-/// (adapted from `roblox-engine-emulator` `src/lua/float_mode.rs`).
-pub struct FloatFlushGuard {
-    #[cfg(target_arch = "x86_64")]
-    prev: u32,
-}
-
-impl FloatFlushGuard {
-    #[inline]
-    pub fn enter() -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let mut prev: u32 = 0;
-            unsafe {
-                std::arch::asm!("stmxcsr [{}]", in(reg) &mut prev, options(nostack, preserves_flags));
-                let next = (prev & !0x8040) | 0x8000;
-                if next != prev {
-                    std::arch::asm!("ldmxcsr [{}]", in(reg) &next, options(nostack, readonly, preserves_flags));
-                }
-            }
-            Self { prev }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            Self {}
-        }
-    }
-}
-
-impl Drop for FloatFlushGuard {
-    #[inline]
-    fn drop(&mut self) {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            std::arch::asm!("ldmxcsr [{}]", in(reg) &self.prev, options(nostack, readonly, preserves_flags));
-        }
-    }
-}
 impl Runtime {
     pub fn new() -> Result<Self, String> {
         Self::new_vm(None)
@@ -14240,6 +14201,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 os.set("time", crate::cmeta::wrap_named(lua, "time", time_wrapped)?)?;
             }
         }
+        crate::float_mode::install(lua)?;
         crate::globals_parity::sync(lua)?;
         for lib in [
             "string", "table", "math", "bit32", "buffer", "vector", "coroutine",
@@ -14302,7 +14264,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
 
     /// `run_script` at identity `ident` (plugins run at security::PLUGIN).
     pub fn run_script_as(&self, r: Ref, ident: u8) {
-        let _flush = FloatFlushGuard::enter();
+        let _flush = crate::float_mode::FloatFlushGuard::enter();
         let lua = &self.lua;
         if ident == security::GAME {
             if let Ok(mut w) = world(lua) {
@@ -14797,7 +14759,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     }
 
     fn step_timers(&self, dt: f64, which: Due) {
-        let _flush = FloatFlushGuard::enter();
+        let _flush = crate::float_mode::FloatFlushGuard::enter();
         let lua = &self.lua;
         let (now, realtime) = {
             let Some(w) = lua.app_data_ref::<World>() else {
@@ -15445,7 +15407,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     }
 
     fn dispatch_rounds_inner(&self, max_rounds: usize) {
-        let _flush = FloatFlushGuard::enter();
+        let _flush = crate::float_mode::FloatFlushGuard::enter();
         let lua = &self.lua;
         // Count only complete feedback rounds. The frame event itself
         // is not a generation of the callback tree it interrupts.
@@ -15675,6 +15637,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// Fires an event and immediately delivers its deferred listeners before
     /// draining any remaining deferred threads/events (used for Heartbeat).
     pub fn fire_event_now_then_dispatch(&self, r: Ref, name: &str, args: Vec<Value>) {
+        // (a frame event's handlers, the work they leave and the native step
+        // after it run in the scripts' float mode: crate::float_mode)
+        let _flush = crate::float_mode::FloatFlushGuard::enter();
         // Timers have drained exactly one round. Only the frame event is
         // due now; nested fires stay interleaved with their deferred peers.
         // (the frame event's handlers and the work they and earlier deferred

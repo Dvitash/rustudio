@@ -8861,6 +8861,8 @@ impl Game {
             // -> 1 deferred pass -> RenderStepped -> PreRender -> release tween+style signals
             // -> full flush -> render-step MessageOut.
             if let Some(rs) = crs {
+                // (the render step's scripts keep subnormals: float_mode)
+                let render_float = rustudio_engine::float_mode::RenderStepFloat::enter();
                 let early_mark = rustudio_engine::runtime::domains::services::snapshot_client_msg_out(&rt.lua);
                 let saved_time = rt.world_mut().map(|mut w| {
                     let t = w.time;
@@ -8906,6 +8908,7 @@ impl Game {
                 if let (Some(t), Some(mut w)) = (saved_time, rt.world_mut()) {
                     w.time = t;
                 }
+                drop(render_float);
                 // A client's legacy queue (and the WaitForChild waits ended
                 // by then) resumes after its render step, before the next
                 // frame (Roblox 0.747: REE waiter_expiry "added at
@@ -9149,7 +9152,7 @@ impl Game {
         self.server_front();
         let r = self.with_side(side, |rt, _, _| {
             // The given identity, for this chunk and what it spawns.
-            let _flush = rustudio_engine::runtime::FloatFlushGuard::enter();
+            let _flush = rustudio_engine::float_mode::FloatFlushGuard::enter();
             let out = rustudio_engine::runtime::security::with_main_identity(&rt.lua, id, || {
                 // Scripts' _G and shared, with every host global.
                 let env = rustudio_engine::globals_parity::harness_env(&rt.lua)?;

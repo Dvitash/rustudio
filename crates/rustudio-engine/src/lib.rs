@@ -28,6 +28,7 @@ pub mod audio_scene;
 pub mod audio_capture;
 pub mod avatar;
 pub mod fallback;
+pub mod float_mode;
 pub mod gui;
 pub mod font_enum;
 pub mod gui_modal;
