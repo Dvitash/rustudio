@@ -184,6 +184,7 @@ fn union_rank(class: &str) -> u8 {
 /// What joint `r` (of `kind` 2 or 3, inside a WorldRoot or JointsService) adds now.
 fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
     let mut rec = JointRec { rank: union_rank(class), ..Default::default() };
+    let single = kind == 3 && one_ended(d, r, class);
     let pair = if kind == 2 {
         (refp(d, r, "Part0"), refp(d, r, "Part1"))
     } else {
@@ -193,7 +194,8 @@ fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
             }
         }
         let pp = |k: &str| refp(d, r, k).and_then(|a| rustudio_core::body::attachment_part(d, a));
-        (pp("Attachment0"), pp("Attachment1"))
+        let a0 = pp("Attachment0");
+        (a0, if single { a0 } else { pp("Attachment1") })
     };
     if let Some(a) = pair.0 {
         rec.watched.push(a);
@@ -205,7 +207,7 @@ fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
     }
     if let (Some(a), Some(b)) = pair {
         let kinematic_ac = class == "AnimationConstraint" && boolp(d, r, "IsKinematic", false);
-        let active_endpoints = a != b
+        let active_endpoints = (a != b || single)
             && rustudio_core::body::joint_enabled(d, r)
             && is_part(d, a)
             && is_part(d, b)
@@ -213,7 +215,9 @@ fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
             && world_root_of(d, b) == Some(wr);
         if active_endpoints {
             rec.named.push(a);
-            rec.named.push(b);
+            if b != a {
+                rec.named.push(b);
+            }
             if rigid_joint(class) || kinematic_ac {
                 rec.link = Some((a, b));
                 if !(anchored(d, a) && anchored(d, b)) {
@@ -223,6 +227,22 @@ fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
         }
     }
     rec
+}
+
+/// Whether constraint `r` acts on its Attachment0's part alone, so its part
+/// lists it with no other end: a force or torque with no Attachment1, a
+/// velocity not relative to Attachment1, an alignment in OneAttachment mode
+/// (REE tools/parity/expected/part_connected.txt "one-attachment").
+fn one_ended(d: &Document, r: Ref, class: &str) -> bool {
+    let mode = |k: &str| rustudio_render::scene::enum_u32(d.prop(r, k));
+    match class {
+        "VectorForce" | "Torque" => refp(d, r, "Attachment1").is_none(),
+        // ActuatorRelativeTo: Attachment1 = 1 (World, the default, = 2).
+        "AngularVelocity" | "LinearVelocity" => mode("RelativeTo") != Some(1),
+        // OneAttachment = 0 (TwoAttachment, the default, = 1).
+        "AlignPosition" | "AlignOrientation" => mode("Mode") == Some(0),
+        _ => false,
+    }
 }
 
 fn remove_one(map: &mut HashMap<Ref, Vec<Ref>>, k: Ref, v: Ref) {
@@ -1226,12 +1246,11 @@ impl Graph {
             return if recursive { Vec::new() } else { vec![part] };
         }
         if !recursive {
+            // The part, then the other part of each joint that links it, once a
+            // joint (two welds between A and B list B twice: REE
+            // tools/parity/expected/part_connected.txt "double").
             let mut found = vec![part];
-            for (_, other, _, _) in self.linking_entries(part) {
-                if !found.contains(&other) {
-                    found.push(other);
-                }
-            }
+            found.extend(self.linking_entries(part).into_iter().map(|(_, other, _, _)| other));
             return found;
         }
         let mut lists: HashMap<Ref, Vec<(Ref, Ref, u8, u64)>> = HashMap::new();
