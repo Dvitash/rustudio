@@ -103,8 +103,26 @@ fn tool_has_required_handle(d: &Document, tool: Ref) -> bool {
 
 struct Walk {
     target: Vec3,
+    /// When the 8 s clock started, moved on by the time it stood paused.
     since: f64,
     side: Side,
+    /// The play time the walk was last stepped.
+    last: f64,
+    /// Whether its Humanoid has had a root since the walk began.
+    had_root: bool,
+}
+
+/// Whether `r` is in the Workspace.
+fn under_workspace(d: &Document, r: Ref) -> bool {
+    let Some(ws) = d.workspace() else { return false };
+    let mut c = r;
+    while let Some(i) = d.dom.get_by_ref(c) {
+        if c == ws {
+            return true;
+        }
+        c = i.parent();
+    }
+    false
 }
 
 struct Track {
@@ -1423,7 +1441,7 @@ impl Game {
             } else {
                 let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
                 if let Some(s) = self.play.as_mut() {
-                    s.game.walks.insert(h, Walk { target, since: now, side });
+                    s.game.walks.insert(h, Walk { target, since: now, side, last: now, had_root: false });
                 }
             }
         }
@@ -3189,23 +3207,23 @@ impl Game {
         let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
 
         // NPC Humanoid:MoveTo.
-        let walks: Vec<(Ref, Vec3, f64, Side)> = self
+        let walks: Vec<(Ref, Vec3, f64, Side, f64, bool)> = self
             .play
             .as_ref()
             .map(|s| {
                 s.game
                     .walks
                     .iter()
-                    .map(|(h, w)| (*h, w.target, w.since, w.side))
+                    .map(|(h, w)| (*h, w.target, w.since, w.side, w.last, w.had_root))
                     .collect()
             })
             .unwrap_or_default();
         let mut finished: Vec<(Ref, bool, Side)> = Vec::new();
-        for (h, target, since, side) in walks {
-            let (root_opt, pos_opt, live_target, speed) = if side == Side::Client {
+        for (h, target, since, side, last, had_root) in walks {
+            let (root_opt, pos_opt, live_target, speed, hum_in_ws) = if side == Side::Client {
                 self.with_side(Side::Client, |rt, _, _| {
                     let Ok(w) = rustudio_engine::runtime::world(&rt.lua) else {
-                        return (None, None, None, mech::WALK_SPEED);
+                        return (None, None, None, mech::WALK_SPEED, None);
                     };
                     let doc = w.d();
                     let parent = doc.dom.get_by_ref(h).map(|i| i.parent()).unwrap_or_else(Ref::none);
@@ -3225,15 +3243,7 @@ impl Game {
                     };
                     let lt = match wp {
                         Some(pr) => {
-                            let in_ws = doc.workspace().is_some_and(|ws| {
-                                let mut c = pr;
-                                while let Some(i) = doc.dom.get_by_ref(c) {
-                                    if c == ws { return true; }
-                                    c = i.parent();
-                                }
-                                false
-                            });
-                            if !doc.exists(pr) || !in_ws {
+                            if !doc.exists(pr) || !under_workspace(doc, pr) {
                                 None
                             } else if let Some(xf) = rustudio_render::scene::xform_of(doc, pr) {
                                 let lp = rustudio_render::scene::vec3_of(doc.prop(h, "WalkToPoint")).unwrap_or(Vec3::ZERO);
@@ -3244,9 +3254,9 @@ impl Game {
                         }
                         None => Some(target),
                     };
-                    (root, pos, lt, spd)
+                    (root, pos, lt, spd, doc.exists(h).then(|| under_workspace(doc, h)))
                 })
-                .unwrap_or((None, None, None, mech::WALK_SPEED))
+                .unwrap_or((None, None, None, mech::WALK_SPEED, None))
             } else {
                 let root = self.npc_root(h);
                 let pos = root.and_then(|r| rustudio_render::scene::xform_of(&self.doc, r).map(|x| x.pos));
@@ -3257,15 +3267,7 @@ impl Game {
                 };
                 let lt = match wp {
                     Some(pr) => {
-                        let in_ws = self.doc.workspace().is_some_and(|ws| {
-                            let mut c = pr;
-                            while let Some(i) = self.doc.dom.get_by_ref(c) {
-                                if c == ws { return true; }
-                                c = i.parent();
-                            }
-                            false
-                        });
-                        if !self.doc.exists(pr) || !in_ws {
+                        if !self.doc.exists(pr) || !under_workspace(&self.doc, pr) {
                             None
                         } else if let Some(xf) = rustudio_render::scene::xform_of(&self.doc, pr) {
                             let lp = rustudio_render::scene::vec3_of(self.doc.prop(h, "WalkToPoint")).unwrap_or(Vec3::ZERO);
@@ -3276,10 +3278,32 @@ impl Game {
                     }
                     None => Some(target),
                 };
-                (root, pos, lt, spd)
+                (root, pos, lt, spd, self.doc.exists(h).then(|| under_workspace(&self.doc, h)))
             };
+            // The 8 s clock runs only while the Humanoid is in the Workspace
+            // with a root to step: out of it, or before it ever had a root,
+            // the walk waits; losing the root it had ends the walk reached
+            // (REE tools/parity/expected/humanoid_move_to.txt: "out for 2 s",
+            // "a root at 2 s", "stored", "root destroyed").
+            let Some(hum_in_ws) = hum_in_ws else {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.walks.remove(&h);
+                }
+                continue;
+            };
+            let since = if !hum_in_ws || (root_opt.is_none() && !had_root) { since + (now - last) } else { since };
+            if let Some(w) = self.play.as_mut().and_then(|s| s.game.walks.get_mut(&h)) {
+                w.since = since;
+                w.last = now;
+                w.had_root |= root_opt.is_some();
+            }
+            if !hum_in_ws {
+                continue;
+            }
             let Some(root) = root_opt else {
-                finished.push((h, true, side));
+                if had_root {
+                    finished.push((h, true, side));
+                }
                 continue;
             };
             let Some(live_target) = live_target else {
