@@ -9589,17 +9589,12 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             }
             Ok(false)
         }
+        // (an int, as the engine converts it, clamped: REE tools/parity/
+        // expected/coercion.txt "TextLabel.TextSize 2 1 … 1e20 1", "five" 1)
         ("TextLabel" | "TextButton" | "TextBox", "TextSize") => {
-            if let Some(v) = num(value) {
-                let clamped = if !v.is_finite() {
-                    if v.is_sign_positive() { 100.0 } else { 1.0 }
-                } else {
-                    (v.trunc() as i32).clamp(1, 100) as f32
-                };
-                store_prop(lua, r, key, Variant::Float32(clamped))?;
-                return Ok(true);
-            }
-            Ok(false)
+            let size = crate::runtime::roblox_i32(crate::runtime::prop_number(value)).clamp(1, 100);
+            store_prop(lua, r, key, Variant::Float32(size as f32))?;
+            Ok(true)
         }
         ("ScrollingFrame", "ScrollBarThickness") => {
             if let Some(v) = num(value) {
@@ -9653,25 +9648,14 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             Ok(false)
         }
         (_, "BorderSizePixel") if doc::is_a(class, "GuiObject") => {
-            if let Some(v) = num(value) {
-                let clamped = if !v.is_finite() {
-                    if v.is_sign_positive() { 100 } else { 0 }
-                } else {
-                    (v.trunc() as i32).clamp(0, 100)
-                };
-                store_prop(lua, r, key, Variant::Int32(clamped))?;
-                return Ok(true);
-            }
-            Ok(false)
+            let size = crate::runtime::roblox_i32(crate::runtime::prop_number(value)).clamp(0, 100);
+            store_prop(lua, r, key, Variant::Int32(size))?;
+            Ok(true)
         }
         // (Path2D's too: REE tools/parity/expected/path2d.txt "zindex 2 -5 2 3")
         (_, "ZIndex") if doc::is_a(class, "GuiObject") || class == "Path2D" => {
-            if let Some(v) = num(value) {
-                let z = if !v.is_finite() { 0 } else { v.trunc() as i32 };
-                store_prop(lua, r, key, Variant::Int32(z))?;
-                return Ok(true);
-            }
-            Ok(false)
+            store_prop(lua, r, key, Variant::Int32(crate::runtime::roblox_i32(crate::runtime::prop_number(value))))?;
+            Ok(true)
         }
         (_, "Localize") if doc::is_a(class, "GuiBase2d") => {
             let b = match value {

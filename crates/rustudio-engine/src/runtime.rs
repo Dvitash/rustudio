@@ -3212,6 +3212,53 @@ fn bad_assign(prop: &str, expected: &str, got: &Value) -> mlua::Error {
     ))
 }
 
+/// What a number property takes from a script's write, as Roblox converts
+/// it: a number; a string read as Luau's tonumber reads it ("0x10" is 16);
+/// anything else, nil and text that is no number included, 0 (REE
+/// tools/parity/expected/coercion.txt: "five", "", true, {}, a Vector3 and
+/// nil all write 0).
+pub(crate) fn prop_number(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => *n,
+        Value::Integer(n) => *n as f64,
+        Value::String(s) => s.to_str().ok().and_then(|t| lua_number_text(t.trim())).unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn lua_number_text(t: &str) -> Option<f64> {
+    let (neg, body) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        let n = u64::from_str_radix(hex, 16).ok()? as f64;
+        return Some(if neg { -n } else { n });
+    }
+    t.parse::<f64>().ok()
+}
+
+/// A double into an int property as the engine's C conversion does it:
+/// toward zero, and INT_MIN out of range or NaN (REE coercion "Frame.ZIndex
+/// … 2147483648 -> -2147483648").
+pub(crate) fn roblox_i32(n: f64) -> i32 {
+    if n > -2147483649.0 && n < 2147483648.0 {
+        n.trunc() as i32
+    } else {
+        i32::MIN
+    }
+}
+
+/// A double into an int64 property: rounded, and 0 out of range or NaN
+/// (REE coercion "IntValue.Value 2.7 -> 3 … 1e20 0 nan 0").
+pub(crate) fn roblox_i64(n: f64) -> i64 {
+    if n > -9.223372036854775808e18 && n < 9.223372036854775808e18 {
+        n.round() as i64
+    } else {
+        0
+    }
+}
+
 /// A Lua string as text for a property, attribute, name or string
 /// argument. Roblox takes any bytes there (a script's `string.sub` can cut a
 /// name mid-character); rustudio's properties hold UTF-8, so the bytes that
@@ -3283,27 +3330,19 @@ fn lua_to_variant_for(
     enum_name: Option<&str>,
     existing: Option<&Variant>,
 ) -> mlua::Result<Variant> {
-    // A numeric string converts, as Luau's tonumber (Place B's
-    // `Code.Value = "042917"` on an IntValue; Studio takes it).
-    let number = || {
-        num(v)
-            .or_else(|| match v {
-                Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse::<f64>().ok()),
-                _ => None,
-            })
-            .ok_or_else(|| bad_assign(prop, "number", v))
-    };
     Ok(match ty {
         // Any value converts by Luau truthiness, as in Roblox (`Visible = 0`
         // shows the frame): Place D's second admin script binds a number state to
         // Visible, and Studio takes it (round 26).
         VariantType::Bool => Variant::Bool(!matches!(v, Value::Nil | Value::Boolean(false))),
-        VariantType::Int32 => Variant::Int32(number()?.round() as i32),
-        VariantType::Int64 => Variant::Int64(number()?.round() as i64),
-        VariantType::Float32 => Variant::Float32(number()? as f32),
-        VariantType::Float64 => Variant::Float64(number()?),
+        VariantType::Int32 => Variant::Int32(roblox_i32(prop_number(v))),
+        VariantType::Int64 => Variant::Int64(roblox_i64(prop_number(v))),
+        VariantType::Float32 => Variant::Float32(prop_number(v) as f32),
+        VariantType::Float64 => Variant::Float64(prop_number(v)),
         VariantType::String => match v {
             Value::String(s) => Variant::String(lua_text(s)),
+            // (NaN reads "nan", as C prints it: REE coercion "StringValue.Value … \"nan\"")
+            Value::Number(n) if n.is_nan() => Variant::String("nan".into()),
             Value::Number(n) => Variant::String(n.to_string()),
             Value::Integer(n) => Variant::String(n.to_string()),
             _ => return Err(bad_assign(prop, "string", v)),
@@ -4588,8 +4627,8 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
             Variant::Float32(mech::setter_clamp(class, canon, f).unwrap_or(f))
         }
         (VariantType::Float64, FastVal::Num(n)) => Variant::Float64(n),
-        (VariantType::Int32, FastVal::Num(n)) => Variant::Int32(n.round() as i32),
-        (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(n.round() as i64),
+        (VariantType::Int32, FastVal::Num(n)) => Variant::Int32(roblox_i32(n)),
+        (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(roblox_i64(n)),
         (VariantType::Bool, FastVal::Bool(b)) => Variant::Bool(b),
         (VariantType::Vector3, FastVal::Vec3(v)) => {
             if canon == "Size" && doc::is_a(class, "BasePart") {
@@ -4788,8 +4827,8 @@ pub(crate) fn typed_write_direct(
             Variant::Float32(mech::setter_clamp(class, canon, f).unwrap_or(f))
         }
         (VariantType::Float64, FastVal::Num(n)) => Variant::Float64(n),
-        (VariantType::Int32, FastVal::Num(n)) => Variant::Int32(n as i32),
-        (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(n as i64),
+        (VariantType::Int32, FastVal::Num(n)) => Variant::Int32(roblox_i32(n)),
+        (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(roblox_i64(n)),
         (VariantType::Bool, FastVal::Bool(b)) => Variant::Bool(b),
         (VariantType::Vector3, FastVal::Vec3(v)) => {
             if canon == "Size" && doc::is_a(class, "BasePart") {
@@ -7396,7 +7435,9 @@ fn newindex_routed(
         "Name" => {
             let raw_full: Vec<u8> = match &value {
                 Value::String(s) => s.as_bytes().to_vec(),
-                // Studio converts a number, as for any string property.
+                // Studio converts a number, as for any string property (NaN
+                // as C prints it: REE coercion "Part.Name … \"nan\"").
+                Value::Number(n) if n.is_nan() => b"nan".to_vec(),
                 Value::Number(n) => n.to_string().into_bytes(),
                 Value::Integer(n) => n.to_string().into_bytes(),
                 _ => return Err(bad_assign("Name", "string", &value)),
@@ -18264,18 +18305,16 @@ mod tests {
 
         let (p_cls, p_prop, p_ty) = prim_case.expect("expected at least one dump-only primitive property");
         assert!(matches!(prop_desc(&p_cls, &p_prop), Some((_, DataType::Value(_), false))));
-        let (good_val, bad_val) = if matches!(p_ty.as_str(), "int" | "int64") {
-            ("7", "\"not a number\"")
-        } else {
-            ("0.5", "\"not a number\"")
-        };
+        let good_val = if matches!(p_ty.as_str(), "int" | "int64") { "7" } else { "0.5" };
+        // (text that is no number writes 0, as in Roblox: REE
+        // tools/parity/expected/coercion.txt "five" -> 0)
         let out = run(&format!(
             r#"
             local inst = Instance.new("{p_cls}")
             inst.{p_prop} = {good_val}
             assert(inst.{p_prop} == {good_val}, tostring(inst.{p_prop}))
-            local ok = pcall(function() inst.{p_prop} = {bad_val} end)
-            print("prim-ok:" .. tostring(not ok))
+            local ok = pcall(function() inst.{p_prop} = "not a number" end)
+            print("prim-ok:" .. tostring(ok and inst.{p_prop} == 0))
             "#
         ));
         let text = out.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
