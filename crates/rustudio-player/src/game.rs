@@ -368,6 +368,13 @@ impl Game {
             }
             d.flags.gamepad = true;
         }
+        // (a client with no screen at all, a headless one, is Small: REE
+        // readonly_properties "service GuiService.ViewportDisplaySize
+        // EnumItem(Enum.DisplaySize.Small)", style_queries "device ...
+        // Enum.DisplaySize.Small" on a headless playing client)
+        if self.device.is_none() && !self.viewport_rect.is_positive() {
+            d.display_size = DisplaySize::Small;
+        }
         d
     }
 
