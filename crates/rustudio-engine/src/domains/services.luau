@@ -503,6 +503,12 @@ function M.ResetPropertyToDefault(self, prop)
 		fail("ResetPropertyToDefault() cannot be used on Path instances")
 	end
 	local ro = prop_check(self, "ResetPropertyToDefault", prop)
+	-- (after the property's own check: REE text_filter "reset Name: error
+	-- ResetPropertyToDefault() cannot be used on TextFilterResult instances",
+	-- "reset Foo: error Invalid argument ... no property named `Foo`")
+	if self.ClassName == "TextFilterResult" then
+		fail("ResetPropertyToDefault() cannot be used on TextFilterResult instances")
+	end
 	local cap = rs.prop_cap(self.ClassName, prop, true)
 	if cap then
 		fail(string.format("The current thread cannot call ResetPropertyToDefault() on %s.%s (lacking capability %s)", self.ClassName, prop, cap))

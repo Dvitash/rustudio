@@ -5871,11 +5871,13 @@ const INSTANCE_LOCKED_SERVICES: &[&str] = &[
     "VirtualInputManager", "Workspace",
 ];
 
+// (A TextFilterResult is destroyed as any instance, only its Parent writes
+// refuse: REE text_filter "destroy: ok nil nil", services.rs.)
 const CLASS_LOCKED_PARENTS: &[&str] = &[
     "BubbleChatConfiguration", "ChannelTabsConfiguration", "ChatInputBarConfiguration",
     "ChatWindowConfiguration", "ClientReplicator", "PlayerGui", "PlayerScripts",
     "ScreenshotHud", "ServerReplicator", "StarterCharacterScripts",
-    "StarterPlayerScripts", "Terrain", "TextFilterResult", "Translator",
+    "StarterPlayerScripts", "Terrain", "Translator",
     "UserGameSettings",
 ];
 

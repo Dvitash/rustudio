@@ -393,6 +393,10 @@ local function __ws_cast_user_int64(u)
     end
     if tu == 'function' then error('Unable to cast Function to int64', 0) end
     if tu == 'EnumItem' then error('Unable to cast ' .. tostring(u.EnumType) .. ' to int64', 0) end
+    -- (REE text_filter "thread: error Unable to cast null to int64", "CFrame:
+    -- error Unable to cast CoordinateFrame to int64", newproxy and Enum null)
+    if tu == 'CFrame' then error('Unable to cast CoordinateFrame to int64', 0) end
+    if tu == 'thread' or tu == 'userdata' or tu == 'Enum' or tu == 'Enums' then error('Unable to cast null to int64', 0) end
     error('Unable to cast ' .. tu .. ' to int64', 0)
 end
 M.GetNonChatStringForBroadcastAsync=function(self) return __ws_filter_text(self) end
@@ -406,7 +410,9 @@ end
 M.GetChatForUserAsync=function(self,user)
     local uid = __ws_cast_user_int64(user)
     if not game:GetService('Players'):GetPlayerByUserId(uid) then
-        error('The target user must be connected to the current server', 0)
+        -- (REE text_filter "GetChatForUserAsync 0.1: error Both users must be
+        -- connected to the current server")
+        error('Both users must be connected to the current server', 0)
     end
     return __ws_filter_text(self)
 end
