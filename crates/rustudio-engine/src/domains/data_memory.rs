@@ -66,7 +66,11 @@ local function open(self,class,name,invisibility)
         if game.PlaceId==0 then error('You must publish this place to use MemoryStoreService.',0) end
         error('rustudio: session MemoryStore backend is not implemented',0)
     end
-    name=tostring(name)
+    -- (a name casts as a DataStore's does: every table is "{}", so an empty
+    -- table and an array name one map; REE server stores_sync "memory
+    -- children ok number 13", "GetDataStore table ... '{}'")
+    local t=typeof(name)
+    name=if t=='table' then '{}' elseif t=='Instance' then 'Instance' elseif t=='EnumItem' then name.Name else tostring(name)
     local namespace=class..':'..name
     if by_key[namespace] then
         local obj=by_key[namespace]
