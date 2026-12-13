@@ -11081,6 +11081,16 @@ fn call_method_routed(
         }
         "MoveTo" => {
             let v = opt_ud::<LVector3>(&arg(&args, 1)).ok_or_else(|| rt_err("Vector3 expected"))?;
+            // (a model out of the Workspace stays where it is: REE aliases
+            // "method-model | ok false | ok false")
+            let in_ws = {
+                let w = world(lua)?;
+                let d = w.d();
+                d.workspace().is_some_and(|ws| d.is_ancestor(ws, this))
+            };
+            if !in_ws {
+                return none();
+            }
             let pivot = model_pivot(&*world(lua)?, this);
             pivot_to(
                 lua,
