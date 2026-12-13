@@ -5713,7 +5713,13 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
             _ => String::new(),
         };
         let s = Value::String(lua.create_string(&sid)?);
-        world(lua)?.fire(r, ev, vec![s]);
+        {
+            let mut w = world(lua)?;
+            w.fire(r, ev, vec![s]);
+            if w.side == Side::Server && w.has_peer {
+                w.record(RepOp::Event(r, ev));
+            }
+        }
         flush_immediate(lua);
     }
     let playing = matches!(cmd, SoundCmd::Play | SoundCmd::Resume);

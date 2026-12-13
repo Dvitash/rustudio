@@ -111,6 +111,10 @@ pub enum RepOp {
     /// DestroyInstance item); the client destroys its copy.
     Destroy(Ref),
     Persistence(Ref, Ref, bool),
+    /// A Sound's Played, Paused, Resumed or Stopped that a server's method
+    /// fired: the client's copy fires it too, before the property changes
+    /// that follow it (REE tools/parity/expected/loopback/sound_replication.txt).
+    Event(Ref, &'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -17044,6 +17048,21 @@ impl Runtime {
             if let (Ok(s), Ok(mut w)) = (lua.create_string("Name"), world(lua)) {
                 w.property_changed(r, "Name", Value::String(s));
             }
+        }
+    }
+
+    /// Replication: a Sound event the server's method fired (Played, Paused,
+    /// Resumed, Stopped), with the SoundId as its argument.
+    pub fn apply_sound_event(&self, r: Ref, name: &'static str) {
+        let lua = &self.lua;
+        let Ok(mut w) = world(lua) else { return };
+        let sid = match w.d().prop(r, "SoundId") {
+            Some(Variant::ContentId(c)) => c.as_str().to_string(),
+            Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
+            _ => String::new(),
+        };
+        if let Ok(s) = lua.create_string(&sid) {
+            w.fire(r, name, vec![Value::String(s)]);
         }
     }
 

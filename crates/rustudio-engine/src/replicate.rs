@@ -1982,6 +1982,15 @@ fn apply_op(
             }
         }
         RepOp::Persistence(_, _, _) => {}
+        RepOp::Event(r, name) => {
+            if !replicated_for_opts(server, r, map.for_player, !map.joined) {
+                return;
+            }
+            if let Some(c) = map.s2c.get(&r).copied() {
+                crate::runtime::domains::services::perf::net(true, false, 6 + name.len() as u64);
+                client.apply_sound_event(c, name);
+            }
+        }
         RepOp::Destroy(r) => {
             if let Some(state) = &mut map.streaming {
                 state.persistence.remove(&r);
