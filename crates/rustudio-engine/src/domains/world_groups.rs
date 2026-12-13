@@ -155,6 +155,9 @@ enum Owner {
 pub struct GroupState {
     last_root: Option<Ref>,
     shared: Option<Registry>,
+    /// The session table's `version` `shared` was read at (a client's
+    /// follows the server's registrations, renames and removals).
+    shared_version: u64,
     models: HashMap<Ref, Registry>,
     default_reg: Registry,
     warned_deprecated: u8,
@@ -166,6 +169,7 @@ impl Default for GroupState {
         Self {
             last_root: None,
             shared: None,
+            shared_version: 0,
             models: HashMap::new(),
             default_reg: Registry::new(),
             warned_deprecated: 0,
@@ -368,11 +372,20 @@ fn notify_parts_for_names(lua: &Lua, owner: Owner, affected_names: &[&[u8]]) -> 
 }
 
 fn ensure_shared(lua: &Lua) -> mlua::Result<()> {
-    let need = lua.app_data_ref::<GroupState>().is_some_and(|s| s.shared.is_none());
+    // (a client reads what its server registered since: REE
+    // tools/parity/expected/loopback/collision_groups.txt "client: late 3")
+    let (client, version) = {
+        let w = world(lua)?;
+        (w.side == Side::Client, w.groups.lock().map_or(0, |g| g.version))
+    };
+    let need = lua
+        .app_data_ref::<GroupState>()
+        .is_some_and(|s| s.shared.is_none() || (client && s.shared_version != version));
     if need {
         let reg = Registry::from_core(lua)?;
         if let Some(mut st) = lua.app_data_mut::<GroupState>() {
             st.shared = Some(reg);
+            st.shared_version = version;
         }
     }
     Ok(())
