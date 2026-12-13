@@ -964,6 +964,26 @@ local function col_refresh_entry(entry)
 	end
 end
 
+-- One instance's membership, as an event about it finds it (the rest waits
+-- for col_refresh_entry).
+local function col_refresh_one(entry, inst)
+	if entry.dead or entry.initializing or rs.is_destroyed(entry.root) then return end
+	local now = inst:IsDescendantOf(entry.root) and rs.query_matches(entry.root, entry.query, inst)
+	local was = entry.members[inst] == true
+	if now == was then return end
+	local cbs = entry.cbs
+	if now then
+		entry.members[inst] = true
+		table.insert(entry.order, inst)
+		if cbs.OnAdded then task.spawn(cbs.OnAdded, inst) end
+	else
+		entry.members[inst] = nil
+		local at = table.find(entry.order, inst)
+		if at then table.remove(entry.order, at) end
+		if cbs.OnRemoved then task.spawn(cbs.OnRemoved, inst) end
+	end
+end
+
 function M.collections_hook(kind, id, inst, extra, parent)
 	if kind == "first_added" then
 		local entry = col_list[id]
@@ -1017,14 +1037,21 @@ function M.collections_hook(kind, id, inst, extra, parent)
 				alive += 1
 				continue
 			end
-			col_refresh_entry(entry)
+			-- The event's own instance joins or leaves first, its OnChanged
+			-- follows, then whatever else changed (REE collection_changed
+			-- "two added OnAdded(E) OnChanged(E,string:Parent) OnAdded(F)
+			-- OnChanged(F,string:Parent)").
+			col_refresh_one(entry, inst)
 			if not entry.dead then
-				alive += 1
 				if inside and (kind == "move" or kind == "prop") and entry.cbs.OnChanged and extra ~= nil then
 					if entry.members[inst] and rs.query_matches(entry.root, entry.query, inst) then
 						task.spawn(entry.cbs.OnChanged, inst, extra)
 					end
 				end
+			end
+			col_refresh_entry(entry)
+			if not entry.dead then
+				alive += 1
 			end
 		end
 	end

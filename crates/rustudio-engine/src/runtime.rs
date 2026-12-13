@@ -7257,6 +7257,9 @@ fn store_prop_in_world(
             if mark_locked {
                 mark_ud_protected(lua, &[r]);
             }
+            if !silent {
+                domains::services::note_collection_event(lua, "prop", r, Some(name));
+            }
             if let (true, Some(c)) = (team_link, class) {
                 domains::players_chat::team_link_after_store(lua, r, c.as_str(), name)?;
             }
@@ -7337,6 +7340,10 @@ fn store_prop_in_world(
             w.fire(r, "Changed:AssemblyMass", vec![]);
         }
         drop(w);
+        // (a collection's OnChanged, after the instance's own Changed: REE
+        // collection_changed "two writes A.Changed(Transparency)
+        // OnChanged(A2,string:Transparency) ...")
+        domains::services::note_collection_event(lua, "prop", r, Some(name));
         if let (true, Some(c)) = (team_link, class) {
             domains::players_chat::team_link_after_store(lua, r, c.as_str(), name)?;
         }
