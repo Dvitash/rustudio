@@ -2293,6 +2293,13 @@ unsafe fn fast_namecall(
                                             }
                                             doc.mark_prop(r, k_wp);
                                         }
+                                        for (m, cf) in crate::runtime::nested_pivots(doc, r) {
+                                            if let Some(inst) = doc.dom.get_by_ref_mut(m) {
+                                                let moved = cf_mul(&delta, &cf).to_cframe();
+                                                inst.properties.insert(k_wp, Variant::OptionalCFrame(Some(moved)));
+                                            }
+                                            doc.mark_prop(m, k_wp);
+                                        }
                                         true
                                     });
                                     if done == Some(true) {

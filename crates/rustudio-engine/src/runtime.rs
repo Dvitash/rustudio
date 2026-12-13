@@ -6755,8 +6755,12 @@ fn store_prop_in_world(
         let mark_locked = name == "RobloxLocked" && matches!(v, Variant::Bool(true));
         // A Motor6D's or Bone's Transform fires no Changed, a script's write
         // or an animator's (REE tools/parity/expected/animation_writes.txt).
-        let silent = name == "Transform"
-            && w.d().class_of(r).is_some_and(|c| matches!(c.as_str(), "Motor6D" | "Bone"));
+        // A member stored under another name reports the scriptable one, or
+        // nothing when there is none (CHANGED_AS).
+        let reported = changed_as(w.d(), r, name);
+        let silent = reported == Some(None)
+            || name == "Transform" && w.d().class_of(r).is_some_and(|c| matches!(c.as_str(), "Motor6D" | "Bone"));
+        let name = reported.flatten().unwrap_or(name);
         // Nobody listening to this instance or to game.ItemChanged
         // (services' on_fire), telemetry off: both fires below would do nothing.
         if silent || (!w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on()) {
@@ -6829,6 +6833,27 @@ fn store_prop_in_world(
         }
     }
     Ok(())
+}
+
+/// Members stored under a name of their own: the class, the stored name,
+/// and what Changed reports for it (none: not scriptable). A client hears
+/// a model's WorldPivot as its stored pivot arrives, and nothing of its
+/// scale (REE loopback replicated_model_moves "heard Inner WorldPivot;
+/// Inner WorldPivot; Moved WorldPivot"; API dump: Model.Scale
+/// NotScriptable).
+const CHANGED_AS: &[(&str, &str, Option<&str>)] = &[
+    ("Model", "WorldPivotData", Some("WorldPivot")),
+    ("Model", "Scale", None),
+];
+
+/// [`CHANGED_AS`]'s entry for `name` on `r`.
+fn changed_as(d: &Document, r: Ref, name: &str) -> Option<Option<&'static str>> {
+    let (_, _, as_name) = CHANGED_AS.iter().find(|(_, stored, _)| *stored == name)?;
+    let class = d.class_of(r)?;
+    CHANGED_AS
+        .iter()
+        .any(|(c, stored, _)| *stored == name && doc::is_a(class.as_str(), c))
+        .then_some(*as_name)
 }
 
 /// Changed(key) and Changed:key on `r` for a property set through another
@@ -9195,7 +9220,27 @@ fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, i
     if !primary_moves && is_model {
         store_prop(lua, r, "WorldPivotData", Variant::OptionalCFrame(Some(target.to_cframe())))?;
     }
+    // The models inside keep their pivots with their parts: each stored one
+    // moves by the same delta (REE loopback replicated_model_moves "inner 1
+    // 14.000,20.000,0.000").
+    let nested = nested_pivots(world(lua)?.d(), r);
+    for (m, cf) in nested {
+        store_prop(lua, m, "WorldPivotData", Variant::OptionalCFrame(Some(cf_mul(&delta, &cf).to_cframe())))?;
+    }
     Ok(())
+}
+
+/// The stored pivots of the models under `r`.
+pub(crate) fn nested_pivots(d: &Document, r: Ref) -> Vec<(Ref, Xform)> {
+    let key = ustr("WorldPivotData");
+    d.dom
+        .descendants_of(r)
+        .filter(|i| i.referent() != r && doc::is_a(i.class.as_str(), "Model"))
+        .filter_map(|i| match i.properties.get(&key) {
+            Some(Variant::OptionalCFrame(Some(cf))) => Some((i.referent(), Xform::from_cframe(cf))),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A script moved part `r`: a Humanoid walking with it as its root stops.

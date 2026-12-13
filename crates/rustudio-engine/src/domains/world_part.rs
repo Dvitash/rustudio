@@ -2830,6 +2830,17 @@ fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue
                         writes.push((r, key, Variant::CFrame(scale_xf(x).to_cframe())));
                     }
                 }
+            } else if r != model && doc::is_a(c, "Model") {
+                // A nested model scales with it: its own scale, and its stored
+                // pivot moves about the pivot (REE loopback
+                // replicated_model_moves "inner 3 22.000,20.000,0.000").
+                let own = rustudio_render::scene::f32_of(d.prop(r, "Scale")).unwrap_or(1.0);
+                writes.push((r, "Scale", Variant::Float32(own * k)));
+                if let Some(Variant::OptionalCFrame(Some(cf))) = d.prop(r, "WorldPivotData") {
+                    let x = Xform::from_cframe(&cf);
+                    let moved = Xform { pos: pivot.pos + (x.pos - pivot.pos) * k, rot: x.rot };
+                    writes.push((r, "WorldPivotData", Variant::OptionalCFrame(Some(moved.to_cframe()))));
+                }
             } else if c == "SpecialMesh" {
                 if let Some(v) = v3p(d, r, "Scale") {
                     writes.push((r, "Scale", v3(v * k)));
