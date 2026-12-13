@@ -9064,12 +9064,17 @@ impl Game {
         if self.play_thread.is_some() {
             return self.threaded_luau(side, code, id);
         }
-        // Edits the editor made since the last frame go first; the chunk's
-        // own writes then leave the shown DataModel's marks as a frame's
-        // scripts do (play_tick), so the next frame doesn't take them for
-        // editor edits and fire their Changed a second time (REE
-        // value_changed_order, client: the first IntValue's events twice).
-        self.flush_direct_editor_edits();
+        // Direct (unthreaded) Play: edits the editor made since the last
+        // frame go first; the chunk's own writes then leave the shown
+        // DataModel's marks as a frame's scripts do (play_tick), so the next
+        // frame doesn't take them for editor edits and fire their Changed a
+        // second time (REE value_changed_order, client: the first IntValue's
+        // events twice). The Play worker's game takes no editor edits from its
+        // marks: they are what it publishes to the view (`Publication`).
+        let direct = !self.is_play_worker_game;
+        if direct {
+            self.flush_direct_editor_edits();
+        }
         self.server_front();
         let r = self.with_side(side, |rt, _, _| {
             // The given identity, for this chunk and what it spawns.
@@ -9089,7 +9094,7 @@ impl Game {
             out
         });
         self.shown_front();
-        if self.play.is_some() {
+        if direct && self.play.is_some() {
             let _ = self.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
         }
         r.flatten()
