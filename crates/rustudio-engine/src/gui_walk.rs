@@ -4036,6 +4036,40 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// An unwrapped plain line with TextTruncate AtEnd, cut as Roblox cuts
+    /// it rather than by epaint's overflow character: the line laid out
+    /// whole (`job`, built for the box), and if it is wider than the whole
+    /// device px the box holds, the words `at_end_keep` keeps followed by "…"
+    /// laid out as a section of its own, its pen at the kept text's whole-px
+    /// width (RUR native/src/engine/text/layout.rs `TextEngine::ellipsis`, from
+    /// tools/studio/layout-probe-ellipsis3.luau on a Roblox 0.746 client:
+    /// round(kept pen) + the ellipsis advance). None while the layout waits
+    /// for the frame's text budget.
+    fn at_end_galley(&mut self, mut job: LayoutJob, box_width: f32, ppp: f32) -> Option<Arc<egui::Galley>> {
+        let ctx = self.ctx;
+        job.wrap = egui::text::TextWrapping { max_width: f32::INFINITY, ..Default::default() };
+        let whole = self.gui.text_fit.layout(ctx, job.clone())?;
+        if job.sections.is_empty() || (whole.rect.width() * ppp).round() <= (box_width.max(0.0) * ppp).floor() {
+            return Some(whole);
+        }
+        let format = job.sections[0].format.clone();
+        let mut dots_job = job.clone();
+        dots_job.text.clear();
+        dots_job.sections.clear();
+        dots_job.append("\u{2026}", 0.0, format.clone());
+        let dots = self.gui.text_fit.layout(ctx, dots_job)?;
+        let mut cut = job.clone();
+        cut.text.clear();
+        cut.sections.clear();
+        // (a box narrower than the ellipsis shows nothing)
+        if let Some(c) = at_end_cut(&whole, dots.rect.width(), box_width, ppp) {
+            let bytes = job.text.char_indices().nth(c.keep).map_or(job.text.len(), |(b, _)| b);
+            cut.append(&job.text[..bytes], 0.0, format.clone());
+            cut.append("\u{2026}", c.lead, format);
+        }
+        self.gui.text_fit.layout(ctx, cut)
+    }
+
     /// Text with its font, size (TextScaled, UITextSizeConstraint), wrapping,
     /// truncation, alignment, rich text and outline. Returns `(TextBounds, TextFits)`.
     fn text(
@@ -4272,6 +4306,8 @@ impl Walk<'_, '_> {
                         self.gui.text_fit.layout(ctx, build(size, true))
                     }
                 })
+            } else if trunc_mode == 1 && !wrapped && !scaled && !rich && !text.contains('\n') {
+                self.at_end_galley(build(size, false), rect.width(), ppp)
             } else {
                 self.gui.text_fit.layout(ctx, build(size, wrapped || scaled))
             }
@@ -4768,6 +4804,120 @@ fn flex_ratios(d: &Document, f: Ref) -> (f32, f32) {
     }
 }
 
+/// TextTruncate AtEnd on an unwrapped plain line laid out whole as `whole`
+/// (one row) in a box `box_width` logical px wide, beside an ellipsis laid out
+/// `dots` logical px wide: None when the line fits the whole device px the box
+/// holds (`floor(box px)`, as Roblox's plain text) or the box is narrower than
+/// the ellipsis; else what it keeps (`at_end_keep`) and the width shown: the
+/// kept text to its whole-px pen, then the ellipsis as a pen of its own. The
+/// walk draws that cut (`Walk::at_end_galley`) and a TextBounds read before
+/// drawing measures it (`gui::text_bounds_now`).
+pub(super) fn at_end_cut(whole: &egui::Galley, dots: f32, box_width: f32, ppp: f32) -> Option<AtEndCut> {
+    let row = whole.rows.first()?;
+    let limit = (box_width.max(0.0) * ppp).floor();
+    // Whole-px pen positions (kerning included), so the kept text is as wide
+    // as it is laid out alone ("Ab" in "Ab…").
+    let x0 = row.glyphs.first().map_or(0.0, |g| g.pos.x);
+    let pen = |g: &egui::epaint::text::Glyph| ((g.pos.x - x0 + g.advance_width) * ppp).round();
+    let mut last = 0.0;
+    let advances: Vec<f32> = row
+        .glyphs
+        .iter()
+        .map(|g| {
+            let p = pen(g);
+            let a = p - last;
+            last = p;
+            a
+        })
+        .collect();
+    let ellipsis = (dots * ppp).round();
+    if last <= limit || limit < ellipsis {
+        return None;
+    }
+    let spaces: Vec<bool> = row.glyphs.iter().map(|g| matches!(g.chr, ' ' | '\t' | '\u{3000}')).collect();
+    let keep = at_end_keep(&advances, &spaces, limit, ellipsis);
+    let exact = keep.checked_sub(1).map_or(0.0, |i| (row.glyphs[i].pos.x - x0 + row.glyphs[i].advance_width) * ppp);
+    // (the kept text's own TextBounds: its pen rounded up to a whole px)
+    let kept = (exact - 1e-3).ceil().max(0.0);
+    Some(AtEndCut { keep, lead: (kept - exact) / ppp, width: (kept + dots * ppp) / ppp })
+}
+
+/// What `at_end_cut` keeps of a line: `keep` characters, then the ellipsis
+/// `lead` logical px after where they end (at their whole-px pen), `width`
+/// logical px in all.
+pub(super) struct AtEndCut {
+    pub keep: usize,
+    pub lead: f32,
+    pub width: f32,
+}
+
+/// How many characters TextTruncate AtEnd keeps of an unwrapped line of
+/// whole-px `advances` wider than `limit` device px, beside an ellipsis
+/// `ellipsis` px wide. Measured by RUR on a Roblox 0.747 client
+/// (native/src/engine/text/layout.rs, layout-probe-truncate4/-truncate5:
+/// 1527/1536 values): the longest prefix of whole words that fits beside the
+/// ellipsis, else the first word's longest character prefix; and the cut goes
+/// inside the next word when the part of it that fits is wider than everything
+/// kept before it ("A somewhat longer" at 54 px is "A so…", "so" 19 > "A " 15).
+fn at_end_keep(advances: &[f32], spaces: &[bool], limit: f32, ellipsis: f32) -> usize {
+    const EPS: f32 = 1e-3;
+    let n = advances.len();
+    let available = limit - ellipsis;
+    let (mut width, mut word_end, mut first_word_end) = (0.0f32, 0usize, 0usize);
+    for i in 0..n {
+        width += advances[i];
+        if spaces[i] {
+            continue;
+        }
+        if i + 1 == n || spaces[i + 1] {
+            if first_word_end == 0 {
+                first_word_end = i + 1;
+            }
+            if width <= available + EPS {
+                word_end = i + 1;
+            }
+        }
+        if width > available + EPS && first_word_end > 0 {
+            break;
+        }
+    }
+    // The longest prefix of the first `count` characters that fits beside the ellipsis.
+    let prefix = |count: usize| -> usize {
+        let count = count.min(n);
+        let mut widths = Vec::with_capacity(count);
+        let mut w = 0.0f32;
+        for a in &advances[..count] {
+            w += a;
+            widths.push(w);
+        }
+        (1..=count)
+            .rev()
+            .find(|&k| widths[k - 1] <= available + EPS && (k == count || widths[k] > ellipsis + EPS))
+            .unwrap_or(0)
+    };
+    let mut keep = word_end;
+    if keep > 0 {
+        let cut = prefix(n);
+        if cut > keep {
+            let mut boundary = cut;
+            while boundary > 0 && !spaces[boundary - 1] {
+                boundary -= 1;
+            }
+            if boundary >= keep {
+                let before: f32 = advances[..boundary].iter().sum();
+                let part: f32 = advances[boundary..cut].iter().sum();
+                if part > before + EPS {
+                    keep = cut;
+                }
+            }
+        }
+    }
+    if keep == 0 {
+        keep = prefix(first_word_end.max(1));
+    }
+    keep
+}
+
 /// A line of a UIListLayout: which of the (sorted) items it holds, and
 /// their extent along the fill axis (gaps included) and across it (the
 /// largest).
@@ -4813,6 +4963,24 @@ mod tests {
         }
         assert_eq!(safe_font_size(14.0), 14.0);
         assert_eq!(safe_font_size(device_text_size(f32::NAN, 1.0, 1.5)), mech::GUI_MIN_FONT_SIZE);
+    }
+
+    /// AtEnd keeps whole words beside the ellipsis, and cuts inside the next
+    /// word only when the part that fits is wider than what is kept before
+    /// it (RUR's measured examples: "A so…" since "so" is wider than "A ",
+    /// "W…" while "so" is narrower than "W ").
+    #[test]
+    fn at_end_keeps_words_and_cuts_a_wider_part() {
+        let text = |s: &str, adv: &[f32]| (adv.to_vec(), s.chars().map(|c| c == ' ').collect::<Vec<_>>());
+        // "A somewhat": A 10, space 5, s 9, o 10, m 12 ...; ellipsis 16, box 54
+        let (a, s) = text("A somewhat", &[10.0, 5.0, 9.0, 10.0, 12.0, 10.0, 9.0, 10.0, 8.0, 6.0]);
+        assert_eq!(at_end_keep(&a, &s, 54.0, 16.0), 4);
+        // "W somewhat": W 20, space 5: "so" (19) is narrower than "W " (25)
+        let (a, s) = text("W somewhat", &[20.0, 5.0, 9.0, 10.0, 12.0, 10.0, 9.0, 10.0, 8.0, 6.0]);
+        assert_eq!(at_end_keep(&a, &s, 64.0, 16.0), 1);
+        // one long word: its longest character prefix beside the ellipsis
+        let (a, s) = text("Supercal", &[10.0; 8]);
+        assert_eq!(at_end_keep(&a, &s, 45.0, 10.0), 3);
     }
 
     use super::*;

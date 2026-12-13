@@ -6011,7 +6011,19 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
     } else {
         walk::text_rows_height(g.rows.len(), ts, line_height)
     };
-    Some([walk::text_bound(g.rect.width()), walk::text_bound(h)])
+    let mut w = g.rect.width();
+    // TextTruncate AtEnd on an unwrapped plain line: the cut the walk draws.
+    if !wrapped && !scaled && !rich && !text.contains('\n') && enum_u32(eff_prop(d, r, "TextTruncate")) == Some(1) {
+        if let Some((dots, _)) = read_layout("\u{2026}", ts, line_height, ui_scale, legacy_scale, f32::INFINITY, false, &font) {
+            match walk::at_end_cut(&g, dots.rect.width(), size[0], ppp) {
+                Some(c) => w = c.width,
+                // (a box narrower than the ellipsis shows nothing)
+                None if (size[0].max(0.0) * ppp).floor() < (dots.rect.width() * ppp).round() && w > size[0] => w = 0.0,
+                None => {}
+            }
+        }
+    }
+    Some([walk::text_bound(w), walk::text_bound(h)])
 }
 
 /// Exact face registered by the GUI walk for `font`.
