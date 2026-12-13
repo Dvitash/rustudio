@@ -3067,11 +3067,12 @@ fn script_reads_hidden_prop(name: &str) -> bool {
 }
 
 fn prop_desc<'a>(class: &str, name: &'a str) -> Option<(&'a str, DataType<'static>, bool)> {
-    // Decal.ColorMapContent is a non-serialized view of the stored texture.
-    // Route it through the real Content property, not the string-valued stub.
-    // The route cache uses this canonical name for both reads and writes.
-    if class == "Decal" && name == "ColorMapContent" {
-        return Some(("TextureContent", DataType::Value(VariantType::Content), false));
+    // Decal.ColorMapContent (and a Texture's) is a Content property of its
+    // own, not the string-valued stub; decal_views keeps it in step with the
+    // other three views and it signals under its own name (REE
+    // decal_color_map).
+    if name == "ColorMapContent" && doc::is_a(class, "Decal") {
+        return Some(("ColorMapContent", DataType::Value(VariantType::Content), false));
     }
     // Sound.Pitch is a deprecated alias of PlaybackSpeed in Roblox, but the
     // reflection database lists it as its own property (RbxCharacterSounds sets it).
@@ -4134,7 +4135,7 @@ fn index_entry_fast(lua: &Lua, r: Ref, key: &str, atom: i32) -> (mlua::Result<Fv
                         // The class default (prop_get_plain's answer when it
                         // isn't an object property, which may yield to a
                         // child of the same name).
-                        None => match w.d().prop_key(r, p.canon) {
+                        None => match script_default(w.d(), r, p.canon) {
                             Some(v) if !matches!(v, Variant::Ref(_)) => Got::Default(v, p.enum_name, p.canon),
                             _ => Got::Full(i.parent()),
                         },
@@ -5440,6 +5441,25 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
     Ok(None)
 }
 
+/// A property `r` does not store, as a script reads it: the document's
+/// value, except that the string id of a Content showing an object reads
+/// empty, though drawing resolves it (Studio 0.747, editable_image_content
+/// "string=" for every Image / Texture twin of an EditableImage).
+fn script_default(d: &Document, r: Ref, canon: rbx_dom_weak::Ustr) -> Option<Variant> {
+    if let Some(twin) = doc::content_twin(canon.as_str()) {
+        if let Some(Variant::Content(c)) = d.dom.get_by_ref(r).and_then(|i| i.properties.get(&rbx_dom_weak::ustr(twin))) {
+            if c.as_object().is_some() {
+                return Some(Variant::ContentId(rbx_dom_weak::types::ContentId::from(String::new())));
+            }
+        }
+    }
+    // (an unset ColorMapContent is its decal's TextureContent: decal_views)
+    if canon.as_str() == "ColorMapContent" && d.class_of(r).is_some_and(|c| is_decal_view(c.as_str(), "ColorMapContent")) {
+        return d.prop_key(r, rbx_dom_weak::ustr("TextureContent"));
+    }
+    d.prop_key(r, canon)
+}
+
 fn prop_get_plain(
     lua: &Lua,
     r: Ref,
@@ -5471,7 +5491,7 @@ fn prop_get_plain(
                 };
                 match d.dom.get_by_ref(r).filter(|i| !derived(i)).and_then(|i| i.properties.get(&p.canon)) {
                     Some(v) => (true, Some(v.clone())),
-                    None => (false, d.prop_key(r, p.canon)),
+                    None => (false, script_default(d, r, p.canon)),
                 }
             };
             (p.enum_name, v, (!stored).then_some(p.canon.as_str()))
@@ -6591,7 +6611,51 @@ pub(crate) fn store_prop_arrived(lua: &Lua, r: Ref, name: &str, v: Variant) -> m
 
 /// `store_prop` by an interned name.
 fn store_prop_key(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: Variant) -> mlua::Result<()> {
+    if let Some(views) = decal_views(lua, r, key, &v)? {
+        for (name, value) in views {
+            store_prop_in_world(lua, world(lua)?, r, ustr(name), value, true)?;
+        }
+        return Ok(());
+    }
     store_prop_in_world(lua, world(lua)?, r, key, v, true)
+}
+
+/// One of the four names of a Decal's (or Texture's) texture.
+fn is_decal_view(class: &str, name: &str) -> bool {
+    matches!(name, "TextureContent" | "Texture" | "ColorMap" | "ColorMapContent") && doc::is_a(class, "Decal")
+}
+
+/// A Decal's (or Texture's) TextureContent, Texture, ColorMap and
+/// ColorMapContent are one value: a write to any sets all four, in that
+/// order, each firing its own change; the string views of an object read
+/// empty (REE decal_color_map "C:TextureContent,S:TextureContent,C:Texture,
+/// S:Texture,C:ColorMap,S:ColorMap,C:ColorMapContent,S:ColorMapContent").
+fn decal_views(lua: &Lua, r: Ref, key: rbx_dom_weak::Ustr, v: &Variant) -> mlua::Result<Option<[(&'static str, Variant); 4]>> {
+    if !matches!(key.as_str(), "TextureContent" | "Texture" | "ColorMap" | "ColorMapContent") {
+        return Ok(None);
+    }
+    if !world(lua)?.d().class_of(r).is_some_and(|c| doc::is_a(c.as_str(), "Decal")) {
+        return Ok(None);
+    }
+    use rbx_dom_weak::types::{Content, ContentId};
+    let (content, text) = match v {
+        Variant::Content(c) => match c.as_uri() {
+            Some(uri) => (c.clone(), uri.to_string()),
+            None => (c.clone(), String::new()),
+        },
+        Variant::ContentId(s) => (
+            if s.as_str().is_empty() { Content::none() } else { Content::from_uri(s.as_str().to_string()) },
+            s.as_str().to_string(),
+        ),
+        Variant::String(s) => (if s.is_empty() { Content::none() } else { Content::from_uri(s.clone()) }, s.clone()),
+        _ => return Ok(None),
+    };
+    Ok(Some([
+        ("TextureContent", Variant::Content(content.clone())),
+        ("Texture", Variant::ContentId(ContentId::from(text.clone()))),
+        ("ColorMap", Variant::ContentId(ContentId::from(text))),
+        ("ColorMapContent", Variant::Content(content)),
+    ]))
 }
 
 fn store_prop_in_world(
@@ -6722,7 +6786,9 @@ fn store_prop_in_world(
         // take the twin first see a stale value or the class default (every
         // Place A Vfx emitter, made with Instance.new and then given Texture, drew
         // the default sparkle from TextureContent's default).
-        if let Some(twin) = doc::content_twin(name) {
+        if is_decal_view(inst.class.as_str(), name) {
+            // (decal_views keeps the four in step itself)
+        } else if let Some(twin) = doc::content_twin(name) {
             let uri = rustudio_render::scene::content_string(Some(v.clone())).unwrap_or_default();
             let c = if uri.is_empty() {
                 rbx_dom_weak::types::Content::none()
@@ -6883,6 +6949,18 @@ fn store_prop_in_world(
             w.fire(r, "Changed:CurrentPhysicalProperties", vec![]);
         }
         w.property_changed(r, name, pname);
+        // (a Content property's legacy string view changes with it: REE
+        // editable_image_content "changed-signal ok Image,ImageContent")
+        if name.ends_with("Content") {
+            if let Some(c) = w.d().class_of(r).filter(|c| !is_decal_view(c.as_str(), name)) {
+                for legacy in doc::content_legacy_names(name) {
+                    if rustudio_core::api::get().and_then(|a| a.lookup(c.as_str(), legacy)).is_some() {
+                        w.fire(r, "Changed", vec![Value::String(lua.create_string(legacy)?)]);
+                        w.fire(r, &format!("Changed:{legacy}"), vec![]);
+                    }
+                }
+            }
+        }
         if part_cf_changed {
             for k in ["Position", "AssemblyCenterOfMass", "Orientation", "Rotation"] {
                 w.fire(r, "Changed", vec![Value::String(lua.create_string(k)?)]);
