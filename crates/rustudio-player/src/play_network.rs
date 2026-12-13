@@ -531,11 +531,12 @@ impl Guest {
         map.joined = true;
         rustudio_engine::runtime::domains::services::populate_starting_tree(&mut client, Side::Client);
         let core = init_client_core_scripts(&mut client);
+        // (Fixed until the first character: mech::CAMERA_TYPE_FIXED)
         if let Some(cam) = Game::doc_camera(&client) {
             client.set_prop_live(
                 cam,
                 ustr("CameraType"),
-                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_CUSTOM)),
+                Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_FIXED)),
             );
         }
         let mut side = new_side(RunMode::Play, Side::Client, true, SignalMode::of(&client))?;
@@ -652,14 +653,23 @@ impl Guest {
             });
             if let Some((cam, hum)) = subject {
                 if self.camera_subject != Some(hum) {
-                    if self.camera_subject.is_none() {
+                    // (the first character's Humanoid, then a new one for
+                    // Attach, Track, Follow and Custom only, as play.rs's
+                    // in-process client: REE loopback camera_respawn)
+                    let first = self.camera_subject.is_none();
+                    let follows = rt.world_mut().is_some_and(|w| {
+                        matches!(rustudio_render::scene::enum_u32(w.d().prop(cam, "CameraType")), Some(1 | 3 | 4 | 5))
+                    });
+                    if first || follows {
+                        rt.set(cam, "CameraSubject", rt.inst(hum));
+                    }
+                    if first {
                         rt.apply_prop(
                             cam,
                             "CameraType",
                             Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_CUSTOM)),
                         );
                     }
-                    rt.set(cam, "CameraSubject", rt.inst(hum));
                     self.camera_subject = Some(hum);
                 }
             }

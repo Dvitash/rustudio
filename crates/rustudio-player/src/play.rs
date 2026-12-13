@@ -4267,14 +4267,15 @@ impl Game {
                 if let Some((cam, true)) = cdoc.replenish_camera() {
                     cdoc.mark_tree(cam);
                 }
-                // A joining client's camera is Custom (the PlayerModule's
-                // cameras drive it), whatever the edit camera was saved as.
+                // A joining client's camera is Fixed, whatever the edit
+                // camera was saved as, until its first character makes it
+                // Custom (REE loopback camera_spawn "start: Fixed nil").
                 if let Some(Variant::Ref(cam)) = cdoc.prop(ws, "CurrentCamera") {
                     if let Some(i) = cdoc.dom.get_by_ref_mut(cam) {
                         i.properties.insert(
                             ustr("CameraType"),
                             Variant::Enum(rbx_dom_weak::types::Enum::from_u32(
-                                mech::CAMERA_TYPE_CUSTOM,
+                                mech::CAMERA_TYPE_FIXED,
                             )),
                         );
                     }
@@ -5673,13 +5674,25 @@ impl Game {
                 );
             self.with_side(Side::Client, |rt, _, _| {
                 if let (Some(cam), Some(h)) = (ccam, chum) {
+                    // The new Humanoid becomes the subject at the first load
+                    // and, later, for the camera types that follow one
+                    // (Attach, Track, Follow, Custom); Fixed, Watch, Orbital
+                    // and Scriptable keep theirs (REE loopback camera_respawn
+                    // "Fixed with humanoid: Fixed an old Humanoid").
+                    let follows = rt.world_mut().is_some_and(|w| {
+                        matches!(rustudio_render::scene::enum_u32(w.d().prop(cam, "CameraType")), Some(1 | 3 | 4 | 5))
+                    });
+                    if first || follows {
+                        rt.set(cam, "CameraSubject", rt.inst(h));
+                    }
                     if first {
                         // In Studio Play, the client's first character load (when
                         // CameraSubject was nil, e.g. CharacterAutoLoads = false)
                         // resets CurrentCamera.CameraType back to Custom so the
                         // default camera controller follows the new character even
-                        // if a pre-spawn loading script set Scriptable. Subsequent
-                        // respawns preserve CameraType.
+                        // if a pre-spawn loading script set Scriptable, after the
+                        // subject (REE loopback camera_spawn "+0 CameraSubject
+                        // Humanoid in Player", "+0 CameraType Custom").
                         rt.apply_prop(
                             cam,
                             "CameraType",
@@ -5688,7 +5701,6 @@ impl Game {
                             )),
                         );
                     }
-                    rt.set(cam, "CameraSubject", rt.inst(h));
                 }
                 player_signal(rt, cp, PlayerSignal::CharacterAdded, cm);
                 rt.dispatch();
