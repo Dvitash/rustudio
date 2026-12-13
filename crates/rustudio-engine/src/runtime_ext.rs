@@ -5773,7 +5773,6 @@ fn sound_set_time(w: &World, r: Ref) -> f64 {
         Some(Variant::Float32(v)) => v as f64,
         _ => 0.0,
     }
-    .max(0.0)
 }
 
 /// Sound playback requests. `events` is false for Sound.Playing writes,
