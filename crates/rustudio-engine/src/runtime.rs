@@ -20884,12 +20884,14 @@ mod weld_offset_tests {
 
     /// Studio's R6 model from a description: PrimaryPart Head, with the
     /// Animate LocalScript ready for callers before parenting or replication.
+    /// (Found, not waited for: a WaitForChild timeout of 0 raises, REE
+    /// tools/parity/expected/waiter_expiry.txt "an existing child, timeout 0".)
     #[test]
     fn created_r6_model_is_studio_shaped() {
         let out = run(|_| {}, r#"
             local m = game:GetService("Players"):CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
             print("PRIMARY", m.PrimaryPart and m.PrimaryPart.Name)
-            local animate = m:WaitForChild("Animate", 0)
+            local animate = m:FindFirstChild("Animate")
             assert(animate and animate:IsA("LocalScript") and not m:FindFirstChild("Health"))
             assert(m.Parent == nil and m.Humanoid.RootPart:FindFirstChildOfClass("Motor6D"))
             assert(animate.PlayEmote:IsA("BindableFunction"))
