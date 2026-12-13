@@ -5608,62 +5608,45 @@ fn joint_class(class: &str) -> bool {
             | "Motor"
             | "Motor6D"
             | "WeldConstraint"
-            | "VelocityMotor"
-            | "Rotate"
-            | "RotateP"
-            | "RotateV"
     )
 }
 
-/// BreakJoints: destroys joints connected to parts at or under `r` (even if
-/// parented outside `r`), without destroying unrelated joints merely parented
-/// inside `r` (verified Studio Section 2 oracle).
+/// BreakJoints: takes out the joints in the lists of the parts at or under
+/// `r` (wherever the joints are parented): each part's active rigid
+/// JointInstances and AnimationConstraints, then its WeldConstraints; not a
+/// RigidConstraint, a Rotate, a disabled or half-set joint, or one out of
+/// every world (REE part_methods "part-break", "out-break").
 fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
     let joints: Vec<Ref> = {
         let w = world(lua)?;
         let d = w.d();
-        let parts: HashSet<Ref> = d
-            .dom
-            .descendants_of(r)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .map(|i| i.referent())
-            .collect();
+        if d.workspace().is_none() {
+            return Ok(());
+        }
+        let parts: Vec<Ref> = d.dom.descendants_of(r).filter(|i| doc::is_a(&i.class, "BasePart")).map(|i| i.referent()).collect();
         if parts.is_empty() {
             return Ok(());
         }
         let mut seen: rustc_hash::FxHashSet<Ref> = Default::default();
-        let mut js: Vec<Ref> = Vec::new();
-        let breakable_joint = |c: &str| -> bool {
-            (joint_class(c) && c != "RigidConstraint") || c == "AnimationConstraint"
-        };
-        // Joints anywhere in Workspace/WorldModel/JointsService that hold one of these parts.
-        if d.workspace().is_some() {
-            domains::world::part::with_graph(d, |g| {
-                for &p in &parts {
-                    for j in g.joints_of(p) {
-                        if seen.insert(j) && d.class_of(j).is_some_and(|c| breakable_joint(&c)) {
-                            js.push(j);
-                        }
+        let (mut first, mut last) = (Vec::new(), Vec::new());
+        domains::world::part::with_graph(d, |g| {
+            for &p in &parts {
+                for j in g.joints_of(p) {
+                    let Some(class) = d.class_of(j) else { continue };
+                    let jointed = joint_class(&class) || class == "AnimationConstraint";
+                    if !jointed || !seen.insert(j) {
+                        continue;
+                    }
+                    if class == "WeldConstraint" {
+                        last.push(j);
+                    } else {
+                        first.push(j);
                     }
                 }
-            });
-        }
-        // Also detach joints under `r` (e.g. outside Workspace) ONLY if connected to a part in `parts`.
-        let touches_part = |j: Ref| -> bool {
-            if let Some((a, b)) = rustudio_core::body::joint_parts(d, j) {
-                return parts.contains(&a) || parts.contains(&b);
             }
-            ["Part0", "Part1"].iter().any(|k| {
-                matches!(d.prop(j, k), Some(Variant::Ref(p)) if parts.contains(&p))
-            })
-        };
-        for i in d.dom.descendants_of(r) {
-            let j = i.referent();
-            if breakable_joint(&i.class) && touches_part(j) && seen.insert(j) {
-                js.push(j);
-            }
-        }
-        js
+        });
+        first.extend(last);
+        first
     };
     for j in joints {
         let _ = set_parent(lua, j, Ref::none());
@@ -10175,10 +10158,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             world(lua)?.shutdown_requested = true;
             none()
         }
-        "MakeJoints" => {
-            domains::world::part::make_surface_joints(lua, this)?;
-            none()
-        }
+        // (surfaces no longer join parts: a playing session's MakeJoints
+        // makes none, REE part_methods "make weld true  0  root A")
+        "MakeJoints" => none(),
         "SetNetworkOwner"
         | "SetNetworkOwnershipAuto"
         | "ApplyAngularImpulse"

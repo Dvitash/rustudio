@@ -380,7 +380,9 @@ pub(crate) mod util {
     pub fn vec3_arg(args: &MultiValue, i: usize) -> mlua::Result<Vec3> {
         match arg(args, i) {
             Value::Nil => Err(missing(i)),
-            v => ud::<LVector3>(&v).map(|v| v.0).ok_or_else(|| rt_err("Unable to cast value to Vector3")),
+            v => ud::<LVector3>(&v)
+                .map(|v| v.0)
+                .ok_or_else(|| rt_err(format!("Unable to cast {} to Vector3", crate::runtime::ext::cast_type_name(&v)))),
         }
     }
     pub fn enum_item(lua: &Lua, ty: &str, name: &str) -> mlua::Result<Value> {

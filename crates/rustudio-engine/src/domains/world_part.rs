@@ -3357,68 +3357,6 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
     }
 }
 
-/// `BasePart:MakeJoints()` / `Model:MakeJoints()`: creates surface joints for
-/// touching coplanar faces using Studio's exact 10×10 `SurfaceType` matrix.
-pub fn make_surface_joints(lua: &Lua, target: Ref) -> mlua::Result<()> {
-    let specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = {
-        let w = world(lua)?;
-        let d = w.d();
-        let Some(ws) = d.workspace() else { return Ok(()) };
-        let targets: Vec<Ref> = parts_of(d, &[target])
-            .into_iter()
-            .filter(|r| d.is_ancestor(ws, *r) && d.class_of(*r).is_some_and(|c| c != "Terrain"))
-            .collect();
-        if targets.is_empty() {
-            return Ok(());
-        }
-        let all_parts: Vec<Ref> = parts_of(d, &[ws])
-            .into_iter()
-            .filter(|r| d.class_of(*r).is_some_and(|c| c != "Terrain"))
-            .collect();
-        let mut seen: HashSet<(Ref, Ref)> = HashSet::new();
-        let mut out = Vec::new();
-        for &b in &targets {
-            let Some(ob) = part_obb(d, b) else { continue };
-            for &a in &all_parts {
-                if a == b || seen.contains(&(b, a)) || seen.contains(&(a, b)) {
-                    continue;
-                }
-                let Some(oa) = part_obb(d, a) else { continue };
-                let Some((fb, fa)) = touching_faces(&ob, &oa) else { continue };
-                let sb = rustudio_render::scene::enum_u32(d.prop(b, surface_prop(fb))).unwrap_or(0);
-                let sa = rustudio_render::scene::enum_u32(d.prop(a, surface_prop(fa))).unwrap_or(0);
-                let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
-                seen.insert((b, a));
-                let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
-                    let (c0, c1, hu, hv) = contact_joint_frames(&oa, fa, &ob, fb);
-                    (a, b, c0, c1, hu, hv)
-                } else {
-                    let (c0, c1, hu, hv) = contact_joint_frames(&ob, fb, &oa, fa);
-                    (b, a, c0, c1, hu, hv)
-                };
-                out.push((cls, p0, p1, c0, c1, hu, hv));
-            }
-        }
-        out
-    };
-    for (cls, p0, p1, c0, c1, hu, hv) in specs {
-        let j = crate::runtime::ext::create_any(lua, cls)?;
-        store_prop(lua, j, "Part0", Variant::Ref(p0))?;
-        store_prop(lua, j, "Part1", Variant::Ref(p1))?;
-        store_prop(lua, j, "C0", Variant::CFrame(c0.to_cframe()))?;
-        store_prop(lua, j, "C1", Variant::CFrame(c1.to_cframe()))?;
-        if cls == "Glue" {
-            let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
-            store_prop(lua, j, "F0", v3(-hu, -hv))?;
-            store_prop(lua, j, "F1", v3(-hu, hv))?;
-            store_prop(lua, j, "F2", v3(hu, hv))?;
-            store_prop(lua, j, "F3", v3(hu, -hv))?;
-        }
-        set_parent(lua, j, p0)?;
-    }
-    Ok(())
-}
-
 /// Welds parts of `set` to the `others` whose faces they sit on (mode 0
 /// All: any touching faces; 1 Surface: a joinable surface on either side).
 /// Exact `Weld` C0/C1 frames for `Workspace:JoinToOutsiders` (adapted from

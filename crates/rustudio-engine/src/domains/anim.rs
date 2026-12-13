@@ -1459,43 +1459,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             return Err(rt_err(format!("{key} is not a valid member of Motor6D \"{full}\"")));
         }
         (_, "Active") if rustudio_core::doc::is_a(class, "JointInstance") => {
+            // (whether the joint is an edge of its assembly's tree: a Rotate,
+            // RotateP, RotateV or VelocityMotor joins no assembly, REE
+            // part_methods "active rotate false")
+            if matches!(class, "Rotate" | "RotateV" | "RotateP" | "VelocityMotor") {
+                return Ok(Some(Value::Boolean(false)));
+            }
             let w = world(lua)?;
-            if class == "VelocityMotor" {
-                return Ok(Some(Value::Boolean(false)));
-            }
             let d = w.d();
-            if !matches!(class, "Rotate" | "RotateV" | "RotateP") {
-                let on = super::world::part::with_graph(d, |g| g.is_rigid_active(d, r));
-                return Ok(Some(Value::Boolean(on)));
-            }
-            if w.mode == RunMode::Edit {
-                return Ok(Some(Value::Boolean(false)));
-            }
-            let part = |k: &str| match d.prop(r, k) {
-                Some(Variant::Ref(p))
-                    if p.is_some()
-                        && d.class_of(p)
-                            .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) =>
-                {
-                    Some(p)
-                }
-                _ => None,
-            };
-            let anchored = |p: Ref| {
-                matches!(d.prop(p, "Anchored"), Some(Variant::Bool(true)))
-                    || d.class_of(p).is_some_and(|c| c == "Terrain")
-            };
-            let on = !matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false)))
-                && match (d.workspace(), part("Part0"), part("Part1")) {
-                    (Some(ws), Some(p0), Some(p1)) => {
-                        p0 != p1
-                            && d.is_ancestor(ws, r)
-                            && d.is_ancestor(ws, p0)
-                            && d.is_ancestor(ws, p1)
-                            && !(anchored(p0) && anchored(p1))
-                    }
-                    _ => false,
-                };
+            let on = super::world::part::with_graph(d, |g| g.is_rigid_active(d, r));
             return Ok(Some(Value::Boolean(on)));
         }
         ("FloatCurve" | "MarkerCurve" | "RotationCurve", "Length")
