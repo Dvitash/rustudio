@@ -1170,6 +1170,10 @@ pub struct Gui {
     /// Exact sizes of the items a layout placed this walk (`Walk::place_children`),
     /// for their AbsoluteSize: a rect's max − min loses float32 bits.
     laid_sizes: HashMap<Ref, egui::Vec2>,
+    /// Sizes text children keep from their AutomaticSize X parent's measure
+    /// this walk, (width, height) (gui_walk.rs `Sizer::text_child_extent`,
+    /// `Sizer::list_item_in_room`).
+    carries: HashMap<Ref, [Option<f32>; 2]>,
     /// Images the current walk drew without (still downloading, decoding,
     /// or waiting for a decode slot), with the object that asked for each.
     walk_waits: Vec<(String, Ref)>,
@@ -6142,7 +6146,7 @@ fn text_face(font: &FaceKey) -> Option<(&'static egui::Context, FontFamily, f32)
 struct FaceText;
 
 impl walk::AutoText for FaceText {
-    fn measure_text(&mut self, d: &Document, r: Ref, wrap: f32, scale: f32) -> egui::Vec2 {
+    fn measure_text(&mut self, d: &Document, r: Ref, wrap: f32, scale: f32, clip: f32) -> egui::Vec2 {
         let mut text = text_prop(d, r, "Text");
         if text.is_empty() && d.class_of(r).is_some_and(|c| c == "TextBox") {
             text = text_prop(d, r, "PlaceholderText");
@@ -6161,13 +6165,14 @@ impl walk::AutoText for FaceText {
             return egui::vec2(0.0, size);
         }
         let lh = num(d, r, "LineHeight", 1.0);
+        let clip = if rich || !boolp(d, r, "TextWrapped", false) { f32::INFINITY } else { clip };
         let Some((g, has_custom_size)) = read_layout(&text, size, lh, scale, legacy_scale, walk::wrap_width(wrap.max(1.0), rich, ppp), rich, &font) else {
             return egui::vec2(0.0, size);
         };
         let h = if has_custom_size && (lh - 1.0).abs() < 1e-4 {
             g.rect.height()
         } else {
-            walk::text_rows_height(g.rows.len(), size, lh)
+            walk::text_rows_height(walk::shown_rows(g.rows.len(), size, lh, clip), size, lh)
         };
         egui::vec2(walk::text_bound(g.rect.width()), walk::text_bound(h))
     }
@@ -6206,7 +6211,7 @@ pub(crate) fn layout_slots(
 pub(crate) fn grow_axes(d: &Document, r: Ref, size: [f32; 2], scale: f32, auto: u32, room: f32) -> [f32; 2] {
     let _styled = enter_styled(d.id);
     let mut sizer = walk::Sizer::new(d, FaceText);
-    let c = sizer.content_size_in(r, egui::vec2(size[0], size[1]), scale, auto, 0, room);
+    let c = sizer.content_size_in(r, egui::vec2(size[0], size[1]), scale, auto, 0, egui::vec2(room, f32::INFINITY));
     [
         if auto & 1 != 0 { size[0].max(c.x) } else { size[0] },
         if auto & 2 != 0 { size[1].max(c.y) } else { size[1] },
