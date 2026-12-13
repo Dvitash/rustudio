@@ -1416,8 +1416,25 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             }
             Ok(true)
         }
-        ("TextChannel", "DirectChatRequester")
-        | ("TextSource", "UserId")
+        ("TextChannel", "DirectChatRequester") => {
+            // The value's type and class come before the read-only refusal
+            // (REE property_types "TextChannel.DirectChatRequester | Player <-
+            // table ... | Expected Player got Folder ...").
+            if !matches!(value, Value::Nil) {
+                let Some(x) = opt_inst(value) else {
+                    return Err(rt_err(format!(
+                        "Unable to assign property {key}. Player expected, got {}",
+                        crate::cmeta::type_name(value)
+                    )));
+                };
+                let cls = world(lua)?.d().class_of(x).map(|c| c.to_string()).unwrap_or_default();
+                if cls != "Player" {
+                    return Err(rt_err(format!("Expected Player got {cls} for TextChannel.{key}.")));
+                }
+            }
+            Err(rt_err(format!("Unable to assign property {key}. Property is read only")))
+        }
+        ("TextSource", "UserId")
         | ("ChatInputBarConfiguration", "IsFocused" | "AbsolutePosition" | "AbsoluteSize")
         | ("ChatWindowConfiguration", "AbsolutePosition" | "AbsoluteSize")
         | ("ChannelTabsConfiguration", "AbsolutePosition" | "AbsoluteSize") => {

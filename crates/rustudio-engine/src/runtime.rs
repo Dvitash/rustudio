@@ -3450,6 +3450,15 @@ fn bad_assign(prop: &str, expected: &str, got: &Value) -> mlua::Error {
     ))
 }
 
+/// A write of the wrong type to a property whose API type is a DataType the
+/// variant layer has no type for, checked before any read-only refusal (REE
+/// property_types "Tween.TweenInfo | TweenInfo <- table ... nil").
+pub(crate) fn datatype_mismatch(class: &str, name: &str, key: &str, value: &Value) -> Option<mlua::Error> {
+    let api = rustudio_core::api::get()?;
+    let (cat, want) = api.lookup(class, name)?.1.value_type.as_ref()?;
+    (cat == "DataType" && crate::cmeta::type_name(value) != *want).then(|| bad_assign(key, want, value))
+}
+
 /// What a number property takes from a script's write, as Roblox converts
 /// it: a number; a string read as Luau's tonumber reads it ("0x10" is 16);
 /// anything else, nil and text that is no number included, 0 (REE
@@ -7965,6 +7974,12 @@ fn newindex_routed(
             return script_set_parent(lua, r, p);
         }
         "ClassName" => {
+            // (the value's type before the read-only refusal: REE
+            // capability_property_names "ClassName table error ... string
+            // expected, got table")
+            if !matches!(value, Value::String(_) | Value::Number(_) | Value::Integer(_)) {
+                return Err(bad_assign(key, "string", &value));
+            }
             return Err(rt_err(
                 "Unable to assign property ClassName. Property is read only",
             ))
@@ -8262,6 +8277,9 @@ fn newindex_routed(
         ));
     }
     let Some((ty, enum_name)) = info.ty else {
+        if let Some(e) = datatype_mismatch(class, canon, key, &value) {
+            return Err(e);
+        }
         if info.read_only {
             return Err(rt_err(format!(
                 "Unable to assign property {key}. Property is read only"

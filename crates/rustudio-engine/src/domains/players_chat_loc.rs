@@ -1937,7 +1937,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     if class == "LocalizationTable" && key == "Root" {
         let v = match value {
             Value::Nil => Ref::none(),
-            v => opt_inst(v).ok_or_else(|| rt_err("Unable to assign property Root. Object expected"))?,
+            v => opt_inst(v).ok_or_else(|| {
+                rt_err(format!("Unable to assign property Root. Instance expected, got {}", crate::cmeta::type_name(v)))
+            })?,
         };
         store_prop(lua, r, "Root", Variant::Ref(v))?;
         return Ok(true);

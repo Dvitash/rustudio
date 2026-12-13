@@ -9637,7 +9637,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     }
                     None => Err(rt_err(format!(
                         "Unable to assign property {key}. BasePart expected, got {}",
-                        value.type_name()
+                        crate::cmeta::type_name(value)
                     ))),
                 },
             }

@@ -348,6 +348,9 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
         return Ok(false);
     };
     if s.read_only {
+        if let Some(e) = crate::runtime::datatype_mismatch(class, s.member, key, value) {
+            return Err(e);
+        }
         return Err(rt_err(format!(
             "Unable to assign property {key}. Property is read only"
         )));

@@ -1436,8 +1436,8 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
                 }
                 None => {
                     return Err(rt_err(format!(
-                        "Unable to assign property {key}. Object expected, got {}",
-                        value.type_name()
+                        "Unable to assign property {key}. Instance expected, got {}",
+                        crate::cmeta::type_name(value)
                     )))
                 }
             },

@@ -881,8 +881,8 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 }
                 v => opt_inst(v).ok_or_else(|| {
                     rt_err(format!(
-                        "Unable to assign property CameraSubject. Object expected, got {}",
-                        v.type_name()
+                        "Unable to assign property CameraSubject. Instance expected, got {}",
+                        crate::cmeta::type_name(v)
                     ))
                 })?,
             };

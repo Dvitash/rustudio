@@ -663,8 +663,13 @@ end
 -- that can't be selected warns and moves to a selectable descendant.
 local selected = nil
 set["GuiService.SelectedObject"] = function(gs, _, v)
+    -- (REE property_types "GuiService.SelectedObject | GuiObject <- table ...
+    -- | Expected GuiObject got Folder for GuiService.SelectedObject.")
+    if v ~= nil and typeof(v) ~= "Instance" then
+        error("Unable to assign property SelectedObject. GuiObject expected, got " .. typeof(v), 0)
+    end
     if v ~= nil and not isa(v, "GuiObject") then
-        error("Unable to assign property SelectedObject. Object expected, got " .. typeof(v), 0)
+        error("Expected GuiObject got " .. v.ClassName .. " for GuiService.SelectedObject.", 0)
     end
     local old = gs.SelectedObject
     if old == v then return true end

@@ -4131,7 +4131,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         "Source" if class == "CustomEventReceiver" => {
             let new = opt_inst(value);
             if new.is_none() && !matches!(value, Value::Nil) {
-                return Err(rt_err("Unable to assign property Source. Object expected"));
+                return Err(rt_err(format!(
+                    "Unable to assign property Source. Instance expected, got {}",
+                    crate::cmeta::type_name(value)
+                )));
             }
             let old = match world(lua)?.d().prop(r, "Source") {
                 Some(Variant::Ref(o)) if !o.is_none() => Some(o),
