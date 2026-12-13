@@ -2430,22 +2430,41 @@ local function collect_rules(sheet, out, sheets_out, seen)
         if a.Priority ~= b.Priority then return a.Priority < b.Priority end
         return idx[a] < idx[b]
     end)
-    for _, d in derives do
-        collect_rules(d.StyleSheet, out, sheets_out, seen)
+    -- A derived sheet outside the DataModel contributes nothing (Studio
+    -- 0.747, REE style_reach "derives a sheet outside the data model"); it
+    -- is still watched for when it enters.
+    local function derive(ds)
+        if ds:IsDescendantOf(game) then
+            collect_rules(ds, out, sheets_out, seen)
+        elseif not seen[ds] then
+            table.insert(sheets_out, ds)
+        end
     end
-    for _, d in sheet_derives[sheet] or {} do collect_rules(d, out, sheets_out, seen) end
-    local function add(base, parent_rule, depth)
+    for _, d in derives do derive(d.StyleSheet) end
+    for _, d in sheet_derives[sheet] or {} do derive(d) end
+    -- A sheet's own rules override every rule it derives, whatever their
+    -- Priority (Studio 0.747, REE style_cascade "derived rule Priority 10"):
+    -- layers count sheets as their derives finish, so a derived sheet is a
+    -- lower layer than its deriver, and a later derive above an earlier one.
+    seen.layers = (seen.layers or 0) + 1
+    local layer = seen.layers
+    -- Collected depth first: a nested rule right after its parent, its
+    -- siblings in Priority order. Its own Priority orders it among its
+    -- siblings only, so the cascade sorts by its top rule's (`top`; REE
+    -- style_nesting "nested Priority 10").
+    local function add(base, parent_rule, depth, top)
         for _, r in rules_of(base) do
-            table.insert(out, { rule = r, parent = parent_rule, depth = depth })
-            add(r, r, depth + 1)
+            local t = top or r.Priority
+            table.insert(out, { rule = r, parent = parent_rule, depth = depth, layer = layer, top = t })
+            add(r, r, depth + 1, t)
         end
         for _, c in base:GetChildren() do
             if c:IsA("StyleQuery") then
-                add(c, parent_rule, depth)
+                add(c, parent_rule, depth, top)
             end
         end
     end
-    add(sheet, nil, 0)
+    add(sheet, nil, 0, nil)
 end
 local last_style_rev, last_style_w, last_style_h, last_hover_sig = -1, -1, -1, -1
 local styles_need_hover = false
@@ -3060,7 +3079,6 @@ function step_styles(style_rev, w, h, hover_sig)
             e.seq = i
             e.sel = r.Selector or ""
             e.query = r:FindFirstAncestorWhichIsA("StyleQuery")
-            e.priority = r.Priority
             if e.parent == nil and e.sel ~= "" and G.style_selector_anchored(e.sel) then
                 anchored = true
             end
@@ -3078,7 +3096,8 @@ function step_styles(style_rev, w, h, hover_sig)
         end
         local order = table.clone(rules)
         table.sort(order, function(a, b)
-            if a.priority ~= b.priority then return a.priority < b.priority end
+            if a.layer ~= b.layer then return a.layer < b.layer end
+            if a.top ~= b.top then return a.top < b.top end
             return a.seq < b.seq
         end)
         local rank = table.create(#rules)
