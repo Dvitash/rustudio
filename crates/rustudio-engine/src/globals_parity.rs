@@ -623,29 +623,52 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
     }
     let loadmodule = lua.create_function(crate::runtime::load_module_for_debug)?;
     debug.raw_set("loadmodule", crate::cmeta::wrap_named(lua, "loadmodule", loadmodule)?)?;
+    // A thread's category before one is set: its script's name, else (code
+    // no script runs) the name its outermost chunk was loaded under (REE
+    // tools/parity/expected/memory_category.txt "get-start ok =<chunk>",
+    // server/memory_category.txt "get-start ok ParityProbe").
     let default_cat = |lua: &Lua| -> String {
         let st = lua.exec_raw_lua(|raw| raw.state());
-        let Some(owner) = (unsafe { crate::runtime::security::script_of_state(lua, st) }) else {
-            return String::new();
-        };
-        lua.app_data_ref::<crate::runtime::World>()
-            .and_then(|w| w.doc.as_ref().and_then(|d| d.dom.get_by_ref(owner)).map(|i| i.name.clone()))
-            .unwrap_or_default()
+        if let Some(owner) = unsafe { crate::runtime::security::script_of_state(lua, st) } {
+            return lua
+                .app_data_ref::<crate::runtime::World>()
+                .and_then(|w| w.doc.as_ref().and_then(|d| d.dom.get_by_ref(owner)).map(|i| i.name.clone()))
+                .unwrap_or_default();
+        }
+        let mut outer = String::new();
+        for level in 0.. {
+            let Some(source) = lua.inspect_stack(level, |d| d.source().source.map(|s| s.into_owned())) else { break };
+            if let Some(s) = source.filter(|s| !s.contains("rustudio.") && s != "=[C]" && s != "[C]") {
+                outer = s;
+            }
+        }
+        outer
     };
-    let setmem = lua.create_function(move |lua, tag: String| {
+    let setmem = lua.create_function(move |lua, args: mlua::MultiValue| {
+        let tag = match args.front() {
+            None => {
+                return Err(mlua::Error::RuntimeError(
+                    "missing argument #1 to 'setmemorycategory' (string expected)".into(),
+                ))
+            }
+            Some(Value::String(s)) => s.to_string_lossy(),
+            Some(Value::Integer(i)) => i.to_string(),
+            Some(n @ Value::Number(_)) => lua.coerce_string(n.clone())?.map(|s| s.to_string_lossy()).unwrap_or_default(),
+            Some(v) => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "invalid argument #1 to 'setmemorycategory' (string expected, got {})",
+                    crate::cmeta::lua_typeof(lua, v)
+                )))
+            }
+        };
         let k = lua.exec_raw_lua(|raw| raw.state() as usize);
         let prev = set_memory_category(k, tag).unwrap_or_else(|| default_cat(lua));
         Ok(prev)
     })?;
     debug.raw_set("setmemorycategory", crate::cmeta::wrap_named(lua, "setmemorycategory", setmem)?)?;
-    debug.raw_set(
-        "resetmemorycategory",
-        lua.create_function(|lua, ()| {
-            let k = lua.exec_raw_lua(|raw| raw.state() as usize);
-            forget_memory_category(k);
-            Ok(())
-        })?,
-    )?;
+    // (reset leaves the name getmemorycategory reads: REE
+    // memory_category.txt "get-after-reset ok def")
+    debug.raw_set("resetmemorycategory", lua.create_function(|_, ()| Ok(()))?)?;
     debug.raw_set(
         "getmemorycategory",
         lua.create_function(move |lua, ()| {
