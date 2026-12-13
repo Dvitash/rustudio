@@ -17213,7 +17213,9 @@ impl Runtime {
 
     fn apply_prop_opts(&self, r: Ref, name: &str, v: Variant, pose_joints: bool) {
         // A Humanoid's Health from the server fires HealthChanged here, and
-        // Died when it reaches 0 (Roblox fires both on the clients too).
+        // a player's character's Died when it reaches 0 (another Humanoid's
+        // Died comes with its Dead state: REE tools/parity/expected/loopback/
+        // humanoid_replication.txt, "rootless" never dies).
         let health = (name == "Health")
             .then(|| {
                 let w = world(&self.lua).ok()?;
@@ -17221,6 +17223,14 @@ impl Runtime {
                 if d.class_of(r).as_deref() != Some("Humanoid") {
                     return None;
                 }
+                let model = d.dom.get_by_ref(r).map(|i| i.parent()).filter(|m| m.is_some());
+                let character = model.is_some() && {
+                    d.find_child(d.dom.root_ref(), "Players")
+                        .and_then(|ps| d.dom.get_by_ref(ps))
+                        .is_some_and(|ps| {
+                            ps.children().iter().any(|&p| matches!(d.prop(p, "Character"), Some(Variant::Ref(c)) if Some(c) == model))
+                        })
+                };
                 let old = match d.prop(r, "Health") {
                     Some(Variant::Float32(h)) => h,
                     _ => match d.prop(r, "MaxHealth") {
@@ -17229,7 +17239,7 @@ impl Runtime {
                     },
                 };
                 match v {
-                    Variant::Float32(h) => Some((old, h)),
+                    Variant::Float32(h) => Some((old, h, character)),
                     _ => None,
                 }
             })
@@ -17286,9 +17296,13 @@ impl Runtime {
         if let (Some((old, new, character)), Ok(mut w)) = (health, world(&self.lua)) {
             if new != old {
                 w.fire(r, "HealthChanged", vec![Value::Number(new as f64)]);
-                if new <= 0.0 && old > 0.0 {
+                if character && new <= 0.0 && old > 0.0 {
                     w.fire(r, "Died", vec![]);
                 }
+            }
+            drop(w);
+            if !character && new <= 0.0 && old > 0.0 {
+                domains::anim::server_died(&self.lua, r);
             }
         }
     }

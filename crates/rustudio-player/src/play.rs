@@ -519,7 +519,8 @@ impl ServerPhase {
                 State::PlatformStanding => rt.fire(h, "PlatformStanding", vec![Value::Boolean(enter)]),
                 State::Swimming => rt.fire(h, "Swimming", vec![Value::Number(0.0)]),
                 State::Climbing => rt.fire(h, "Climbing", vec![Value::Number(0.0)]),
-                State::Dead if enter && map.is_none() => rt.fire(h, "Died", vec![]),
+                // (a client's copy dies with the server's: Died there too)
+                State::Dead if enter => rt.fire(h, "Died", vec![]),
                 _ => {}
             }
         };

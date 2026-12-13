@@ -344,6 +344,9 @@ struct HumKept {
     unevaluated: Option<&'static str>,
     was_in_ws: bool,
     state: Option<&'static str>,
+    /// A client's copy of a server's Humanoid whose Health the server took
+    /// to 0 (`server_died`): it follows the server's to Dead.
+    server_dead: bool,
 }
 
 #[derive(Default)]
@@ -521,6 +524,16 @@ pub fn find_neck_joint(
 /// (`play_humanoid.rs` / `play_npc.rs`) so `step_humanoids` does not overwrite
 /// their physics states (`Swimming`, `Climbing`, `Seated`, `Dead`, etc.) and
 /// `GetState` reads `World.humanoid_states`.
+/// A client's copy of a server's Humanoid: the server took its Health to 0
+/// (replication), so it follows the server's to Dead at its next step.
+pub fn server_died(lua: &Lua, h: Ref) {
+    let _ = with_hums(lua, |st| {
+        if let Some(k) = st.kept.get_mut(&h) {
+            k.server_dead = true;
+        }
+    });
+}
+
 pub fn set_physics_humanoids(lua: &Lua, hums: impl IntoIterator<Item = Ref>) {
     let _ = with_hums(lua, |st| {
         st.physics_hums.clear();
@@ -936,7 +949,7 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             }
             None => false,
         };
-        let (fresh, owned, was_healthy, lived, lost_neck, asked, kept_state) = with_hums(lua, |st| {
+        let (fresh, owned, was_healthy, lived, lost_neck, asked, kept_state, server_dead) = with_hums(lua, |st| {
             let k = st.kept.entry(h).or_insert_with(|| HumKept {
                 fresh: true,
                 was_in_ws: true,
@@ -969,7 +982,7 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             } else {
                 std::mem::take(&mut k.fresh)
             };
-            (fresh, k.owned, prev_healthy, k.lived, lost_neck, asked, k.state)
+            (fresh, k.owned, prev_healthy, k.lived, lost_neck, asked, k.state, k.server_dead)
         })?;
         let cur_state = kept_state.unwrap_or(cur_state);
         let moves = owned && root.is_some();
@@ -986,9 +999,13 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
         if next.is_none() && cur_state != "Dead" {
             // A server kills the Humanoids it does not simulate too, but only
             // with a root part: one with none stays alive at 0 health
-            // (REE tools/parity/expected/humanoid_root.txt).
+            // (REE tools/parity/expected/humanoid_root.txt). A client's copy
+            // of a server's it does not move follows the server's to Dead
+            // (REE tools/parity/expected/loopback/humanoid_replication.txt
+            // "client: anchored PlatformStanding (false) 0 Dead").
             let decides = moves || (side == Side::Server && root.is_some());
-            if ((lived && health <= 0.0) || lost_neck) && !dead_disabled && decides {
+            let follows = side == Side::Client && !moves && server_dead && root.is_some();
+            if (((lived && health <= 0.0) || lost_neck) && !dead_disabled && decides) || follows {
                 next = Some("Dead");
             } else if root.is_some() {
                 if jump_set
