@@ -2813,6 +2813,14 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
             };
             return ok(inst_value(lua, r)?);
         }
+        // A service whose children replicate is the client's once the server
+        // has it (REE tools/parity/expected/loopback/replicated_services.txt:
+        // Chat, TestService, InsertService... arrive and are found).
+        if side == Side::Client && crate::replicate::replicated_service(c) {
+            if let Some(r) = existing {
+                return ok(inst_value(lua, r)?);
+            }
+        }
         if was_created {
             if let Some(r) = existing {
                 return ok(inst_value(lua, r)?);

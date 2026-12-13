@@ -82,6 +82,11 @@ const REPLICATED_SERVICES: &[&str] = &[
     "CSGDictionaryService",
 ];
 
+/// Whether a service's children replicate from server to client.
+pub fn replicated_service(class: &str) -> bool {
+    REPLICATED_SERVICES.contains(&class)
+}
+
 fn is_not_replicated_prop(class: &str, prop: &str) -> bool {
     NOT_REPLICATED_PROPS
         .iter()
@@ -1138,6 +1143,43 @@ pub fn initial_client_for(
     }
     doc.revision += 1;
     (doc, map)
+}
+
+/// Pairs the services the server's starting tree made after the client's
+/// copy (`populate_starting_tree` runs for both sides once it is made) whose
+/// children replicate: the client's own service of the class when it has
+/// one, else a copy. What the server then puts in them reaches the client
+/// (REE tools/parity/expected/loopback/replicated_services.txt: a Folder in
+/// the server's Chat, TestService... arrives).
+pub fn pair_starting_services(server: &Document, client: &mut Document, map: &mut RepMap) {
+    let sroot = server.dom.root_ref();
+    let croot = client.dom.root_ref();
+    let Some(children) = server.dom.get_by_ref(sroot).map(|i| i.children().to_vec()) else {
+        return;
+    };
+    let mut created = Vec::new();
+    for s in children {
+        if map.s2c.contains_key(&s) {
+            continue;
+        }
+        let Some(class) = server.class_of(s) else { continue };
+        if !REPLICATED_SERVICES.contains(&class.as_str()) {
+            continue;
+        }
+        let own = client.dom.get_by_ref(croot).and_then(|i| {
+            i.children().iter().copied().find(|&c| client.dom.get_by_ref(c).is_some_and(|ci| ci.class == class.as_str()))
+        });
+        match own {
+            Some(c) if !map.c2s.contains_key(&c) => map.link(s, c),
+            Some(_) => {}
+            None => {
+                if let Some(c) = copy_subtree(&server.dom, s, &mut client.dom, croot, map, &mut created) {
+                    client.mark_tree(c);
+                }
+            }
+        }
+    }
+    remap_refs(None, &mut client.dom, &created, map);
 }
 
 /// Updates Workspace interest before the normal ordered replication drain.

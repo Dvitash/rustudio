@@ -2382,6 +2382,9 @@ impl Game {
             client_docs.push((cdoc, map, cs));
         }
         rustudio_engine::runtime::domains::services::populate_starting_tree(&mut server_doc, Side::Server);
+        for (cdoc, map, _) in &mut client_docs {
+            replicate::pair_starting_services(&server_doc, cdoc, map);
+        }
         rustudio_core::load_trace::mark("play: client DataModel replicated");
         #[cfg(any(target_os = "ios", target_os = "android"))]
         rustudio_core::heap::trim();
