@@ -1294,6 +1294,11 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
             return -1;
         }
         let Some(&key) = ATOMS.names.get(atom as usize) else { return -1 };
+        // (a lower-case spelling goes through newindex_entry's exact-name
+        // check: REE camelcase "write | ... error size is not a valid member")
+        if key.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+            return -1;
+        }
         let check_routes = domains::route_check_on();
         // Direct zero-lock quiet write path (no with_current_state, no catch_unwind, no mlua::Value)
         if !check_routes && !rustudio_core::telemetry::on() && !class.is_empty() {
@@ -1827,7 +1832,7 @@ unsafe fn fast_namecall(
                                     let mut map = c.borrow_mut();
                                     *map.entry((inline_class, prop_u)).or_insert_with(|| {
                                         let cls = inline_class.as_str();
-                                        if prop_hidden_from_scripts(cls, prop)
+                                        if prop_signal_hidden(cls, prop)
                                             || matches!(prop, "name" | "parent" | "className")
                                             || route(inline_class, prop, -1).restricted
                                         {

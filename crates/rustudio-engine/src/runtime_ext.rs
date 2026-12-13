@@ -267,7 +267,6 @@ pub fn deprecated_name(key: &str) -> Option<&'static str> {
         "remove" => "remove",
         "isA" => "isA",
         "isDescendantOf" => "isDescendantOf",
-        "getFullName" => "getFullName",
         "clearAllChildren" => "clearAllChildren",
         "getPlayers" => "getPlayers",
         "playerFromCharacter" => "playerFromCharacter",

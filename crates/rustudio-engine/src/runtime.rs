@@ -3199,6 +3199,25 @@ pub(super) fn prop_hidden_from_scripts(class: &str, name: &str) -> bool {
         })
 }
 
+/// GetPropertyChangedSignal refuses a property no script may reach, a
+/// non-scriptable alias too (BasePart.size, Color3uint8): REE
+/// instance_api_texts "signal Part size error size is not a scriptable
+/// property."
+fn prop_signal_hidden(class: &str, name: &str) -> bool {
+    if prop_hidden_from_scripts(class, name) {
+        return true;
+    }
+    if security::rule(class, name).is_some_and(|r| !r.not_scriptable) {
+        return false;
+    }
+    let db = doc::db();
+    let Some(c) = db.classes.get(class) else { return false };
+    db.superclasses_iter(c).find_map(|cls| cls.properties.get(name)).is_some_and(|p| {
+        matches!(p.kind, PropertyKind::Alias { .. })
+            && (matches!(p.scriptability, Scriptability::None) || p.tags.contains(&PropertyTag::NotScriptable))
+    })
+}
+
 /// A property the reflection database hides (Scriptability::None) that game
 /// scripts read anyway: only Instance.Capabilities, the one checked
 /// [verified: Studio 0.750, a Script and a LocalScript read a
@@ -3226,6 +3245,9 @@ fn prop_desc<'a>(class: &str, name: &'a str) -> Option<(&'a str, DataType<'stati
     if name == "CoordinateFrame" && class == "Camera" {
         return prop_desc(class, "CFrame");
     }
+    if let Some(cap) = lower_prop_alias(class, name) {
+        return prop_desc(class, cap);
+    }
     let db = doc::db();
     let Some(c) = db.classes.get(class) else {
         return dump_prop_desc(class, name);
@@ -3252,6 +3274,35 @@ fn prop_desc<'a>(class: &str, name: &'a str) -> Option<(&'a str, DataType<'stati
     // The class is in the database but this property is not: fall back to the
     // API dump for newer enum / plain-value properties.
     dump_prop_desc(class, name)
+}
+
+/// The API dump's deprecated lower-case property spellings that stand for a
+/// capitalized member of theirs (one the reflection database lists as a
+/// property of its own, or not at all): they read and write that member
+/// (REE aliases "property-humanoid ok 50 50": maxHealth wrote MaxHealth).
+fn lower_prop_alias(class: &str, name: &str) -> Option<&'static str> {
+    if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+        return None;
+    }
+    let (cap, base) = match name {
+        "maxHealth" => ("MaxHealth", "Humanoid"),
+        "maxTorque" if doc::is_a(class, "BodyGyro") => ("MaxTorque", "BodyGyro"),
+        "maxTorque" => ("MaxTorque", "BodyAngularVelocity"),
+        "force" if doc::is_a(class, "BodyThrust") => ("Force", "BodyThrust"),
+        "force" => ("Force", "BodyForce"),
+        "maxForce" if doc::is_a(class, "BodyVelocity") => ("MaxForce", "BodyVelocity"),
+        "maxForce" => ("MaxForce", "BodyPosition"),
+        "position" => ("Position", "BodyPosition"),
+        "location" => ("Location", "BodyThrust"),
+        "velocity" => ("Velocity", "BodyVelocity"),
+        "size" => ("Size", "Fire"),
+        "part1" => ("Part1", "JointInstance"),
+        "formFactor" => ("FormFactor", "FormFactorPart"),
+        "focus" => ("Focus", "Camera"),
+        "userId" => ("UserId", "Player"),
+        _ => return None,
+    };
+    doc::is_a(class, base).then_some(cap)
 }
 
 /// A property the bundled reflection database does not know yet, resolved from
@@ -3290,7 +3341,7 @@ fn validate_prop_changed_signal(lua: &Lua, r: Ref, class: &str, p: &str) -> mlua
     if security::rule(class, p).is_some_and(|rule| !rule.not_scriptable) {
         security::index_hook(lua, r, p)?;
     }
-    if prop_hidden_from_scripts(class, p) && security::current(lua) < security::CORE && !security::internal(lua) {
+    if prop_signal_hidden(class, p) && security::current(lua) < security::CORE && !security::internal(lua) {
         return Err(rt_err(format!("{p} is not a scriptable property.")));
     }
     if matches!(p, "name" | "parent" | "className") {
@@ -4004,7 +4055,12 @@ fn namecall(lua: &Lua, name: &str, atom: i32, args: MultiValue) -> mlua::Result<
         }
     }
     // Capability gates (security.rs) answer for restricted members first,
-    // as they do for reads.
+    // as they do for reads; a property is no method to call, gated or not
+    // (REE capability_property_names "call DataCost error DataCost is not
+    // a valid member of Folder").
+    if rt.restricted && matches!(rt.disp, Disp::Other) && prop_desc(class_u.as_str(), name).is_some() {
+        return checked(lua, Err(not_member(lua, this, class_u.as_str(), name)));
+    }
     if rt.restricted {
         match security::index_hook(lua, this, name) {
             Ok(None) => {}
@@ -4047,6 +4103,18 @@ fn namecall(lua: &Lua, name: &str, atom: i32, args: MultiValue) -> mlua::Result<
         }
         Disp::Callback | Disp::Event => checked(lua, Err(not_member(lua, this, class_u.as_str(), name))),
         Disp::Other => {
+            // A lower-case spelling calls the method of that name before
+            // anything else (a child included: REE camelcase "namecall ... ok
+            // Signal NameChanged" with a child named getPropertyChangedSignal);
+            // a callback's is no member (REE camelcase "namecall-not-method
+            // ... error onInvoke is not a valid member of BindableFunction").
+            if let Some(cap) = capitalized(name) {
+                match routes::route(class_u, &cap, -1).disp {
+                    Disp::Method(..) | Disp::LuaMethod(..) => return namecall(lua, &cap, -1, args),
+                    Disp::Callback => return checked(lua, Err(not_member(lua, this, class_u.as_str(), name))),
+                    _ => {}
+                }
+            }
             if !matches!(name, "Name" | "name" | "ClassName" | "className" | "Parent" | "parent") {
                 // A member only index knows (stubs, gated members): its
                 // function, or its failure (a capability refusal).
@@ -5223,6 +5291,21 @@ fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua
     if security::is_sandboxed(lua) {
         security::sandbox_check_write(lua, r, class_u.as_str(), key, &value)?;
     }
+    // A script's write takes exact names only: a lower-case spelling is a
+    // member only when the API dump lists it as a property of the class
+    // (brickColor, archivable, maxHealth), else none (REE camelcase "write |
+    // error name is not a valid member of Part").
+    if key.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+        let class = class_u.as_str();
+        let listed = rustudio_core::api::get().map(|a| {
+            a.lookup(class, key).is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property) || a.lookup(class, "ClassName").is_none()
+        });
+        // (the constrained values refuse in their domain, naming the
+        // instance "Value": REE constrained_values, services.rs)
+        if listed == Some(false) && !matches!(class, "IntConstrainedValue" | "DoubleConstrainedValue") {
+            return Err(not_member(lua, r, class, key));
+        }
+    }
     // A plugin writing a script's source asks the store's permission check
     // (Studio's script-injection permission for installed plugins).
     // (Unanswered: the write is held until the prompt's answer.)
@@ -5318,8 +5401,9 @@ fn index_routed(
     // named "transparency" there (VFX Suite's buttons), not Transparency.
     let api_alias = |c: &str| rustudio_core::api::get().map_or(true, |a| a.lookup(c, key).is_some());
     if let Some(cap) = capitalized(key).filter(|c| real_member(&class, c) && api_alias(&class)) {
-        if key == "changed" && doc::is_a(class, "ValueBase") {
-            // The deprecated signal has its own identity but shares listeners.
+        if event_alias_target(key).is_some() {
+            // The deprecated signal has its own identity but shares listeners
+            // (REE aliases "event-signal ok Signal childAdded false").
             return signal(lua, r, key);
         }
         if key == "loadAsset" && class == "InsertService" {
@@ -5352,10 +5436,19 @@ fn index_routed(
     if let Some(c) = find_named_child(lua, r, key)? {
         return inst_value(lua, c);
     }
-    // Old scripts use lowercase names (script.parent, game.workspace).
+    // Old scripts use lowercase names (script.parent, game.workspace); the
+    // member's own capability applies (REE capability_property_names "lower
+    // dataCost error The current thread cannot read 'DataCost'").
     if let Some(cap) = capitalized(key) {
-        if let Ok(v) = index(lua, r, &cap) {
-            return Ok(v);
+        match index_entry(lua, r, &cap, -1) {
+            Ok(v) => return Ok(v),
+            // (the member's own read error stands: REE camelcase "callback-read
+            // | error OnInvoke is a callback member of BindableFunction",
+            // gui_members "voice state lower error VoiceChatInternal API
+            // security check failed"; no member of that name either is the
+            // lower-case name's own not-a-member below)
+            Err(e) if !e.to_string().contains(" is not a valid member of ") => return Err(e),
+            Err(_) => {}
         }
     }
     crate::lua_bridge::gap(lua, "missing", &class, key);
@@ -5372,6 +5465,19 @@ fn real_member(class: &str, name: &str) -> bool {
         || ext::event_exists(class, name)
         || domains::event_exists(class, name)
         || prop_desc(class, name).is_some()
+}
+
+/// The event a deprecated lower-case event of the API dump stands for: a
+/// signal of its own (`Folder.childAdded ~= Folder.ChildAdded`, tostring
+/// "Signal childAdded") that connects to the event's listeners.
+pub(crate) fn event_alias_target(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "changed" => "Changed",
+        "childAdded" => "ChildAdded",
+        "mouseClick" => "MouseClick",
+        "keyDown" => "KeyDown",
+        _ => return None,
+    })
 }
 
 /// "parent" → "Parent" for keys starting lowercase.

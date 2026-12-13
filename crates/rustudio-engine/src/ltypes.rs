@@ -6358,8 +6358,8 @@ impl UserData for LInstSignal {
                         return crate::runtime::inst_value(lua, sig.inst);
                     }
                     if key == "__name" {
-                        if sig.name == "changed" {
-                            return Ok(Value::String(lua.create_string("Changed")?));
+                        if let Some(target) = crate::runtime::event_alias_target(sig.name.as_str()) {
+                            return Ok(Value::String(lua.create_string(target)?));
                         }
                         return Ok(Value::String(lua.create_string(crate::runtime::sig_text(lua, sig.name.as_str()))?));
                     }
@@ -6428,7 +6428,7 @@ impl UserData for LInstSignal {
                                         let sig = p.read_unaligned();
                                         let lua = Lua::get_or_init_from_ptr(l);
                                         if sig.inst.is_some()
-                                            && sig.name != "changed"
+                                            && crate::runtime::event_alias_target(sig.name.as_str()).is_none()
                                             && crate::runtime::connect_signal_fast(lua, l, sig.inst, sig.name, once)
                                         {
                                             return 1;

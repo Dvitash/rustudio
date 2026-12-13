@@ -468,7 +468,10 @@ end
 local function prop_check(self, fname, prop)
 	if type(prop) ~= "string" then fail("Argument 1 missing or nil") end
 	local kind, ro = rs.member(self.ClassName, prop)
-	if kind ~= "Property" then
+	-- (one only the engine reads is no property here: REE
+	-- capability_property_names "AngleAttenuation modified error ... has no
+	-- property named")
+	if kind ~= "Property" or rs.prop_cap(self.ClassName, prop, false) == "RobloxEngine" then
 		fail(string.format("Invalid argument to %s(): Class %s has no property named `%s`", fname, self.ClassName, prop))
 	end
 	return ro
@@ -520,6 +523,9 @@ end
 function M.GetStyled(self, prop, selector)
 	if type(prop) ~= "string" then fail("Argument 1 missing or nil") end
 	local cap = rs.prop_cap(self.ClassName, prop, false)
+	if cap == "RobloxEngine" then
+		fail(string.format("GetStyled(): No such property named `%s`", prop))
+	end
 	if cap then
 		fail(string.format("The current thread cannot call GetStyled() on '%s' (lacking capability %s)", prop, cap))
 	end
