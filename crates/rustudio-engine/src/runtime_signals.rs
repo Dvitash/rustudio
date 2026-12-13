@@ -1822,6 +1822,11 @@ mod tests {
         rt.enter(World::new(d, RunMode::Run));
         rt.bind_globals().unwrap();
         rt.world_mut().unwrap().script_timeout = Some(0.3);
+        // (on the game clock: the spins and the timeout count os.clock's
+        // virtual time, so each thread is cut at the same call on a loaded
+        // machine; on the wall the timeout is checked every 100 ms, and the
+        // 0.35 s spin outran a 0.3 s limit when a check fell past its end)
+        crate::runtime::use_game_clock(&rt.lua);
         rt.run_script(s);
         for _ in 0..12 {
             rt.step(1.0 / 60.0);

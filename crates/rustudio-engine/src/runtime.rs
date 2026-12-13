@@ -1704,6 +1704,7 @@ pub struct Cache {
     callbacks: HashMap<(Ref, String), (Function, u8, Option<Ref>)>,
 }
 
+#[derive(Default)]
 struct Budget {
     start: Option<Instant>,
     /// Once a resume times out, every later interrupt edge of it errors
@@ -1715,6 +1716,97 @@ struct Budget {
     /// Handlers started at this resumption point: one pooled handler thread
     /// runs several, each its own call (`note_entry_raw`).
     entries: u64,
+    /// The game clock (RUSTUDIO_GAME_CLOCK, the simulated clock): os.clock
+    /// reads virtual script time, GAME_CLOCK_CALL a call, and the timeout
+    /// counts that time too, checked at each call (`game_clock_tick`): a
+    /// script spinning on os.clock times out at the same call on a loaded
+    /// machine as on an idle one.
+    game: bool,
+    /// This VM's virtual os.clock time so far (game clock).
+    vspent: f64,
+    /// `vspent` when the open resumption point began.
+    vstart: f64,
+}
+
+impl Budget {
+    /// The open resumption point's time so far, in seconds: on the game
+    /// clock its virtual time, or the wall's if more (a loop that never
+    /// reads the clock still times out).
+    fn elapsed(&self, start: Instant) -> f64 {
+        let wall = start.elapsed().as_secs_f64();
+        if self.game {
+            wall.max(self.vspent - self.vstart)
+        } else {
+            wall
+        }
+    }
+
+    /// A resumption point begins now.
+    fn open(&mut self) {
+        self.start = Some(Instant::now());
+        self.vstart = self.vspent;
+    }
+}
+
+/// The script timeout in seconds (0 or less: none): ScriptContext:SetTimeout's
+/// limit, else Studio Settings > Debugger > Script Timeout Length (the
+/// default without the store). Edit-mode plugins (e.g. Rojo initial sync
+/// decoding msgpack and diffing large places on mobile CPUs) need more
+/// headroom than Play's 10 s default while still catching runaway loops.
+fn timeout_limit(lua: &Lua) -> f64 {
+    if let Some(t) = world(lua).ok().and_then(|w| w.script_timeout) {
+        return t;
+    }
+    let base_limit = domains::settings_host::num("Studio", "ScriptTimeoutLength", mech::SCRIPT_TIMEOUT_S as f64);
+    if base_limit > 0.0 && world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
+        base_limit.max(60.0)
+    } else {
+        base_limit
+    }
+}
+
+/// The running thread is the open resumption point's first one if none ran
+/// yet (`timeout_message`).
+fn note_first_thread(lua: &Lua) {
+    if lua.app_data_ref::<Budget>().is_some_and(|b| b.first.is_none()) {
+        let cur = lua.current_thread();
+        if let Some(mut b) = lua.app_data_mut::<Budget>() {
+            b.first = Some((cur, b.entries));
+        }
+    }
+}
+
+/// Game clock: one os.clock call's virtual time goes by, and the open
+/// resumption point times out at the call that takes it past the limit.
+fn game_clock_tick(lua: &Lua) -> mlua::Result<()> {
+    let elapsed = {
+        let Some(mut b) = lua.app_data_mut::<Budget>() else { return Ok(()) };
+        b.vspent += GAME_CLOCK_CALL;
+        let Some(start) = b.start else { return Ok(()) };
+        (!b.timed_out).then(|| b.elapsed(start))
+    };
+    let Some(elapsed) = elapsed else {
+        return Err(rt_err(timeout_message(lua)));
+    };
+    note_first_thread(lua);
+    let limit = timeout_limit(lua);
+    if limit > 0.0 && elapsed > limit {
+        let msg = timeout_message(lua);
+        if let Some(mut b) = lua.app_data_mut::<Budget>() {
+            b.timed_out = true;
+        }
+        return Err(rt_err(msg));
+    }
+    Ok(())
+}
+
+/// Puts this VM's os.clock and script timeout on the game clock (see
+/// `Budget::game`); `bind_globals` does for RUSTUDIO_GAME_CLOCK and the
+/// simulated clock.
+pub(crate) fn use_game_clock(lua: &Lua) {
+    if let Some(mut b) = lua.app_data_mut::<Budget>() {
+        b.game = true;
+    }
 }
 
 /// The script timeout's error, as Studio words it: a thread or handler that
@@ -11958,7 +12050,7 @@ impl Runtime {
             sig_mt: Some(sig_mt),
             ..Default::default()
         });
-        lua.set_app_data(Budget { start: None, timed_out: false, first: None, entries: 0 });
+        lua.set_app_data(Budget::default());
         lua.set_app_data(ChildIndex::default());
         lua.set_app_data(ProfileDepth::default());
         security::install_thread_hook(&lua).map_err(|e| e.to_string())?;
@@ -11980,39 +12072,12 @@ impl Runtime {
             // 65,536 edges so we reach here rarely without per-edge callback overhead.
             #[cfg(not(target_arch = "wasm32"))]
             interrupt_watchdog::disarm(callbacks);
-            let Some(s) = lua.app_data_ref::<Budget>().and_then(|b| b.start) else {
+            let Some(elapsed) = lua.app_data_ref::<Budget>().and_then(|b| b.start.map(|s| b.elapsed(s))) else {
                 return Ok(mlua::VmState::Continue);
             };
-            // (the resumption point's first thread, for `timeout_message`)
-            if lua.app_data_ref::<Budget>().is_some_and(|b| b.first.is_none()) {
-                let cur = lua.current_thread();
-                if let Some(mut b) = lua.app_data_mut::<Budget>() {
-                    b.first = Some((cur, b.entries));
-                }
-            }
-            // ScriptContext:SetTimeout's limit, else Studio Settings >
-            // Debugger > Script Timeout Length (0 or less: no limit; the
-            // default without the store). Edit-mode plugins (e.g. Rojo
-            // initial sync decoding msgpack and diffing large places on
-            // mobile CPUs) need more headroom than Play's 10 s default while
-            // still catching runaway loops.
-            let set = world(lua).ok().and_then(|w| w.script_timeout);
-            let limit = match set {
-                Some(t) => t,
-                None => {
-                    let base_limit = domains::settings_host::num(
-                        "Studio",
-                        "ScriptTimeoutLength",
-                        mech::SCRIPT_TIMEOUT_S as f64,
-                    );
-                    if base_limit > 0.0 && world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
-                        base_limit.max(60.0)
-                    } else {
-                        base_limit
-                    }
-                }
-            };
-            if limit > 0.0 && s.elapsed() > Duration::from_secs_f64(limit.min(1e9)) {
+            note_first_thread(lua);
+            let limit = timeout_limit(lua);
+            if limit > 0.0 && elapsed > limit {
                 let msg = timeout_message(lua);
                 if let Some(mut b) = lua.app_data_mut::<Budget>() {
                     b.timed_out = true;
@@ -14455,9 +14520,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         let instr_clock = std::env::var_os("RUSTUDIO_INSTR_CLOCK").is_some();
         // RUSTUDIO_GAME_CLOCK=1 (tests only, with RUSTUDIO_FIXED_DT): the
         // game's time, so wall-clock probes are deterministic on a loaded machine.
-        let game_clock = std::env::var_os("RUSTUDIO_GAME_CLOCK").is_some() || rustudio_core::sim_clock::on();
+        if std::env::var_os("RUSTUDIO_GAME_CLOCK").is_some() || rustudio_core::sim_clock::on() {
+            use_game_clock(lua);
+        }
         let clock = lua.create_function(move |lua, ()| {
-            if game_clock {
+            if lua.app_data_ref::<Budget>().is_some_and(|b| b.game) {
                 // Each call costs GAME_CLOCK_CALL of virtual script time, so a script that
                 // waits by spinning on os.clock (the probes' frame cap) ends its wait, and
                 // the frame it spent goes into the next frame's step (`take_game_clock_spent`).
@@ -14465,10 +14532,14 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 // start already reads: a receive point's resumptions see the
                 // clock moved, as a real engine's do; REE long_frame
                 // "returned what the clock moved")
-                let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-                *e += GAME_CLOCK_CALL;
+                let spent = {
+                    let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+                    *e += GAME_CLOCK_CALL;
+                    *e
+                };
+                game_clock_tick(lua)?;
                 let frame = rustudio_core::sim_clock::seconds().unwrap_or_else(|| world(lua).map(|w| w.time).unwrap_or(0.0));
-                return Ok(frame + 1000.0 + *e);
+                return Ok(frame + 1000.0 + spent);
             }
             if instr_clock {
                 return Ok(rustudio_core::bench::instructions() as f64 * 1e-9);
@@ -16496,7 +16567,7 @@ pub(crate) fn begin_budget(lua: &Lua) -> bool {
         lua.with_fast_slot_mut::<SLOT_BUDGET, Budget, _>(|b| {
             let first = b.start.is_none();
             if first {
-                b.start = Some(Instant::now());
+                b.open();
             }
             first
         })
@@ -16523,7 +16594,7 @@ pub(crate) fn end_budget(lua: &Lua) {
 pub(crate) fn restart_budget(lua: &Lua) {
     unsafe {
         lua.with_fast_slot_mut::<SLOT_BUDGET, Budget, _>(|b| {
-            b.start = Some(Instant::now());
+            b.open();
             b.timed_out = false;
             b.first = None;
             b.entries = 0;
@@ -16537,7 +16608,7 @@ pub(crate) unsafe fn begin_budget_raw(l: *mut mlua::ffi::lua_State) -> bool {
     Lua::rs_fast_app_mut::<SLOT_BUDGET, Budget, _>(l, |b| {
         let first = b.start.is_none();
         if first {
-            b.start = Some(Instant::now());
+            b.open();
         }
         first
     })
