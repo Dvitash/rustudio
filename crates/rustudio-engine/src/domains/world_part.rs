@@ -175,17 +175,18 @@ fn works_in_joints_service(class: &str) -> bool {
 }
 
 /// Joint class priority for multi-anchor claiming and spanning-tree selection
-/// (adapted from roblox-engine-emulator src/world/joints.rs).
+/// (adapted from roblox-engine-emulator src/world/joints.rs). The JointInstance
+/// welds share one rank: the later-made one wins between them (REE
+/// tools/parity/expected/assembly_roots.txt "k Weld-ManualWeld U=B").
 fn union_rank(class: &str) -> u8 {
     match class {
-        "Weld" => 0,
-        "ManualWeld" | "Snap" | "Glue" | "ManualGlue" => 1,
-        "RigidConstraint" => 2,
-        "WeldConstraint" => 3,
-        "Motor" => 4,
-        "Motor6D" => 5,
-        "AnimationConstraint" => 6,
-        _ => 7,
+        "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue" => 0,
+        "RigidConstraint" => 1,
+        "WeldConstraint" => 2,
+        "Motor" => 3,
+        "Motor6D" => 4,
+        "AnimationConstraint" => 5,
+        _ => 6,
     }
 }
 
