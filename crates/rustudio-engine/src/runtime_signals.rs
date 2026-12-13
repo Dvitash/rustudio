@@ -1590,4 +1590,55 @@ mod tests {
         "#);
         assert_eq!(line(&out, "SEEN"), "first");
     }
+
+    /// A play frame's resumption points as Game::play_tick drives them: task
+    /// waits and delays (one deferred round), Heartbeat (the rest), then the
+    /// legacy queue after Heartbeat, whose deferred work runs to the end.
+    #[test]
+    fn legacy_queue_resumes_after_heartbeat_with_a_full_flush() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.find_child(root, "Workspace").unwrap();
+        d.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior2"), Variant::Enum(DomEnum::from_u32(2)));
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r#"
+                local log = {}
+                local function chain(tag)
+                    table.insert(log, tag)
+                    task.defer(function()
+                        table.insert(log, tag .. "1")
+                        task.defer(function()
+                            table.insert(log, tag .. "2")
+                            if tag == "l" then print("ORDER", table.concat(log, " ")) end
+                        end)
+                    end)
+                end
+                game:GetService("RunService").Heartbeat:Connect(function() table.insert(log, "|") end)
+                task.wait()
+                task.spawn(function() task.wait() chain("t") end)
+                task.spawn(function() wait() chain("l") end)
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        let rs = rt.world_mut().and_then(|w| w.d().find_child(root, "RunService")).expect("RunService");
+        let dt = 1.0 / 60.0;
+        for _ in 0..10 {
+            rt.step_tasks(dt);
+            rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt)]);
+            rt.resume_legacy(dt);
+        }
+        let out = rt.leave().output;
+        // (the wait() made at frame F's task point is due after frame F+1's
+        // Heartbeat: the legacy clock reads a frame ahead)
+        assert_eq!(line(&out, "ORDER"), "| t t1 | t2 l l1 l2", "{out:?}");
+    }
 }

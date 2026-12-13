@@ -7380,10 +7380,11 @@ impl Game {
                 if let Some(mut w) = rt.world_mut() {
                     w.realtime = realtime;
                 }
-                rt.step(dt as f64);
+                rt.step_tasks(dt as f64);
                 if let Some(rs) = run_service {
                     rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
                 }
+                rt.resume_legacy(dt as f64);
                 rt.world_mut()
                     .map(|mut w| {
                         (
@@ -8218,8 +8219,9 @@ impl Game {
                 if let Some(mut w) = rt.world_mut() {
                     w.realtime = realtime;
                 }
-                rt.step(dt as f64);
+                rt.step_tasks(dt as f64);
                 rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![d_val()]);
+                rt.resume_legacy(dt as f64);
                 if studio_path() {
                     if let Some(mut w) = rt.world_mut() {
                         hum_glue::scriptable_camera_focus(w.dm());

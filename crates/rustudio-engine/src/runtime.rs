@@ -751,6 +751,19 @@ struct Sched {
     child_waits: HashSet<u64>,
     next_child_wait: u64,
     drop_deferred: bool,
+    /// Set while the legacy queue (wait / delay / spawn) runs after
+    /// Heartbeat: its clock already reads the next frame's time, `dt` ahead
+    /// (`Runtime::resume_legacy`).
+    legacy_lookahead: f64,
+}
+
+/// Which due timers a resumption point takes: Studio resumes task waits and
+/// delays before Heartbeat, the legacy queue after it (`Runtime::resume_legacy`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Due {
+    All,
+    Tasks,
+    Legacy,
 }
 // Public Windows Studio uses 0.1 / 60 seconds by default.
 // Studio turns that interval into a deadline for the legacy queue.
@@ -802,6 +815,8 @@ impl Sched {
         child_wait: Option<Box<ChildWait>>,
     ) {
         let minimum = if legacy { mech::WAIT_MIN_S } else { 0.0 };
+        // (a legacy wait made on the legacy queue counts from its clock)
+        let now = if legacy { now + self.legacy_lookahead } else { now };
         let at = now + delay.max(minimum);
         self.next_id += 1;
         let id = self.next_id;
@@ -916,8 +931,13 @@ impl Sched {
         Some(freed_slot)
     }
 
-    fn extract_due(&mut self, now: f64, realtime: bool) {
+    fn extract_due(&mut self, now: f64, realtime: bool, which: Due) {
         let step = self.step;
+        let wanted = |t: &Timer| match which {
+            Due::All => true,
+            Due::Tasks => !t.legacy,
+            Due::Legacy => t.legacy,
+        };
         self.ready.clear();
         if !realtime {
             let mut defer_back: Vec<TimerHeapKey> = Vec::new();
@@ -929,7 +949,7 @@ impl Sched {
                 let Some(t) = self.timer_map.get(&top.id) else {
                     continue;
                 };
-                if t.scheduled_step >= step {
+                if t.scheduled_step >= step || !wanted(t) {
                     defer_back.push(top);
                     continue;
                 }
@@ -941,11 +961,14 @@ impl Sched {
             }
         } else {
             let wall_now = rustudio_core::sim_clock::now();
+            // (the legacy queue's clock runs a frame ahead, as `now` does)
+            let ahead = if which == Due::Legacy { self.legacy_lookahead } else { 0.0 };
             let mut due_ids = Vec::new();
             for (&id, t) in &self.timer_map {
                 if t.scheduled_step < step
+                    && wanted(t)
                     && (t.at <= now + 1e-9
-                        || wall_now.saturating_duration_since(t.wall).as_secs_f64() >= t.at - t.started)
+                        || wall_now.saturating_duration_since(t.wall).as_secs_f64() + ahead >= t.at - t.started)
                 {
                     due_ids.push(id);
                 }
@@ -14219,8 +14242,24 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
     }
 
-    /// Advances time: resumes due waits and delays, then dispatches.
+    /// Advances time: resumes due waits and delays (task and legacy alike),
+    /// then dispatches. Hosts that fire Heartbeat use `step_tasks` and
+    /// `resume_legacy` instead.
     pub fn step(&self, dt: f64) {
+        self.advance_unless_advanced(dt);
+        self.step_timers(dt, Due::All);
+    }
+
+    /// A frame's task resumption point, before Heartbeat (Studio's order:
+    /// PostSimulation, task waits and delays, Heartbeat, then the legacy
+    /// queue): like `step`, but `wait` / `delay` / `spawn` are left for
+    /// `resume_legacy` after Heartbeat.
+    pub fn step_tasks(&self, dt: f64) {
+        self.advance_unless_advanced(dt);
+        self.step_timers(dt, Due::Tasks);
+    }
+
+    fn advance_unless_advanced(&self, dt: f64) {
         let already = self
             .lua
             .app_data_mut::<World>()
@@ -14229,11 +14268,36 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             self.advance_time(dt);
             self.advance_distributed_game_time();
         }
-        self.step_timers_body(dt);
+    }
+
+    /// The legacy queue after Heartbeat: the `wait` / `delay` / `spawn`
+    /// threads due by the next frame's clock (`dt` ahead; a legacy wait made
+    /// here counts from that clock too), then every thread they deferred, to
+    /// the end (Studio 0.747: REE deferred_flush "due-together", frame_phases
+    /// "minimums", deferred_points "from-legacy-wait").
+    pub fn resume_legacy(&self, dt: f64) {
+        let lua = &self.lua;
+        let Some((now, realtime)) = lua.app_data_ref::<World>().map(|w| (w.time, w.realtime)) else { return };
+        let fixed_step = !realtime && fixed_dt_env();
+        if let Ok(mut s) = sched(lua) {
+            if s.legacy_count == 0 {
+                return;
+            }
+            s.legacy_lookahead = dt;
+        }
+        self.resume_due_timers(now + dt, realtime, fixed_step, Due::Legacy);
+        self.dispatch();
+        if let Ok(mut s) = sched(lua) {
+            s.legacy_lookahead = 0.0;
+        }
     }
 
     /// Runs domain step, pending dispatches, and due timers using the current frame time.
     pub fn step_timers_body(&self, dt: f64) {
+        self.step_timers(dt, Due::All);
+    }
+
+    fn step_timers(&self, dt: f64, which: Due) {
         let _flush = FloatFlushGuard::enter();
         let lua = &self.lua;
         let (now, realtime) = {
@@ -14258,7 +14322,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             self.dispatch();
         }
         let _st = rustudio_core::bench::scope("rt_timers");
-        self.resume_due_timers(now, realtime, fixed_step);
+        self.resume_due_timers(now, realtime, fixed_step, which);
         actor_scheduler::timers(lua, dt);
         drop(_st);
         // On the server a timer's style changes are visible to its deferred
@@ -14286,15 +14350,15 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if let Ok(mut s) = sched(lua) {
             s.step += 1;
         }
-        self.resume_due_timers(now, realtime, !realtime && fixed_dt_env());
+        self.resume_due_timers(now, realtime, !realtime && fixed_dt_env(), Due::All);
     }
 
-    /// Resumes the waits and delays due at `now`.
-    fn resume_due_timers(&self, now: f64, realtime: bool, fixed_step: bool) {
+    /// Resumes the waits and delays due at `now` (`which` of them).
+    fn resume_due_timers(&self, now: f64, realtime: bool, fixed_step: bool, which: Due) {
         let lua = &self.lua;
         {
             let Ok(mut s) = sched(lua) else { return };
-            s.extract_due(now, realtime);
+            s.extract_due(now, realtime, which);
         }
         let started = Instant::now();
         let budgeted = !fixed_step && !rustudio_core::sim_clock::on();
