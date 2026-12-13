@@ -105,6 +105,8 @@ local function track(i)
             links_dirty = true
             if class == "StyleRule" then
                 rule_state.selector_dirty[i] = true
+                -- (its tables, as a clone or replication brought them: Styles)
+                if rule_state.load then rule_state.load(i) end
             end
         end
     end
@@ -2056,10 +2058,64 @@ local function copy(t)
     return o
 end
 do
-local function rule_changed(r)
+-- A rule's tables ride on it as its own values (style_wire.rs), so a
+-- clone and replication carry them: written after each change, read when
+-- a rule comes in that this side has no tables for, and again when the
+-- server's change to them arrives (REE loopback/style_replication).
+local EASING_STYLES, EASING_DIRECTIONS = {}, {}
+for _, e in Enum.EasingStyle:GetEnumItems() do EASING_STYLES[e.Value] = e end
+for _, e in Enum.EasingDirection:GetEnumItems() do EASING_DIRECTIONS[e.Value] = e end
+-- (Roblox's PropertyTransitionsSerialize: u16 version 2, u32 count, then
+-- by name a u32-length name, type 0x24 and the TweenInfo: f32 Time, f32
+-- DelayTime, i32 RepeatCount, u32 EasingStyle, u32 EasingDirection, u8
+-- Reverses)
+local TRANSITION = "<s4Bffi4I4I4B"
+local function pack_transitions(t)
+    local names = {}
+    for k in t do table.insert(names, k) end
+    table.sort(names)
+    local parts = { string.pack("<I2I4", 2, #names) }
+    for _, k in names do
+        local v = t[k]
+        table.insert(parts, string.pack(TRANSITION, k, 0x24, v.Time, v.DelayTime, v.RepeatCount,
+            v.EasingStyle.Value, v.EasingDirection.Value, if v.Reverses then 1 else 0))
+    end
+    return table.concat(parts)
+end
+local function unpack_transitions(s)
+    local o = {}
+    if #s < 6 then return o end
+    local _, n, at = string.unpack("<I2I4", s)
+    for _ = 1, n do
+        local ok, k, kind, time, delay, repeats, style, direction, reverses, nxt = pcall(string.unpack, TRANSITION, s, at)
+        if not ok or kind ~= 0x24 then break end
+        at = nxt
+        o[k] = TweenInfo.new(time, EASING_STYLES[style], EASING_DIRECTIONS[direction], repeats, reverses ~= 0, delay)
+    end
+    return o
+end
+local function rule_touched(r)
     props_gen += 1
     rule_state.revision[r] = props_gen
     styles_dirty = true
+end
+function rule_state.load(r)
+    if rule_props[r] ~= nil then return end
+    local p, tr = G.style_get(r)
+    if p == nil and tr == nil then return end
+    rule_props[r] = p or {}
+    rule_trans[r] = if tr then unpack_transitions(tr) else {}
+    rule_touched(r)
+end
+function M.style_rule_arrived(r)
+    local p, tr = G.style_get(r)
+    rule_props[r] = p or {}
+    rule_trans[r] = if tr then unpack_transitions(tr) else {}
+    rule_touched(r)
+end
+local function rule_changed(r)
+    rule_touched(r)
+    G.style_put(r, rule_props[r] or {}, pack_transitions(rule_trans[r] or {}))
 end
 do
     -- Returns (ok, clear_silently, stored_val).

@@ -10086,7 +10086,7 @@ fn check_server_attribute_limits(lua: &Lua, r: Ref, name: &str, var: Option<&Var
     Ok(())
 }
 
-fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
+pub(crate) fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
     Ok(match v {
         Value::Nil => None,
         Value::Boolean(b) => Some(Variant::Bool(*b)),

@@ -1410,6 +1410,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "style_f32",
         lua.create_function(|_, n: f64| Ok((n as f32) as f64))?,
     )?;
+    super::style_wire::install(lua, &g)?;
     // Casts and clamps a StyleRule property value to the target property's Roblox type
     // (adapted from roblox-engine-emulator src/styles/cast.rs).
     // Returns (ok, canon_or_err, val):
@@ -3066,6 +3067,19 @@ pub fn flush_style_signals(lua: &Lua) {
         }
     }
 }
+/// A rule's tables that came in from the server (`style_wire`): the
+/// client's working tables follow them and its sheets restyle.
+pub fn style_rule_arrived(lua: &Lua, r: Ref) {
+    let Ok(m) = module(lua) else { return };
+    let Ok(f) = m.get::<Function>("style_rule_arrived") else { return };
+    let Ok(rule) = inst_value(lua, r) else { return };
+    if let Err(e) = f.call::<()>(rule) {
+        if let Ok(mut w) = world(lua) {
+            w.output.push((rustudio_core::log::Level::Error, format!("gui_input style_rule_arrived: {}", error_message(&e))));
+        }
+    }
+}
+
 thread_local! {
     static DISABLE_STUDIO_PROMPT_UI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

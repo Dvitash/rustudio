@@ -2069,6 +2069,17 @@ fn apply_op(
             };
             let v = wire_prop_variant(&class_str, &name, v);
             crate::runtime::domains::services::perf::net(true, false, crate::runtime::domains::services::perf::prop_bytes(&v));
+            // A rule's tables (style_wire.rs): stored without Changed, then
+            // the client's style tables follow them.
+            if class_str == "StyleRule" && crate::runtime::domains::style_wire::is_table(&name) {
+                if let Some(mut w) = client.world_mut() {
+                    if let Some(i) = w.dm().dom.get_by_ref_mut(c) {
+                        i.properties.insert(ustr(&name), v);
+                    }
+                }
+                crate::runtime::domains::gui_input::style_rule_arrived(&client.lua, c);
+                return;
+            }
             // An Animator's track slot: stored without Changed (hidden,
             // NotScriptable), then the client's own tracks follow it.
             if crate::anim_replicate::is_slot_origin_prop(&name).is_some()
