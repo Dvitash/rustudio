@@ -1431,6 +1431,13 @@ impl Game {
         let server_authority = self.server_authority();
         for (h, target) in reqs.move_to {
             if let Some(idx) = target_client_for(h, self) {
+                // A player's character walks through its controller, which
+                // ends the walk itself: no script-move stop for it.
+                self.with_side(side, |rt, _, _| {
+                    if let Some(mut w) = rt.world_mut() {
+                        w.walking.remove(&h);
+                    }
+                });
                 if side == Side::Client && server_authority {
                     continue;
                 }
@@ -3220,6 +3227,17 @@ impl Game {
             .unwrap_or_default();
         let mut finished: Vec<(Ref, bool, Side)> = Vec::new();
         for (h, target, since, side, last, had_root) in walks {
+            // A script's move of its root stopped the walk in the engine
+            // (anim::stop_walks_rooted_at, which fired MoveToFinished).
+            let live = self
+                .with_side(side, |rt, _, _| rt.world_mut().is_some_and(|w| w.walking.contains(&h)))
+                .unwrap_or(false);
+            if !live {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.walks.remove(&h);
+                }
+                continue;
+            }
             let (root_opt, pos_opt, live_target, speed, hum_in_ws) = if side == Side::Client {
                 self.with_side(Side::Client, |rt, _, _| {
                     let Ok(w) = rustudio_engine::runtime::world(&rt.lua) else {
@@ -3289,6 +3307,11 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     s.game.walks.remove(&h);
                 }
+                self.with_side(side, |rt, _, _| {
+                    if let Some(mut w) = rt.world_mut() {
+                        w.walking.remove(&h);
+                    }
+                });
                 continue;
             };
             let since = if !hum_in_ws || (root_opt.is_none() && !had_root) { since + (now - last) } else { since };
@@ -3352,6 +3375,9 @@ impl Game {
                 s.game.walks.remove(&h);
             }
             self.with_side(side, |rt, _, _| {
+                if let Some(mut w) = rt.world_mut() {
+                    w.walking.remove(&h);
+                }
                 rt.fire(h, "MoveToFinished", vec![Value::Boolean(reached)])
             });
         }

@@ -583,6 +583,23 @@ fn hum_root(d: &rustudio_core::doc::Document, hum: Ref) -> Option<Ref> {
     part_named(if r15 { "UpperTorso" } else { "Torso" })
 }
 
+/// A script moved part `part` (its CFrame, Position or pivot, changed): each
+/// Humanoid walking with it as its root stops at once with MoveToFinished(false),
+/// and a walk it asked for this frame is dropped (REE
+/// tools/parity/expected/humanoid_move_to.txt "root moved ...", "PivotTo",
+/// "BulkMoveTo", "MoveTo there, then moved away").
+pub(crate) fn stop_walks_rooted_at(w: &mut crate::runtime::World, part: Ref) {
+    if w.walking.is_empty() {
+        return;
+    }
+    let stopped: Vec<Ref> = w.walking.iter().copied().filter(|&h| hum_root(w.d(), h) == Some(part)).collect();
+    for h in stopped {
+        w.walking.remove(&h);
+        w.requests.move_to.retain(|(x, _)| *x != h);
+        w.fire(h, "MoveToFinished", vec![Value::Boolean(false)]);
+    }
+}
+
 fn hum_root_free(d: &rustudio_core::doc::Document, root: Ref) -> bool {
     let Some(rinst) = d.dom.get_by_ref(root) else { return true };
     if matches!(rinst.properties.get(&rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true))) {
@@ -1236,7 +1253,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                     Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
                 )?;
             }
-            world(lua)?.requests.move_to.push((this, point));
+            {
+                let mut w = world(lua)?;
+                w.requests.move_to.push((this, point));
+                w.walking.insert(this);
+            }
             Ok(MultiValue::new())
         }
         "SetStateEnabled" => {

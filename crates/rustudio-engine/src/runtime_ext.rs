@@ -9433,7 +9433,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             if held == p.0 {
                 return Ok(true);
             }
-            world(lua)?.requests.move_to.push((r, p.0));
+            {
+                let mut w = world(lua)?;
+                w.requests.move_to.push((r, p.0));
+                w.walking.insert(r);
+            }
             Ok(false)
         }
         // GUI property clamps (matching Roblox studio style_clamps parity).
@@ -11237,7 +11241,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         "GetRealPhysicsFPS" => one(Value::Number(rustudio_physics::physics::step_rate().0 as f64)),
         "MoveTo" => {
             let target = vec3_arg(args, 1, "MoveTo")?;
-            world(lua)?.requests.move_to.push((this, target));
+            {
+                let mut w = world(lua)?;
+                w.requests.move_to.push((this, target));
+                w.walking.insert(this);
+            }
             none()
         }
         // Studio 0.744 (Studio, client script): the tool is in the character

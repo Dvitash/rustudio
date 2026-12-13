@@ -310,6 +310,9 @@ side {
     pub velocity_requests: Vec<(Ref, Vec3)>,
     /// Humanoids that died this frame.
     pub died: Vec<Ref>,
+    /// Humanoids walking to a MoveTo point (or WalkToPoint) this side asked
+    /// for: a script's move of one's root part stops the walk.
+    pub walking: rustc_hash::FxHashSet<Ref>,
     /// Players that asked for a new character (Player:LoadCharacter).
     pub load_character: Vec<Ref>,
     /// `Player:Kick` requests `(player_ref, message)` from this VM's scripts.
@@ -1702,6 +1705,7 @@ impl World {
             velocities: Default::default(),
             velocity_requests: Vec::new(),
             died: Vec::new(),
+            walking: Default::default(),
             load_character: Vec::new(),
             kicks: Vec::new(),
             close_callbacks: Vec::new(),
@@ -6760,6 +6764,11 @@ fn adjust_joints_after_part_move(lua: &Lua, r: Ref) -> mlua::Result<()> {
 fn carry_assembly(lua: &Lua, r: Ref, before: Option<Xform>) -> mlua::Result<()> {
     let Some(before) = before else { return Ok(()) };
     let mut w = world(lua)?;
+    if !w.walking.is_empty()
+        && matches!(w.d().prop(r, "CFrame"), Some(Variant::CFrame(cf)) if Xform::from_cframe(&cf) != before)
+    {
+        domains::anim::stop_walks_rooted_at(&mut w, r);
+    }
     let moves = {
         let d = w.d();
         let after = match d.prop(r, "CFrame") {
@@ -7254,6 +7263,9 @@ fn newindex_routed(
                 };
                 store_prop(lua, r, "CFrame", Variant::CFrame(nx.to_cframe()))?;
                 adjust_joints_after_part_move(lua, r)?;
+                if nx != xf {
+                    script_moved_part(lua, r)?;
+                }
                 return Ok(());
             }
             "Size" => {
@@ -8813,6 +8825,9 @@ fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, i
             rustudio_core::math::cf32::stored_part(cf_mul(&delta, &frame))
         };
         store_prop(lua, part, "CFrame", Variant::CFrame(moved.to_cframe()))?;
+        if moved != frame {
+            script_moved_part(lua, part)?;
+        }
     }
     // Roblox: after PivotTo the model's pivot *is* the target (GetPivot
     // returns it). With a PrimaryPart that follows from the part having
@@ -8832,6 +8847,13 @@ fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, i
     if !primary_moves && is_model {
         store_prop(lua, r, "WorldPivotData", Variant::OptionalCFrame(Some(target.to_cframe())))?;
     }
+    Ok(())
+}
+
+/// A script moved part `r`: a Humanoid walking with it as its root stops.
+fn script_moved_part(lua: &Lua, r: Ref) -> mlua::Result<()> {
+    let mut w = world(lua)?;
+    domains::anim::stop_walks_rooted_at(&mut w, r);
     Ok(())
 }
 

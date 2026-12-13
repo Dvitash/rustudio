@@ -2214,6 +2214,7 @@ unsafe fn fast_namecall(
                                             || w.item_changed
                                             || (w.side == Side::Server && w.has_peer)
                                             || w.listening.contains(&r)
+                                            || !w.walking.is_empty()
                                         {
                                             return false;
                                         }
