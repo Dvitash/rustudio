@@ -503,11 +503,24 @@ local CURVES = { FloatCurve = FC, RotationCurve = RC, ValueCurve = VC, MarkerCur
     EulerRotationCurve = AX, Vector3Curve = AX, CompositeValueCurve = CV }
 
 ----------------------------------------------- Keyframe / Pose / sequences
--- Add* parents whatever it is given (Studio checks nothing, not even the
--- class); Remove* unparents it only when it is a child; Get* lists the
--- children of the one class.
-local function adder(self, child) if typeof(child) == "Instance" then child.Parent = self end end
-local function remover(self, child) if typeof(child) == "Instance" and child.Parent == self then child.Parent = nil end end
+-- Add* parents whatever Instance it is given (Studio checks nothing, not even
+-- the class); Remove* unparents it only when it is a child; Get* lists the
+-- children of the one class. nil does nothing; a missing argument or any other
+-- value is refused (REE tools/parity/expected/animation_lists.txt).
+local function object_arg(n, child)
+    if n == 0 then error("Argument 1 missing or nil", 0) end
+    if child ~= nil and typeof(child) ~= "Instance" then error("Unable to cast value to Object", 0) end
+end
+local function adder(self, ...)
+    local child = ...
+    object_arg(select("#", ...), child)
+    if child ~= nil then child.Parent = self end
+end
+local function remover(self, ...)
+    local child = ...
+    object_arg(select("#", ...), child)
+    if child ~= nil and child.Parent == self then child.Parent = nil end
+end
 local function lister(class) return function(self)
     local out = {}
     for _, c in self:GetChildren() do if c:IsA(class) then table.insert(out, c) end end
