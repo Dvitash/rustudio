@@ -620,27 +620,34 @@ pub(crate) fn match_update(
     if full {
         node_keys.extend(st.nodes.keys().filter(|r| !old_nodes.contains_key(r)));
     }
-    let mut n = 0;
+    let mut changed: Vec<(Ref, Vec<u32>)> = Vec::new();
     for r in node_keys {
         let (was, now) = (emitted(old_nodes.get(&r)), emitted(st.nodes.get(&r)));
-        if was == now {
-            continue;
-        }
-        n += 1;
-        ch_inst.raw_set(n, inst_value(lua, r)?)?;
-        if now.is_empty() {
-            ch_rules.raw_set(n, false)?;
-        } else {
-            ch_rules.raw_set(n, lua.create_sequence_from(now)?)?;
+        if was != now {
+            changed.push((r, now));
         }
     }
-    let mut host_keys: Vec<Ref> = old_pseudo.keys().copied().collect();
+    if changed.len() > 1 {
+        post_order_sort(lua, &mut changed)?;
+    }
+    for (n, (r, now)) in changed.into_iter().enumerate() {
+        ch_inst.raw_set(n + 1, inst_value(lua, r)?)?;
+        if now.is_empty() {
+            ch_rules.raw_set(n + 1, false)?;
+        } else {
+            ch_rules.raw_set(n + 1, lua.create_sequence_from(now)?)?;
+        }
+    }
+    let mut host_keys: Vec<(Ref, ())> = old_pseudo.keys().map(|&r| (r, ())).collect();
     if full {
-        host_keys.extend(st.pseudo.keys().filter(|r| !old_pseudo.contains_key(r)));
+        host_keys.extend(st.pseudo.keys().filter(|r| !old_pseudo.contains_key(r)).map(|&r| (r, ())));
+    }
+    if host_keys.len() > 1 {
+        post_order_sort(lua, &mut host_keys)?;
     }
     let none: Vec<(Ustr, Vec<u32>)> = Vec::new();
     let mut n = 0;
-    for host in host_keys {
+    for (host, ()) in host_keys {
         let was = old_pseudo.get(&host).unwrap_or(&none);
         let now = st.pseudo.get(&host).unwrap_or(&none);
         let mut keys: Vec<Ustr> = was.iter().map(|e| e.0).collect();
@@ -661,6 +668,34 @@ pub(crate) fn match_update(
         }
     }
     Ok((ch_inst, ch_rules, ph_host, ph_cls, ph_rules, st.need_hover))
+}
+
+/// Puts style changes in tree post-order (an instance's descendants before
+/// it, siblings in child order) instead of hash order, so the warnings
+/// applying them raise come in a fixed order: Studio warns about a child
+/// UICorner's rule before its parent's (REE style_values "corner radius
+/// and a corner").
+fn post_order_sort<T>(lua: &Lua, items: &mut Vec<(Ref, T)>) -> mlua::Result<()> {
+    let w = world(lua)?;
+    let d = w.d();
+    let dom = &d.dom;
+    let path = |mut r: Ref| {
+        let mut path = Vec::new();
+        while let Some(p) = dom.get_by_ref(r).and_then(|i| dom.get_by_ref(i.parent())) {
+            path.push(p.children().iter().position(|&c| c == r).unwrap_or(0) as u32);
+            r = p.referent();
+        }
+        path.reverse();
+        path
+    };
+    let mut keyed: Vec<(Vec<u32>, (Ref, T))> = items.drain(..).map(|it| (path(it.0), it)).collect();
+    keyed.sort_by(|(a, _), (b, _)| match a.iter().zip(b).find(|(x, y)| x != y) {
+        Some((x, y)) => x.cmp(y),
+        // (one holds the other: the descendant's longer path goes first)
+        None => b.len().cmp(&a.len()),
+    });
+    items.extend(keyed.into_iter().map(|(_, it)| it));
+    Ok(())
 }
 
 /// Checks if a parsed selector has any root-anchored first segment (`>`).
