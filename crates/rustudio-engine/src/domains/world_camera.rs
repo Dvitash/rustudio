@@ -45,6 +45,9 @@ struct Interp {
     focus_to: Xform,
     t: f64,
     dur: f64,
+    /// A script wrote Focus: the tween ends at the next step, firing
+    /// InterpolationFinished without moving the camera again.
+    ended: bool,
 }
 
 /// Per-document camera runtime state (adapted from roblox-engine-emulator
@@ -583,7 +586,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 to
             };
             with_cams(lua, |st| {
-                st.interp.insert(this, Interp { from, to: target, focus_from, focus_to: focus, t: 0.0, dur });
+                st.interp.insert(this, Interp { from, to: target, focus_from, focus_to: focus, t: 0.0, dur, ended: false });
             })?;
             none()
         })(),
@@ -793,6 +796,14 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             if changed {
                 notify_prop_in(lua, r, "Focus");
             }
+            // (a Focus write ends a tween at the next render step: REE
+            // camera_interpolate "finished in the render step after the
+            // write true", "focus as written true")
+            with_cams(lua, |st| {
+                if let Some(it) = st.interp.get_mut(&r) {
+                    it.ended = true;
+                }
+            })?;
         }
         "FieldOfView" => {
             let d = number()?;
@@ -942,9 +953,22 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             notify_prop_in(lua, cam, "NearPlaneZ");
         }
     }
-    let mut moves: Vec<(Ref, Xform, Xform, bool)> = Vec::new();
+    let mut moves: Vec<(Ref, Option<(Xform, Xform)>, bool)> = Vec::new();
+    // (only the CurrentCamera's tween runs, another's never reaches its end;
+    // a Focus write ends either: REE camera_interpolate "other fired 1")
+    let current = {
+        let w = world(lua)?;
+        w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera"))
+    };
     with_cams(lua, |st| {
         st.interp.retain(|cam, it| {
+            if it.ended {
+                moves.push((*cam, None, true));
+                return false;
+            }
+            if Some(*cam) != current {
+                return true;
+            }
             it.t += dt;
             let k = (it.t / it.dur).min(1.0) as f32;
             let qa = Quat::from_mat3(&it.from.rot).normalize();
@@ -952,16 +976,18 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             let cf = Xform { pos: it.from.pos.lerp(it.to.pos, k), rot: Mat3::from_quat(qa.slerp(qb, k)) };
             let focus = Xform { pos: it.focus_from.pos.lerp(it.focus_to.pos, k), rot: it.focus_to.rot };
             let done = k >= 1.0;
-            moves.push((*cam, cf, focus, done));
+            moves.push((*cam, Some((cf, focus)), done));
             !done
         });
     })?;
-    for (cam, cf, focus, done) in moves {
+    for (cam, pose, done) in moves {
         if !world(lua)?.d().exists(cam) {
             continue;
         }
-        write_camera_cframe(lua, cam, cf)?;
-        store_prop(lua, cam, "Focus", Variant::CFrame(focus.to_cframe()))?;
+        if let Some((cf, focus)) = pose {
+            write_camera_cframe(lua, cam, cf)?;
+            store_prop(lua, cam, "Focus", Variant::CFrame(focus.to_cframe()))?;
+        }
         if done {
             world(lua)?.fire(cam, "InterpolationFinished", vec![]);
         }
