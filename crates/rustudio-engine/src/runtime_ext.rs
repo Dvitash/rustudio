@@ -8472,8 +8472,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
             "VREnabled"
             | "AccelerometerEnabled"
             | "GyroscopeEnabled"
-            | "OnScreenKeyboardVisible"
-            | "ModalEnabled",
+            | "OnScreenKeyboardVisible",
         ) => b(false),
         ("UserInputService", "PreferredInput") => {
             Ok(Some(enum_item(lua, "PreferredInput", flags()?.preferred.enum_name())?))
