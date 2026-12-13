@@ -103,7 +103,12 @@ pub enum RepOp {
     /// tag so client-local tags survive server tag changes.
     Tag(Ref, String),
     Name(Ref),
+    /// The instance's place as it is when the op is applied (engine moves).
     Parent(Ref),
+    /// A script's move: the instance under `parent`, and whether that put
+    /// it in the replicated containers. Each arrives in order, however many
+    /// a frame made (REE loopback/replication_same_frame_moves).
+    ParentTo(Ref, Ref, bool),
     /// Physics moved a part: its CFrame is copied without Changed events
     /// (Roblox doesn't fire Changed for physics movement).
     Moved(Ref),
@@ -2179,15 +2184,18 @@ impl World {
     /// joining client lists them, its descendants after it as they stand; a
     /// move within them keeps its place, one out of them gives it up
     /// (`replicate::join_order`; REE loopback/child_order "Within", "Back").
-    pub(crate) fn note_rep_rank(&mut self, r: Ref, old: Ref) {
+    /// Returns whether `r` was in the replicated containers and whether it
+    /// is now.
+    pub(crate) fn note_rep_rank(&mut self, r: Ref, old: Ref) -> (bool, bool) {
         if self.side != Side::Server || self.mode == RunMode::Edit {
-            return;
+            return (true, true);
         }
         let d = self.d();
-        let was_in = old.is_some() && d.dom.get_by_ref(old).is_some() && crate::replicate::replicated(d, old);
-        let now_in = crate::replicate::replicated(d, r);
+        // (ReplicatedFirst too: a joining client takes what is in it)
+        let was_in = old.is_some() && d.dom.get_by_ref(old).is_some() && crate::replicate::in_containers(d, old);
+        let now_in = crate::replicate::in_containers(d, r);
         if was_in == now_in || (!now_in && self.rep_ranks.is_empty()) {
-            return;
+            return (was_in, now_in);
         }
         for s in d.subtree(r) {
             if now_in {
@@ -2197,6 +2205,7 @@ impl World {
                 self.rep_ranks.remove(&s);
             }
         }
+        (was_in, now_in)
     }
 
     pub fn record(&mut self, op: RepOp) {
@@ -5858,8 +5867,12 @@ fn set_parent_opts(
             }
         }
         if replicate {
-            w.note_rep_rank(r, old);
-            w.record(RepOp::Parent(r));
+            // (a move made while it is out of the containers never arrives:
+            // REE loopback/replicate.rs "Hierarchy")
+            let (was, inside) = w.note_rep_rank(r, old);
+            if was || inside {
+                w.record(RepOp::ParentTo(r, new_parent, inside));
+            }
         }
         w.dm().mark_tree(r);
         w.structure_changed = true;
