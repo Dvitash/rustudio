@@ -2207,11 +2207,21 @@ impl Walk<'_, '_> {
 /// in the GUI walk, `FaceText` for a script's read between walks).
 pub(super) trait AutoText {
     fn measure_text(&mut self, d: &Document, r: Ref, wrap: f32, scale: f32) -> egui::Vec2;
+    /// `r`, an AutomaticSize object its children pushed past the size they
+    /// measured it at, lays them out against that size (`base`; None: the
+    /// size it is): kept for the walk's `object` (`Sizer::own_size_in_auto`).
+    fn note_base(&mut self, _r: Ref, _base: Option<egui::Vec2>) {}
 }
 
 impl AutoText for &mut Walk<'_, '_> {
     fn measure_text(&mut self, _: &Document, r: Ref, wrap: f32, scale: f32) -> egui::Vec2 {
         Walk::measure_text(self, r, wrap, scale)
+    }
+    fn note_base(&mut self, r: Ref, base: Option<egui::Vec2>) {
+        match base {
+            Some(b) => self.gui.auto_bases.insert(r, b),
+            None => self.gui.auto_bases.remove(&r),
+        };
     }
 }
 
@@ -2225,11 +2235,14 @@ pub(super) struct Sizer<'d, M> {
     /// Per-pass memo of `content_size_in` keyed on `(r, size.x, size.y, scale, auto, room)`
     /// so deeply nested AutomaticSize.XY relayouts stay linear instead of exponential.
     memo: rustc_hash::FxHashMap<SizerMemoKey, egui::Vec2>,
+    /// Per-pass memo of `own_size_in_auto` below the top, keyed on
+    /// `(r, parent width, parent height, scale, parent_auto, parent_room)`.
+    own_memo: rustc_hash::FxHashMap<SizerMemoKey, egui::Vec2>,
 }
 
 impl<'d, M> Sizer<'d, M> {
     pub(super) fn new(d: &'d Document, m: M) -> Self {
-        Self { d, m, memo: Default::default() }
+        Self { d, m, memo: Default::default(), own_memo: Default::default() }
     }
 }
 
@@ -2285,21 +2298,18 @@ impl<M: AutoText> Sizer<'_, M> {
         if d.class_of(r)
             .is_some_and(|c| matches!(c.as_str(), "TextLabel" | "TextButton" | "TextBox"))
         {
-            // A wrapped text growing on X grows up to the room its parent
-            // leaves, then wraps (Studio: Argon's error message, an
-            // AutomaticSize XY TextWrapped label in a ScrollingFrame, wraps in
-            // three lines in its 302 px window,
-            // checks/plugins/ref/corpus/screens/argon-load-popup.jpg).
-            let sz = udim2(d, r, "Size");
+            // A wrapped text growing on X is laid out in the room its parent
+            // leaves (at least its own box), then takes the text's width
+            // (Studio: Argon's error message, an AutomaticSize XY TextWrapped
+            // label in a ScrollingFrame, wraps in three lines in its 302 px
+            // window, checks/plugins/ref/corpus/screens/argon-load-popup.jpg;
+            // a Roblox 0.747 client, RUR fixtures/layout-autotext-matrix.luau:
+            // a wrapped AutomaticSize X (0.5, 0) "Hi there" label in a 0 px
+            // AutomaticSize X frame is 54 px wide, one line).
             let wrap = if !boolp(d, r, "TextWrapped", false) {
                 f32::INFINITY
             } else if auto & 1 != 0 {
-                if sz[0] > 0.0 && inner.width() > 0.0 {
-                    let avail = (room - pl - pr).max(0.0);
-                    if avail.is_finite() { inner.width().min(avail) } else { inner.width() }
-                } else {
-                    (room - pl - pr).max(inner.width())
-                }
+                (room - pl - pr).max(inner.width())
             } else {
                 inner.width()
             };
@@ -2476,13 +2486,17 @@ impl<M: AutoText> Sizer<'_, M> {
             }
         } else {
             for k in kids {
-                let s = self.auto_child_size(k, inner, kid_room, scale, auto, depth + 1);
+                let mut s = self.auto_child_size(k, inner, kid_room, scale, auto, depth + 1);
                 let p = udim2(d, k, "Position");
                 let anchor = anchor_point(d, k);
                 let at = egui::vec2(
                     p[0] * inner.width() + p[1] * scale,
                     p[2] * inner.height() + p[3] * scale,
                 );
+                if let Some((own, text)) = self.text_child_extent(k, inner, kid_room, scale, auto) {
+                    s.x = own;
+                    ext.x = ext.x.max(p[1] * scale + text);
+                }
                 ext = ext.max(at + egui::vec2(s.x * (1.0 - anchor[0]), s.y * (1.0 - anchor[1])));
             }
         }
@@ -2491,6 +2505,44 @@ impl<M: AutoText> Sizer<'_, M> {
             self.memo.insert(memo_key, out);
         }
         out
+    }
+
+    /// A text child sized by Scale on X (and not growing on X itself) of a
+    /// plain container growing on X with room to grow into extends it by its
+    /// text rather than by its box, as a Roblox 0.747 client measures (RUR
+    /// fixtures/layout-autotext-matrix.luau, r-engine gui/layout/pass.rs
+    /// `compute_size`'s text extent): the text laid out in its box resolved
+    /// against that room, or, wrapped and not growing on Y alone, in its
+    /// Size's offset (a (1, 0) label holding "Hi there" in a 0 px frame
+    /// extends it by its widest glyph, 11 px), and unwrapped text at most its
+    /// box (a (0.5, 0) label holding a 257 px line in 290 px of room extends
+    /// it by 145). Returns the child's own width as the container first
+    /// measures it (its Size against the container's) and that text's width;
+    /// None for any other child.
+    fn text_child_extent(&mut self, k: Ref, inner: Rect, room: f32, scale: f32, auto: u32) -> Option<(f32, f32)> {
+        let d = self.d;
+        if auto & 1 == 0 || !room.is_finite() || !d.class_of(k).is_some_and(|c| matches!(c.as_str(), "TextLabel" | "TextButton" | "TextBox")) {
+            return None;
+        }
+        let sz = udim2(d, k, "Size");
+        let kid_auto = enum_u32(eff_prop(d, k, "AutomaticSize")).unwrap_or(0);
+        if sz[0] == 0.0 || kid_auto & 1 != 0 {
+            return None;
+        }
+        let wrapped = boolp(d, k, "TextWrapped", false);
+        let box_w = sz[0] * room + sz[1] * scale;
+        let wrap = if !wrapped {
+            f32::INFINITY
+        } else if kid_auto != 2 {
+            (sz[1] * scale).max(0.0)
+        } else {
+            box_w.max(0.0)
+        };
+        let mut text = self.m.measure_text(d, k, wrap, scale).x;
+        if !wrapped {
+            text = text.min(box_w.max(0.0));
+        }
+        Some(((sz[0] * inner.width() + sz[1] * scale).max(0.0), text))
     }
 
     /// A child's size as its AutomaticSize parent (growing on `auto`'s axes)
@@ -2622,6 +2674,14 @@ impl<M: AutoText> Sizer<'_, M> {
 
     /// `parent_room`: the width the parent may be, for what grows on X in it.
     fn own_size_in_auto(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize, parent_auto: u32, parent_room: f32) -> egui::Vec2 {
+        // (an AutomaticSize object is sized by its first measure and by where
+        // its children end up: memoized below the top so a chain of them stays linear)
+        let memo_key = (r, parent.width().to_bits(), parent.height().to_bits(), scale.to_bits(), parent_auto, parent_room.to_bits());
+        if depth > 0 {
+            if let Some(&kept) = self.own_memo.get(&memo_key) {
+                return kept;
+            }
+        }
         let d = self.d;
         let s = udim2(d, r, "Size");
         // SizeConstraint (RelativeXY 0, RelativeXX 1, RelativeYY 2).
@@ -2677,6 +2737,7 @@ impl<M: AutoText> Sizer<'_, M> {
         apply_constraints(&mut size);
         // AutomaticSize: None 0, X 1, Y 2, XY 3 (runs after UISizeConstraint/AspectRatio, matching Studio).
         let auto = enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
+        let mut base = None;
         if auto != 0 && depth < 24 {
             let px = udim2(d, r, "Position");
             let anchor = anchor_point(d, r);
@@ -2711,11 +2772,79 @@ impl<M: AutoText> Sizer<'_, M> {
             } else if auto & 2 != 0 {
                 size.y = size.y.max(c.y);
             }
+            // The children laid out in the size that measure found push the
+            // object further where they end up past it, and keep laying out
+            // against that size, not the one they push it to (a Roblox 0.747
+            // client, RUR fixtures/layout-autotext-matrix.luau; r-engine
+            // gui/layout/pass.rs `compute_size`'s second pass): a (0.5, 30)
+            // label holding "Hi there" (54 px) measures a 0 px AutomaticSize X
+            // frame 54 wide, is 0.5 × 54 + 30 = 57 wide there, and the frame
+            // ends 57 wide with its label still 57.
+            let measured = size;
+            let laid = self.laid_out_extent(r, measured, scale, depth);
+            if auto & 1 != 0 {
+                size.x = size.x.max(laid.x);
+            }
+            if auto & 2 != 0 {
+                size.y = size.y.max(laid.y);
+            }
+            if size != measured {
+                base = Some(measured);
+            }
         }
-        if let Some(sc) = child_of_class(d, r, "UIScale") {
-            size *= num(d, sc, "Scale", 1.0);
+        let ui_scale = child_of_class(d, r, "UIScale").map_or(1.0, |sc| num(d, sc, "Scale", 1.0));
+        if depth == 0 {
+            self.m.note_base(r, base.map(|b: egui::Vec2| b * ui_scale));
         }
-        size
+        let out = size * ui_scale;
+        if depth > 0 {
+            self.own_memo.insert(memo_key, out);
+        }
+        out
+    }
+
+    /// Where a plain container's children (no UIListLayout, UIGridLayout,
+    /// UITableLayout or UIPageLayout, and no UIAspectRatioConstraint, which
+    /// sizes its object by its own rule) end up from its content's origin
+    /// when it is `size`: their Size and Position against it less its
+    /// padding, whose scale resolves against `size` within its
+    /// UISizeConstraint, the padding itself not counted (a 40 px child of a
+    /// frame capped at 30 with 0.1 scale padding makes it 40: RUR
+    /// fixtures/layout-autosize-constraint.luau, r-engine
+    /// `compute_size`, `place_child_resolved`).
+    fn laid_out_extent(&mut self, r: Ref, size: egui::Vec2, scale: f32, depth: usize) -> egui::Vec2 {
+        let d = self.d;
+        if ["UIListLayout", "UIGridLayout", "UITableLayout", "UIPageLayout", "UIAspectRatioConstraint"].iter().any(|c| child_of_class(d, r, c).is_some()) {
+            return egui::Vec2::ZERO;
+        }
+        let mut basis = size;
+        if let Some(c) = child_of_class(d, r, "UISizeConstraint") {
+            let min = vec2(d, c, "MinSize", [0.0, 0.0]);
+            let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
+            if min[0] <= max[0] && min[1] <= max[1] {
+                basis.x = basis.x.clamp(constraint_bound(min[0], scale), constraint_bound(max[0], scale));
+                basis.y = basis.y.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
+            }
+        }
+        let pad = child_of_class(d, r, "UIPadding");
+        let pad = |name: &str, along: f32| pad.map_or(0.0, |p| {
+            let u = udim(d, p, name);
+            u[0] * along + u[1] * scale
+        });
+        let (pl, pr, pt, pb) = (pad("PaddingLeft", basis.x), pad("PaddingRight", basis.x), pad("PaddingTop", basis.y), pad("PaddingBottom", basis.y));
+        let inner = Rect::from_min_size(Pos2::ZERO, egui::vec2((size.x - pl - pr).max(0.0), (size.y - pt - pb).max(0.0)));
+        let mut ext = egui::Vec2::ZERO;
+        for k in children(d, r) {
+            if !d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject")) || !boolp(d, k, "Visible", true) {
+                continue;
+            }
+            let s = self.own_size_in_auto(k, inner, scale, depth + 1, 0, inner.width()).max(egui::Vec2::ZERO);
+            let p = udim2(d, k, "Position");
+            let anchor = anchor_point(d, k);
+            let at = egui::vec2(p[0] * inner.width() + p[1] * scale, p[2] * inner.height() + p[3] * scale);
+            ext = ext.max(at + egui::vec2(s.x * (1.0 - anchor[0]), s.y * (1.0 - anchor[1])));
+        }
+        ext
     }
 }
 
@@ -3363,7 +3492,10 @@ impl Walk<'_, '_> {
         self.boxes.push((r, gb));
 
         // Children: inside the border inset + padding; clipped by ClipsDescendants (not when turned).
-        let child_base = if border_inset > 0.0 { collapse_inverted(rect.shrink(border_inset)) } else { rect };
+        // (an AutomaticSize object its children pushed further lays them out
+        // against the size they measured it at, `Sizer::own_size_in_auto`)
+        let base_rect = self.gui.auto_bases.get(&r).map_or(rect, |&b| Rect::from_min_size(rect.min, b));
+        let child_base = if border_inset > 0.0 { collapse_inverted(base_rect.shrink(border_inset)) } else { base_rect };
         let mut content = padded(d, r, child_base, me.scale);
         if chat_style {
             content = content.shrink(17.0 * me.scale);

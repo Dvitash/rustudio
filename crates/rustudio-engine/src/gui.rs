@@ -1163,6 +1163,13 @@ pub struct Gui {
     /// loading or not usable until the next pass: what text it lays out is
     /// drawn this frame but not measured for scripts (`Walk::text`).
     face_pending: bool,
+    /// AutomaticSize objects whose children pushed them past the size they
+    /// measured them at, with that size: their children lay out against it
+    /// (gui_walk.rs `AutoText::note_base`, taken by `Walk::object`).
+    auto_bases: HashMap<Ref, egui::Vec2>,
+    /// Exact sizes of the items a layout placed this walk (`Walk::place_children`),
+    /// for their AbsoluteSize: a rect's max − min loses float32 bits.
+    laid_sizes: HashMap<Ref, egui::Vec2>,
     /// Images the current walk drew without (still downloading, decoding,
     /// or waiting for a decode slot), with the object that asked for each.
     walk_waits: Vec<(String, Ref)>,
