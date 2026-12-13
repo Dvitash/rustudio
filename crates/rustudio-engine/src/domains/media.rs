@@ -1299,9 +1299,20 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 if n.is_nan() {
                     return Ok(true);
                 }
-                if let Some(p) = media(lua)?.players.get_mut(&r) {
+                let old = media(lua)?.players.get_mut(&r).map(|p| {
+                    let old = p.pos;
                     p.pos = if p.playing { n.max(0.0) } else { n };
                     p.reset_next = false;
+                    old
+                });
+                // The store below signals against the playhead, not the
+                // last value written (REE audio_player: 0 written after a
+                // Stop that kept 0.1 fires "A.Changed TimePosition").
+                if let Some(old) = old {
+                    let mut w = world(lua)?;
+                    if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
+                        i.properties.insert(ustr("TimePosition"), Variant::Float64(old));
+                    }
                 }
             }
             Ok(false)
@@ -2195,7 +2206,7 @@ fn connected_wires(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Mult
 // ----------------------------------------------------------------- players
 
 fn ensure_player(lua: &Lua, r: Ref) -> mlua::Result<()> {
-    let settled = media(lua)?.players.get(&r).map(|p| p.pcm.is_some() || p.loading.is_some() || p.failed);
+    let settled = media(lua)?.players.get(&r).map(|p| (p.pcm.is_some() || p.loading.is_some(), p.failed));
     match settled {
         None => {
             media(lua)?.players.insert(r, PlayerState::default());
@@ -2203,12 +2214,52 @@ fn ensure_player(lua: &Lua, r: Ref) -> mlua::Result<()> {
             // the DataModel).
             asset_changed(lua, r)?;
         }
-        // Registered outside the DataModel (a fresh Clone that was read
-        // before it was parented): it loads when it gets there.
-        Some(false) if in_dm(world(lua)?.d(), r) => asset_changed(lua, r)?,
+        // Outside the DataModel (a fresh Clone read before it was
+        // parented, or one that came in): it loads once it gets there, a
+        // cached asset too ready from a later frame, and AutoPlay plays from
+        // then (REE audio_player "autoplay in: ready false playing true len
+        // 0").
+        Some((false, false)) if in_dm(world(lua)?.d(), r) => {
+            let defer = !asset_held(lua, r)?;
+            asset_changed_opts(lua, r, defer)?;
+            let started = media(lua)?.players.get(&r).is_some_and(|p| p.loading.is_some() && !p.playing);
+            if started && pb(world(lua)?.d(), r, "AutoPlay", false) {
+                set_playing(lua, r, true)?;
+            }
+        }
+        // Out of the DataModel its asset unloads, though it plays on (REE
+        // audio_player "played then out: ready false playing true len 0").
+        Some((true, _)) if !in_dm(world(lua)?.d(), r) => {
+            let had = media(lua)?.players.get_mut(&r).is_some_and(|p| {
+                p.loading = None;
+                p.pcm.take().is_some()
+            });
+            if had {
+                store_prop(lua, r, "IsReady", Variant::Bool(false))?;
+                store_prop(lua, r, "TimeLength", Variant::Float64(0.0))?;
+            }
+        }
         Some(_) => {}
     }
     Ok(())
+}
+
+/// Whether another instance in the DataModel holds `r`'s asset: a Sound
+/// with it as its SoundId or an AudioPlayer that has it or is loading it.
+/// Then `r` is ready as it comes in (REE audio_player "with a Sound holding
+/// it: ready true playing false len 10"); else its load takes a frame.
+fn asset_held(lua: &Lua, r: Ref) -> mlua::Result<bool> {
+    let w = world(lua)?;
+    let d = w.d();
+    let a = pstr(d, r, "Asset");
+    let id = if a.is_empty() { pstr(d, r, "AudioContent") } else { a };
+    if id.trim().is_empty() {
+        return Ok(false);
+    }
+    let m = media(lua)?;
+    let live = |o: Ref| o != r && d.exists(o) && in_dm(d, o);
+    Ok(m.players.iter().any(|(&o, p)| (p.pcm.is_some() || p.loading.is_some()) && p.asset == id && live(o))
+        || m.sound_assets.iter().any(|(&s, a)| *a == id && live(s)))
 }
 
 fn asset_changed(lua: &Lua, r: Ref) -> mlua::Result<()> {
@@ -3318,11 +3369,15 @@ fn advance_players(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     for r in ended {
-        // IsPlaying goes false with no Changed signal (Studio).
+        // IsPlaying goes false with its Changed, then Ended (REE
+        // audio_player "A.Changed IsPlaying", "A.Ended n=0").
         let mut w = world(lua)?;
         if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
             i.properties.insert(ustr("IsPlaying"), Variant::Bool(false));
         }
+        w.dm().mark_prop(r, ustr("IsPlaying"));
+        w.fire(r, "Changed", vec![Value::String(lua.create_string("IsPlaying")?)]);
+        w.fire(r, "Changed:IsPlaying", vec![]);
         w.fire(r, "Ended", vec![]);
     }
     for r in looped {
@@ -4039,7 +4094,10 @@ mod asset_tests {
         "#,
             12,
         );
-        for want in ["template true 0.1", "clone false 0", "parented true 0.1 true", "ended 1 false"] {
+        // (the template's own load takes a frame; the clone shares it and is
+        // ready as it comes in: REE audio_player "parented: ready false",
+        // "with a Sound holding it: ready true")
+        for want in ["template false 0", "clone false 0", "parented true 0.1 true", "ended 1 false"] {
             assert!(out.iter().any(|l| l == want), "{want:?} not in {out:?}");
         }
         assert!(!out.iter().any(|l| l.starts_with("ended 2")), "{out:?}");
