@@ -8221,7 +8221,6 @@ impl Game {
                 }
                 rt.step_tasks(dt as f64);
                 rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![d_val()]);
-                rt.resume_legacy(dt as f64);
                 if studio_path() {
                     if let Some(mut w) = rt.world_mut() {
                         hum_glue::scriptable_camera_focus(w.dm());
@@ -8498,6 +8497,11 @@ impl Game {
                 if let (Some(t), Some(mut w)) = (saved_time, rt.world_mut()) {
                     w.time = t;
                 }
+                // A client's legacy queue (and the WaitForChild waits ended
+                // by then) resumes after its render step, before the next
+                // frame (Roblox 0.747: REE waiter_expiry "added at
+                // RenderStepped").
+                rt.resume_legacy(dt as f64);
             }
             if let Some(mut w) = rt.world_mut() {
                 w.realtime = realtime;
