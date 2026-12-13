@@ -408,6 +408,8 @@ side {
     pub layout_left: (u64, rustc_hash::FxHashMap<Ref, [f32; 4]>),
     /// Tools whose `Equipped`/`Unequipped` was already fired synchronously in `set_parent_opts`.
     pub equipped_fired: rustc_hash::FxHashSet<Ref>,
+    /// The connections the next Heartbeat reaches (`step_timers`).
+    pub heartbeat_seq: Option<u64>,
     /// Tools whose Equipped was heard since their last Unequipped
     /// (`fire_at_seq`, signal_timing::deliver).
     pub tools_equipped: rustc_hash::FxHashSet<Ref>,
@@ -2123,6 +2125,7 @@ impl World {
             layout_left: Default::default(),
             equipped_fired: Default::default(),
             tools_equipped: Default::default(),
+            heartbeat_seq: None,
             unequipped_fired: Default::default(),
             drop_deferred: false,
             hold_events: false,
@@ -14956,7 +14959,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             } else {
                 domains::anim::hook_after(w.side, name).map(|h| (h, args.first().cloned()))
             };
-            w.fire(r, name, args);
+            let seq = if name == "Heartbeat" { w.heartbeat_seq.take() } else { None };
+            match seq {
+                Some(seq) => w.fire_at_seq(r, name, args, seq),
+                None => w.fire(r, name, args),
+            }
             if let Some((h, dt)) = hook {
                 w.queue_hook(r, name, h, dt.unwrap_or(Value::Nil));
             }
@@ -15420,6 +15427,14 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if which == Due::Tasks && begin_budget(lua) {
             if let Some(mut w) = lua.app_data_mut::<World>() {
                 w.open_point = true;
+            }
+        }
+        // Heartbeat's handlers are the ones connected before this pass (REE
+        // scheduler.rs TimerFlush::OncePass; thread_globals "A task.defer in
+        // M A" before "A's Heartbeat handler: A", A started in the pass).
+        if which == Due::Tasks {
+            if let Some(mut w) = lua.app_data_mut::<World>() {
+                w.heartbeat_seq = Some(w.conn_seq);
             }
         }
         self.dispatch_rounds(1);
