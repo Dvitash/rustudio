@@ -14934,6 +14934,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     pub fn step(&self, dt: f64) {
         self.advance_unless_advanced(dt);
         self.step_timers(dt, Due::All);
+        if self.resume_parked_paths() {
+            self.dispatch();
+        }
     }
 
     /// A frame's task resumption point, before Heartbeat (Studio's order:
@@ -14964,8 +14967,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     pub fn resume_legacy(&self, dt: f64) {
         let lua = &self.lua;
         self.close_open_point();
-        // (ended WaitForChild waits first, then the legacy waits due)
-        let resumed = self.resume_ended_child_waits();
+        // (ended WaitForChild waits first, then the path requests due, then
+        // the legacy waits due)
+        let resumed = self.resume_ended_child_waits() | self.resume_parked_paths();
         let Some((now, realtime)) = lua.app_data_ref::<World>().map(|w| (w.time, w.realtime)) else { return };
         let fixed_step = !realtime && fixed_dt_env();
         if let Ok(mut s) = sched(lua) {
@@ -14983,6 +14987,18 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if let Ok(mut s) = sched(lua) {
             s.legacy_lookahead = 0.0;
         }
+    }
+
+    /// Resumes the scripts whose path requests are due this frame
+    /// (`geometry_nav::due_parked`), in the order they asked.
+    fn resume_parked_paths(&self) -> bool {
+        let due = domains::geometry::nav::due_parked(&self.lua);
+        for th in &due {
+            if th.status() == ThreadStatus::Resumable {
+                resume_thread_timed(&self.lua, th, vec![Value::Boolean(true)]);
+            }
+        }
+        !due.is_empty()
     }
 
     /// Resumes the threads of WaitForChild waits that ended, in the order

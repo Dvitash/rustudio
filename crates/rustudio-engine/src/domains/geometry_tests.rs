@@ -161,7 +161,7 @@ local r=PS:CreatePath({AgentCanJump=false}) local x=part(Vector3.new(2,3,100),Ve
 print(pcall(function() r:ComputeAsync(Vector3.new(0,0,0),Vector3.new(5000,0,0)) end))
 print(pcall(function() PS:CreatePath({AgentRadius="x"}) end))
 print(tostring(PathWaypoint.new(Vector3.new(1,2,3),Enum.PathWaypointAction.Jump,"x")), typeof(PathWaypoint.new()))
-"#), |_| {}, 30);
+"#), |_| {}, 60);
     for want in [
         "pre NoPath Path Instance",
         "around Success 16",
@@ -603,7 +603,7 @@ v:Destroy()
 local m=game:GetService("GeometryService"):FragmentAsync(u,{Vector3.new(0,6,0)})[1].Instance m.Anchored=true m.Parent=workspace
 local p=PS:CreatePath({WaypointSpacing=math.huge}) p:ComputeAsync(Vector3.new(0,3,-20),Vector3.new(0,3,20)) print("meshpart",p.Status.Name,fmt(p))
 local p=PS:CreatePath({WaypointSpacing=math.huge}) p:ComputeAsync(Vector3.new(30,3,-20),Vector3.new(30,3,20)) print("around",p.Status.Name,#p:GetWaypoints())
-"#), |_| {}, 40);
+"#), |_| {}, 60);
     for want in [
         "Default Success (0.0,0.0,-20.0 Walk Plastic) (0.0,0.0,20.0 Walk Plastic)",
         "Hull Success (0.0,0.0,-20.0 Walk Plastic) (0.0,0.0,20.0 Walk Plastic)",
