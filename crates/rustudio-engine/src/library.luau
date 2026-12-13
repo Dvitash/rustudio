@@ -2307,14 +2307,14 @@ function M.IsTenFootInterface()
     return ten_foot == true
 end
 -- Studio's Play reports a 58 px top bar (Studio, GuiService:GetGuiInset());
--- the edit DataModel has none (plugins: src/plugin_host/widgets_ui.rs).
+-- the edit DataModel has none (plugins: src/plugin_host/widgets_ui.rs), nor
+-- does a client with no window (`World::gui_inset`).
 local function edit_dm()
     local ok, e = pcall(function() return game:GetService("RunService"):IsEdit() end)
     return ok and e
 end
 function M.GetGuiInset()
-    if edit_dm() then return Vector2.zero, Vector2.zero end
-    return Vector2.new(0, 58), Vector2.zero
+    return Vector2.new(0, __rs_gui_inset()), Vector2.zero
 end
 function M.GetEmotesMenuOpen() return false end
 function M.GetInspectMenuEnabled() return false end

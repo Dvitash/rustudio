@@ -576,13 +576,40 @@ local function step_inspect()
 end
 
 -- GetInsetArea: the screen less what the given insets keep clear, in GUI
--- coordinates (Studio's Play: the 58 px top bar is above y = 0).
-methods["GuiService.GetInsetArea"] = function(_, insets)
-    if not is_enum(insets, "ScreenInsets") then
-        error("Unable to cast " .. typeof(insets) .. " to token", 0)
+-- coordinates (Studio's Play: the 58 px top bar is above y = 0; a client
+-- with no window has no bar and its areas are the whole screen, REE
+-- tools/parity/expected/inset_area.txt).
+-- (a block: this chunk is at Luau's 200 local registers)
+do
+-- An enum argument as Roblox casts one: an item of that enum, its name, or
+-- its value; otherwise "Unable to cast <what> to <Enum>" (REE
+-- tools/parity/expected/inset_area.txt GetInsetArea's casts).
+local function enum_arg(v, idx, e)
+    if v == nil then error("Argument " .. idx .. " missing or nil", 0) end
+    local list = Enum[e]
+    local t = typeof(v)
+    if t == "EnumItem" then
+        if v.EnumType == list then return v end
+        error("Unable to cast " .. tostring(v.EnumType) .. " to " .. e, 0)
+    elseif t == "string" then
+        local ok, item = pcall(function() return list[v] end)
+        if ok and item then return item end
+        error("Unable to cast string to " .. e, 0)
+    elseif t == "number" then
+        for _, item in list:GetEnumItems() do
+            if item.Value == v then return item end
+        end
+        error("Unable to cast double to " .. e, 0)
     end
-    local w, h = G.view()
-    local inset = (G.is_client() and not G.is_edit()) and 58 or 0
+    local name = if t == "boolean" then "bool"
+        elseif t == "table" then (if #v > 0 or next(v) == nil then "Array" else "Dictionary")
+        else t
+    error("Unable to cast " .. name .. " to " .. e, 0)
+end
+methods["GuiService.GetInsetArea"] = function(_, insets)
+    insets = enum_arg(insets, 1, "ScreenInsets")
+    local w, h = G.screen()
+    local inset = if G.is_client() then __rs_gui_inset() else 0
     if insets == Enum.ScreenInsets.CoreUISafeInsets then
         return Rect.new(0, 0, w, h - inset)
     end
@@ -599,7 +626,9 @@ methods["GuiService.GetInsetArea"] = function(_, insets)
         local ny = if t == 0 and inset == 0 then 0 else -t - inset
         return Rect.new(nx, ny, sw - l, sh - t - inset)
     end
-    return Rect.new(0, -inset, w, h - inset)
+    -- (0 - inset: no bar is a top of 0, not -0)
+    return Rect.new(0, 0 - inset, w, h - inset)
+end
 end
 
 local function selectable(o)

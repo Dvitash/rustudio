@@ -8344,18 +8344,22 @@ fn content_size_now(w: &mut World, r: Ref) -> [f32; 2] {
     slots.extents.iter().find(|(lay, _)| *lay == r).map_or([0.0; 2], |(_, b)| b.size)
 }
 
-fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
-    let d = w.d();
-    // A play server has no window: its ScreenGuis lay out on 800 x 600
-    // (Studio 0.747, REE gui_server). Studio's edit DataModel, on the server
-    // side too, lays out on its view.
-    let screen = if w.side == Side::Server && w.mode != crate::runtime::RunMode::Edit {
+/// The screen a client's ScreenGuis lay out on: a play server has no window
+/// and lays out on 800 x 600 (Studio 0.747, REE gui_server); Studio's edit
+/// DataModel, on the server side too, lays out on its view.
+pub(crate) fn layout_screen(w: &World) -> [f32; 2] {
+    if w.side == Side::Server && w.mode != crate::runtime::RunMode::Edit {
         [800.0, 600.0]
     } else if w.input.view_size[0] > 0.0 {
         w.input.view_size
     } else {
         [1265.0, 836.0]
-    };
+    }
+}
+
+fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
+    let d = w.d();
+    let screen = layout_screen(w);
     let Some(i) = d.dom.get_by_ref(r) else {
         return ([0.0; 2], screen);
     };
@@ -8367,9 +8371,10 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
     if depth > 64 || !doc::is_a(&i.class, "GuiObject") {
         // The GUI's own canvas: a ScreenGui below the top bar inset (unless it
         // ignores it), a SurfaceGui its CanvasSize.
-        // (no top bar in the edit DataModel: a ScreenGui there, in CoreGui
-        // or StarterGui, is the whole view: )
-        let inset = if w.mode == crate::runtime::RunMode::Edit || w.side == Side::Server { 0.0 } else { mech::GUI_TOP_INSET };
+        // (no top bar in the edit DataModel, a ScreenGui there, in CoreGui or
+        // StarterGui, is the whole view; nor on a server or a client with no
+        // window: `World::gui_inset`)
+        let inset = if w.side == Side::Server { 0.0 } else { w.gui_inset() };
         // A plugin's dock widget: its panel's content, 0 x 0 while closed.
         if doc::is_a(&i.class, "PluginGui") {
             return ([0.0, 0.0], w.input.gui_layout.get(&r).filter(|_| matches!(d.prop(r, "Enabled"), Some(Variant::Bool(true)))).map_or([0.0, 0.0], |b| b.size));

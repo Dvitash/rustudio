@@ -2114,9 +2114,27 @@ impl World {
         prev.and_then(|p| d.marks_since(p)).map_or(doc::Marks::All, |m| doc::Marks::Some(m.to_vec()))
     }
 
+    /// The top bar's height over a client's ScreenGuis
+    /// (GuiService:GetGuiInset): none in Studio's edit DataModel, and none on
+    /// a client with no window, which builds no top bar (REE
+    /// tools/parity/expected/inset_area.txt, a headless client: "TopbarInset
+    /// 0, 0, 0, 0 GetGuiInset 0, 0 0, 0"); Roblox's 58 px bar on one with a
+    /// window (topbar_inset.txt: "GetGuiInset 0 58 0 0").
+    pub fn gui_inset(&self) -> f32 {
+        if self.mode == RunMode::Edit || (self.side == Side::Client && !(self.input.view_size[0] > 0.0)) {
+            0.0
+        } else {
+            mech::GUI_TOP_INSET
+        }
+    }
+
     pub fn topbar_inset(&self, width: f32) -> LRect {
         if self.mode == RunMode::Edit {
             return LRect { min: glam::Vec2::ZERO, max: glam::Vec2::ZERO };
+        }
+        // (no top bar: the band is empty unless a script set one)
+        if self.gui_inset() == 0.0 {
+            return self.topbar_inset.unwrap_or(LRect { min: glam::Vec2::ZERO, max: glam::Vec2::ZERO });
         }
         self.topbar_inset.unwrap_or_else(|| {
             let f = self.input.device.flags;
@@ -13575,6 +13593,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 Ok((sw, sh, dev.safe[0], dev.safe[1], true, dev.portrait, dev.flags.ten_foot))
             })?,
         )?;
+        // GuiService:GetGuiInset's top bar height (`World::gui_inset`).
+        g.set("__rs_gui_inset", lua.create_function(|lua, ()| Ok(world(lua)?.gui_inset()))?)?;
         // A public asset's download state: true (on disk), false (downloading
         // in the background) or the reason it can't be had.
         g.set(
@@ -21217,6 +21237,32 @@ mod weld_offset_tests {
         let out = w.output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.starts_with("TOPBAR 128 72")), "{out:?}");
+    }
+
+    /// A client with no window builds no top bar: GetGuiInset (0, 0), an
+    /// empty TopbarInset and every inset area the whole screen; GetInsetArea
+    /// casts its argument as Roblox does (REE
+    /// tools/parity/expected/inset_area.txt, a headless client).
+    #[test]
+    fn a_client_with_no_window_has_no_top_bar() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let got: String = rt.lua.load(r#"
+            local gs = game:GetService("GuiService")
+            local a, b = gs:GetGuiInset()
+            local function area(v)
+                local ok, r = pcall(function() return gs:GetInsetArea(v) end)
+                return if ok then string.format("%d,%d", r.Min.X, r.Min.Y) else r
+            end
+            return table.concat({tostring(a), tostring(b), tostring(gs.TopbarInset),
+                area(Enum.ScreenInsets.TopbarSafeInsets), area("CoreUISafeInsets"), area(3), area(9), area(true),
+                area({}), area(Enum.Material.Plastic)}, " | ")
+        "#).eval().unwrap();
+        assert_eq!(got, "0, 0 | 0, 0 | 0, 0, 0, 0 | 0,0 | 0,0 | 0,0 | Unable to cast double to ScreenInsets | \
+            Unable to cast bool to ScreenInsets | Unable to cast Array to ScreenInsets | Unable to cast Material to ScreenInsets");
     }
 
     /// Box reads of undrawn objects are kept between reads (`ext::abs_now`'s

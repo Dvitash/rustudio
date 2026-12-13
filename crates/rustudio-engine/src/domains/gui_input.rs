@@ -1022,6 +1022,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok((v[0], v[1], w.input.mouse_xy[0], w.input.mouse_xy[1]))
         })?,
     )?;
+    // The screen ScreenGuis lay out on (`runtime::ext::layout_screen`).
+    g.set(
+        "screen",
+        lua.create_function(|lua, ()| {
+            let w = world(lua)?;
+            let [x, y] = crate::runtime::ext::layout_screen(&w);
+            Ok((x, y))
+        })?,
+    )?;
     g.set(
         "gamepads",
         lua.create_function(|lua, ()| Ok(world(lua).map(|w| w.input.gamepad_mask()).unwrap_or(0)))?,
