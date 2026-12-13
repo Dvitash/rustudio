@@ -9318,6 +9318,22 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         let mut w = world(lua)?;
         w.destroyed.insert(r);
         w.destroyed.extend(order.iter().map(|x| x.0));
+        // A destroyed Model lets go of its PrimaryPart, silently (unparenting
+        // keeps it): REE src/instance.rs begin_destroy, measured 5 of 5;
+        // tools/parity/expected/loopback/replication_client_moved.txt
+        // "Gone parent nil children 0 primary nil".
+        let key = rustudio_core::ukey!("PrimaryPart");
+        for x in std::iter::once(r).chain(order.iter().map(|x| x.0)) {
+            let holds = w.d().dom.get_by_ref(x).is_some_and(|i| {
+                doc::is_a(&i.class, "Model") && matches!(i.properties.get(&key), Some(Variant::Ref(p)) if p.is_some())
+            });
+            if holds {
+                if let Some(i) = w.dm().dom.get_by_ref_mut(x) {
+                    i.properties.insert(key, Variant::Ref(Ref::none()));
+                }
+                w.dm().mark_prop(x, key);
+            }
+        }
         if !w.replication_foci.is_empty() {
             let World { destroyed, replication_foci, rep, .. } = &mut *w;
             replication_foci.retain(|&(player, part)| {
