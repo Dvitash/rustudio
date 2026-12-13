@@ -112,6 +112,22 @@ local function track(i)
     end
     if i:IsA("HandleAdornment") or i:IsA("HandlesBase") then tracked.Adorn[i] = true end
 end
+-- (fields of rule_state, not locals: this chunk is at Luau's local limit)
+function rule_state.untrack(i)
+    local cn = i.ClassName
+    local set_ = tracked[cn]
+    if set_ then
+        set_[i] = nil
+        if cn == "StyleLink" or cn == "StyleQuery" or cn == "StyleRule" then
+            styles_dirty = true
+            links_dirty = true
+            if cn == "StyleRule" then
+                rule_state.selector_dirty[i] = nil
+            end
+        end
+    end
+    tracked.Adorn[i] = nil
+end
 local function start_tracking()
     if tracking then return end
     tracking = true
@@ -120,23 +136,20 @@ local function start_tracking()
         or { "StyleLink", "StyleQuery", "StyleRule", "InputContext", "ProximityPrompt", "HapticEffect", "HandleAdornment", "HandlesBase" }
     for _, d in G.find_classes(classes) do track(d) end
     -- Natively filtered DescendantAdded / Removing: no Lua call per instance.
-    local added, removing = G.class_signals(classes)
+    local added, removing
+    added, removing, rule_state.watch = G.class_signals(classes)
     added:Connect(track)
-    removing:Connect(function(i)
-        local cn = i.ClassName
-        local set_ = tracked[cn]
-        if set_ then
-            set_[i] = nil
-            if cn == "StyleLink" or cn == "StyleQuery" or cn == "StyleRule" then
-                styles_dirty = true
-                links_dirty = true
-                if cn == "StyleRule" then
-                    rule_state.selector_dirty[i] = nil
-                end
-            end
-        end
-        tracked.Adorn[i] = nil
-    end)
+    removing:Connect(rule_state.untrack)
+end
+-- The style pass knows of what joined or left before it, as Studio's style
+-- engine does, not when the deferred handlers above run (REE server
+-- style_queries "Small max 200 in F | active true": a server's pass runs
+-- before the frame's deferred work).
+function rule_state.catch_up()
+    if not rule_state.watch then return end
+    for _, e in G.take_class_events(rule_state.watch) do
+        if e[1] then track(e[2]) else rule_state.untrack(e[2]) end
+    end
 end
 
 ------------------------------------------------------------------ GuiService
@@ -3613,6 +3626,7 @@ end
 -- rows flashed in their class defaults for one frame otherwise).
 function M.restyle(dt)
     if not tracking then start_tracking() end
+    if not G.is_client() then rule_state.catch_up() end
     SQ.defer = G.is_play()
     if dt and dt > 0 then
         step_style_transitions(dt)

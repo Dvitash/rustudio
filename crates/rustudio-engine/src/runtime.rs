@@ -4237,7 +4237,7 @@ fn checked(lua: &Lua, r: mlua::Result<MultiValue>) -> mlua::Result<MultiValue> {
 /// but only for instances that are one of `classes` (IsA), decided here
 /// instead of in a Lua handler per instance (a 20k-part model arriving ran
 /// four such handlers 20k times each: most of a client bulk reparent).
-pub fn class_signals(lua: &Lua, classes: Vec<String>) -> mlua::Result<(Value, Value)> {
+pub fn class_signals(lua: &Lua, classes: Vec<String>) -> mlua::Result<(Value, Value, usize)> {
     let (root, id) = {
         let mut w = world(lua)?;
         w.class_watches.push((classes, HashMap::new()));
@@ -4246,7 +4246,32 @@ pub fn class_signals(lua: &Lua, classes: Vec<String>) -> mlua::Result<(Value, Va
     Ok((
         signal(lua, root, &format!("ClassAdded:{id}"))?,
         signal(lua, root, &format!("ClassRemoving:{id}"))?,
+        id,
     ))
+}
+
+/// Takes the class watch `id`'s fires still queued (deferred), in order:
+/// (added, instance). A domain standing in for a native engine system knows
+/// of an instance as it joins, not when its deferred handlers run.
+pub fn take_class_events(lua: &Lua, id: usize) -> mlua::Result<Vec<(bool, Value)>> {
+    let mut w = world(lua)?;
+    if w.events.is_empty() && w.held_events.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (added, removing) = (ustr(&format!("ClassAdded:{id}")), ustr(&format!("ClassRemoving:{id}")));
+    let mut out = Vec::new();
+    let World { events, held_events, .. } = &mut *w;
+    for q in [events, held_events] {
+        q.retain_mut(|(_, name, args, _, _)| {
+            let is_add = *name == added;
+            if !is_add && *name != removing {
+                return true;
+            }
+            out.push((is_add, args.first().cloned().unwrap_or(Value::Nil)));
+            false
+        });
+    }
+    Ok(out)
 }
 
 /// Whether `r` has a connection or a waiter on `event` (true when the
@@ -21962,7 +21987,7 @@ mod legacy_tests {
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(Document::new_place(), RunMode::Run));
         rt.bind_globals().unwrap();
-        let (added, removing) = class_signals(&rt.lua, vec!["ProximityPrompt".into(), "HandleAdornment".into()]).unwrap();
+        let (added, removing, _) = class_signals(&rt.lua, vec!["ProximityPrompt".into(), "HandleAdornment".into()]).unwrap();
         rt.lua.globals().set("added_sig", added).unwrap();
         rt.lua.globals().set("removing_sig", removing).unwrap();
         rt.lua.load("_G.log = {}\n\

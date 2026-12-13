@@ -869,10 +869,26 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     // class_signals({classes}): (added, removing) signals on game for the
-    // instances of those classes only (runtime::class_signals).
+    // instances of those classes only, and the watch's id
+    // (runtime::class_signals).
     g.set(
         "class_signals",
         lua.create_function(|lua, classes: Vec<String>| crate::runtime::class_signals(lua, classes))?,
+    )?;
+    // take_class_events(id): the watch's fires still queued, taken out of the
+    // queue: { {added, instance}, … } (runtime::take_class_events).
+    g.set(
+        "take_class_events",
+        lua.create_function(|lua, id: usize| {
+            let out = lua.create_table()?;
+            for (added, inst) in crate::runtime::take_class_events(lua, id)? {
+                let e = lua.create_table()?;
+                e.raw_set(1, added)?;
+                e.raw_set(2, inst)?;
+                out.raw_push(e)?;
+            }
+            Ok(out)
+        })?,
     )?;
     // drop_gone(t, …): removes from each table the entries keyed by an
     // Instance that no longer exists (gui_input.luau prune), without a Lua
