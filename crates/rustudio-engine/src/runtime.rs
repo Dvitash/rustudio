@@ -3305,6 +3305,36 @@ pub fn lua_text(s: &mlua::String) -> String {
     }
 }
 
+/// The bytes a string property stores of a script's string: those before
+/// its first NUL, as the C string Roblox reads it as (a StringValue.Value,
+/// Name, TextLabel.Text or Decal.Texture written "a\0b" reads "a"); an
+/// attribute and a remote's argument keep every byte (REE src/lua/convert.rs
+/// `property_text`; loopback/replicated_values "StrNul string 1 61").
+pub fn property_bytes(bytes: &[u8]) -> &[u8] {
+    bytes.split(|&b| b == 0).next().unwrap_or_default()
+}
+
+/// A string property's value: `property_bytes`, kept byte for byte when
+/// they are no UTF-8 (REE loopback/replicated_values "StrBad string 5
+/// fffeeda080"), as a BinaryString, which reads back as the same string.
+fn property_text(bytes: &[u8]) -> Variant {
+    let b = property_bytes(bytes);
+    match std::str::from_utf8(b) {
+        Ok(t) => Variant::String(t.to_owned()),
+        Err(_) => Variant::BinaryString(b.to_vec().into()),
+    }
+}
+
+/// `lua_text` of what comes before the string's first NUL (`property_bytes`).
+fn lua_text_cut(s: &mlua::String) -> String {
+    let b = s.as_bytes();
+    let b = property_bytes(&b);
+    match std::str::from_utf8(b) {
+        Ok(t) => t.to_owned(),
+        Err(_) => b.utf8_chunks().map(|c| c.valid()).collect(),
+    }
+}
+
 /// Studio packs Color3uint8 using a truncating signed conversion, then keeps
 /// the low byte. Values outside the signed conversion range produce zero.
 fn pack_color3uint8(c: Color3) -> Color3uint8 {
@@ -3373,7 +3403,7 @@ fn lua_to_variant_for(
         VariantType::Float32 => Variant::Float32(prop_number(v) as f32),
         VariantType::Float64 => Variant::Float64(prop_number(v)),
         VariantType::String => match v {
-            Value::String(s) => Variant::String(lua_text(s)),
+            Value::String(s) => property_text(&s.as_bytes()),
             // (NaN reads "nan", as C prints it: REE coercion "StringValue.Value … \"nan\"")
             Value::Number(n) if n.is_nan() => Variant::String("nan".into()),
             Value::Number(n) => Variant::String(n.to_string()),
@@ -3381,7 +3411,7 @@ fn lua_to_variant_for(
             _ => return Err(bad_assign(prop, "string", v)),
         },
         VariantType::ContentId => match v {
-            Value::String(s) => Variant::ContentId(ContentId::from(lua_text(s))),
+            Value::String(s) => Variant::ContentId(ContentId::from(lua_text_cut(s))),
             Value::Number(n) => Variant::ContentId(ContentId::from(n.to_string())),
             Value::Integer(n) => Variant::ContentId(ContentId::from(n.to_string())),
             _ => return Err(bad_assign(prop, "ContentId", v)),
@@ -4690,11 +4720,8 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
         (VariantType::UDim2, FastVal::UDim2(x)) => {
             Variant::UDim2(UDim2::new(UDim::new(x.x.scale, x.x.offset), UDim::new(x.y.scale, x.y.offset)))
         }
-        // (As lua_text: invalid UTF-8 keeps its valid runs.)
-        (VariantType::String, FastVal::Str(b)) => Variant::String(match std::str::from_utf8(b) {
-            Ok(t) => t.to_owned(),
-            Err(_) => b.utf8_chunks().map(|c| c.valid()).collect(),
-        }),
+        // (As lua_to_variant: up to the first NUL, byte for byte.)
+        (VariantType::String, FastVal::Str(b)) => property_text(b),
         _ => return None,
     };
     rustudio_core::telemetry::touch(class, key);
@@ -7553,6 +7580,7 @@ fn newindex_routed(
                 Value::Integer(n) => n.to_string().into_bytes(),
                 _ => return Err(bad_assign("Name", "string", &value)),
             };
+            let raw_full = property_bytes(&raw_full);
             let capped = &raw_full[..raw_full.len().min(100)];
             let valid_utf8 = std::str::from_utf8(capped).ok();
             let mut w = world(lua)?;
@@ -19120,15 +19148,19 @@ mod tests {
             l.Text = "a"
             l.Text = "a"
             l.Text = "b\255c"
+            -- (up to its first NUL: the same text, no change)
+            l.Text = "b\255c\0d"
             local v = Instance.new("StringValue")
             v.Value = "x"
             l.Name = "Label"
-            print("seen " .. table.concat(seen, ",") .. " " .. #l.Text .. " " .. v.Value)
+            print("seen " .. #seen .. " " .. #l.Text .. " " .. string.byte(l.Text, 2) .. " " .. v.Value)
             print("wfc " .. tostring(workspace:WaitForChild("Label") == l) .. " " .. tostring(workspace:WaitForChild("Label", 1) == l))
             print("bad " .. tostring(pcall(function() return workspace:WaitForChild(nil) end)))
         "#);
         let has = |want: &str| out.iter().any(|(_, s)| s.starts_with(want));
-        assert!(has("seen a,bc 2 x"), "{out:?}");
+        // (a string property keeps its bytes up to the first NUL: REE
+        // loopback/replicated_values "StrBad string 5 fffeeda080")
+        assert!(has("seen 2 3 255 x"), "{out:?}");
         assert!(has("wfc true true"), "{out:?}");
         assert!(has("bad false"), "{out:?}");
     }
