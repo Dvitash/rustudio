@@ -8714,6 +8714,12 @@ impl Game {
         if self.play_thread.is_some() {
             return self.threaded_luau(side, code, id);
         }
+        // Edits the editor made since the last frame go first; the chunk's
+        // own writes then leave the shown DataModel's marks as a frame's
+        // scripts do (play_tick), so the next frame doesn't take them for
+        // editor edits and fire their Changed a second time (REE
+        // value_changed_order, client: the first IntValue's events twice).
+        self.flush_direct_editor_edits();
         self.server_front();
         let r = self.with_side(side, |rt, _, _| {
             // The given identity, for this chunk and what it spawns.
@@ -8733,6 +8739,9 @@ impl Game {
             out
         });
         self.shown_front();
+        if self.play.is_some() {
+            let _ = self.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
+        }
         r.flatten()
     }
 
@@ -9832,6 +9841,26 @@ mod client_start_order_tests {
         let at = e.find("OUT[").unwrap_or_else(|| panic!("{e}"));
         let rest = &e[at + 4..];
         rest[..rest.rfind(']').unwrap()].to_string()
+    }
+
+    /// A chunk run between frames (the command bar, a harness) fires its own
+    /// writes' Changed once: the next frame doesn't take them for editor
+    /// edits (REE value_changed_order, style_extras "no link anywhere").
+    #[test]
+    fn a_chunk_run_between_frames_fires_its_changed_once() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 10);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local v = Instance.new("IntValue")
+            _G.fired = {}
+            v.Name = "Before"
+            v.Changed:Connect(function(x) table.insert(_G.fired, tostring(x)) end)
+            v.Value = 1
+            v.Value = 2
+        "#), None);
+        tick(&mut game, 5);
+        assert_eq!(client_string(&mut game, "_G.out = table.concat(_G.fired, ',')"), "1,2");
     }
 
     /// A client applies HumanoidDescriptions to Humanoids it made, as a
