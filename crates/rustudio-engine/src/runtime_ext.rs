@@ -2642,6 +2642,64 @@ pub(crate) fn camera_cutoff_ray(
     Ok(best.map(|t| origin + dir * (t / len)))
 }
 
+/// The current camera's centre ray: its position and LookVector.
+fn camera_centre_ray(lua: &Lua) -> Option<(Vec3, Vec3)> {
+    let w = world(lua).ok()?;
+    let d = w.d();
+    let cam = match d.prop(d.workspace()?, "CurrentCamera") {
+        Some(Variant::Ref(c)) if c.is_some() => c,
+        _ => return None,
+    };
+    let xf = rustudio_render::scene::xform_of(d, cam)?;
+    Some((xf.pos, -xf.rot.z_axis))
+}
+
+/// The Mouse's hit on a client with no window: the nearest part the
+/// Workspace's spatial index has filed, at its position now, outside
+/// `target_filter` and with CanQuery on. A part that came in this frame is
+/// not hit until a query or the frame's step takes it in, and reading the
+/// mouse takes nothing in (REE mouse_index: "target across, new false",
+/// "after a Raycast true", "moved and turned true", "back false").
+fn mouse_index_cast(lua: &Lua, origin: Vec3, dir: Vec3, target_filter: Option<Ref>) -> mlua::Result<Option<(Ref, Vec3)>> {
+    let len = dir.length();
+    if !(origin.is_finite() && len.is_finite() && len > 1e-6) {
+        return Ok(None);
+    }
+    let ray = rustudio_core::math::Ray { origin, dir: dir / len };
+    let w = world(lua)?;
+    let d = w.d();
+    let Some(ws) = d.workspace() else { return Ok(None) };
+    let filtered = |mut cur: Ref| {
+        let Some(tf) = target_filter else { return false };
+        while cur.is_some() {
+            if cur == tf {
+                return true;
+            }
+            cur = d.dom.get_by_ref(cur).map_or(Ref::none(), |i| i.parent());
+        }
+        false
+    };
+    let mut best: Option<(f32, Ref)> = None;
+    crate::spatial_grid::for_filed_parts(lua, d, ws, |r| {
+        if matches!(d.prop(r, "CanQuery"), Some(Variant::Bool(false))) || filtered(r) {
+            return;
+        }
+        let Some(class) = d.class_of(r) else { return };
+        let Some(xf) = rustudio_render::scene::xform_of(d, r) else { return };
+        let size = rustudio_render::scene::vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
+        let kind = rustudio_physics::query_shapes::kind_of(d, r, &class);
+        let t = if kind == rustudio_physics::query_shapes::BOX {
+            ray.enter_obb(&xf, size)
+        } else {
+            rustudio_physics::query_shapes::ray_part(&xf, size, kind, ray.origin, ray.dir).map(|(t, _)| t)
+        };
+        if let Some(t) = t.filter(|&t| t >= 0.0 && t <= len && best.is_none_or(|(bt, _)| t < bt)) {
+            best = Some((t, r));
+        }
+    });
+    Ok(best.map(|(t, r)| (r, origin + ray.dir * t)))
+}
+
 fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
     if lua.app_data_ref::<QueryCache>().is_none() {
         lua.set_app_data(QueryCache::default());
@@ -8967,6 +9025,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     if doc::is_a(class, "Mouse") {
         let inp = world(lua)?.input.clone();
+        // A client with no window has no ray from a renderer: the mouse
+        // looks down the current camera's centre (REE mouse_index).
+        let windowless = world(lua)?.windowless_client();
+        let mouse_ray = if windowless { camera_centre_ray(lua).unwrap_or(inp.mouse_ray) } else { inp.mouse_ray };
         let target_filter = world(lua).ok().and_then(|w| match w.d().prop(r, "TargetFilter") {
             Some(Variant::Ref(tf)) if tf.is_some() && w.d().exists(tf) => Some(tf),
             _ => None,
@@ -8981,9 +9043,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             let true_up = right.cross(f).normalize_or_zero();
             glam::Mat3::from_cols(right, true_up, -f)
         };
-        let rot = ray_rot(inp.mouse_ray.1);
-        let (mouse_target, mouse_hit_pos) = if matches!(key, "Hit" | "hit" | "Target" | "target" | "TargetSurface")
-            && inp.mouse_ray.1.length_squared() > 0.25
+        let rot = ray_rot(mouse_ray.1);
+        let wants_hit = matches!(key, "Hit" | "hit" | "Target" | "target" | "TargetSurface");
+        let (mouse_target, mouse_hit_pos) = if wants_hit && windowless {
+            match mouse_index_cast(lua, mouse_ray.0, mouse_ray.1.normalize_or_zero() * 10000.0, target_filter)? {
+                Some((part, pt)) => (Some(part), Some(pt)),
+                None => (None, None),
+            }
+        } else if wants_hit
+            && mouse_ray.1.length_squared() > 0.25
             && (target_filter.is_some() || inp.mouse_target.is_none())
         {
             let filter = Filter {
@@ -8991,7 +9059,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 ignore_water: true,
                 ..Filter::none()
             };
-            match cast(lua, inp.mouse_ray.0, inp.mouse_ray.1 * 10000.0, &filter)? {
+            match cast(lua, mouse_ray.0, mouse_ray.1 * 10000.0, &filter)? {
                 Some((part, pt, _, _)) => (Some(part), Some(pt)),
                 None => (None, None),
             }
@@ -8999,7 +9067,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             (inp.mouse_target, inp.mouse_hit.map(|h| h.pos))
         };
         let hit = Xform {
-            pos: mouse_hit_pos.unwrap_or_else(|| inp.mouse_ray.0 + inp.mouse_ray.1 * 10000.0),
+            pos: mouse_hit_pos.unwrap_or_else(|| mouse_ray.0 + mouse_ray.1 * 10000.0),
             rot,
         };
         return Ok(Some(match key {
@@ -9024,7 +9092,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                         "Front"
                     })
                 });
-                enum_item(lua, "NormalId", face.unwrap_or("Top"))?
+                // (none: NormalId's first item, REE mouse_index "target
+                // across, new false Enum.NormalId.Right")
+                enum_item(lua, "NormalId", face.unwrap_or("Right"))?
             }
             "Target" | "target" => match mouse_target {
                 Some(t) => inst_value(lua, t)?,
@@ -9033,13 +9103,13 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             "Origin" => cframe_value(
                 lua,
                 Xform {
-                    pos: inp.mouse_ray.0,
+                    pos: mouse_ray.0,
                     rot,
                 },
             )?,
             "UnitRay" => Value::UserData(lua.create_userdata(crate::ltypes::LRay {
-                origin: inp.mouse_ray.0,
-                direction: inp.mouse_ray.1.normalize_or_zero(),
+                origin: mouse_ray.0,
+                direction: mouse_ray.1.normalize_or_zero(),
             })?),
             "X" => Value::Number(inp.mouse_xy[0] as f64),
             "Y" => Value::Number(inp.mouse_xy[1] as f64),
