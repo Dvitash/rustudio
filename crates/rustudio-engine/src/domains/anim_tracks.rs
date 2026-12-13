@@ -245,6 +245,9 @@ struct Track {
     activation: u64,
     /// Bumped on every Play() / explicit TimePosition write for replication.
     play_gen: u64,
+    /// Bumped on every Play() alone: a replicated copy plays again at each
+    /// (anim_replicate), where a TimePosition write only moves its time.
+    plays: u64,
     /// When Play() last made it active, in order among all tracks.
     played: Option<u64>,
     /// Speed and weight edits outside fixed binds will not run again on replay.
@@ -2893,6 +2896,7 @@ pub struct TrackRep {
     /// as Animator replication carries it.
     pub priority: u32,
     pub play_gen: u64,
+    pub plays: u64,
     pub mirrored: bool,
     pub origin_player: Option<Ref>,
 }
@@ -2920,10 +2924,29 @@ pub fn replicated_state(lua: &Lua) -> Vec<TrackRep> {
                 _ => 1000,
             },
             play_gen: s.play_gen,
+            plays: s.plays,
             mirrored: s.mirrored,
             origin_player: s.origin_player,
         })
         .collect()
+}
+
+/// A replicated copy told to stop (anim_replicate): it stops as a script's
+/// Stop does, and one another sender track already stopped fires Stopped
+/// again (REE src/animation/mod.rs receive: two stopped in one frame fire it
+/// twice on each client).
+pub fn copy_stop(lua: &Lua, track: &Value, fade: f64) -> mlua::Result<()> {
+    let Some(r) = me_ref(track) else { return Ok(()) };
+    if tracks(lua).all.get(&r).is_some_and(|s| s.playing) {
+        stop(lua, (track.clone(), Some(fade)))
+    } else {
+        fire(lua, r, "Stopped", vec![])
+    }
+}
+
+/// Whether a track is playing.
+pub fn is_playing(lua: &Lua, track: &Value) -> bool {
+    me_ref(track).is_some_and(|r| tracks(lua).all.get(&r).is_some_and(|s| s.playing))
 }
 
 /// Marks a track created by anim_replicate::sync so it is never echoed back.
@@ -3068,6 +3091,7 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         cut: false,
         activation: 0,
         play_gen: 0,
+        plays: 0,
         played: None,
         external_edit: 0,
         mirrored: false,
@@ -3132,6 +3156,7 @@ fn play(lua: &Lua, (me, fade, weight, speed): (Value, Option<f64>, Option<f64>, 
     st.end_pending = false;
     st.zero_weight_steps = 0;
     st.play_gen = st.play_gen.wrapping_add(1);
+    st.plays = st.plays.wrapping_add(1);
     fade_track(st, weight.unwrap_or(1.0).max(0.0), fade.unwrap_or(0.1).max(0.0));
     if !st.active {
         // Studio's insertion checks count > the configured limit (257 slots).
@@ -3508,6 +3533,7 @@ mod tests {
                     cut: false,
                     activation: 0,
                     play_gen: 0,
+                    plays: 0,
                     played: None,
                     external_edit: 0,
                     mirrored: false,

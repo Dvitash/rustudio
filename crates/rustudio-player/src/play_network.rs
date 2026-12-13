@@ -969,6 +969,7 @@ mod animation_tests {
             looped: true,
             priority: 1000,
             play_gen: 7,
+            plays: 3,
         };
         let data = encode(&ToHost::Tracks(animator, vec![track.clone()])).unwrap();
         let ToHost::Tracks(target, tracks) = decode(&data).unwrap() else { panic!("wrong message") };
