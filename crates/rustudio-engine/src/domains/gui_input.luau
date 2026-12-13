@@ -2722,6 +2722,15 @@ end
 __rs_get_styled = function(self, prop, selector)
     if type(prop) ~= "string" then error("Argument 1 missing or nil", 0) end
     if selector ~= nil then
+        -- A selector read wants a property the target's class has and styles.
+        local function styled_member(cls, prop)
+            if not G.style_member_kind(cls, prop) then
+                error("GetStyled: Property '" .. prop .. "' not found on class '" .. cls .. "'", 0)
+            end
+            if not G.style_prop_target(cls, prop) then
+                error("GetStyled(): Property " .. prop .. " does not support styling", 0)
+            end
+        end
         if type(selector) ~= "string" then selector = tostring(selector) end
         local kind, cls, pname, err = G.style_pseudo_target(self, inst_has_active_styles(self), selector)
         if err then error(err, 0) end
@@ -2732,14 +2741,10 @@ __rs_get_styled = function(self, prop, selector)
             if not pk then
                 error("GetStyled: Selector segment '" .. key .. "' not found (pseudo-instance does not exist)", 0)
             end
-            if prop == "Name" or prop == "Parent" or prop == "ClassName" then
-                error("GetStyled(): Property " .. prop .. " does not support styling", 0)
-            end
-            if not G.style_member_kind(cls, prop) then
-                error("GetStyled: Property '" .. prop .. "' not found on class '" .. cls .. "'", 0)
-            end
+            styled_member(cls, prop)
             return pk[prop]
         end
+        styled_member(self.ClassName, prop)
     end
     local ok, own_val = pcall(get_prop, self, prop)
     if not ok then
@@ -2784,6 +2789,34 @@ end
 local function set_want(c, inst)
     local mm = c.mm
     local a, b = c.node_rules[inst], c.pk_rules[inst]
+    local kids = mm.kids
+    if b and kids then
+        -- Rules nested in a rule that makes a pseudo-instance style that
+        -- pseudo-instance too. Their names do not count there (it has
+        -- none), but any other selector error (a class, tag, state, query,
+        -- combinator or pseudo-instance in it) leaves them out (Studio
+        -- 0.747, REE style_pseudo_edges "nested [#A::UICorner]").
+        local out, inl, i = b, nil, 1
+        while out[i] do
+            local ks = kids[out[i]]
+            if ks then
+                if not inl then
+                    out = table.clone(b)
+                    inl = {}
+                    for _, s in out do inl[s] = true end
+                end
+                for _, k in ks do
+                    local e = G.style_selector_error(mm.rules[k].rule)
+                    if not inl[k] and (not e or e == "" or string.find(e, " name", 1, true)) then
+                        inl[k] = true
+                        table.insert(out, k)
+                    end
+                end
+            end
+            i += 1
+        end
+        b = out
+    end
     local list = a or b
     if a and b then
         list = table.clone(a)
@@ -2817,10 +2850,32 @@ local function set_want(c, inst)
                 if not tk then continue end
                 local val = v
                 if type(v) == "string" and string.find(v, "$", 1, true) then
-                    val = tok[v]
+                    -- Per rule: a token reads the rule's attributes, then its
+                    -- parent rules', its own sheet's, then the sheets that
+                    -- sheet derives (a later derive first); never a deriving
+                    -- sheet's (Studio 0.747, REE style_tokens, style_edit_places).
+                    local rt = tok[r]
+                    if not rt then rt = {} tok[r] = rt end
+                    val = rt[v]
                     if val == nil then
-                        val = resolve_token(v, sheets)
-                        tok[v] = val
+                        local scope, cur = {}, r
+                        while cur do
+                            table.insert(scope, cur)
+                            if cur:IsA("StyleSheet") then break end
+                            cur = cur.Parent
+                        end
+                        if cur then
+                            local inn, qi = { [cur] = true }, #scope
+                            while scope[qi] do
+                                local ds = methods["StyleSheet.GetDerives"](scope[qi])
+                                for i = #ds, 1, -1 do
+                                    if not inn[ds[i]] then inn[ds[i]] = true table.insert(scope, ds[i]) end
+                                end
+                                qi += 1
+                            end
+                        end
+                        val = resolve_token(v, scope)
+                        rt[v] = val
                     end
                 end
                 if val ~= nil then
@@ -3010,8 +3065,16 @@ function step_styles(style_rev, w, h, hover_sig)
                 anchored = true
             end
         end
-        for _, e in rules do
-            if e.parent then e.parent_idx = rule_idx[e.parent] end
+        local kids -- rule seq → its nested rules' seqs (set_want)
+        for i, e in rules do
+            if e.parent then
+                local p = rule_idx[e.parent]
+                e.parent_idx = p
+                if not kids then kids = {} end
+                local k = kids[p]
+                if not k then k = {} kids[p] = k end
+                table.insert(k, i)
+            end
         end
         local order = table.clone(rules)
         table.sort(order, function(a, b)
@@ -3028,7 +3091,7 @@ function step_styles(style_rev, w, h, hover_sig)
         end
         local has_query = false
         for _, e in rules do if e.query then has_query = true end end
-        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {}, has_query = has_query }
+        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {}, has_query = has_query, kids = kids }
         sheet_cache[sheet] = mm
         return mm
     end
@@ -3199,6 +3262,7 @@ function step_styles(style_rev, w, h, hover_sig)
     -- receive direct writes so layout/rendering sees them).
     local sync_si, sync_sk, sync_sv
     local sync_di, sync_dk
+    local sp_seen, sp_hosts -- hosts whose pseudo-instances changed or went
     G.profile_step(8, function()
     for inst in cand do
         local props = merged[inst]
@@ -3264,6 +3328,8 @@ function step_styles(style_rev, w, h, hover_sig)
                     table.insert(sync_dk, k)
                     local ok_c, own_v = pcall(get_prop, inst, k)
                     if is_pseudo then
+                        -- (is_default_prop caches the class default)
+                        is_default_prop(inst, k, nil)
                         local cd = step_styles_defaults[inst.ClassName]
                         if cd and cd[k] then pcall(set_prop, inst, k, cd[k][1]) end
                     end
@@ -3296,8 +3362,20 @@ function step_styles(style_rev, w, h, hover_sig)
                 changed_props = G.watched_style_props(inst)
             end
         end
-        -- Fire StyledPropertiesChanged on every restyled instance, then individual signals.
-        if SQ.defer then
+        -- Fire StyledPropertiesChanged on every restyled instance, then
+        -- individual signals. A pseudo-instance's change notifies its host
+        -- once instead, not the host's property listeners (Studio 0.747, REE
+        -- style_extras "a pseudo-instance's value changed").
+        if is_pseudo then
+            local host = pseudo_owner[inst][1]
+            if changed_props then
+                if not sp_seen then sp_seen, sp_hosts = {}, {} end
+                if not sp_seen[host] then
+                    sp_seen[host] = true
+                    table.insert(sp_hosts, host)
+                end
+            end
+        elseif SQ.defer then
             table.insert(SQ.sp, { inst, changed_props })
         else
             fire(inst, "StyledPropertiesChanged")
@@ -3324,6 +3402,11 @@ function step_styles(style_rev, w, h, hover_sig)
         local pk = map and map[cls]
         if pk and not kept then
             pcall(destroy_inst, pk)
+            if not sp_seen then sp_seen, sp_hosts = {}, {} end
+            if not sp_seen[host] then
+                sp_seen[host] = true
+                table.insert(sp_hosts, host)
+            end
             map[cls] = nil
             SQ.modifiers[host] = map
             pseudo_owner[pk] = nil
@@ -3334,6 +3417,15 @@ function step_styles(style_rev, w, h, hover_sig)
             table.insert(sync_di, pk)
             table.insert(sync_dk, "")
             if next(map) == nil then pseudo_kids[host] = nil end
+        end
+    end
+    -- Hosts whose pseudo-instances changed or went, unless their own restyle
+    -- already fired this pass (REE style_edit_places "signals").
+    if sp_hosts then
+        for _, host in sp_hosts do
+            if not cand[host] then
+                if SQ.defer then table.insert(SQ.sp, { host }) else fire(host, "StyledPropertiesChanged") end
+            end
         end
     end
     if sync_si or sync_di or next(SQ.modifiers) then
