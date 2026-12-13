@@ -496,6 +496,7 @@ fn run_handler_direct(lua: &Lua, th: &Thread, f: &Function, args: &[Value], need
             }
             let nargs = push_args_raw(raw, cur, co, args);
             let mut nres: std::ffi::c_int = 0;
+            super::note_entry_raw(cur);
             let st = ffi::lua_resume(co, cur, nargs, &mut nres);
             if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
                 ffi::lua_settop(co, 0);
@@ -768,6 +769,7 @@ pub(crate) unsafe fn fire_bindable_direct(
                                 ffi::lua_xpush(l, co, a);
                             }
                             let mut nres: std::ffi::c_int = 0;
+                            super::note_entry_raw(l);
                             let st = ffi::lua_resume(co, l, nargs, &mut nres);
                             if st == ffi::LUA_OK {
                                 ffi::lua_settop(co, 0);
@@ -808,6 +810,7 @@ pub(crate) unsafe fn fire_bindable_direct(
                     ffi::lua_xpush(l, co, a);
                 }
                 let mut nres: std::ffi::c_int = 0;
+                super::note_entry_raw(l);
                 let st = ffi::lua_resume(co, l, nargs, &mut nres);
                 if st == ffi::LUA_OK {
                     ffi::lua_settop(co, 0);
@@ -1014,6 +1017,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                                         let cur = raw.state();
                                         let nargs = push_args_raw(raw, cur, co, args_opt.as_deref().unwrap());
                                         let mut nres: std::ffi::c_int = 0;
+                                        super::note_entry_raw(cur);
                                         let st = mlua::ffi::lua_resume(co, cur, nargs, &mut nres);
                                         if st == mlua::ffi::LUA_OK || st == mlua::ffi::LUA_YIELD {
                                             mlua::ffi::lua_settop(co, 0);
@@ -1072,6 +1076,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                                     push_args_raw(raw, cur, co, args_slice)
                                 };
                                 let mut nres: std::ffi::c_int = 0;
+                                super::note_entry_raw(cur);
                                 let st = ffi::lua_resume(co, cur, nargs, &mut nres);
                                 if st == ffi::LUA_OK {
                                     ffi::lua_settop(co, 0);
@@ -1640,5 +1645,62 @@ mod tests {
         // (the wait() made at frame F's task point is due after frame F+1's
         // Heartbeat: the legacy clock reads a frame ahead)
         assert_eq!(line(&out, "ORDER"), "| t t1 | t2 l l1 l2", "{out:?}");
+    }
+
+    /// Threads deferred to one flush share the script timeout's time: the
+    /// second of two 0.25 s threads under a 0.3 s limit is cut "for the
+    /// current resumption point"; a wait resumed alone has its own time; a
+    /// thread busy in a function it called is cut at the line of the call.
+    #[test]
+    fn script_timeout_is_shared_by_a_resumption_point() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.find_child(root, "Workspace").unwrap();
+        d.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior2"), Variant::Enum(DomEnum::from_u32(2)));
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r#"
+                local done = {}
+                local function spin(t) local s = os.clock() while os.clock() - s < t do end end
+                local function busy(name, t)
+                    return function() spin(t) done[name] = true end
+                end
+                task.wait()
+                task.defer(busy("a", 0.25))
+                task.defer(busy("b", 0.25))
+                task.wait()
+                task.wait()
+                task.spawn(function() task.wait() busy("c", 0.25)() end)
+                task.spawn(function() task.wait() busy("d", 0.25)() end)
+                task.wait()
+                task.wait()
+                task.defer(function()
+                    spin(0.35)
+                end)
+                task.wait()
+                task.wait()
+                print("DONE", tostring(done.a), tostring(done.b), tostring(done.c), tostring(done.d))
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.world_mut().unwrap().script_timeout = Some(0.3);
+        rt.run_script(s);
+        for _ in 0..12 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
+        assert_eq!(line(&out, "DONE"), "true nil true true", "{out:?}");
+        let errors: Vec<&str> = out.iter().filter(|(l, _)| *l == Level::Error).map(|(_, m)| m.as_str()).collect();
+        assert_eq!(errors.len(), 2, "{out:?}");
+        assert!(errors[0].starts_with("Script timeout: exhausted allowed execution time for the current resumption point\n"), "{out:?}");
+        // (the line of the spin call in the deferred function: 17 of the source)
+        assert!(errors[1].contains(":17: Script timeout: exhausted allowed execution time"), "{out:?}");
     }
 }

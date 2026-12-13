@@ -261,6 +261,11 @@ side {
     pub distributed_game_time: f64,
     /// Set when `PreAnimation` already advanced `World::time` for this frame.
     pub time_advanced_this_frame: bool,
+    /// ScriptContext:SetTimeout's limit in seconds, over the Studio setting.
+    pub script_timeout: Option<f64>,
+    /// The timer flush's timeout point is still open for Heartbeat
+    /// (`Runtime::step_tasks`, closed by `close_open_point`).
+    pub open_point: bool,
     /// Display `security::COMMAND` (1) as Studio command-bar identity 4 in `printidentity`.
     pub display_command_as_4: bool,
     /// Last laid-out placement `[rel_x, rel_y, anchor_x, anchor_y]` of a GuiObject detached
@@ -1465,6 +1470,46 @@ struct Budget {
     /// Once a resume times out, every later interrupt edge of it errors
     /// too, so a `pcall` loop can't catch the timeout and keep spinning.
     timed_out: bool,
+    /// The first thread the interrupt saw running at this resumption point,
+    /// with `entries` then (`timeout_message`).
+    first: Option<(Thread, u64)>,
+    /// Handlers started at this resumption point: one pooled handler thread
+    /// runs several, each its own call (`note_entry_raw`).
+    entries: u64,
+}
+
+/// The script timeout's error, as Studio words it: a thread or handler that
+/// began after an earlier one at the same resumption point had finished (not
+/// one it spawned) ran out of the point's shared time, "for the current
+/// resumption point"; otherwise the error names the line the running
+/// function was called from, or no line in the thread's entry function
+/// (Studio 0.747: REE timeout_points).
+fn timeout_message(lua: &Lua) -> String {
+    const MSG: &str = "Script timeout: exhausted allowed execution time";
+    let (first, entries) = lua.app_data_ref::<Budget>().map_or((None, 0), |b| (b.first.clone(), b.entries));
+    let cur = lua.current_thread();
+    let later = first.is_some_and(|(f, at)| {
+        if f.to_pointer() == cur.to_pointer() {
+            at != entries
+        } else {
+            unsafe { mlua::ffi::lua_costatus(cur.state(), f.state()) != mlua::ffi::LUA_CONOR }
+        }
+    });
+    if later {
+        return format!("{MSG} for the current resumption point");
+    }
+    let mut user = (0..32)
+        .map_while(|level| {
+            lua.inspect_stack(level, |d| {
+                let src = d.source().short_src.map(|s| s.trim_start_matches(['=', '@']).to_string()).unwrap_or_default();
+                (src, d.current_line())
+            })
+        })
+        .filter(|(s, _)| !s.is_empty() && !s.starts_with("rustudio.") && s != "[C]");
+    match (user.next(), user.next()) {
+        (Some(_), Some((s, Some(l)))) => format!("{s}:{l}: {MSG}"),
+        _ => MSG.to_string(),
+    }
 }
 
 impl Cache {
@@ -1708,6 +1753,8 @@ impl World {
             load_module_enabled: false,
             distributed_game_time: 0.0,
             time_advanced_this_frame: false,
+            script_timeout: None,
+            open_point: false,
             realtime: false,
             display_command_as_4: false,
             kept_gui_pos: Default::default(),
@@ -11314,7 +11361,7 @@ impl Runtime {
             sig_mt: Some(sig_mt),
             ..Default::default()
         });
-        lua.set_app_data(Budget { start: None, timed_out: false });
+        lua.set_app_data(Budget { start: None, timed_out: false, first: None, entries: 0 });
         lua.set_app_data(ChildIndex::default());
         lua.set_app_data(ProfileDepth::default());
         security::install_thread_hook(&lua).map_err(|e| e.to_string())?;
@@ -11329,7 +11376,7 @@ impl Runtime {
             // A resume that timed out stays interrupted at every edge (the
             // interrupt stays armed: see Budget::timed_out).
             if lua.app_data_ref::<Budget>().is_some_and(|b| b.timed_out && b.start.is_some()) {
-                return Err(rt_err("Script timeout: exhausted allowed execution time"));
+                return Err(rt_err(timeout_message(lua)));
             }
             // On native, armed periodically by interrupt_watchdog: one check, then off.
             // On wasm32, interrupt_watchdog::wasm_trampoline only forwards every
@@ -11339,53 +11386,43 @@ impl Runtime {
             let Some(s) = lua.app_data_ref::<Budget>().and_then(|b| b.start) else {
                 return Ok(mlua::VmState::Continue);
             };
-            // Studio Settings > Debugger > Script Timeout Length
-            // (0 or less: no limit; the default without the store).
-            // Edit-mode plugins (e.g. Rojo initial sync decoding msgpack
-            // and diffing large places on mobile CPUs) need more headroom
-            // than Play's 10 s default while still catching runaway loops.
-            let base_limit = domains::settings_host::num(
-                "Studio",
-                "ScriptTimeoutLength",
-                mech::SCRIPT_TIMEOUT_S as f64,
-            );
-            let limit = if base_limit > 0.0
-                && world(lua).is_ok_and(|w| w.mode == RunMode::Edit)
-            {
-                base_limit.max(60.0)
-            } else {
-                base_limit
+            // (the resumption point's first thread, for `timeout_message`)
+            if lua.app_data_ref::<Budget>().is_some_and(|b| b.first.is_none()) {
+                let cur = lua.current_thread();
+                if let Some(mut b) = lua.app_data_mut::<Budget>() {
+                    b.first = Some((cur, b.entries));
+                }
+            }
+            // ScriptContext:SetTimeout's limit, else Studio Settings >
+            // Debugger > Script Timeout Length (0 or less: no limit; the
+            // default without the store). Edit-mode plugins (e.g. Rojo
+            // initial sync decoding msgpack and diffing large places on
+            // mobile CPUs) need more headroom than Play's 10 s default while
+            // still catching runaway loops.
+            let set = world(lua).ok().and_then(|w| w.script_timeout);
+            let limit = match set {
+                Some(t) => t,
+                None => {
+                    let base_limit = domains::settings_host::num(
+                        "Studio",
+                        "ScriptTimeoutLength",
+                        mech::SCRIPT_TIMEOUT_S as f64,
+                    );
+                    if base_limit > 0.0 && world(lua).is_ok_and(|w| w.mode == RunMode::Edit) {
+                        base_limit.max(60.0)
+                    } else {
+                        base_limit
+                    }
+                }
             };
             if limit > 0.0 && s.elapsed() > Duration::from_secs_f64(limit.min(1e9)) {
-                // Name the script and line that ran too long.
-                let at = (0..32)
-                    .map_while(|level| {
-                        lua.inspect_stack(level, |d| {
-                            let src = d
-                                .source()
-                                .short_src
-                                .map(|s| s.trim_start_matches(['=', '@']).to_string())
-                                .unwrap_or_default();
-                            (src, d.current_line())
-                        })
-                    })
-                    .find(|(s, _)| {
-                        !s.is_empty() && !s.starts_with("rustudio.") && s != "[C]"
-                    });
+                let msg = timeout_message(lua);
                 if let Some(mut b) = lua.app_data_mut::<Budget>() {
                     b.timed_out = true;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 interrupt_watchdog::rearm(callbacks);
-                return Err(rt_err(match at {
-                    Some((s, Some(l))) => {
-                        format!("{s}:{l}: Script timeout: exhausted allowed execution time")
-                    }
-                    Some((s, None)) => {
-                        format!("{s}: Script timeout: exhausted allowed execution time")
-                    }
-                    None => "Script timeout: exhausted allowed execution time".to_string(),
-                }));
+                return Err(rt_err(msg));
             }
             Ok(mlua::VmState::Continue)
         });
@@ -14278,6 +14315,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// "minimums", deferred_points "from-legacy-wait").
     pub fn resume_legacy(&self, dt: f64) {
         let lua = &self.lua;
+        self.close_open_point();
         let Some((now, realtime)) = lua.app_data_ref::<World>().map(|w| (w.time, w.realtime)) else { return };
         let fixed_step = !realtime && fixed_dt_env();
         if let Ok(mut s) = sched(lua) {
@@ -14333,11 +14371,22 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             domains::gui_input::restyle_dt(lua, dt);
         }
         let _s2 = rustudio_core::bench::scope("rt_dispatch2");
+        // With Heartbeat next (`step_tasks`), this round and Heartbeat's
+        // handlers and flush are one resumption point for the script
+        // timeout (Studio 0.747: REE timeout_points "a deferred thread, then
+        // a Heartbeat handler", "the second deferred by the first"); the
+        // point stays open until Heartbeat's flush or the legacy queue.
+        if which == Due::Tasks && begin_budget(lua) {
+            if let Some(mut w) = lua.app_data_mut::<World>() {
+                w.open_point = true;
+            }
+        }
         self.dispatch_rounds(1);
         if server_styles {
             // GetStyled is already current, but notifications are delivered
             // in the post-Heartbeat flush, not in the timer's first round.
-            domains::gui_input::flush_style_signals(lua);
+            // (engine code: the open point's script timeout is set aside)
+            without_budget(lua, || domains::gui_input::flush_style_signals(lua));
         }
         drop(_s2);
         ext::flush_terrain(lua);
@@ -14413,6 +14462,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                                     0
                                 };
                                 let mut nres: std::ffi::c_int = 0;
+                                // (each due wait or delay times out alone:
+                                // REE timeout_points "task.wait resumptions")
+                                if outermost {
+                                    restart_budget(lua);
+                                }
                                 let st = ffi::lua_resume(co, cur, nargs, &mut nres);
                                 if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
                                     ffi::lua_settop(co, 0);
@@ -14481,6 +14535,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                         vec![Value::Number(el)]
                     }
                 });
+                if outermost {
+                    restart_budget(lua);
+                }
                 match t.thread {
                     SchedThread::Handle(th) => resume_thread_timed(lua, &th, args),
                     SchedThread::Slot { state: co, slot } => {
@@ -14899,8 +14956,19 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         total
     }
 
-    /// Runs deferred threads and queued signal fires for at most `max_rounds` rounds.
+    /// Runs deferred threads and queued signal fires for at most `max_rounds`
+    /// rounds: one resumption point, whose threads and handlers share the
+    /// script timeout's time (Studio 0.747: REE timeout_points "deferred,
+    /// the second deferred by the first", "Stepped, then PreSimulation").
     pub fn dispatch_rounds(&self, max_rounds: usize) {
+        let outermost = begin_budget(&self.lua);
+        self.dispatch_rounds_inner(max_rounds);
+        if outermost {
+            end_budget(&self.lua);
+        }
+    }
+
+    fn dispatch_rounds_inner(&self, max_rounds: usize) {
         let _flush = FloatFlushGuard::enter();
         let lua = &self.lua;
         // Count only complete feedback rounds. The frame event itself
@@ -15124,6 +15192,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     pub fn fire_event_now_then_dispatch(&self, r: Ref, name: &str, args: Vec<Value>) {
         // Timers have drained exactly one round. Only the frame event is
         // due now; nested fires stay interleaved with their deferred peers.
+        // (the frame event's handlers and the work they and earlier deferred
+        // threads queue are one resumption point for the script timeout)
+        let outermost = begin_budget(&self.lua);
         let prior = self.lua.app_data_ref::<World>().map_or(0, |w| w.events.len());
         self.fire(r, name, args);
         let events = self.lua.app_data_mut::<World>().map(|mut w| {
@@ -15137,6 +15208,18 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             signal_timing::deliver_deferred(&self.lua, er, ename, eargs, seq, depth);
         }
         self.dispatch();
+        if outermost {
+            end_budget(&self.lua);
+        }
+        self.close_open_point();
+    }
+
+    /// Ends the timeout point `step_tasks` left open for Heartbeat.
+    fn close_open_point(&self) {
+        let open = self.lua.app_data_mut::<World>().is_some_and(|mut w| std::mem::replace(&mut w.open_point, false));
+        if open {
+            end_budget(&self.lua);
+        }
     }
 }
 
@@ -15582,6 +15665,22 @@ pub(crate) fn end_budget(lua: &Lua) {
         lua.with_fast_slot_mut::<SLOT_BUDGET, Budget, _>(|b| {
             b.start = None;
             b.timed_out = false;
+            b.first = None;
+            b.entries = 0;
+        });
+    }
+}
+
+/// A new resumption point inside an outermost budget (each due timer is
+/// one): a fresh timer and first thread.
+#[inline]
+pub(crate) fn restart_budget(lua: &Lua) {
+    unsafe {
+        lua.with_fast_slot_mut::<SLOT_BUDGET, Budget, _>(|b| {
+            b.start = Some(Instant::now());
+            b.timed_out = false;
+            b.first = None;
+            b.entries = 0;
         });
     }
 }
@@ -15605,7 +15704,40 @@ pub(crate) unsafe fn end_budget_raw(l: *mut mlua::ffi::lua_State) {
     Lua::rs_fast_app_mut::<SLOT_BUDGET, Budget, _>(l, |b| {
         b.start = None;
         b.timed_out = false;
+        b.first = None;
+        b.entries = 0;
     });
+}
+
+/// A handler starts at the running resumption point (`Budget::entries`).
+#[inline]
+pub(crate) unsafe fn note_entry_raw(l: *mut mlua::ffi::lua_State) {
+    Lua::rs_fast_app_mut::<SLOT_BUDGET, Budget, _>(l, |b| {
+        b.entries = b.entries.wrapping_add(1);
+    });
+}
+
+/// Runs engine code with no script timeout running (an open resumption
+/// point's time, or its timed-out state, belongs to scripts), then puts the
+/// point back as it was.
+fn without_budget<R>(lua: &Lua, f: impl FnOnce() -> R) -> R {
+    let saved = unsafe {
+        lua.with_fast_slot_mut::<SLOT_BUDGET, Budget, _>(|b| {
+            (b.start.take(), std::mem::take(&mut b.timed_out), b.first.take(), std::mem::take(&mut b.entries))
+        })
+    };
+    let out = f();
+    if let Some((start, timed_out, first, entries)) = saved {
+        unsafe {
+            lua.with_fast_slot_mut::<SLOT_BUDGET, Budget, _>(|b| {
+                b.start = start;
+                b.timed_out = timed_out;
+                b.first = first;
+                b.entries = entries;
+            });
+        }
+    }
+    out
 }
 
 /// Fast direct C `LSignal:Connect(fn)` / `LSignal:Once(fn)` path bypassing the Lua

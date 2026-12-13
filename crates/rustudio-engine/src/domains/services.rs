@@ -522,6 +522,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("Warn", "Logger"),
     ("EnableCoverage", "ScriptContext"),
     ("GetCoverageStats", "ScriptContext"),
+    ("SetTimeout", "ScriptContext"),
     ("GetBrowserTrackerId", "Stats"),
     ("GetHarmonyQualityLevel", "Stats"),
     ("GetMemoryCategoryNames", "Stats"),
@@ -1074,6 +1075,20 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("BaseRemoteEvent", "FireClient") => remote_fire_client(lua, this, args),
         ("BaseRemoteEvent", "FireAllClients") => remote_fire_all_clients(lua, this, args),
         ("Path" | "PathfindingService", "Clone") => ok(Value::Nil),
+        // The script timeout for every script from now on (Studio's
+        // PluginSecurity method; REE timeout_points sets 0.3 s).
+        ("ScriptContext", "SetTimeout") => {
+            let secs = match arg(args, 1) {
+                Value::Number(n) => n,
+                Value::Integer(i) => i as f64,
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                other => {
+                    return Err(rt_err(format!("Unable to cast {} to double", crate::runtime::ext::cast_type_name(&other))));
+                }
+            };
+            world(lua)?.script_timeout = Some(secs);
+            ok(Value::Nil)
+        }
         // ---------------------------------------------------- DataModel
         ("DataModel", "GetMessage") => ok(s(lua, "")?),
         ("DataModel", "GetService" | "FindService" | "FindFirstChildOfClass") => {
