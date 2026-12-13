@@ -474,8 +474,49 @@ fn make_parity_doc(
     doc
 }
 
-fn run_edit_probe(code: &str, opts: &ProbeOpts, wall_limit: Duration) -> (Vec<String>, bool, Option<String>) {
-    let started = Instant::now();
+/// When a probe run gives up. Its simulated-time budget is each run loop's
+/// frame count (300 s of game time, 120 s for a loopback pair, as REE's own
+/// runner gives a job: tools/parity/run.mjs `--seconds 300` / `120`); on the
+/// wall clock it stops only on a stall (no frame finished within `stall`)
+/// or past the absolute `cap`, a safety net, so a probe that waits long in
+/// game time (GetTranslatorForLocaleAsync's 10 s) is not cut short on a
+/// loaded machine.
+struct Limits {
+    stall: Duration,
+    cap: Duration,
+    started: Instant,
+    last: std::cell::Cell<Instant>,
+    stalled: std::cell::Cell<bool>,
+}
+
+impl Limits {
+    fn new(stall_s: f64, cap_s: f64) -> Self {
+        let now = Instant::now();
+        Self {
+            stall: Duration::from_secs_f64(stall_s),
+            cap: Duration::from_secs_f64(cap_s),
+            started: now,
+            last: std::cell::Cell::new(now),
+            stalled: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Before each frame: whether the run must stop (the last frame took
+    /// longer than the stall limit, or the whole run passed the cap).
+    fn expired(&self) -> bool {
+        let now = Instant::now();
+        if now.duration_since(self.last.replace(now)) >= self.stall {
+            self.stalled.set(true);
+        }
+        self.stalled.get() || now.duration_since(self.started) >= self.cap
+    }
+
+    fn timed_out(&self) -> bool {
+        self.stalled.get() || self.started.elapsed() >= self.cap
+    }
+}
+
+fn run_edit_probe(code: &str, opts: &ProbeOpts, limits: &Limits) -> (Vec<String>, bool, Option<String>) {
     let mut doc = make_parity_doc(false, false, false, false);
     let sss = doc.find_child(doc.dom.root_ref(), "ServerScriptService").unwrap_or_else(|| doc.dom.root_ref());
     let script_ref = doc.dom.insert(
@@ -534,7 +575,7 @@ fn run_edit_probe(code: &str, opts: &ProbeOpts, wall_limit: Duration) -> (Vec<St
         .world_mut()
         .and_then(|w| w.d().find_child(w.d().dom.root_ref(), "RunService"));
     for _ in 0..max_steps {
-        if done || started.elapsed() >= wall_limit {
+        if done || limits.expired() {
             break;
         }
         rustudio_core::sim_clock::advance();
@@ -620,7 +661,7 @@ fn run_single_probe(
     prelude: &str,
     mode: Mode,
     name: &str,
-    wall_limit: Duration,
+    limits: &Limits,
 ) -> (Vec<String>, bool, Option<String>) {
     let path = ree.join("tools/parity/probes").join(format!("{name}.luau"));
     let Ok(src) = std::fs::read_to_string(&path) else {
@@ -630,11 +671,11 @@ fn run_single_probe(
     let code = build_single_body(prelude, &src);
 
     if mode == Mode::Client && opts.context.as_deref() == Some("edit") {
-        return run_edit_probe(&code, &opts, wall_limit);
+        return run_edit_probe(&code, &opts, limits);
     }
 
     rustudio_core::sim_clock::set_active(opts.timeout.is_none());
-    let started = Instant::now();
+    limits.last.set(Instant::now());
     let mut game = Game::new(None);
     game.doc = make_parity_doc(opts.physics_on, opts.joints_off, mode == Mode::Server, false);
     configure_game_for_opts(&mut game, &opts);
@@ -673,7 +714,7 @@ fn run_single_probe(
 
     let max_steps = 300 * 60;
     for _ in 0..max_steps {
-        if done || started.elapsed() >= wall_limit {
+        if done || limits.expired() {
             break;
         }
         rustudio_core::sim_clock::advance();
@@ -689,7 +730,7 @@ fn run_loopback_probe(
     prelude: &str,
     loopback_helpers: &str,
     name: &str,
-    wall_limit: Duration,
+    limits: &Limits,
 ) -> (Vec<String>, bool, Option<String>) {
     let path = ree
         .join("tools/parity/probes/loopback")
@@ -714,7 +755,7 @@ fn run_loopback_probe(
 
     let include_baseplate = opts.physics_on || name == "character_tools" || name == "character_spawn";
     rustudio_core::sim_clock::set_active(opts.timeout.is_none());
-    let started = Instant::now();
+    limits.last.set(Instant::now());
     let mut game = Game::new(None);
     game.doc = make_parity_doc(include_baseplate, opts.joints_off, true, true);
     configure_game_for_opts(&mut game, &opts);
@@ -754,7 +795,7 @@ fn run_loopback_probe(
     let ctx = egui::Context::default();
     let max_steps = 120 * 60;
     for _ in 0..max_steps {
-        if done || started.elapsed() >= wall_limit {
+        if done || limits.expired() {
             break;
         }
         rustudio_core::sim_clock::advance();
@@ -860,21 +901,21 @@ fn evaluate_probe(
     loopback_helpers: &str,
     mode: Mode,
     name: &str,
-    wall_limit: Duration,
+    limits: &Limits,
     want_diff: bool,
 ) -> ProbeOutcome {
     let started = Instant::now();
     let expected = read_expected(ree, mode, name).unwrap_or_default();
     let (actual, done, err) = match mode {
-        Mode::Client | Mode::Server => run_single_probe(ree, prelude, mode, name, wall_limit),
-        Mode::Loopback => run_loopback_probe(ree, prelude, loopback_helpers, name, wall_limit),
+        Mode::Client | Mode::Server => run_single_probe(ree, prelude, mode, name, limits),
+        Mode::Loopback => run_loopback_probe(ree, prelude, loopback_helpers, name, limits),
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let (same, extra, diff_lines) = diff_lines(&expected, &actual, want_diff);
     let total = expected.len();
     let missing = total.saturating_sub(same);
     let status = if !done {
-        if started.elapsed() >= wall_limit {
+        if limits.timed_out() {
             "timeout".to_string()
         } else {
             "incomplete".to_string()
@@ -899,13 +940,12 @@ fn evaluate_probe(
     }
 }
 
-fn worker_loop(ree: &Path, wall_timeout_s: f64, want_diff: bool) {
+fn worker_loop(ree: &Path, stall_s: f64, cap_s: f64, want_diff: bool) {
     rustudio_core::sim_clock::enable(1.0 / 60.0);
     let prelude = std::fs::read_to_string(ree.join("tools/parity/prelude.luau"))
         .expect("read prelude.luau");
     let loopback_helpers = std::fs::read_to_string(ree.join("tools/parity/loopback.luau"))
         .expect("read loopback.luau");
-    let wall_limit = Duration::from_secs_f64(wall_timeout_s);
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines().map_while(Result::ok) {
@@ -925,7 +965,7 @@ fn worker_loop(ree: &Path, wall_timeout_s: f64, want_diff: bool) {
             &loopback_helpers,
             mode,
             name,
-            wall_limit,
+            &Limits::new(stall_s, cap_s),
             want_diff,
         );
         let payload = to_json_outcome(&outcome).to_string();
@@ -941,13 +981,15 @@ struct WorkerProc {
 }
 
 impl WorkerProc {
-    fn spawn(exe: &Path, ree: &Path, assets_dir: &Path, wall_timeout_s: f64, want_diff: bool) -> Self {
+    fn spawn(exe: &Path, ree: &Path, assets_dir: &Path, stall_s: f64, cap_s: f64, want_diff: bool) -> Self {
         let mut cmd = Command::new(exe);
         cmd.arg("--worker-loop")
             .arg("--ree")
             .arg(ree)
             .arg("--wall-timeout")
-            .arg(format!("{wall_timeout_s}"));
+            .arg(format!("{stall_s}"))
+            .arg("--wall-cap")
+            .arg(format!("{cap_s}"));
         if want_diff {
             cmd.arg("--diff");
         }
@@ -1087,7 +1129,9 @@ fn main() {
     let mut filters: Vec<String> = Vec::new();
     let mut want_diff = false;
     let mut jobs: usize = 8;
+    // (a stall: no frame finished within this long; the cap: a whole run)
     let mut wall_timeout_s: f64 = 15.0;
+    let mut wall_cap_s: f64 = 180.0;
     let mut json_out: Option<PathBuf> = None;
     let mut ree: Option<PathBuf> = std::env::var_os("REE_PARITY_DIR")
         .filter(|v| !v.is_empty())
@@ -1119,6 +1163,10 @@ fn main() {
                 i += 1;
                 wall_timeout_s = args[i].parse().unwrap_or(15.0);
             }
+            "--wall-cap" => {
+                i += 1;
+                wall_cap_s = args[i].parse().unwrap_or(180.0);
+            }
             "--json" => {
                 i += 1;
                 json_out = Some(PathBuf::from(&args[i]));
@@ -1147,12 +1195,12 @@ fn main() {
     let Some(ree) = ree else {
         eprintln!("usage: ree_parity --ree <path-to-roblox-engine-emulator> [options]");
         eprintln!("  or set REE_PARITY_DIR=<path-to-roblox-engine-emulator>");
-        eprintln!("options: --mode client|server|loopback|all --filter <name> --diff --jobs <n> --wall-timeout <s> --json <file> --top <n>");
+        eprintln!("options: --mode client|server|loopback|all --filter <name> --diff --jobs <n> --wall-timeout <stall s> --wall-cap <s> --json <file> --top <n>");
         std::process::exit(2);
     };
 
     if is_worker_loop {
-        worker_loop(&ree, wall_timeout_s, want_diff);
+        worker_loop(&ree, wall_timeout_s, wall_cap_s, want_diff);
         return;
     }
 
@@ -1188,7 +1236,7 @@ fn main() {
     let worker_count = jobs.min(tasks.len()).max(1);
     let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(tasks)));
     let results = Arc::new(Mutex::new(Vec::<ProbeOutcome>::new()));
-    let hard_timeout = Duration::from_secs_f64(wall_timeout_s + 5.0);
+    let hard_timeout = Duration::from_secs_f64(wall_cap_s + 5.0);
 
     let mut handles = Vec::new();
     for _ in 0..worker_count {
@@ -1198,7 +1246,7 @@ fn main() {
         let ree = ree.clone();
         let assets_dir = assets_dir.clone();
         handles.push(std::thread::spawn(move || {
-            let mut worker = WorkerProc::spawn(&exe, &ree, &assets_dir, wall_timeout_s, want_diff);
+            let mut worker = WorkerProc::spawn(&exe, &ree, &assets_dir, wall_timeout_s, wall_cap_s, want_diff);
             loop {
                 let next = queue.lock().unwrap().pop_front();
                 let Some((mode, name, expected_total)) = next else {
@@ -1211,7 +1259,7 @@ fn main() {
                     Err(failed) => {
                         results.lock().unwrap().push(failed);
                         worker.kill();
-                        worker = WorkerProc::spawn(&exe, &ree, &assets_dir, wall_timeout_s, want_diff);
+                        worker = WorkerProc::spawn(&exe, &ree, &assets_dir, wall_timeout_s, wall_cap_s, want_diff);
                     }
                 }
             }
