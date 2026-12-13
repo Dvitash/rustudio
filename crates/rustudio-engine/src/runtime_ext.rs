@@ -8346,9 +8346,10 @@ fn content_size_now(w: &mut World, r: Ref) -> [f32; 2] {
 
 fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
     let d = w.d();
-    // A server has no window: its ScreenGuis lay out on 800 x 600 (Studio
-    // 0.747, REE gui_server).
-    let screen = if w.side == Side::Server {
+    // A play server has no window: its ScreenGuis lay out on 800 x 600
+    // (Studio 0.747, REE gui_server). Studio's edit DataModel, on the server
+    // side too, lays out on its view.
+    let screen = if w.side == Side::Server && w.mode != crate::runtime::RunMode::Edit {
         [800.0, 600.0]
     } else if w.input.view_size[0] > 0.0 {
         w.input.view_size
@@ -8820,9 +8821,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     if key == "TextBounds" && matches!(class, "TextLabel" | "TextButton" | "TextBox") {
         let t = {
             let mut w = world(lua)?;
-            // A server lays text out unmeasured: (0, 0) (Studio 0.747, REE
-            // gui_server, style_values, text_fit's --server note).
-            let t = if w.side == Side::Server { [0.0; 2] } else { text_bounds_read(&mut w, r) };
+            // A play server lays text out unmeasured: (0, 0) (Studio 0.747,
+            // REE gui_server, style_values, text_fit's --server note); the
+            // edit DataModel measures it.
+            let t = if w.side == Side::Server && w.mode != crate::runtime::RunMode::Edit { [0.0; 2] } else { text_bounds_read(&mut w, r) };
             // (what the script saw: a later layout that differs fires Changed)
             if w.text_listening.contains(&r) {
                 w.text_seen.insert(r, t);
@@ -13177,6 +13179,33 @@ mod tests {
             plain.Size = UDim2.fromScale(0, 1)
             assert(plain.AbsoluteSize.X == 0)
         "#).exec().unwrap();
+    }
+
+    /// Studio's edit DataModel is on the server side but has a view: its
+    /// ScreenGuis lay out on the view and measure their text. A play
+    /// server lays them out on 800 x 600 and measures none (REE
+    /// tools/parity/expected/server/gui_server.txt "StarterGui at once
+    /// screen 800 600", "bounds 0 0 false").
+    #[test]
+    fn only_a_play_server_lays_out_windowless() {
+        crate::gui::prime_text_measure();
+        let check = |mode: RunMode, want: &str| {
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(Document::new_place(), mode);
+            w.input.view_size = [1000.0, 700.0];
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            let got: String = rt.lua.load(r#"
+                local g = Instance.new("ScreenGui", game:GetService("StarterGui"))
+                local l = Instance.new("TextLabel", g)
+                l.Size = UDim2.fromScale(0.5, 0.5)
+                l.Text = "Hello"
+                return string.format("%d %d %s %s", g.AbsoluteSize.X, g.AbsoluteSize.Y, tostring(l.TextBounds.X > 0), tostring(l.TextFits))
+            "#).eval().unwrap();
+            assert_eq!(got, want, "{mode:?}");
+        };
+        check(RunMode::Edit, "1000 700 true true");
+        check(RunMode::Run, "800 600 false false");
     }
 
     /// Box reads and TextBounds of undrawn objects are kept across frames
