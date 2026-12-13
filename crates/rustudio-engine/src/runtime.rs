@@ -383,6 +383,11 @@ side {
     /// Last laid-out placement `[rel_x, rel_y, anchor_x, anchor_y]` of a GuiObject detached
     /// from a `LayerCollector` tree (Studio 0.747 `gui_detached` parity).
     pub kept_gui_pos: rustc_hash::FxHashMap<Ref, [f32; 4]>,
+    /// Server: the order instances came into the replicated containers in
+    /// play, which a joining client's lists follow (`note_rep_rank`,
+    /// `replicate::join_order`); the last one given.
+    pub rep_ranks: rustc_hash::FxHashMap<Ref, u64>,
+    rep_rank_last: u64,
     /// The game time (bits) and the placements, as `kept_gui_pos`, of a
     /// UIGridLayout / UIListLayout's items when the first of them left the
     /// GUI then: the layout isn't run again before the frame
@@ -1990,6 +1995,8 @@ impl World {
             realtime: false,
             display_command_as_4: false,
             kept_gui_pos: Default::default(),
+            rep_ranks: Default::default(),
+            rep_rank_last: 0,
             layout_left: Default::default(),
             equipped_fired: Default::default(),
             unequipped_fired: Default::default(),
@@ -2161,6 +2168,31 @@ impl World {
     }
 
     /// Notes a server change for replication (clients don't replicate back).
+    /// Server, in play: `r` has moved from under `old`. One that comes into
+    /// the replicated containers takes the next places in the order a
+    /// joining client lists them, its descendants after it as they stand; a
+    /// move within them keeps its place, one out of them gives it up
+    /// (`replicate::join_order`; REE loopback/child_order "Within", "Back").
+    pub(crate) fn note_rep_rank(&mut self, r: Ref, old: Ref) {
+        if self.side != Side::Server || self.mode == RunMode::Edit {
+            return;
+        }
+        let d = self.d();
+        let was_in = old.is_some() && d.dom.get_by_ref(old).is_some() && crate::replicate::replicated(d, old);
+        let now_in = crate::replicate::replicated(d, r);
+        if was_in == now_in || (!now_in && self.rep_ranks.is_empty()) {
+            return;
+        }
+        for s in d.subtree(r) {
+            if now_in {
+                self.rep_rank_last += 1;
+                self.rep_ranks.insert(s, self.rep_rank_last);
+            } else {
+                self.rep_ranks.remove(&s);
+            }
+        }
+    }
+
     pub fn record(&mut self, op: RepOp) {
         if self.side == Side::Server && self.has_peer {
             if let (Some(RepOp::Prop(r1, k1)), RepOp::Prop(r2, k2)) = (self.rep.last(), &op) {
@@ -5773,6 +5805,7 @@ fn set_parent_opts(
             }
         }
         if replicate {
+            w.note_rep_rank(r, old);
             w.record(RepOp::Parent(r));
         }
         w.dm().mark_tree(r);
@@ -9380,6 +9413,11 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         // (DeserializedDestroyInstanceItem),
         // not an unparent per descendant. Recorded before the Parent op so
         // the client still has the pair when it gets here.
+        if !w.rep_ranks.is_empty() {
+            for s in w.d().subtree(r) {
+                w.rep_ranks.remove(&s);
+            }
+        }
         w.record(RepOp::Destroy(r));
     }
     if matches!(class_str.as_str(), "PlayerGui" | "PlayerScripts" | "Translator") {
@@ -17553,6 +17591,7 @@ impl Runtime {
         world.dm().dom.detach_matching_children(workspace, |r| departing.contains(&r));
         for &r in parts {
             world.orphans.insert(r);
+            world.note_rep_rank(r, workspace);
             world.record(RepOp::Parent(r));
             world.dm().mark_tree(r);
             crate::spatial_grid::on_reparent(&self.lua, world.d(), r, Some(workspace), None);

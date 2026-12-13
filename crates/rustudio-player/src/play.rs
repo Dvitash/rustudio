@@ -2935,10 +2935,21 @@ impl Game {
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
+            let ranks = self
+                .with_side(Side::Server, |rt, _, _| rt.world_mut().map(|w| w.rep_ranks.clone()))
+                .flatten()
+                .unwrap_or_default();
             for &(idx, own, _, _) in &joining {
                 self.swap_client(idx);
                 if let Some(s) = self.play.as_mut() {
                     s.map.joined = true;
+                }
+                if !ranks.is_empty() {
+                    self.with_side(Side::Client, |rt, server, map| {
+                        if let (Some(server), Some(mut w)) = (server, rt.world_mut()) {
+                            replicate::join_order(&ranks, server, w.dm(), map);
+                        }
+                    });
                 }
                 let Some(at) = listed.iter().position(|&p| p == own).filter(|_| listed.len() > 1) else {
                     continue;
