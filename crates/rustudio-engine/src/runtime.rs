@@ -11768,11 +11768,12 @@ impl Runtime {
                         return Err(rt_err("cannot spawn non-suspended coroutine with arguments"));
                     }
                     if is_normal || matches!(status, ThreadStatus::Running | ThreadStatus::Error) {
-                        report_frames(
-                            lua,
-                            &mlua::Error::RuntimeError("cannot resume non-suspended coroutine".into()),
-                            thread_frames(lua, &th),
-                        );
+                        let frames = if status == ThreadStatus::Error && !is_normal {
+                            errored_thread_frames(lua, &th)
+                        } else {
+                            thread_frames(lua, &th)
+                        };
+                        report_frames(lua, &mlua::Error::RuntimeError("cannot resume non-suspended coroutine".into()), frames);
                     }
                     return Ok(th);
                 }
@@ -15162,6 +15163,22 @@ fn thread_frames(lua: &Lua, th: &Thread) -> Vec<(String, u32, Option<String>)> {
     tb.map(|s| s.lines().filter_map(parse_frame).collect()).unwrap_or_default()
 }
 
+/// Where an errored (dead) thread stood, as Studio reports it when something
+/// resumes it again: its entry frame is gone, so the frame the entry called
+/// loses its function name too (REE task_states "errored three deep spawn");
+/// a thread that died in its entry function keeps that one frame ("errored
+/// spawn").
+fn errored_thread_frames(lua: &Lua, th: &Thread) -> Vec<(String, u32, Option<String>)> {
+    let mut frames = thread_frames(lua, th);
+    if frames.len() > 1 {
+        frames.pop();
+        if let Some(last) = frames.last_mut() {
+            last.2 = None;
+        }
+    }
+    frames
+}
+
 fn thread_frames_state(lua: &Lua, thread: *mut mlua::ffi::lua_State) -> Vec<(String, u32, Option<String>)> {
     let _scope = rustudio_core::bench::scope("script_traceback");
     let tb = unsafe {
@@ -15744,7 +15761,7 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
             report_frames(
                 lua,
                 &mlua::Error::RuntimeError("cannot resume non-suspended coroutine".into()),
-                thread_frames(lua, th),
+                if costatus == ffi::LUA_COERR { errored_thread_frames(lua, th) } else { thread_frames(lua, th) },
             );
         }
         return;
