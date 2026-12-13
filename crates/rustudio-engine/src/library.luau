@@ -2845,10 +2845,13 @@ end
 -- the server made): what a Seat does for any Weld named SeatWeld
 -- added under it whose Part1 is a humanoid's body part: Occupant, SeatPart
 -- and Sit [verified: matches Roblox: the name "SeatWeld", IsA Weld].
+-- Sit first, then the seat's Occupant and the humanoid's SeatPart (REE
+-- loopback/seat_replication: a client hears "Changed Sit", then "seat
+-- Changed Occupant", then "Changed SeatPart").
 function __rs_seated(humanoid, seat)
+    humanoid.Sit = true
     __rs_set_raw(seat, "Occupant", humanoid)
     __rs_set_raw(humanoid, "SeatPart", seat)
-    humanoid.Sit = true
 end
 function __rs_unseat(humanoid, seat)
     if seat then

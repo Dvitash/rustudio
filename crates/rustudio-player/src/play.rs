@@ -454,17 +454,6 @@ impl HumPhaseEvents {
                     .and_then(|i| rustudio_engine::ltypes::enum_value(&rt.lua, i).ok())
                     .unwrap_or(Value::Nil)
             };
-            rt.fire(h, "StateChanged", vec![item(old), item(new)]);
-            match new {
-                State::Jumping => rt.fire(h, "Jumping", vec![Value::Boolean(true)]),
-                State::Freefall => rt.fire(h, "FreeFalling", vec![Value::Boolean(true)]),
-                _ => {}
-            }
-            if old == State::Freefall {
-                rt.fire(h, "FreeFalling", vec![Value::Boolean(false)]);
-            }
-            // The (active) events of held states: true on entering,
-            // false on leaving (Humanoid.FallingDown / GettingUp / Ragdoll).
             for (s, on) in [(old, false), (new, true)] {
                 match s {
                     State::Jumping => rt.fire(h, "Jumping", vec![Value::Boolean(on)]),
@@ -484,13 +473,8 @@ impl HumPhaseEvents {
                     }
                     _ => {}
                 }
-                // PlatformStanding reaches the client (its Animate) from
-                // the state; the side whose script set PlatformStand got it
-                // then (runtime_ext). A test place sets it on the server.
-                if client && s == State::PlatformStanding {
-                    rt.fire(h, "PlatformStanding", vec![Value::Boolean(on)]);
-                }
             }
+            rt.fire(h, "StateChanged", vec![item(old), item(new)]);
         }
         if let (Some(c), false) = (&self.seat_change, seat_fired) {
             seated(c.active);
