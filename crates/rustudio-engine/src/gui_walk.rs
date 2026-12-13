@@ -22,6 +22,64 @@ pub(super) fn constrain_font_size(size: f32, min: f32, max: f32) -> f32 {
     size.clamp(min, safe_font_size(max).max(min))
 }
 
+/// A text object's UIScale'd text size E in logical px, as Roblox sizes it:
+/// the TextSize floored into 1 ..= 100, times the accumulated UIScale in
+/// float32, floored to a whole px. A Roblox 0.747 client at device scale 1
+/// (RUR data/studio/whole/autosize-measure.json, layout-autotext-linefit@1x):
+/// SourceSans 14, 17 and 22 under UIScale 0.7 lay out 9, 11 and 15 px lines
+/// (TextBounds.Y 27 for three lines of 14, where 14 × 0.7 is 9.8), and 14
+/// under 0.715 (10.01) 10 px ones. A UIScale of 0 or NaN keeps the size.
+pub(super) fn scaled_text_size(text_size: f32, ui_scale: f32) -> f32 {
+    let whole = if text_size.is_finite() { text_size.floor().clamp(1.0, 100.0) } else { 1.0 };
+    if ui_scale > 0.0 && ui_scale.is_finite() {
+        (whole * ui_scale).floor()
+    } else {
+        whole
+    }
+}
+
+/// The size text `size` logical px (E, a UITextSizeConstraint's or
+/// TextScaled's pick) is laid out at, in logical px: E × the face's size
+/// multiplier (LegacyArial 1.5) × the device pixel scale, floored to whole
+/// device px. A line is that many device px tall (the same client at device
+/// scale 1.5, layout-autotext-linefit: those labels' lines are 13, 16 and 22
+/// device px, three lines of TextSize 14 under UIScale 0.7 26 logical px).
+/// epaint lays the glyphs out at the same whole device px size
+/// (`FontFace::studio_pixel_size`).
+pub(super) fn device_text_size(size: f32, multiplier: f32, pixels_per_point: f32) -> f32 {
+    let ppp = if pixels_per_point > 0.0 && pixels_per_point.is_finite() { pixels_per_point } else { 1.0 };
+    ((size as f64 * multiplier as f64 * ppp as f64 + 1e-9).floor() / ppp as f64) as f32
+}
+
+/// A TextBounds axis: the text's logical size rounded up to a whole logical
+/// px (a Roblox 0.747 client at device scale 1.5: three 22 device px lines
+/// read 59, not 58.667; RUR autosize-measure.json, layout-autotext-linefit).
+/// Sizes laid out in whole device px come back a float32 rounding off a whole
+/// logical px (39 px at 1.5 is 26.000002): within 0.001 px they are that px.
+pub(super) fn text_bound(size: f32) -> f32 {
+    let whole = (size - 1e-3).ceil();
+    if whole > 0.0 { whole } else { 0.0 }
+}
+
+/// The width text may take in a box `width` logical px wide, as Roblox
+/// wraps it: a line of W whole device px fits when W <= floor(box px) for
+/// plain text and TextScaled's size search, W <= ceil(box px) for rich text
+/// (RUR native/src/engine/text/measure.rs, layout-probe-autorich2/3/4: 340 of
+/// 340 boxes). A Roblox 0.747 client at device scale 1 (RUR
+/// autosize-measure.json, layout-autotext-linefit@1x s005) wraps "to unequip
+/// now", 70 px at 12 px, out of a 69.6 px box: four lines, not three. Half a
+/// device px over that whole width, so lines of whole device px compare
+/// safely against it; epaint keeps a Studio job's wrap width as given
+/// (fonts.rs `layout_internal`).
+pub(super) fn wrap_width(width: f32, ceil: bool, pixels_per_point: f32) -> f32 {
+    if !width.is_finite() {
+        return width;
+    }
+    let ppp = if pixels_per_point > 0.0 && pixels_per_point.is_finite() { pixels_per_point } else { 1.0 };
+    let px = width * ppp;
+    ((if ceil { px.ceil() } else { px.floor() }).max(0.0) + 0.5) / ppp
+}
+
 /// Measures TextScaled against a canvas without laying out the same
 /// single-line text again at every projected BillboardGui width.
 #[derive(Default)]
@@ -232,9 +290,7 @@ impl TextFitCache {
         Some(galley)
     }
 
-    fn layout(&mut self, ctx: &egui::Context, mut job: LayoutJob) -> Option<Arc<egui::Galley>> {
-        // epaint normalizes the wrapping width before it stores the layout.
-        job.wrap.max_width = job.wrap.max_width.round();
+    fn layout(&mut self, ctx: &egui::Context, job: LayoutJob) -> Option<Arc<egui::Galley>> {
         let ppp = ctx.pixels_per_point();
         let key = text_job_hash(&job, ppp.to_bits());
         if let Some(galley) = self
@@ -351,17 +407,17 @@ impl TextFitCache {
                         }
                     };
                     // epaint skips the wrapping loop when the paragraph advance
-                    // fits the rounded wrap width. No wrap fits a shorter height
+                    // fits the wrap width. No wrap fits a shorter height
                     // than the single row for this uniform text.
-                    (advance <= bounds.x.max(1.0).round() || single.y > bounds.y + 0.5).then_some((single, false))
+                    (advance <= wrap_width(bounds.x.max(1.0), false, ctx.pixels_per_point()) || single.y > bounds.y + 0.5)
+                        .then_some((single, false))
                 } else {
                     None
                 };
                 let (measured, mid_break) = if let Some(measured) = measured {
                     measured
                 } else {
-                    let mut job = build(mid, true);
-                    job.wrap.max_width = job.wrap.max_width.round();
+                    let job = build(mid, true);
                     let key = text_job_hash(&job, ());
                     if let Some((_, measure, broken)) = self.wrapped.get(key).filter(|(cached, _, _)| *cached == job) {
                         (*measure, *broken)
@@ -374,7 +430,7 @@ impl TextFitCache {
                         (measure, broken)
                     }
                 };
-                if !mid_break && measured.x <= bounds.x + 0.5 && measured.y <= bounds.y + 0.5 {
+                if !mid_break && measured.x <= wrap_width(bounds.x, false, ctx.pixels_per_point()) && measured.y <= bounds.y + 0.5 {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -2024,7 +2080,7 @@ impl Walk<'_, '_> {
         let max_vis = num(d, r, "MaxVisibleGraphemes", -1.0) as i32;
         let font = font_of(d, r);
         let legacy_scale = legacy_text_scale(&font);
-        let mut size = num(d, r, "TextSize", 14.0) * scale * legacy_scale;
+        let mut size = scaled_text_size(num(d, r, "TextSize", 14.0), scale);
         if let Some(c) = child_of_class(d, r, "UITextSizeConstraint") {
             size = constrain_font_size(
                 size,
@@ -2032,7 +2088,8 @@ impl Walk<'_, '_> {
                 num(d, c, "MaxTextSize", 100.0) * scale,
             );
         }
-        let size = safe_font_size(size);
+        let ppp = self.ctx.pixels_per_point();
+        let size = safe_font_size(device_text_size(size, legacy_scale, ppp));
         if text.is_empty() {
             return egui::vec2(0.0, size);
         }
@@ -2054,7 +2111,7 @@ impl Walk<'_, '_> {
                 if run.size.is_some() {
                     has_custom_size = true;
                 }
-                let mut rs = run.size.map(|s| s * scale * legacy_scale).unwrap_or(size);
+                let mut rs = run.size.map(|s| device_text_size(s * scale * legacy_scale, 1.0, ppp)).unwrap_or(size);
                 if run.smallcaps {
                     rs *= 0.78;
                 }
@@ -2084,18 +2141,18 @@ impl Walk<'_, '_> {
             f.line_height = Some(size * lh);
             job.append(shaped.as_ref(), 0.0, f);
         }
-        job.wrap.max_width = wrap.max(1.0);
+        job.wrap.max_width = wrap_width(wrap.max(1.0), rich, ppp);
         job.keep_trailing_whitespace = true;
         job.round_output_to_gui = false;
         let g = self.gui.text_fit.layout_now(self.ctx, job);
         let h = if has_custom_size && (lh - 1.0).abs() < 1e-4 {
-            g.rect.height().ceil()
+            text_bound(g.rect.height())
         } else {
-            text_rows_height(g.rows.len(), size, lh)
+            text_bound(text_rows_height(g.rows.len(), size, lh))
         };
         // PlaceholderText supplies line height for AutomaticSize.Y but does not
         // expand AutomaticSize.X past the TextBox's explicit container width.
-        egui::vec2(if is_placeholder { 0.0 } else { g.rect.width().ceil() }, h)
+        egui::vec2(if is_placeholder { 0.0 } else { text_bound(g.rect.width()) }, h)
     }
 
     fn content_size(&mut self, r: Ref, size: egui::Vec2, scale: f32, auto: u32, depth: usize) -> egui::Vec2 {
@@ -4083,10 +4140,11 @@ impl Walk<'_, '_> {
             }
         }
         let legacy_scale = legacy_text_scale(&font);
+        let ppp = self.ctx.pixels_per_point();
         let build = |size: f32, wrap: bool| -> LayoutJob {
             let mut job = LayoutJob::default();
             for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(&run_fonts) {
-                let mut rs = run.size.map(|s| s * ui_scale * legacy_scale).unwrap_or(size);
+                let mut rs = run.size.map(|s| device_text_size(s * ui_scale * legacy_scale, 1.0, ppp)).unwrap_or(size);
                 if run.smallcaps {
                     rs *= 0.78;
                 }
@@ -4118,8 +4176,10 @@ impl Walk<'_, '_> {
                 }
                 job.append(&run.text, 0.0, f);
             }
-            job.wrap.max_width = if wrap || truncate {
-                rect.width().max(1.0) + if truncate && !wrap { 0.5 } else { 0.0 }
+            job.wrap.max_width = if truncate && !wrap {
+                (rect.width().max(1.0) + 0.5).round()
+            } else if wrap || truncate {
+                wrap_width(rect.width().max(1.0), rich && !scaled, ppp)
             } else {
                 f32::INFINITY
             };
@@ -4147,7 +4207,7 @@ impl Walk<'_, '_> {
             job
         };
         let ctx = self.ctx;
-        let mut size = num(d, r, "TextSize", 14.0) * me.scale * legacy_text_scale(&font);
+        let mut size = scaled_text_size(num(d, r, "TextSize", 14.0), me.scale);
         if !scaled {
             if let Some(c) = tsc {
                 size = constrain_font_size(
@@ -4157,7 +4217,7 @@ impl Walk<'_, '_> {
                 );
             }
         }
-        size = safe_font_size(size);
+        size = safe_font_size(device_text_size(size, legacy_scale, ppp));
         let empty_runs = runs.iter().all(|run| run.text.is_empty());
         if empty_runs && !focused {
             return (Some([0.0, size]), size <= rect.height() + 0.5);
@@ -4180,7 +4240,7 @@ impl Walk<'_, '_> {
             };
             fitted = self.gui.text_fit.size(ctx, rect.size(), max, simple, line_height, has_custom_size, &build);
             if let Some(fitted) = fitted {
-                size = fitted;
+                size = device_text_size(fitted, 1.0, ppp);
                 if let Some(c) = tsc {
                     size = size.max(num(d, c, "MinTextSize", 1.0) * me.scale);
                 }
@@ -4508,15 +4568,17 @@ impl Walk<'_, '_> {
                 &text_down,
             );
         }
-        let full_w = galley.rect.width().ceil();
+        let full_w = text_bound(galley.rect.width());
         let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());
-        let full_h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
-            galley.rect.height().ceil()
+        // (TextFits compares the text as laid out; TextBounds reads it rounded up)
+        let raw_h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
+            galley.rect.height()
         } else {
             text_rows_height(galley.rows.len(), size, line_height)
         };
-        let fits = full_w <= rect.width() + 0.5 && full_h <= rect.height() + 0.5;
-        let (tb_w, tb_h) = if wrapped && !scaled && galley.rows.len() > 1 && full_h > rect.height() + 0.5 {
+        let full_h = text_bound(raw_h);
+        let fits = full_w <= rect.width() + 0.5 && raw_h <= rect.height() + 0.5;
+        let (tb_w, tb_h) = if wrapped && !scaled && galley.rows.len() > 1 && raw_h > rect.height() + 0.5 {
             // Studio's TextBounds on overflowing wrapped text measures only the
             // rows that fit vertically inside the box while TextFits is false.
             let mut fit_rows = 0usize;
@@ -4531,9 +4593,8 @@ impl Walk<'_, '_> {
                 let vis_w = galley.rows[..fit_rows]
                     .iter()
                     .map(|pr| pr.rect().width())
-                    .fold(0.0f32, f32::max)
-                    .ceil();
-                (vis_w, text_rows_height(fit_rows, size, line_height))
+                    .fold(0.0f32, f32::max);
+                (text_bound(vis_w), text_bound(text_rows_height(fit_rows, size, line_height)))
             } else {
                 (full_w, full_h)
             }
@@ -4808,7 +4869,7 @@ mod tests {
                                 let mid = (lo + hi) / 2;
                                 let g = ctx.fonts_mut(|fonts| fonts.layout_job(build(mid as f32, true)));
                                 let actual = g.size();
-                                if !has_mid_word_break(&g) && actual.x <= width + 0.5 && actual.y <= height + 0.5 {
+                                if !has_mid_word_break(&g) && actual.x <= wrap_width(width, false, 1.0) && actual.y <= height + 0.5 {
                                     lo = mid;
                                 } else {
                                     hi = mid;

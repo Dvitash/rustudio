@@ -5744,6 +5744,52 @@ fn build_measure_job(
     (job, has_custom_size)
 }
 
+/// A read's text layout (TextBounds, AutomaticSize, TextService) outside the
+/// walk: `text` as `build_measure_job` builds it, in the face the walk drew
+/// `font` with, else in Studio's own face for it loaded for reads
+/// (`StandaloneFonts`: a label whose font the walk has not drawn yet, read
+/// right after its FontFace was set, measured in a stand-in face before:
+/// RUR's tools/studio/measure-text.luau reads every font that way once
+/// GetTextBoundsAsync has loaded it), else in the walk's default face. At
+/// the walk's pixels per point (1 before any GUI frame). Also returns
+/// whether a rich run sets its own size. None with no face at all.
+fn read_layout(
+    text: &str,
+    ts: f32,
+    line_height: f32,
+    scale: f32,
+    legacy_scale: f32,
+    wrap: f32,
+    rich: bool,
+    font: &FaceKey,
+) -> Option<(Arc<egui::Galley>, bool)> {
+    if let Some((ctx, base_fam, base_em)) = exact_text_face(font) {
+        let (job, custom) = build_measure_job(
+            text, ts, line_height, scale, legacy_scale, wrap, rich, font,
+            |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (base_fam.clone(), base_em)),
+        );
+        return Some((measured_layout(ctx, job), custom));
+    }
+    {
+        let ppp = TEXT_CTX.get().map_or(1.0, |c| c.pixels_per_point());
+        let mut guard = STANDALONE_FONTS.lock().unwrap_or_else(|e| e.into_inner());
+        let sf = guard.get_or_insert_with(StandaloneFonts::new);
+        if let Some(base_fam) = sf.ensure_face(font) {
+            let (job, custom) = build_measure_job(
+                text, ts, line_height, scale, legacy_scale, wrap, rich, font,
+                |fk| (sf.ensure_face(fk).unwrap_or_else(|| base_fam.clone()), 1.0),
+            );
+            return Some((sf.fonts.with_pixels_per_point(ppp).layout_job(job), custom));
+        }
+    }
+    let (ctx, family, em) = text_face(font)?;
+    let (job, custom) = build_measure_job(
+        text, ts, line_height, scale, legacy_scale, wrap, rich, font,
+        |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (family.clone(), em)),
+    );
+    Some((measured_layout(ctx, job), custom))
+}
+
 /// Measures `text` for TextService:GetTextSize / GetTextBoundsAsync using the
 /// same egui font faces and LayoutJob as the GUI walk.
 pub fn measure_text_string(text: &str, text_size: f32, font: &FaceKey, frame_w: f32, rich: bool) -> [f32; 2] {
@@ -5752,37 +5798,9 @@ pub fn measure_text_string(text: &str, text_size: f32, font: &FaceKey, frame_w: 
     if text.is_empty() || (rich && content_text(text).is_empty()) {
         return [0.0, ts.ceil()];
     }
-    let wrap = if frame_w > 0.0 && frame_w.is_finite() { frame_w } else { f32::INFINITY };
-    // Prefer an exact face already registered in the GUI walk (covers cloud fonts).
-    if let Some((ctx, base_fam, base_em)) = exact_text_face(font) {
-        let (job, has_custom_size) = build_measure_job(
-            text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font,
-            |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (base_fam.clone(), base_em)),
-        );
-        let g = measured_layout(ctx, job);
-        let h = if has_custom_size { g.rect.height().ceil() } else { walk::text_rows_height(g.rows.len(), ts, 1.0).ceil() };
-        return [g.rect.width().ceil(), h];
-    }
-    // Load the exact Studio local font face on demand (also works before the first GUI frame).
-    {
-        let mut guard = STANDALONE_FONTS.lock().unwrap_or_else(|e| e.into_inner());
-        let sf = guard.get_or_insert_with(StandaloneFonts::new);
-        if let Some(base_fam) = sf.ensure_face(font) {
-            let (job, has_custom_size) = build_measure_job(
-                text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font,
-                |fk| (sf.ensure_face(fk).unwrap_or_else(|| base_fam.clone()), 1.0),
-            );
-            let g = sf.fonts.with_pixels_per_point(1.0).layout_job(job);
-            let h = if has_custom_size { g.rect.height().ceil() } else { walk::text_rows_height(g.rows.len(), ts, 1.0).ceil() };
-            return [g.rect.width().ceil(), h];
-        }
-    }
-    if let Some((ctx, family, em)) = text_face(font) {
-        let (job, has_custom_size) = build_measure_job(
-            text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font,
-            |_| (family.clone(), em),
-        );
-        let g = measured_layout(ctx, job);
+    let ppp = TEXT_CTX.get().map_or(1.0, |c| c.pixels_per_point());
+    let wrap = if frame_w > 0.0 && frame_w.is_finite() { walk::wrap_width(frame_w, rich, ppp) } else { f32::INFINITY };
+    if let Some((g, has_custom_size)) = read_layout(text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font) {
         let h = if has_custom_size { g.rect.height().ceil() } else { walk::text_rows_height(g.rows.len(), ts, 1.0).ceil() };
         return [g.rect.width().ceil(), h];
     }
@@ -5941,24 +5959,12 @@ pub(super) fn note_text_pass(ctx: &egui::Context) {
 /// reading it right after the object appeared (the title templates'
 /// EmitterSize scripts) gets the text's size, not a guess. Measured like the
 /// walk does (TextScaled fitted to the box, wrapping, UITextSizeConstraint),
-/// with the face the walk last used for this font, else the default face.
-/// None before the GUI has drawn any text.
+/// in the face `read_layout` picks (the walk's for this font, else Studio's
+/// own, else the default face). None before the GUI has drawn any text.
 pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> Option<[f32; 2]> {
     let _styled = enter_styled(d.id);
     let ctx = TEXT_CTX.get()?;
     let font = font_of(d, r);
-    let (family, em) = {
-        let m = TEXT_FACES.lock().unwrap_or_else(|e| e.into_inner());
-        let m = m.as_ref()?;
-        match m.get(&font) {
-            Some(f) => f.clone(),
-            None => m
-                .iter()
-                .find(|(_, (f, _))| *f == FontFamily::Proportional)
-                .or_else(|| m.iter().next())
-                .map(|(_, f)| f.clone())?,
-        }
-    };
     let text = text_prop(d, r, "Text");
     let rich = boolp(d, r, "RichText", false);
     let wrapped = boolp(d, r, "TextWrapped", false);
@@ -5966,22 +5972,20 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
     let line_height = num(d, r, "LineHeight", 1.0);
     let tsc = child_of_class(d, r, "UITextSizeConstraint");
     let legacy_scale = legacy_text_scale(&font);
-    let mut ts = num(d, r, "TextSize", 14.0) * ui_scale * legacy_scale;
+    let ppp = ctx.pixels_per_point();
+    let mut ts = walk::scaled_text_size(num(d, r, "TextSize", 14.0), ui_scale);
     if !scaled {
         if let Some(c) = tsc {
             ts = walk::constrain_font_size(ts, num(d, c, "MinTextSize", 1.0) * ui_scale, num(d, c, "MaxTextSize", 100.0) * ui_scale);
         }
     }
+    ts = walk::device_text_size(ts, legacy_scale, ppp);
     if text.is_empty() || (rich && content_text(&text).is_empty()) {
         return Some([0.0, ts]);
     }
     let layout = |ts: f32, wrap: bool| {
-        let max_w = if wrap { size[0].max(1.0) } else { f32::INFINITY };
-        let (job, has_custom_size) = build_measure_job(
-            &text, ts, line_height, ui_scale, legacy_scale, max_w, rich, &font,
-            |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (family.clone(), em)),
-        );
-        (measured_layout(ctx, job), has_custom_size)
+        let max_w = if wrap { walk::wrap_width(size[0].max(1.0), rich && !scaled, ppp) } else { f32::INFINITY };
+        read_layout(&text, ts, line_height, ui_scale, legacy_scale, max_w, rich, &font)
     };
     if scaled {
         let max = tsc.map(|c| num(d, c, "MaxTextSize", 100.0)).unwrap_or(100.0).min(100.0) * ui_scale.max(1.0);
@@ -5989,26 +5993,26 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
         let mut hi = (max.floor().max(1.0) as i32) + 1;
         while lo + 1 < hi {
             let mid = (lo + hi) / 2;
-            let (g, _) = layout(mid as f32, true);
+            let (g, _) = layout(mid as f32, true)?;
             let h = walk::text_rows_height(g.rows.len(), mid as f32, line_height);
-            if !walk::has_mid_word_break(&g) && g.size().x <= size[0] + 0.5 && h <= size[1] + 0.5 {
+            if !walk::has_mid_word_break(&g) && g.size().x <= walk::wrap_width(size[0], false, ppp) && h <= size[1] + 0.5 {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        ts = lo as f32;
+        ts = walk::device_text_size(lo as f32, 1.0, ppp);
         if let Some(c) = tsc {
             ts = ts.max(num(d, c, "MinTextSize", 1.0) * ui_scale);
         }
     }
-    let (g, has_custom_size) = layout(ts, wrapped || scaled);
+    let (g, has_custom_size) = layout(ts, wrapped || scaled)?;
     let h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
-        g.rect.height().ceil()
+        g.rect.height()
     } else {
         walk::text_rows_height(g.rows.len(), ts, line_height)
     };
-    Some([g.rect.width().ceil(), h])
+    Some([walk::text_bound(g.rect.width()), walk::text_bound(h)])
 }
 
 /// Exact face registered by the GUI walk for `font`.
@@ -6048,7 +6052,7 @@ impl walk::AutoText for FaceText {
         let rich = boolp(d, r, "RichText", false);
         let font = font_of(d, r);
         let legacy_scale = legacy_text_scale(&font);
-        let mut size = num(d, r, "TextSize", 14.0) * scale * legacy_scale;
+        let mut size = walk::scaled_text_size(num(d, r, "TextSize", 14.0), scale);
         if let Some(c) = child_of_class(d, r, "UITextSizeConstraint") {
             size = walk::constrain_font_size(
                 size,
@@ -6056,22 +6060,21 @@ impl walk::AutoText for FaceText {
                 num(d, c, "MaxTextSize", 100.0) * scale,
             );
         }
+        let ppp = TEXT_CTX.get().map_or(1.0, |c| c.pixels_per_point());
+        let size = walk::device_text_size(size, legacy_scale, ppp);
         if text.is_empty() || (rich && content_text(&text).is_empty()) {
             return egui::vec2(0.0, size);
         }
-        let Some((ctx, family, em)) = text_face(&font) else { return egui::vec2(0.0, size) };
         let lh = num(d, r, "LineHeight", 1.0);
-        let (job, has_custom_size) = build_measure_job(
-            &text, size, lh, scale, legacy_scale, wrap.max(1.0), rich, &font,
-            |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (family.clone(), em)),
-        );
-        let g = measured_layout(ctx, job);
+        let Some((g, has_custom_size)) = read_layout(&text, size, lh, scale, legacy_scale, walk::wrap_width(wrap.max(1.0), rich, ppp), rich, &font) else {
+            return egui::vec2(0.0, size);
+        };
         let h = if has_custom_size && (lh - 1.0).abs() < 1e-4 {
-            g.rect.height().ceil()
+            g.rect.height()
         } else {
             walk::text_rows_height(g.rows.len(), size, lh)
         };
-        egui::vec2(g.rect.width().ceil(), h)
+        egui::vec2(walk::text_bound(g.rect.width()), walk::text_bound(h))
     }
 }
 

@@ -376,7 +376,7 @@ fn layout_shaped_run(
         let glyph_id = skrifa::GlyphId::new(info.glyph_id);
         let cluster = info.cluster;
         let mut advance_width_px = if let Some(ys) = studio_y_scale {
-            FontFace::studio_advance_px(pos.x_advance, ys) * ctx.pixels_per_point
+            FontFace::studio_advance_px(pos.x_advance, ys)
         } else {
             pos.x_advance as f32 * px_scale
         };
@@ -398,7 +398,7 @@ fn layout_shaped_run(
                 FontFace::studio_advance_px(
                     space_info.advance_width_unscaled.0.round() as i32,
                     ys,
-                ) * ctx.pixels_per_point
+                )
             } else {
                 space_info.advance_width_unscaled.0 * px_scale
             };
@@ -462,7 +462,7 @@ fn layout_shaped_run(
                 .get(&fallback_key)
                 .map(|ff| {
                     let (fs, ys) = if let Some(ts) = ctx.studio_text_size {
-                        (ff.studio_em_size(ts), Some(ff.studio_y_scale(ts)))
+                        (ff.studio_em_size(ts, ctx.pixels_per_point), Some(ff.studio_y_scale(ts, ctx.pixels_per_point)))
                     } else {
                         (ctx.font_size, None)
                     };
@@ -477,7 +477,7 @@ fn layout_shaped_run(
                 FontFace::studio_advance_px(
                     glyph_info.advance_width_unscaled.0.round() as i32,
                     ys,
-                ) * ctx.pixels_per_point
+                )
             } else {
                 glyph_info.advance_width_unscaled.0 * fallback_metrics.px_scale_factor
             };
@@ -615,7 +615,7 @@ fn layout_section(
         studio_text_size,
         primary_font_key.and_then(|k| font.fonts_by_id.get(&k)),
     ) {
-        (Some(ts), Some(ff)) => ff.studio_em_size(ts),
+        (Some(ts), Some(ff)) => ff.studio_em_size(ts, pixels_per_point),
         _ => font_size,
     };
     let font_metrics = font.styled_metrics(pixels_per_point, primary_em_size, &format.coords);
@@ -681,7 +681,7 @@ fn layout_section(
             };
 
             let (eff_font_size, studio_y_scale) = if let Some(ts) = studio_text_size {
-                (font_face.studio_em_size(ts), Some(font_face.studio_y_scale(ts)))
+                (font_face.studio_em_size(ts, pixels_per_point), Some(font_face.studio_y_scale(ts, pixels_per_point)))
             } else if primary_font_key.is_some_and(|pk| pk != run.font_key)
                 && font_face.tweak().normalize_line_height
             {
@@ -1178,7 +1178,7 @@ fn replace_last_glyph_with_overflow_character(
             .get(&font_id)
             .map(|f| {
                 let (fs, ys) = if let Some(ts) = section.format.studio_text_size {
-                    (f.studio_em_size(ts), Some(f.studio_y_scale(ts)))
+                    (f.studio_em_size(ts, pixels_per_point), Some(f.studio_y_scale(ts, pixels_per_point)))
                 } else {
                     (font_size, None)
                 };
@@ -1196,7 +1196,7 @@ fn replace_last_glyph_with_overflow_character(
                 .first()
                 .and_then(|k| font.fonts_by_id.get(k)),
         ) {
-            (Some(ts), Some(ff)) => ff.studio_em_size(ts),
+            (Some(ts), Some(ff)) => ff.studio_em_size(ts, pixels_per_point),
             _ => font_size,
         };
         let mut font_face = font.fonts_by_id.get_mut(&font_id);
@@ -1209,7 +1209,6 @@ fn replace_last_glyph_with_overflow_character(
 
         let advance_width_px = if let Some(ys) = studio_ys {
             FontFace::studio_advance_px(glyph_info.advance_width_unscaled.0.round() as i32, ys)
-                * pixels_per_point
         } else {
             glyph_info.advance_width_unscaled.0 * font_face_metrics.px_scale_factor
         };

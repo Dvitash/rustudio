@@ -857,12 +857,22 @@ impl FontFace {
         self.row_height_per_em
     }
 
-    /// rustudio: FreeType 16.16 `y_scale` matching Studio's `FontSubsystem::setSize`
-    /// (`FT_SIZE_REQUEST_TYPE_REAL_DIM` with `hhea` metrics, `trunc(text_size) + 1`,
-    /// and `lineGap` compensation).
+    /// rustudio: the whole device-pixel size Studio lays text of `text_size`
+    /// logical px out at on a display of `pixels_per_point` (Roblox floors
+    /// the UIScale'd TextSize times the device scale: 14 at 1.5 is 21 px,
+    /// 9 at 1.5 is 13; the GUI walk hands over that size taken back to
+    /// logical px, `gui_walk.rs device_text_size`). At least 1.
     #[inline]
-    pub(crate) fn studio_y_scale(&self, text_size: f32) -> i64 {
-        let ts_int = (text_size as i32).max(1) as i64;
+    pub(crate) fn studio_pixel_size(text_size: f32, pixels_per_point: f32) -> i64 {
+        ((text_size * pixels_per_point + 1e-3).floor() as i64).max(1)
+    }
+
+    /// rustudio: FreeType 16.16 `y_scale` matching Studio's `FontSubsystem::setSize`
+    /// (`FT_SIZE_REQUEST_TYPE_REAL_DIM` with `hhea` metrics, the whole pixel
+    /// size `studio_pixel_size` + 1, and `lineGap` compensation).
+    #[inline]
+    pub(crate) fn studio_y_scale(&self, text_size: f32, pixels_per_point: f32) -> i64 {
+        let ts_int = Self::studio_pixel_size(text_size, pixels_per_point);
         let req_h_base = (ts_int + 1) << 6;
         let h_ad = self.hhea_asc_desc as i64;
         let h_tot = self.hhea_height as i64;
@@ -880,17 +890,18 @@ impl FontFace {
     }
 
     /// rustudio: effective em size in logical points for rasterizing glyphs at
-    /// Studio's `text_size` (derived from `studio_y_scale`).
+    /// Studio's `text_size` (derived from `studio_y_scale`, in device px, over
+    /// `pixels_per_point`).
     #[inline]
-    pub(crate) fn studio_em_size(&self, text_size: f32) -> f32 {
-        let y_scale = self.studio_y_scale(text_size);
+    pub(crate) fn studio_em_size(&self, text_size: f32, pixels_per_point: f32) -> f32 {
+        let y_scale = self.studio_y_scale(text_size, pixels_per_point);
         let em_26_6 = ((self.units_per_em as i64) * y_scale + 0x8000) >> 16;
-        ((em_26_6 as f32) / 64.0).max(1.0)
+        ((em_26_6 as f32) / 64.0).max(1.0) / pixels_per_point
     }
 
-    /// rustudio: convert a HarfBuzz/font-unit horizontal advance to whole logical
+    /// rustudio: convert a HarfBuzz/font-unit horizontal advance to whole device
     /// pixels using FreeType's `FT_MulFix` (to 26.6) and Studio's `(adv + 32) >> 6`
-    /// rounding.
+    /// rounding (`y_scale` from `studio_y_scale`, so already in device px).
     #[inline]
     pub(crate) fn studio_advance_px(unscaled: i32, y_scale: i64) -> f32 {
         let u = unscaled as i64;
