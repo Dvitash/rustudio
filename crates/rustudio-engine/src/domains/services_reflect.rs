@@ -308,6 +308,11 @@ fn type_table(lua: &Lua, t: &J, prop: bool) -> mlua::Result<Table> {
                 Some(s) => out.set("ScriptType", s)?,
                 None => {}
             }
+            // (a list of instances names its element class: Studio 0.747,
+            // reflection_members "Selection:Get … InstanceType=\"Instance\"")
+            if engine == "Instances" {
+                out.set("InstanceType", "Instance")?;
+            }
         }
     }
     out.set_readonly(true);
@@ -380,14 +385,20 @@ fn display(lua: &Lua, m: &J, with_category: bool) -> mlua::Result<Table> {
             d.set("Category", c)?;
         }
     }
+    // A deprecated member points at its proper-case name; a property already
+    // in proper case names none (Studio 0.747, reflection_members:
+    // "brickColor" -> "Use `BrickColor` instead.", Humanoid:LoadAnimation ->
+    // "Use `LoadAnimation` instead.", Debris.MaxItems none).
     if tags(m).contains(&"Deprecated") {
         if let Some(p) = m.get("PreferredDescriptor").and_then(|p| p["Name"].as_str()) {
             d.set("DeprecationMessage", format!("Use `{p}` instead."))?;
         } else if let Some(mname) = m["Name"].as_str() {
             let mut chars = mname.chars();
             if let Some(first) = chars.next() {
-                let pref: String = first.to_uppercase().chain(chars).collect();
-                d.set("DeprecationMessage", format!("Use `{pref}` instead."))?;
+                if m["MemberType"].as_str() != Some("Property") || first.is_lowercase() {
+                    let pref: String = first.to_uppercase().chain(chars).collect();
+                    d.set("DeprecationMessage", format!("Use `{pref}` instead."))?;
+                }
             }
         }
     }
@@ -627,6 +638,7 @@ fn class_table(lua: &Lua, d: &Dump, c: &J, exclude_display: bool) -> mlua::Resul
     let t = lua.create_table()?;
     let name = c["Name"].as_str().unwrap_or("");
     t.set("Name", name)?;
+    let tg = tags(c);
     if let Some(s) = c["Superclass"].as_str().filter(|s| *s != "<<<ROOT>>>") {
         t.set("Superclass", s)?;
     }
@@ -641,15 +653,25 @@ fn class_table(lua: &Lua, d: &Dump, c: &J, exclude_display: bool) -> mlua::Resul
         st.set_readonly(true);
         t.set("Subclasses", st)?;
     }
-    t.set("Serialized", true)?;
+    // (classes Studio does not write to a place: Studio 0.747, reflection
+    // "class LogService Display,Name,Permits,Superclass Instance nil")
+    if !NOT_SERIALIZED.contains(&name) {
+        t.set("Serialized", true)?;
+    }
     if !exclude_display {
         let disp = lua.create_table()?;
         disp.set("Category", "General")?;
+        if tg.contains(&"Deprecated") {
+            let replacement = DEPRECATED_CLASS_REPLACEMENTS.iter().find(|(c, _)| *c == name);
+            disp.set(
+                "DeprecationMessage",
+                replacement.map(|(_, r)| format!("Use `{r}` instead.")).unwrap_or_default(),
+            )?;
+        }
         disp.set_readonly(true);
         t.set("Display", disp)?;
     }
     let permits = lua.create_table()?;
-    let tg = tags(c);
     if tg.contains(&"Service") {
         permits.set("GetService", caps(lua, None)?)?;
     } else if !tg.contains(&"NotCreatable") {
@@ -660,6 +682,92 @@ fn class_table(lua: &Lua, d: &Dump, c: &J, exclude_display: bool) -> mlua::Resul
     t.set_readonly(true);
     Ok(t)
 }
+
+/// Whether a game script's ReflectionService lists `name`.
+fn class_visible(name: &str) -> bool {
+    HIDDEN_CLASSES.binary_search(&name).is_err()
+}
+
+/// Classes of the API dump a game script's ReflectionService does not list
+/// (GetClass nil, left out of GetClasses): measured in Studio 0.750 from a
+/// server Script, GetClasses() against every dump class (664 classes, 641
+/// of them Instances; 0.747 listed 660 / 637). Sorted for binary search.
+const HIDDEN_CLASSES: &[&str] = &[
+    "AccountService", "AchievementService", "ActivityHistoryEventService", "AnimatedImageService",
+    "AnimationFromVideoCreatorStudioService", "AnimationImportData", "AnimationStreamTrack", "AnnotationsService",
+    "AppAgeSignalsService", "AppHandle", "AppLifecycleObserverService", "AppRatingPromptService",
+    "AppStorageService", "AppUpdateService", "AssetCounterService", "AssetImportService", "AssetImportSession",
+    "AssetManagerService", "AssetQualityService", "AssetSoundEffect", "AudioFocusService", "AuroraScriptObject",
+    "AvatarAbilityRules", "AvatarChatService", "AvatarImportService", "AvatarSettings", "BackendReplicatedStorage",
+    "BackendServerScriptService", "BackendServerStorage", "BaseImportData", "BranchService", "Breakpoint",
+    "BugReporterService", "BulkImportService", "CSGDictionaryService", "CallingService", "CalloutService",
+    "ChangeHistoryStreamingService", "ChannelSelectorSoundEffect", "ClientStorageService", "CloudCRUDService",
+    "CloudClientService", "CloudExecutionService", "CloudLocalizationTable", "Collaborator", "CollaboratorsService",
+    "ConnectivityService", "CoreGui", "CorePackages", "CoreScript", "CoreScriptDebuggingManagerHelper",
+    "CoreScriptSyncService", "CreationDBService", "CrossDMScriptChangeListener", "CustomLog", "CustomSoundEffect",
+    "DataModelDiff", "DebugSettings", "DebuggablePluginWatcher", "DebuggerBreakpoint", "DebuggerConnection",
+    "DebuggerConnectionManager", "DebuggerLuaResponse", "DebuggerManager", "DebuggerUIService", "DebuggerVariable",
+    "DebuggerWatch", "DeferredAssetManagerService", "DesignFoundationsService", "DeviceDisplayService",
+    "DeviceIdService", "DisplayWakeLock", "DockWidgetPluginGui", "DraftsService", "DraggerService",
+    "EditableService", "EditorSourceService", "EventIngestService", "ExampleV2Service", "ExecutedRemoteCommand",
+    "ExperienceAuthService", "ExperienceService", "ExperienceStateCaptureService",
+    "ExperienceStateRecordingService", "ExplorerFilter", "ExplorerFilterAutocompleter",
+    "ExplorerServiceVisibilityService", "ExternalIdentityService", "FaceAnimatorService",
+    "FacialAgeEstimationService", "FacialAnimationRecordingService", "FacialAnimationStreamingServiceStats",
+    "FacialAnimationStreamingServiceV2", "FacialAnimationStreamingSubsessionStats", "FacsImportData",
+    "FileManagerService", "FileSyncReplicationService", "FlyweightService", "FriendsCallingInstance",
+    "FriendsCallingParticipant", "FriendsCallingService", "GameSettings", "GenericSettings", "GlobalSettings",
+    "GongService", "GroupImportData", "HarmonyService", "HeatmapQueryService", "HeatmapService",
+    "HiddenPlayerService", "HttpRequest", "IXPService", "ImageScreenCaptureService", "ImportSession",
+    "InputReplayService", "InstanceFileSyncService", "IntentService", "InternalMessagingService",
+    "InternalMessagingServiceVerifier", "JointImportData", "LanguageService", "LegacyStudioBridge",
+    "LinkingService", "LiveScriptingService", "LiveSyncService", "LocalDebuggerConnection", "LocalStorageService",
+    "LodDataEntity", "LodDataService", "LogReporterService", "LuaSettings", "LuauExpression",
+    "LuauExpressionService", "LuauScriptAnalyzerService", "MLModelDeliveryService", "MaterialGenerationService",
+    "MaterialImportData", "MeshImportData", "MessageBusConnection", "MessageBusService", "MetaBreakpoint",
+    "MetaBreakpointContext", "MetaBreakpointManager", "MultipleDocumentInterfaceInstance", "NetworkClient",
+    "NetworkServer", "NetworkSettings", "Noise", "NonReplicatedCSGDictionaryService", "OmniRecommendationsService",
+    "OutputLink", "PackageUIService", "ParabolaAdornment", "ParticipantHandle", "PartyEmulatorService",
+    "PausedState", "PausedStateBreakpoint", "PausedStateException", "PerformanceControlService", "PhysicsSettings",
+    "PinShortcutService", "PlaceAssetIdsService", "PlaceStatsService", "PlatformCloudStorageService",
+    "PlatformFriendsService", "PlatformLibraries", "Player", "PlayerDataRecord", "PlayerDataRecordConfig",
+    "PlayerEmulatorService", "PlayerHydrationService", "Plugin", "PluginAction", "PluginCapabilities",
+    "PluginConnection", "PluginConnectionService", "PluginDebugService", "PluginDragEvent", "PluginGui",
+    "PluginGuiService", "PluginManager", "PluginManagerInterface", "PluginMenu", "PluginMouse",
+    "PluginPolicyService", "PluginToolbar", "PluginToolbarButton", "ProceduralBehaviorSchedulerService",
+    "ProjectService", "QWidgetPluginGui", "RTAnimationTracker", "RbxAnalyticsService", "RealtimeMedia",
+    "RelativeGui", "RemoteCursorService", "RenderSettings", "RequestOrchestratorService",
+    "RibbonNotificationService", "RobloxPluginGuiService", "RobloxReplicatedStorage", "RobloxSerializableInstance",
+    "RobloxServerStorage", "RolloutValidation", "RolloutValidationService", "RomarkRbxAnalyticsService",
+    "RomarkService", "RootImportData", "RtMessagingService", "RuntimeContentService", "RuntimeScriptService",
+    "SafetyService", "ScriptChangeService", "ScriptCloneWatcher", "ScriptCloneWatcherHelper", "ScriptCommitService",
+    "ScriptDebugger", "ScriptDebuggerService", "ScriptDocument", "ScriptEditorService", "ScriptRegistrationService",
+    "ScriptRuntime", "ScriptScannerService", "SessionService", "SlimAnimationDataEntity",
+    "SlimAnimationReplicationService", "SlimDebugSettings", "SlimReplicationService", "SlimService",
+    "SmoothVoxelsUpgraderService", "SoundShimService", "StackFrame", "StandalonePluginScripts", "StartPageService",
+    "StateMachineDefinition", "Studio", "StudioActionOverride", "StudioAssetService", "StudioAttachment",
+    "StudioCallout", "StudioCameraService", "StudioCaptureService", "StudioData", "StudioDeviceEmulatorService",
+    "StudioDeviceSimulatorService", "StudioObjectBase", "StudioPublishService", "StudioScreenshotCapture",
+    "StudioScriptDebugEventListener", "StudioSdkService", "StudioService", "StudioUserService", "StudioWidget",
+    "StudioWidgetsService", "SystemThemeService", "TaskScheduler", "TeamCreateData", "TeamCreatePublishService",
+    "TeamCreateService", "TelemetryService", "TemporaryCageMeshProvider", "TemporaryScriptService",
+    "TestCoordinatorService", "TextureGenerationPartGroup", "TextureGenerationService",
+    "TextureGenerationUnwrappingRequest", "ThirdPartyUserService", "ThreadState", "ToastNotificationService",
+    "TracerService", "TrackerLodController", "TrackerStreamAnimation", "TutorialService", "UGCAvatarService",
+    "UnvalidatedAssetService", "UserGameSettings", "UserSettings", "UserStorageService", "VersionControlService",
+    "VideoDeviceInput", "VoxelBuffer", "WebSocketClient", "WebSocketService", "WebViewService",
+    "WindowProtocolService", "WrapContentProvider", "WrapDeformMeshProvider",
+];
+
+/// Classes reflected without Serialized (Studio 0.747, reflection and
+/// reflection_members: LogService, ReflectionService, EditableImage,
+/// CoreGui, Player).
+const NOT_SERIALIZED: &[&str] = &["CoreGui", "EditableImage", "LogService", "Player", "ReflectionService"];
+
+/// A deprecated class's named replacement; any other deprecated class
+/// carries an empty message (Studio 0.747, reflection: Glue "Use
+/// `WeldConstraint` instead.", BodyMover "").
+const DEPRECATED_CLASS_REPLACEMENTS: &[(&str, &str)] = &[("Glue", "WeldConstraint")];
 
 pub fn get_class_val(lua: &Lua, name_val: &Value, f: &Value) -> mlua::Result<Value> {
     let Some(name) = class_name_arg(lua, name_val)? else {
@@ -673,12 +781,21 @@ pub fn get_class_val(lua: &Lua, name_val: &Value, f: &Value) -> mlua::Result<Val
         return Ok(Value::Nil);
     };
     let opts = parse_filter(f, "ReflectionClassFilter", true)?;
-    if let Some(ref base) = opts.is_a {
+    if !listed(&name, &opts) {
+        return Ok(Value::Nil);
+    }
+    if let Some(base) = &opts.is_a {
         if !rustudio_core::doc::is_a(&name, base) {
             return Ok(Value::Nil);
         }
     }
     Ok(Value::Table(class_table(lua, d, c, opts.exclude_display)?))
+}
+
+/// Whether a class filter lists `name`: every dump class for an explicit
+/// Security set, else what the script's own capabilities show.
+fn listed(name: &str, opts: &FilterOpts) -> bool {
+    opts.security.is_some() || class_visible(name)
 }
 
 pub fn get_classes(lua: &Lua, f: &Value) -> mlua::Result<Value> {
@@ -687,8 +804,11 @@ pub fn get_classes(lua: &Lua, f: &Value) -> mlua::Result<Value> {
     let mut idx = 0usize;
     if let Some(d) = dump() {
         for c in &d.classes {
-            if let Some(ref base) = opts.is_a {
-                let cname = c["Name"].as_str().unwrap_or("");
+            let cname = c["Name"].as_str().unwrap_or("");
+            if !listed(cname, &opts) {
+                continue;
+            }
+            if let Some(base) = &opts.is_a {
                 if !rustudio_core::doc::is_a(cname, base) {
                     continue;
                 }
