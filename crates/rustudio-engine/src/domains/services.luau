@@ -12,9 +12,11 @@ local function svc(name) return game:GetService(name) end
 
 ------------------------------------------------------------ LogService / Logger
 -- Roblox LogService template rendering: `{{` -> `{`, `}}` -> `}`, `{key}` -> context[key].
--- Unclosed `{` or nested `{a{b}}` stays literal.
+-- Unclosed `{` or nested `{a{b}}` stays literal, up to its first `}`; with no
+-- context table the text is left as it is (REE tools/parity/expected/
+-- logservice_methods.txt "L04 x={a} {{a}} }}", "L09 {a{b}} {a {} a}b").
 local function render(template, context)
-	local has_ctx = type(context) == "table"
+	if type(context) ~= "table" then return template end
 	local out = {}
 	local idx = 1
 	local len = #template
@@ -31,11 +33,11 @@ local function render(template, context)
 					table.insert(out, string.sub(template, idx))
 					break
 				elseif inner_open and inner_open < close then
-					table.insert(out, string.sub(template, idx, inner_open - 1))
-					idx = inner_open
+					table.insert(out, string.sub(template, idx, close))
+					idx = close + 1
 				else
 					local key = string.sub(template, idx + 1, close - 1)
-					local v = if has_ctx then context[key] else nil
+					local v = context[key]
 					table.insert(out, if v == nil then string.sub(template, idx, close) else tostring(v))
 					idx = close + 1
 				end
@@ -406,15 +408,17 @@ function M.GetLogger(self, ...)
 end
 
 -- LogService:Error / Logger:Error throw a table, so they can't go through
--- the Rust call path (which turns errors into strings).
-do
-	local prev = LM.Error
-	LM.Error = function(self, ...)
+-- the Rust call path (which turns errors into strings); so does
+-- Log(MessageError) (REE tools/parity/expected/logservice_methods.txt
+-- "thrown log table L37 log 1").
+for _, kind in { "Error", "Log" } do
+	local prev = LM[kind]
+	LM[kind] = function(self, ...)
 		if (typeof(self) == "Instance" or typeof(self) == "Object") and (self.ClassName == "LogService" or self.ClassName == "Logger") then
-			return log_call(self, "Error", ...)
+			return log_call(self, kind, ...)
 		end
 		if prev then return prev(self, ...) end
-		fail("Error is not a valid member")
+		fail(kind .. " is not a valid member")
 	end
 end
 -- StarterGui:GetCore runs on the caller's thread (it yields while a

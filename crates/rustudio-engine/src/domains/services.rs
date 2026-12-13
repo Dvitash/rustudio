@@ -508,7 +508,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetLogHistory", "LogService"),
     ("GetLogger", "LogService"),
     ("Info", "LogService"),
-    ("Log", "LogService"),
     ("Output", "LogService"),
     ("RequestHttpResultApproved", "LogService"),
     ("RequestServerHttpResult", "LogService"),
@@ -615,6 +614,7 @@ pub const METHODS: &[(&str, &str)] = &[
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("Error", "LogService"),
     ("Error", "Logger"),
+    ("Log", "LogService"),
     ("GetLogHistoryAsync", "LogService"),
     ("GetCore", "StarterGui"),
     ("SavePlace", "DataModel"),

@@ -15939,11 +15939,16 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
                 w.output.push((Level::Info, format!("{mark}{text}  —  {path}:{line}")));
             }
             w.output.push((Level::Info, format!("{mark}Stack End")));
-        } else if frames.is_empty() {
+        } else if frames.is_empty() && msg.starts_with("attempt to call a ") {
             // No script frame (a legacy spawn of a value that is no
             // function): Studio prints the indent of an empty trace and no
             // Stack Begin / End (REE legacy_spawn_args).
             w.output.push((Level::Error, format!("{msg}\n    ")));
+        } else if frames.is_empty() {
+            // An engine function that raised with no script frame under it
+            // (task.spawn(error, …)): an empty trace (REE logservice
+            // "spawned-error … +2 lines", logservice_text "direct").
+            w.output.push((Level::Error, format!("{msg}\n    Stack Begin\n    Stack End")));
         } else {
             let mut combined = format!("{msg}\n    Stack Begin");
             for (path, line, func) in &frames {
