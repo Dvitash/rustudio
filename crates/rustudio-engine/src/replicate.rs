@@ -400,6 +400,9 @@ pub struct RepMap {
     pending_refs: rustc_hash::FxHashMap<Ref, Vec<(Ref, String)>>,
     /// Targets that arrived since the last flush of `pending_refs`.
     arrived: Vec<Ref>,
+    /// Client ObjectValues by the client copy their Value names: a copy the
+    /// server's destroy takes leaves them reading nil (`forget_value_refs`).
+    value_refs: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     /// Client Animator track slots that changed (crate::anim_replicate).
     anim_dirty: Vec<(Ref, usize)>,
     /// Server parts whose client copy the hand-over buffer moves (play.rs
@@ -1140,9 +1143,107 @@ fn remap_value(server: &Document, c: Ref, name: &str, v: Variant, map: &mut RepM
             if ct.is_none() && t.is_some() && replicated_for(server, t, map.for_player) {
                 map.pending_refs.entry(t).or_default().push((c, name.to_string()));
             }
+            if ct.is_some() && name == "Value" {
+                let holders = map.value_refs.entry(ct).or_default();
+                if !holders.contains(&c) {
+                    holders.push(c);
+                }
+            }
             Variant::Ref(ct)
         }
         other => other,
+    }
+}
+
+/// The copies a server's destroy takes that the client moved out of the
+/// tree go back to their server places first, between their server
+/// siblings (their old parent hearing them leave), so the client's destroy
+/// takes them in the server's order with the rest (REE tools/parity/
+/// known-loopback.json replication_client_moved "direct events: Direct
+/// Destroying, KeptDirect Destroying, ..."). Returns the client subtree the
+/// destroy takes.
+fn gather_moved(client: &Runtime, map: &RepMap, below: &[(Ref, Ref)], mut subtree: Vec<Ref>) -> Vec<Ref> {
+    let inside: rustc_hash::FxHashSet<Ref> = subtree.iter().copied().collect();
+    let mut moved: Vec<(Ref, Ref)> = Vec::new();
+    for &(s, sp) in below {
+        let (Some(&d), Some(&dp)) = (map.s2c.get(&s), map.s2c.get(&sp)) else { continue };
+        if !inside.contains(&d) && (inside.contains(&dp) || moved.iter().any(|m| m.0 == dp)) {
+            moved.push((d, dp));
+        }
+    }
+    if moved.is_empty() {
+        return subtree;
+    }
+    let mut parents: Vec<Ref> = Vec::new();
+    for &(d, dp) in &moved {
+        let old = client.world_mut().and_then(|w| w.d().dom.get_by_ref(d).map(|i| i.parent()));
+        let Some(old) = old else { continue };
+        if old == dp {
+            continue;
+        }
+        if old.is_some() {
+            let gone: Vec<Ref> = client.world_mut().map(|w| w.d().dom.descendants_of(d).map(|i| i.referent()).collect()).unwrap_or_default();
+            let ancestors: Vec<Ref> = client
+                .world_mut()
+                .map(|w| w.d().dom.ancestors_of(old).map(|i| i.referent()).collect())
+                .unwrap_or_default();
+            for a in ancestors {
+                for &g in &gone {
+                    client.fire(a, "DescendantRemoving", vec![client.inst(g)]);
+                }
+            }
+            client.fire(old, "ChildRemoved", vec![client.inst(d)]);
+        }
+        if let Some(mut w) = client.world_mut() {
+            w.dm().dom.transfer_within(d, dp);
+            subtree.extend(w.d().dom.descendants_of(d).map(|i| i.referent()));
+        }
+        if !parents.contains(&dp) {
+            parents.push(dp);
+        }
+    }
+    // (each touched list in the server's order, the client's own after)
+    for dp in parents {
+        let Some(sp) = map.c2s.get(&dp).copied() else { continue };
+        let Some(mut w) = client.world_mut() else { continue };
+        let Some(kids) = w.d().dom.get_by_ref(dp).map(|i| i.children().to_vec()) else { continue };
+        let mut order: Vec<Ref> = below
+            .iter()
+            .filter(|&&(_, p)| p == sp)
+            .filter_map(|&(s, _)| map.s2c.get(&s).copied())
+            .filter(|d| kids.contains(d))
+            .collect();
+        let rest: Vec<Ref> = kids.iter().copied().filter(|k| !order.contains(k)).collect();
+        order.extend(rest);
+        for &k in kids.iter().rev() {
+            w.dm().dom.transfer_within(k, Ref::none());
+        }
+        for k in order {
+            w.dm().dom.transfer_within(k, dp);
+        }
+        w.dm().mark_tree(dp);
+    }
+    subtree
+}
+
+/// A client's ObjectValue reads nil once the server destroys the instance
+/// it points at, with no Changed (the server's own keeps the destroyed
+/// instance: REE tools/parity/known-loopback.json replicated_values
+/// "client: rewritten ObjDoomed").
+fn forget_value_refs(client: &Runtime, map: &mut RepMap, gone: &[Ref]) {
+    if map.value_refs.is_empty() {
+        return;
+    }
+    let Some(mut w) = client.world_mut() else { return };
+    let key = ustr("Value");
+    for d in gone {
+        for holder in map.value_refs.remove(d).unwrap_or_default() {
+            if let Some(i) = w.dm().dom.get_by_ref_mut(holder) {
+                if i.properties.get(&key) == Some(&Variant::Ref(*d)) {
+                    i.properties.insert(key, Variant::Ref(Ref::none()));
+                }
+            }
+        }
     }
 }
 
@@ -2131,6 +2232,19 @@ fn apply_op(
                 }
             }
             let v = remap_value(server, c, &name, v, map);
+            // (a value naming what the client lacks reads nil there: rewritten
+            // from one it lacks to another, it changes nothing; REE loopback/
+            // replicated_values "existing heard 28 changes", no ObjServerOnly)
+            if let Variant::Ref(t) = v {
+                let same = client.world_mut().is_some_and(|w| match w.d().prop(c, &name) {
+                    Some(Variant::Ref(cur)) => cur == t,
+                    None => t.is_none(),
+                    _ => false,
+                });
+                if same {
+                    return;
+                }
+            }
             client.apply_prop(c, &name, v);
         }
         RepOp::Attr(r, name) => {
@@ -2233,6 +2347,7 @@ fn apply_op(
             // the calls go after the frame's replication, so a copy with one
             // still to come is only taken out of the tree, its connections kept
             // for the call.
+            let below = map.destroyed_trees.remove(&r);
             if let Some(hc) = map.hidden.remove(&r) {
                 map.hidden_client.remove(&hc);
                 map.retired.insert(r, hc);
@@ -2242,7 +2357,7 @@ fn apply_op(
                 return;
             };
             crate::runtime::domains::services::perf::net(true, false, 10);
-            let subtree: Vec<Ref> = client
+            let mut subtree: Vec<Ref> = client
                 .world_mut()
                 .map(|mut w| w.dm().subtree(c))
                 .unwrap_or_default();
@@ -2251,7 +2366,11 @@ fn apply_op(
                 .is_some_and(|w| w.d().dom.get_by_ref(c).is_some_and(|i| i.parent().is_some()));
             let called = |s: Ref| map.calls_in_flight.contains(&s) || map.held.iter().any(|h| h.2.inst == s);
             if in_tree && !subtree.iter().any(|d| map.c2s.get(d).is_some_and(|&s| called(s))) {
+                if let Some(below) = below {
+                    subtree = gather_moved(client, map, &below, subtree);
+                }
                 client.apply_destroy(c);
+                forget_value_refs(client, map, &subtree);
             } else {
                 client.apply_parent(c, Ref::none());
             }

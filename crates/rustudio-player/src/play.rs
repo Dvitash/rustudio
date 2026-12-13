@@ -4588,8 +4588,12 @@ impl Game {
     /// `dispatch` false: the change handlers wait for the clients' dispatch
     /// after their legacy queue (`receive_point`).
     fn replicate_with(&mut self, budgeted: bool, dispatch: bool) {
-        let (mut ops, mut requests) = match self.server_world() {
-            Some(w) => (std::mem::take(&mut w.rep), std::mem::take(&mut w.stream_requests)),
+        let (mut ops, mut requests, trees) = match self.server_world() {
+            Some(w) => (
+                std::mem::take(&mut w.rep),
+                std::mem::take(&mut w.stream_requests),
+                std::mem::take(&mut w.destroyed_trees),
+            ),
             None => return,
         };
         // (the remotes with calls not yet delivered, which a destroy waits
@@ -4624,6 +4628,7 @@ impl Game {
             let player = play.player;
             self.with_side_physics(Side::Client, |rt, server, map, physics| {
                 map.calls_in_flight = calls;
+                map.destroyed_trees.extend(trees);
                 if let Some(server) = server {
                     let immediate_len = ops.len();
                     if streaming {
@@ -4688,6 +4693,7 @@ impl Game {
             }
             self.with_side_physics(Side::Client, |rt, server, map, physics| {
                 map.calls_in_flight = calls.clone();
+                map.destroyed_trees.extend(trees.iter().map(|(k, v)| (*k, v.clone())));
                 if let Some(server) = server {
                     let immediate_len = c_ops.len();
                     if streaming {

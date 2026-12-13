@@ -388,6 +388,11 @@ side {
     /// `replicate::join_order`); the last one given.
     pub rep_ranks: rustc_hash::FxHashMap<Ref, u64>,
     rep_rank_last: u64,
+    /// Server: what a destroy in the replicated containers took below the
+    /// instance, each with its parent then, in its parent's order: a
+    /// client destroys its copies in that order, the ones it moved out of
+    /// the tree too (`replicate`, RepOp::Destroy).
+    pub destroyed_trees: rustc_hash::FxHashMap<Ref, Vec<(Ref, Ref)>>,
     /// The game time (bits) and the placements, as `kept_gui_pos`, of a
     /// UIGridLayout / UIListLayout's items when the first of them left the
     /// GUI then: the layout isn't run again before the frame
@@ -1997,6 +2002,7 @@ impl World {
             kept_gui_pos: Default::default(),
             rep_ranks: Default::default(),
             rep_rank_last: 0,
+            destroyed_trees: Default::default(),
             layout_left: Default::default(),
             equipped_fired: Default::default(),
             unequipped_fired: Default::default(),
@@ -9533,6 +9539,12 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         if !w.rep_ranks.is_empty() {
             for s in w.d().subtree(r) {
                 w.rep_ranks.remove(&s);
+            }
+        }
+        if w.side == Side::Server && w.has_peer && crate::replicate::replicated(w.d(), r) {
+            let below: Vec<(Ref, Ref)> = w.d().dom.descendants_of(r).skip(1).map(|i| (i.referent(), i.parent())).collect();
+            if !below.is_empty() {
+                w.destroyed_trees.insert(r, below);
             }
         }
         w.record(RepOp::Destroy(r));
