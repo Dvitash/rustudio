@@ -3396,6 +3396,8 @@ impl Game {
                     .set_velocity(root, Vec3::new(dir.x * speed, v.y, dir.z * speed));
             }
         }
+        let mut told_clients = false;
+        let active = self.play.as_ref().map_or(0, |s| s.active_client);
         for (h, reached, side) in finished {
             if let Some(s) = self.play.as_mut() {
                 s.game.walks.remove(&h);
@@ -3406,6 +3408,22 @@ impl Game {
                 }
                 rt.fire(h, "MoveToFinished", vec![Value::Boolean(reached)])
             });
+            if side != Side::Server {
+                continue;
+            }
+            // A client's copy of a server's Humanoid hears its walk end too
+            // (REE tools/parity/expected/loopback/humanoid_replication.txt
+            // "client: anchored MoveToFinished (true)").
+            let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
+            for idx in 0..client_count {
+                self.swap_client(idx);
+                told_clients = true;
+                let Some(ch) = self.play.as_ref().and_then(|s| s.map.s2c.get(&h).copied()) else { continue };
+                self.with_side(Side::Client, |rt, _, _| rt.fire(ch, "MoveToFinished", vec![Value::Boolean(reached)]));
+            }
+        }
+        if told_clients {
+            self.swap_client(active);
         }
 
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
