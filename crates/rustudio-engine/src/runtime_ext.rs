@@ -11279,7 +11279,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 cvx: 0,
                 initial: Vec3::ONE,
             };
-            let (lo, hi) = QueryGrid::filed_box(&probe_part).unwrap_or_else(|| part_aabb(&probe_part));
+            // The walk's box: the part's world box grown by 0.01 studs a side
+            // (REE grid_levels "query GetPartsInPart": 7.5 studs long walks
+            // from level 0, 8 from level 1).
+            let (lo, hi) = {
+                let (lo, hi) = part_aabb(&probe_part);
+                (lo - Vec3::splat(0.01), hi + Vec3::splat(0.01))
+            };
             let params = arg(args, 2);
             let filter = match params {
                 Value::Nil => default_params_filter(lua),
