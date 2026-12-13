@@ -26,9 +26,19 @@ const SCRIPTABLE_FOCUS_AHEAD: f32 = 20.0;
 /// script set it to (probe T24X_focus: Focus set 10 ahead at Heartbeat reads 20
 /// ahead at the next frame's first render step; CameraRelative turns the root
 /// toward it, `hum_face_camera`). Other camera types keep theirs (the camera
-/// scripts set it every frame).
+/// scripts set it every frame). A client with no character keeps the Focus a
+/// script wrote (REE camera_interpolate, no character: "focus as written
+/// true" three frames on).
 pub(super) fn scriptable_camera_focus(cd: &mut Document) {
     let Some(ws) = cd.workspace() else { return };
+    let has_character = cd.find_child(cd.dom.root_ref(), "Players").is_some_and(|players| {
+        cd.dom.get_by_ref(players).is_some_and(|p| {
+            p.children().iter().any(|&pl| matches!(cd.prop(pl, "Character"), Some(Variant::Ref(c)) if cd.exists(c)))
+        })
+    });
+    if !has_character {
+        return;
+    }
     let cam = match cd.prop(ws, "CurrentCamera") {
         Some(Variant::Ref(r)) if cd.exists(r) => r,
         _ => match cd.find_child(ws, "Camera") {
