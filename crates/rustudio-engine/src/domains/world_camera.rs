@@ -57,6 +57,10 @@ struct CamState {
     start_cam: Option<Ref>,
     screened: HashSet<Ref>,
     near_01: HashSet<Ref>,
+    /// Cameras the engine made because the CurrentCamera was destroyed or
+    /// left the Workspace: with no screen they read 800 x 600 (a nil write's
+    /// replacement reads 1 x 1; Studio 0.747, REE camera_headless).
+    replaced: HashSet<Ref>,
     /// (FieldOfView float32 bits, exact radians in float32)
     radians: HashMap<Ref, (u32, f32)>,
     rolls: HashMap<Ref, f32>,
@@ -103,7 +107,8 @@ fn near_plane(lua: &Lua, cam: Ref) -> mlua::Result<f32> {
 
 fn viewport_raw(lua: &Lua, cam: Ref) -> mlua::Result<(f32, f32)> {
     if !has_screen(lua, cam)? {
-        return Ok((1.0, 1.0));
+        let replaced = with_cams(lua, |st| st.replaced.contains(&cam))?;
+        return Ok(if replaced { (800.0, 600.0) } else { (1.0, 1.0) });
     }
     let v = world(lua)?.input.view_size;
     if v[0] > 0.0 && v[1] > 0.0 {
@@ -888,6 +893,7 @@ pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
     for r in freed {
         st.screened.remove(r);
         st.near_01.remove(r);
+        st.replaced.remove(r);
         st.radians.remove(r);
         st.rolls.remove(r);
         st.interp.remove(r);
@@ -952,18 +958,23 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
 }
 
 fn replenish_camera(lua: &Lua) -> mlua::Result<()> {
-    let (ws, cam, made) = {
+    let (ws, cam, made, replaced) = {
         let mut w = world(lua)?;
         let d = w.dm();
         let Some(ws) = d.workspace() else { return Ok(()) };
+        // (a CurrentCamera that was there but went, not one written nil)
+        let had = refp(d, ws, "CurrentCamera").is_some();
         let Some((cam, made)) = d.replenish_camera() else { return Ok(()) };
         if made {
             d.mark_tree(cam);
         }
         d.mark_prop(ws, rbx_dom_weak::ustr("CurrentCamera"));
-        (ws, cam, made)
+        (ws, cam, made, had)
     };
     if made {
+        if replaced {
+            with_cams(lua, |st| st.replaced.insert(cam))?;
+        }
         fire_parent_signals(lua, cam, Ref::none(), ws, vec![cam])?;
     }
     notify_prop_in(lua, ws, "CurrentCamera");
