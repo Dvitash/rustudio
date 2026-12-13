@@ -610,6 +610,43 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             return Ok(true);
         }
     }
+    // Ranges a numeric write is clamped to (REE api_747 "ranges",
+    // "ranges-2d": TimeScale -1 -> 0, 7 -> 1; Brightness 1e9 -> 10000;
+    // FlipbookSizeY 100000 -> 64; Rate -5 stays).
+    let range = match key {
+        "TimeScale" if rustudio_core::doc::is_a(class, "ParticleEmitter") || class == "ParticleEmitter2D" => Some((0.0, 1.0, false)),
+        "Blend" if class == "ParticleEmitter2D" => Some((0.0, 1.0, false)),
+        "Brightness" if class == "ParticleEmitter2D" => Some((0.0, 10000.0, false)),
+        "FlipbookSizeX" | "FlipbookSizeY" if class == "ParticleEmitter2D" => Some((1.0, 64.0, true)),
+        _ => None,
+    };
+    if let Some((lo, hi, int)) = range {
+        let n = match value {
+            Value::Integer(i) => Some(*i as f64),
+            Value::Number(n) => Some(*n),
+            _ => None,
+        };
+        if let Some(n) = n {
+            let v = if int {
+                Variant::Int32(crate::runtime::roblox_i32(n).clamp(lo as i32, hi as i32))
+            } else {
+                Variant::Float32((n as f32).clamp(lo as f32, hi as f32))
+            };
+            store_prop(lua, r, key, v)?;
+            lua.remove_app_data::<EditStepCache>();
+            return Ok(true);
+        }
+    }
+    // (each end of an InputBinding's Deadzone within [0, 1]: REE api_747
+    // "ranges-deadzone ... NumberRange.new(2, 3) -> 1 1", "(-3, 0.5) -> 0 0.5")
+    if key == "Deadzone" && class == "InputBinding" {
+        if let Ok(Variant::NumberRange(nr)) = lua_to_variant(key, value, VariantType::NumberRange, None, None) {
+            let v = rbx_dom_weak::types::NumberRange::new(nr.min.clamp(0.0, 1.0), nr.max.clamp(0.0, 1.0));
+            store_prop(lua, r, key, Variant::NumberRange(v))?;
+            lua.remove_app_data::<EditStepCache>();
+            return Ok(true);
+        }
+    }
     if let Some(s) = stored(class, key) {
         let existing = world(lua)?.d().prop(r, key);
         let en = (!s.3.is_empty()).then_some(s.3);
