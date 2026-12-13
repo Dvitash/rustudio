@@ -22288,6 +22288,50 @@ mod weld_offset_tests {
         assert_eq!(line(&out, "RENDER_STEP"), "true 0 true 1 1", "{out:?}");
     }
 
+    /// A server's Humanoid with no root part takes damage as a client's does
+    /// (REE tools/parity/expected/humanoid_damage.txt, one file for both
+    /// modes: "damage inf", "damage negative", "Health = -5", "events damage
+    /// at 0"): TakeDamage is not clamped and heals past MaxHealth, a Health
+    /// write clamps to [0, MaxHealth], and Died never fires.
+    #[test]
+    fn rootless_humanoid_damage_is_unclamped_and_never_dies() {
+        let mut d = Document::new_place();
+        let ws = d.find_child(d.dom.root_ref(), "Workspace").unwrap();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Bandit"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid").with_name("Humanoid"));
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Test").with_property(
+                "Source",
+                r#"
+                local h = workspace.Bandit.Humanoid
+                local died = 0
+                h.Died:Connect(function() died += 1 end)
+                h:TakeDamage(math.huge)
+                local inf = h.Health == -math.huge
+                h.Health = 100
+                h:TakeDamage(-50)
+                local healed = h.Health
+                h.Health = -5
+                local clamped = h.Health
+                h:TakeDamage(10)
+                print("HUM", inf, healed, clamped, h.Health, died)
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.dispatch();
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        assert_eq!(line(&w.output, "HUM"), "true 150 0 -10 0", "{:?}", w.output);
+        assert!(w.died.is_empty());
+    }
+
     #[test]
     fn inspect_player_from_user_id_with_ctx_fires_request_or_falls_back() {
         let mut d = Document::empty();
