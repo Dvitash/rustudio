@@ -3680,6 +3680,18 @@ local function set_state(a, v)
     end
     fire(a, "StateChanged", v)
 end
+-- A held action under `root` (or `root` itself) releases now: its context or
+-- itself is being destroyed (runtime.rs Destroy), while its connections still hear it.
+__rs_ias_release_under = function(root)
+    local held = {}
+    for a, s in action_state do
+        if s ~= zero_of(a.Type) and (a == root or a:IsDescendantOf(root)) then held[#held + 1] = a end
+    end
+    for _, a in held do
+        action_press[a] = nil
+        set_state(a, zero_of(a.Type))
+    end
+end
 -- A replay reads the recorded state without firing another input edge.
 -- An action first pressed after this frame has no entry yet.
 local replay_actions

@@ -9552,6 +9552,14 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             )));
         }
     }
+    // A held InputAction releases as its context or itself is destroyed,
+    // before Destroy drops the connections (REE input_action_resets
+    // "destroy-ctx: destroy-ctx Released | ... StateChanged boolean:false").
+    if matches!(class_str.as_str(), "InputContext" | "InputAction") {
+        if let Ok(release) = lua.globals().get::<mlua::Function>("__rs_ias_release_under") {
+            release.call::<()>(inst_value(lua, r)?)?;
+        }
+    }
     {
         let mut w = world(lua)?;
         w.fire(r, "Destroying", vec![]);
