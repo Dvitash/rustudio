@@ -438,6 +438,16 @@ struct HumPhaseEvents {
 impl HumPhaseEvents {
     fn fire(&self, rt: &Runtime, h: Option<Ref>, seat: Option<Ref>, client: bool) {
         let Some(h) = h else { return };
+        let seated = |active: bool| {
+            let part = if active { seat.map(|s| rt.inst(s)).unwrap_or(Value::Nil) } else { Value::Nil };
+            rt.fire(h, "Seated", vec![Value::Boolean(active), part]);
+        };
+        let mut seat_fired = false;
+        // A move's own events, the old state's leaving one before the new
+        // state's entering one, then StateChanged (REE humanoid_jump
+        // "Jumping (false) / FreeFalling (true) / StateChanged
+        // (Jumping,Freefall)"; loopback/seat_replication "Seated true ... /
+        // State Running Seated").
         for &(old, new) in &self.state_changes {
             let item = |s: State| {
                 LEnumItem::from_name("HumanoidStateType", s.enum_name())
@@ -456,8 +466,23 @@ impl HumPhaseEvents {
             // The (active) events of held states: true on entering,
             // false on leaving (Humanoid.FallingDown / GettingUp / Ragdoll).
             for (s, on) in [(old, false), (new, true)] {
-                if matches!(s, State::FallingDown | State::GettingUp | State::Ragdoll) {
-                    rt.fire(h, s.enum_name(), vec![Value::Boolean(on)]);
+                match s {
+                    State::Jumping => rt.fire(h, "Jumping", vec![Value::Boolean(on)]),
+                    State::Freefall => rt.fire(h, "FreeFalling", vec![Value::Boolean(on)]),
+                    // The (active) events of held states: true on entering,
+                    // false on leaving (Humanoid.FallingDown / GettingUp / Ragdoll).
+                    State::FallingDown | State::GettingUp | State::Ragdoll => {
+                        rt.fire(h, s.enum_name(), vec![Value::Boolean(on)])
+                    }
+                    // PlatformStanding reaches the client (its Animate) from
+                    // the state; the side whose script set PlatformStand got it
+                    // then (runtime_ext). A test place sets it on the server.
+                    State::PlatformStanding if client => rt.fire(h, "PlatformStanding", vec![Value::Boolean(on)]),
+                    State::Seated if self.seat_change.as_ref().is_some_and(|c| c.active == on) && !seat_fired => {
+                        seated(on);
+                        seat_fired = true;
+                    }
+                    _ => {}
                 }
                 // PlatformStanding reaches the client (its Animate) from
                 // the state; the side whose script set PlatformStand got it
@@ -467,13 +492,8 @@ impl HumPhaseEvents {
                 }
             }
         }
-        if let Some(c) = &self.seat_change {
-            let part = if c.active {
-                seat.map(|s| rt.inst(s)).unwrap_or(Value::Nil)
-            } else {
-                Value::Nil
-            };
-            rt.fire(h, "Seated", vec![Value::Boolean(c.active), part]);
+        if let (Some(c), false) = (&self.seat_change, seat_fired) {
+            seated(c.active);
         }
         if let Some((ev, sp)) = self.move_event {
             rt.fire(h, ev, vec![Value::Number(sp as f64)]);
