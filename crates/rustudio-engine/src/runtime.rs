@@ -7724,7 +7724,10 @@ fn newindex_routed(
                         .class_of(c)
                         .is_some_and(|cls| doc::is_a(&cls, "Camera"));
                     if !is_cam {
-                        return Err(rt_err("Unable to assign property CurrentCamera. Camera expected, got Instance"));
+                        // (REE camera_current "assign Part false Expected
+                        // Camera got Part for Workspace.CurrentCamera.")
+                        let got = world(lua)?.d().class_of(c).map(|c| c.to_string()).unwrap_or_default();
+                        return Err(rt_err(format!("Expected Camera got {got} for Workspace.CurrentCamera.")));
                     }
                     c
                 }
