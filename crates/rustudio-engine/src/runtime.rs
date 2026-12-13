@@ -3298,7 +3298,7 @@ fn method_fn(
             });
             checked(lua, r)
         })?;
-        let f = crate::cmeta::method(lua, cache_key, Some(check), Some(imp), None)?;
+        let f = crate::cmeta::instance_method(lua, cache_key, Some(check), Some(imp))?;
         cache(lua)?.methods.insert((base, cache_key), f.clone());
         return Ok(f);
     }
@@ -3310,7 +3310,7 @@ fn method_fn(
         signal_timing::flush_immediate(lua);
         r
     })?;
-    let f = crate::cmeta::method(lua, cache_key, Some(raw), None, None)?;
+    let f = crate::cmeta::instance_method(lua, cache_key, Some(raw), None)?;
     cache(lua)?.methods.insert((base, cache_key), f.clone());
     Ok(f)
 }
@@ -3340,7 +3340,7 @@ fn lua_method_fn(
         )
     })?;
     let imp: Option<Function> = lua_methods(lua)?.get(name)?;
-    let f = crate::cmeta::method(lua, cache_key, Some(check), imp, None)?;
+    let f = crate::cmeta::instance_method(lua, cache_key, Some(check), imp)?;
     cache(lua)?.methods.insert((base, cache_key), f.clone());
     Ok(f)
 }
