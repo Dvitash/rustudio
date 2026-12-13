@@ -2846,13 +2846,16 @@ fn set(lua: &Lua, (me, key, value): (Value, String, Value)) -> mlua::Result<bool
                 Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
                 _ => 0.0,
             };
+            // In float32, as Studio stores it: a looped write wraps with the
+            // clip's float length (4.3 on a 4.3 s clip reads 0, -0.3 reads 4),
+            // an unlooped one clamps to it (REE tools/parity/expected/animation_writes.txt).
             st.time = match st.seq.as_ref() {
                 // Preserve requested seek position while the KeyframeSequence is
                 // still decoding so mirrored/replicated tracks don't reset to 0.
                 None => v.max(0.0),
                 Some(seq) if seq.length <= 0.0 => v as f32 as f64,
-                Some(seq) if st.looped => v.rem_euclid(seq.length),
-                Some(seq) => v.clamp(0.0, seq.length),
+                Some(seq) if st.looped => f64::from((v as f32).rem_euclid(seq.length as f32)),
+                Some(seq) => f64::from((v as f32).clamp(0.0, seq.length as f32)),
             };
             st.start_at_end = false;
             st.play_gen = st.play_gen.wrapping_add(1);
