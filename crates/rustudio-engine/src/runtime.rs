@@ -3271,12 +3271,19 @@ fn validate_prop_changed_signal(lua: &Lua, r: Ref, class: &str, p: &str) -> mlua
         return Err(rt_err(format!("{p} is not a valid property name.")));
     }
     security::index_hook(lua, r, p)?;
-    // (Sound.Pitch signals under its own name, before PlaybackSpeed: REE
-    // sound_pitch "signals Pitch,PlaybackSpeed")
+    Ok(prop_signal_canon(class, p, desc.map(|(c, _, _)| c)).to_string())
+}
+
+/// The name GetPropertyChangedSignal(`p`)'s signal is keyed by (after
+/// "Changed:"), given `p`'s canonical property name: that name, except
+/// Sound.Pitch, which signals under its own name before PlaybackSpeed (REE
+/// sound_pitch "signals Pitch,PlaybackSpeed"). The namecall fast path
+/// (runtime_routes) keys by it too.
+fn prop_signal_canon<'a>(class: &str, p: &'a str, canon: Option<&'a str>) -> &'a str {
     if p == "Pitch" && class == "Sound" {
-        return Ok("Pitch".to_string());
+        return p;
     }
-    Ok(desc.map_or(p, |(c, _, _)| c).to_string())
+    canon.unwrap_or(p)
 }
 
 

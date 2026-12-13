@@ -1842,7 +1842,7 @@ unsafe fn fast_namecall(
                                         if !is_prop {
                                             return None;
                                         }
-                                        let canon = desc.map_or(prop, |(c, _, _)| c);
+                                        let canon = prop_signal_canon(cls, prop, desc.map(|(c, _, _)| c));
                                         let mut buf = String::with_capacity(8 + canon.len());
                                         buf.push_str("Changed:");
                                         buf.push_str(canon);
