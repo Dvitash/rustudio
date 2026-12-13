@@ -1010,6 +1010,22 @@ impl Game {
         }
     }
 
+    /// Unequipped on the server's tool now, and on the client's copy once
+    /// the move that unequipped it has replicated, unless the copy's own
+    /// move out of the character fired it then (`ClientArrival`; REE
+    /// loopback/character_equipped "out: ChildRemoved A@0, A Unequipped in
+    /// Backpack@0").
+    fn fire_unequipped(&mut self, tool: Ref) {
+        self.with_side(Side::Server, |rt, _, _| rt.fire(tool, "Unequipped", vec![]));
+        self.queue_client_unequipped(tool);
+    }
+
+    fn queue_client_unequipped(&mut self, tool: Ref) {
+        if let Some(s) = self.play.as_mut() {
+            s.arrivals.push(super::ClientArrival { idx: s.active_client, unequips: vec![tool], ..Default::default() });
+        }
+    }
+
     /// Fires `event()` on the server instance and its client copy.
     fn fire_both(&mut self, server_target: Ref, event: &str) {
         let ev = event.to_string();
@@ -1349,9 +1365,6 @@ impl Game {
         });
     }
 
-    /// Tells the client tool it was equipped once it has replicated: with
-    /// or without a mouse over the view (a hotbar key with the pointer
-    /// elsewhere, or a LockCenter grab not yet begun, still equips).
     /// A client's EquipTool / UnequipTools at the server's receive point
     /// (`receive_point`), for the client in front. A client may only
     /// equip a tool from its own Backpack or straight from the Workspace.
@@ -1370,6 +1383,9 @@ impl Game {
         }
     }
 
+    /// Tells the client tool it was equipped once it has replicated: with
+    /// or without a mouse over the view (a hotbar key with the pointer
+    /// elsewhere, or a LockCenter grab not yet begun, still equips).
     pub(super) fn tell_client_equipped(&mut self) {
         let pending = self.play.as_ref().and_then(|s| {
             s.game
@@ -1378,18 +1394,28 @@ impl Game {
                 .filter(|e| !e.client_told)
                 .map(|e| e.tool)
         });
-        let Some(ct) = pending.and_then(|t| self.client_of(t)) else {
+        let Some((t, ct)) = pending.and_then(|t| Some((t, self.client_of(t)?))) else {
             return;
         };
-        let Some(s) = self.play.as_mut() else { return };
-        if let Some(e) = s.game.equipped.as_mut() {
-            e.client_told = true;
-        }
-        self.with_side(Side::Client, |rt, _, _| {
+        // (once the move that equipped it has replicated: the copy where
+        // the server's tool is, after its ChildAdded; REE loopback/
+        // character_equipped "ChildAdded C@0, C Equipped (1) in Model@0")
+        let told = self.with_side(Side::Client, |rt, server, map| {
+            let sp = server.and_then(|d| d.dom.get_by_ref(t)).map(|i| i.parent());
+            let cp = rt.world_mut().and_then(|w| w.d().dom.get_by_ref(ct).map(|i| i.parent()));
+            if sp.and_then(|sp| map.s2c.get(&sp).copied()) != cp {
+                return false;
+            }
             let m = rt.begin_tool_mouse();
             rt.fire(ct, "Equipped", vec![m]);
             rt.dispatch();
+            true
         });
+        if told == Some(true) {
+            if let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.as_mut()) {
+                e.client_told = true;
+            }
+        }
     }
 
     fn end_client_tool_mouse(&mut self) {
@@ -1563,7 +1589,15 @@ impl Game {
                 continue;
             }
             match tool {
-                Some(t) => self.equip_tool(t),
+                // (one a later UnequipTools in the same frame already took
+                // out stays out: REE loopback/character_equipped "existing,
+                // gone, heard 6 frames on")
+                Some(t) => {
+                    let model = self.doc.dom.get_by_ref(h).map(|i| i.parent());
+                    if model.is_some() && self.doc.dom.get_by_ref(t).map(|i| i.parent()) == model {
+                        self.equip_tool(t);
+                    }
+                }
                 None => self.unequip_tool(),
             }
         }
@@ -1925,7 +1959,7 @@ impl Game {
             s.physics.refresh(parts);
         }
         if self.doc.exists(e.tool) {
-            self.fire_both(e.tool, "Unequipped");
+            self.fire_unequipped(e.tool);
         }
         self.end_client_tool_mouse();
     }
@@ -2207,16 +2241,9 @@ impl Game {
             .with_side(Side::Server, |rt, _, _| rt.take_unequipped_fired(e.tool))
             .unwrap_or(false);
         if !already {
-            self.fire_both(e.tool, "Unequipped");
+            self.fire_unequipped(e.tool);
         } else {
-            let ct = self.client_of(e.tool);
-            if let Some(ct) = ct {
-                self.with_side(Side::Client, |rt, _, _| {
-                    if !rt.take_unequipped_fired(ct) {
-                        rt.fire(ct, "Unequipped", Vec::new());
-                    }
-                });
-            }
+            self.queue_client_unequipped(e.tool);
         }
         self.end_client_tool_mouse();
     }
@@ -2265,7 +2292,7 @@ impl Game {
                 s.physics.refresh(parts);
                 s.game.dropped_tools.insert(e.tool, now);
             }
-            self.fire_both(e.tool, "Unequipped");
+            self.fire_unequipped(e.tool);
             self.end_client_tool_mouse();
             return;
         }

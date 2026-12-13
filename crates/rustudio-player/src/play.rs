@@ -704,6 +704,8 @@ pub(crate) struct ClientArrival {
     npcs: Vec<npc::NpcEvent>,
     /// A server Humanoid's walk that ended, and whether it reached its goal.
     pub(crate) walks: Vec<(Ref, bool)>,
+    /// Server tools the server unequipped (`fire_unequipped`).
+    pub(crate) unequips: Vec<Ref>,
 }
 
 /// Per-client state parked in `PlaySession::client_slots` for inactive clients
@@ -4898,7 +4900,7 @@ impl Game {
             let Some(s2c) = self.play.as_ref().map(|s| {
                 let refs = a.hums.iter().flat_map(|e| [e.humanoid_server, e.seat_server]).flatten().chain(a.npcs.iter().map(|e| match *e {
                     npc::NpcEvent::Prop(h, _) | npc::NpcEvent::State(h, _, _) | npc::NpcEvent::Running(h, _) | npc::NpcEvent::Move(h, _, _) => h,
-                })).chain(a.walks.iter().map(|w| w.0));
+                })).chain(a.walks.iter().map(|w| w.0)).chain(a.unequips.iter().copied());
                 refs.filter_map(|r| Some((r, *s.map.s2c.get(&r)?))).collect::<rustudio_core::RefMap>()
             }) else {
                 continue;
@@ -4909,6 +4911,13 @@ impl Game {
                 for &(h, reached) in &a.walks {
                     if let Some(&ch) = s2c.get(&h) {
                         rt.fire(ch, "MoveToFinished", vec![Value::Boolean(reached)]);
+                    }
+                }
+                for t in &a.unequips {
+                    if let Some(&ct) = s2c.get(t) {
+                        if !rt.take_unequipped_fired(ct) {
+                            rt.fire(ct, "Unequipped", Vec::new());
+                        }
                     }
                 }
             });
@@ -8393,7 +8402,7 @@ impl Game {
         if let Some(s) = self.play.as_mut() {
             let hums: Vec<HumPhaseEvents> = phase.hum_events.iter().filter(|e| e.server_seated()).cloned().collect();
             if !hums.is_empty() || !phase.npc_events.is_empty() {
-                s.arrivals.push(ClientArrival { idx: client_idx, hums, npcs: phase.npc_events.clone(), walks: Vec::new() });
+                s.arrivals.push(ClientArrival { idx: client_idx, hums, npcs: phase.npc_events.clone(), ..Default::default() });
             }
         }
         let (crs, cuis) = match self.play.as_ref().and_then(|s| s.other_doc.as_ref()) {
