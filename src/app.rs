@@ -960,7 +960,7 @@ impl RustudioApp {
         if !unseen_crashes.is_empty()
             && crate::layout_store::enabled(&ed.harness)
             && !ed.harness.run.no_ui
-            && std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none()
+            && !rustudio_core::deterministic()
         {
             ed.ui.debug_report.note_unseen_crashes(unseen_crashes);
         }

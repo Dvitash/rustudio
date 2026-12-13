@@ -70,3 +70,6 @@ web-sys = { version = "0.3", features = ["Headers", "RequestInit", "Response", "
 
 [dev-dependencies]
 rustudio-physics = { path = "../rustudio-physics", features = ["test-support"] }
+# egui types in vendor/egui-wgpu's renderer need its `capture` feature; the lib
+# tests build with it (the normal dependency above does not enable it).
+egui-wgpu = { version = "0.36", features = ["capture"] }

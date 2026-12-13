@@ -11899,7 +11899,7 @@ impl Runtime {
         // RUSTUDIO_DETERMINISTIC (test runs): Luau seeds math.random from the time and the
         // state's address; the default Animate script rolls its weighted variants with it,
         // and the chosen pose shapes the character. Seeded by creation order instead.
-        if rbx_dom_weak::deterministic() {
+        if rustudio_core::deterministic() || rustudio_core::sim_clock::on() {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
