@@ -2990,13 +2990,21 @@ local function set_want(c, inst)
         if list == a or list == b then list = table.clone(list) end
         table.sort(list, function(x, y) return rank[x] < rank[y] end)
     end
-    local t, ttr
+    -- Transitions come from every matching rule, whether or not it sets the
+    -- value: a later rule's named transition over an earlier one's, any
+    -- named one over a default (`ttr["*"]`; REE style_motion "a later rule's
+    -- named, an earlier rule's named" 0.4 s, "a later rule's default, an
+    -- earlier rule's named" 0.2 s, "one rule's default and named" 0.4 s).
+    local t, ttr, alias
     for _, seq in list do
         local r = rules[seq].rule
+        local tr = rule_trans[r]
+        if tr then
+            if not ttr then ttr = {} end
+            for tk, tw in tr do ttr[tk] = tw end
+        end
         local props = rule_props[r]
         if props and next(props) then
-            local tr = rule_trans[r]
-            local def_tr = tr and tr["*"]
             local cls = inst.ClassName
             local uniform = cls == "UICorner" and props.CornerRadius ~= nil
                 and (props.TopLeftRadius or props.TopRightRadius or props.BottomLeftRadius or props.BottomRightRadius)
@@ -3046,17 +3054,20 @@ local function set_want(c, inst)
                             t.TopLeftRadius, t.TopRightRadius = cval, cval
                             t.BottomLeftRadius, t.BottomRightRadius = cval, cval
                         end
-                        local tw = (tr and tr[k]) or (tr and tr[ck]) or def_tr
-                        -- The last matching transition survives a later value-only rule.
-                        if tw then
-                            if not ttr then ttr = {} end
-                            ttr[ck] = tw
+                        if ck ~= k then
+                            if not alias then alias = {} end
+                            alias[ck] = k
                         end
                     elseif ck ~= nil then
                         log("warn", "Failed to apply StyleRule property '" .. k .. "' from '" .. r.Name .. "': " .. tostring(ck))
                     end
                 end
             end
+        end
+    end
+    if alias and ttr then
+        for ck, k in alias do
+            if ttr[ck] == nil then ttr[ck] = ttr[k] end
         end
     end
     c.want[inst], c.want_tr[inst] = t, ttr
@@ -3342,7 +3353,10 @@ function step_styles(style_rev, w, h, hover_sig)
                     local q = e.query
                     local active = not q or get["StyleQuery.IsActive"](q)
                     local props = rule_props[e.rule]
-                    local emit = props ~= nil and next(props) ~= nil
+                    -- (a rule with transitions only still matches: they
+                    -- apply to what other rules set, `set_want`)
+                    local trs = rule_trans[e.rule]
+                    local emit = (props ~= nil and next(props) ~= nil) or (trs ~= nil and next(trs) ~= nil)
                     if s.active ~= active or s.emit ~= emit then
                         s.active, s.emit, changed = active, emit, true
                     end
@@ -3470,6 +3484,10 @@ function step_styles(style_rev, w, h, hover_sig)
         local last = style_targets[inst]
         local inst_tr = merged_tr[inst]
         local is_pseudo = pseudo_owner[inst] ~= nil
+        -- (an instance styled for the first time, as it enters a link's
+        -- reach, takes its values at once: REE style_motion "entering the
+        -- rule's reach 1.000 1.000 ...")
+        local entering = not is_pseudo and SQ.reached[inst] == nil
         if is_pseudo then
             local host = pseudo_owner[inst][1]
             SQ.modifiers[host] = pseudo_kids[host]
@@ -3486,7 +3504,7 @@ function step_styles(style_rev, w, h, hover_sig)
                 end
                 if not (ok_eq and same_target) then
                     last[k] = val
-                    local tw = inst_tr and inst_tr[k]
+                    local tw = not entering and inst_tr and (inst_tr[k] or inst_tr["*"])
                     local prev_styled = vals[k]
                     if prev_styled == nil then
                         local ok_c, cur = pcall(get_prop, inst, k)
@@ -3520,6 +3538,27 @@ function step_styles(style_rev, w, h, hover_sig)
             for k, prev_v in vals do
                 if not props or props[k] == nil then
                     local ts = style_tweens[inst]
+                    -- A value a rule stops setting goes back to the
+                    -- instance's own through the transition the matching
+                    -- rules give it (REE style_motion "the rule stops
+                    -- setting it 1.000 0.917 ...").
+                    local home = ts and ts[k]
+                    if home and home.home then continue end
+                    local tw = not is_pseudo and inst_tr and (inst_tr[k] or inst_tr["*"])
+                    if tw then
+                        local ok_o, own_o = pcall(get_prop, inst, k)
+                        local ok_s, same_o = false, false
+                        if ok_o then ok_s, same_o = pcall(eq_val, prev_v, own_o) end
+                        if ok_o and not (ok_s and same_o) then
+                            local cur, started = start_style_transition(inst, tw, k, prev_v, own_o)
+                            if started then
+                                style_tweens[inst][k].home = true
+                                vals[k] = cur
+                                if last then last[k] = nil end
+                                continue
+                            end
+                        end
+                    end
                     if ts then ts[k] = nil end
                     vals[k] = nil
                     if last then last[k] = nil end
