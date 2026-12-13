@@ -49,12 +49,18 @@ pub const PLAYER_PRIVATE_CONTAINERS: &[&str] = &[
 /// server Camera would be unknown there anyway; a client works its
 /// Player.Team out from TeamColor and Neutral). [verified: API dump tags
 /// Workspace.CurrentCamera, ViewportFrame.CurrentCamera and Player.Team
-/// NotReplicated]
+/// NotReplicated] A joint's Transform stays on the side that wrote it: each
+/// side's Animator poses its own rigs (REE src/loopback/replicate.rs
+/// NOT_REPLICATED; tools/parity/expected/loopback/animation_replication.txt
+/// "E RigS Motor6D transform identity true").
 const NOT_REPLICATED_PROPS: &[(&str, &str)] = &[
     ("Workspace", "CurrentCamera"),
     ("ViewportFrame", "CurrentCamera"),
     ("Player", "Team"),
     ("BasePart", "LocalTransparencyModifier"),
+    ("Motor6D", "Transform"),
+    ("AnimationConstraint", "Transform"),
+    ("Bone", "Transform"),
 ];
 
 /// Services whose children replicate from server to client (adapted from
