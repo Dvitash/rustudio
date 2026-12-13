@@ -1043,15 +1043,29 @@ function M.collections_hook(kind, id, inst, extra, parent)
 			-- follows, then whatever else changed (REE collection_changed
 			-- "two added OnAdded(E) OnChanged(E,string:Parent) OnAdded(F)
 			-- OnChanged(F,string:Parent)").
-			col_refresh_one(entry, inst)
+			-- (a write's hook, heard ahead of the instance's own Changed, leaves
+			-- a move made since to that move's hook: REE collection_moves
+			-- "write then out A1.Changed(Name) OnRemoved(A1)")
+			local moved = (kind == "prop" or kind == "attr") and inst.Parent ~= parent
+			if not moved then col_refresh_one(entry, inst) end
 			if not entry.dead then
 				if inside and (kind == "move" or kind == "prop") and entry.cbs.OnChanged and extra ~= nil then
-					if entry.members[inst] and rs.query_matches(entry.root, entry.query, inst) then
+					if entry.members[inst] and inst:IsDescendantOf(entry.root) and rs.query_matches(entry.root, entry.query, inst) then
 						task.spawn(entry.cbs.OnChanged, inst, extra)
 					end
 				end
 			end
-			col_refresh_entry(entry)
+			-- Then the event's subtree, each node as the event finds it: the
+			-- rest of the collection waits for its own events (REE
+			-- collection_handles "add tag deferred 3": a tag added after a
+			-- task.defer isn't counted in it). A write or tag reaches
+			-- descendants only through a combinator.
+			if kind == "move" or kind == "destroy" or string.find(entry.query, "[%s>]") then
+				for _, d in inst:GetDescendants() do
+					if entry.dead then break end
+					col_refresh_one(entry, d)
+				end
+			end
 			if not entry.dead then
 				alive += 1
 			end
@@ -1125,6 +1139,11 @@ function M.CreateCollection(self, ...)
 		fail("Argument 1 missing or nil")
 	end
 	local qstr = rs.cast_str(query, 1)
+	-- (QueryDescendants takes "", a collection doesn't: REE collection_handles
+	-- "selector  error Expected at least one combinator or a filter")
+	if qstr == "" then
+		fail("Expected at least one combinator or a filter")
+	end
 	local ok, err = rs.query_validate(qstr)
 	if not ok then
 		fail(err)

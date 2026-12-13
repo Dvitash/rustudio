@@ -853,6 +853,9 @@ struct State {
     play_session: bool,
     /// True once CollectionService:CreateCollection has created a CollectionHandle.
     has_collections: bool,
+    /// `World::conn_seq` at each instance's last move or tag change while a
+    /// collection lived (`note_collection_event`).
+    col_touched: HashMap<Ref, u64>,
     /// Optional LogService context tables keyed by `World.output` line index.
     pending_log_ctx: HashMap<usize, mlua::RegistryKey>,
     /// Client Play `LogService.MessageOut` lines buffered across `with_side` until the render step.
@@ -4956,15 +4959,50 @@ pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) 
         Some(p) => match inst_value(lua, p) { Ok(v) => v, Err(_) => return },
         None => Value::Nil,
     };
+    // A collection hears an instance's Changed through a connection it makes
+    // as the instance joins, and the newest connection hears first: after
+    // the instance moved or was tagged since the script connected its own
+    // Changed, the collection's OnChanged comes first (REE collection_moves
+    // "in, write, out, in ... OnChanged(A2,Name) A2.Changed(Name)", "tag off
+    // and on, write OnChanged(A3,Name) A3.Changed(Name)"); a member since
+    // the collection was made hears after (collection_changed "rename
+    // A.Changed(Name) OnChanged(A2,string:Name)").
+    let seq = world(lua).map(|w| w.conn_seq).unwrap_or(0);
+    let before = match kind {
+        "move" | "tag" => {
+            if let Ok(mut st) = state(lua) {
+                if st.col_touched.len() > 4096 {
+                    if let Ok(w) = world(lua) {
+                        st.col_touched.retain(|t, _| w.d().exists(*t));
+                    }
+                }
+                st.col_touched.insert(r, seq);
+            }
+            false
+        }
+        "prop" => {
+            let touched = state(lua).ok().and_then(|st| st.col_touched.get(&r).copied());
+            touched.is_some_and(|t| crate::runtime::newest_conn(lua, r, "Changed").is_some_and(|c| t >= c))
+        }
+        _ => false,
+    };
     if let Ok(mut w) = world(lua) {
-        let (seq, depth) = (w.conn_seq, w.defer_depth);
-        w.events.push((
-            Ref::none(),
-            rbx_dom_weak::ustr("\0col"),
-            vec![kind_v, Value::Integer(0), inst_v, prop_v, parent_v],
-            seq,
-            depth,
-        ));
+        let depth = w.defer_depth;
+        let at = if before {
+            let changed = rbx_dom_weak::ustr("Changed");
+            w.events.iter().rposition(|e| {
+                e.0 == r
+                    && e.1 == changed
+                    && matches!((e.2.first(), prop), (Some(Value::String(s)), Some(p)) if s.as_bytes() == p.as_bytes())
+            })
+        } else {
+            None
+        };
+        let ev = (Ref::none(), rbx_dom_weak::ustr("\0col"), vec![kind_v, Value::Integer(0), inst_v, prop_v, parent_v], seq, depth);
+        match at {
+            Some(i) => w.events.insert(i, ev),
+            None => w.events.push(ev),
+        }
     }
 }
 

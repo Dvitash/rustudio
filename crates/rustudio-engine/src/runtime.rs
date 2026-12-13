@@ -4281,6 +4281,13 @@ pub fn take_class_events(lua: &Lua, id: usize) -> mlua::Result<Vec<(bool, Value)
 /// overlaps (its TouchTransmitter).
 pub const TOUCH_EVENTS: [&str; 4] = ["Touched", "TouchEnded", "LocalSimulationTouched", "StoppedTouching"];
 
+/// The id of the newest connection on `r`'s `event` (connection ids and
+/// `World::conn_seq` count on one counter).
+pub(crate) fn newest_conn(lua: &Lua, r: Ref, event: &str) -> Option<u64> {
+    let Ok(Some(s)) = lua.try_app_data_ref::<Signals>() else { return None };
+    s.conns.get(&(r, ustr(event))).and_then(|v| v.iter().map(|c| c.id).max())
+}
+
 pub(crate) fn hears(lua: &Lua, r: Ref, event: &str) -> bool {
     let Ok(Some(s)) = lua.try_app_data_ref::<Signals>() else {
         return true;
