@@ -11067,8 +11067,14 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if !xform_is_finite(&cf) {
                 return one(Value::Table(lua.create_table()?));
             }
-            // Clamp negative, NaN, or oversized extents to [0, 10000] per axis.
-            let clamp_axis = |x: f32| if !x.is_finite() || x < 0.0 { 0.0 } else { x.min(10000.0) };
+            // A NaN or negative extent is none; a large or infinite one
+            // reaches as far as the query's world box, clamped to its centre
+            // +- QUERY_CLAMP on each axis (REE query_finite: an infinite
+            // size finds every part in its slab; grid_limits: a 20,000-stud
+            // box finds parts 7,500 studs out). Four times the clamp covers
+            // the clamped box from any rotation.
+            let reach = 4.0 * crate::spatial_grid::QUERY_CLAMP;
+            let clamp_axis = |x: f32| if x.is_nan() || x < 0.0 { 0.0 } else { x.min(reach) };
             let clamped = Vec3::new(clamp_axis(size.x), clamp_axis(size.y), clamp_axis(size.z));
             let filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
@@ -11091,7 +11097,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if !c.is_finite() {
                 return one(Value::Table(lua.create_table()?));
             }
-            let r = if r.is_nan() || r < 0.0 { 0.0 } else { r.min(5000.0) };
+            // (a radius alike: REE grid_limits "clamp, radius 10000")
+            let reach = 4.0 * crate::spatial_grid::QUERY_CLAMP;
+            let r = if r.is_nan() || r < 0.0 { 0.0 } else { r.min(reach) };
             let filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
                 None => Filter::none(),
