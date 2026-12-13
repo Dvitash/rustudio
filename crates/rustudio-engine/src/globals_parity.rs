@@ -741,6 +741,9 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
             name_function(lua, &f, n);
         }
     }
+    // Studio's _VERSION carries no version number (REE tools/parity/expected/
+    // errors.txt "_VERSION Luau"); code reading the host globals sees it too.
+    g.raw_set("_VERSION", "Luau")?;
     for pair in g.pairs::<Value, Value>() {
         let (k, v) = pair?;
         let Value::String(name) = &k else { continue };
