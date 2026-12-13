@@ -3020,7 +3020,28 @@ impl UserData for LFloatCurveKey {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok("FloatCurveKey"));
+        // "{Linear, 0, 1, nil, nil}": the mode, then Time, Value and the tangents as %.9g (REE
+        // tools/parity/expected/values.txt `value FloatCurveKey`, table_keys.txt).
+        m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            let digits = |v: f32| {
+                if v.is_nan() {
+                    "NAN".to_string()
+                } else if v.is_infinite() {
+                    if v < 0.0 { "-INF" } else { "INF" }.to_string()
+                } else {
+                    g9(v)
+                }
+            };
+            let tangent = |v: Option<f32>| v.map_or_else(|| "nil".to_string(), digits);
+            Ok(format!(
+                "{{{}, {}, {}, {}, {}}}",
+                this.interpolation.name,
+                digits(this.time),
+                digits(this.value),
+                tangent(this.left_tangent),
+                tangent(this.right_tangent)
+            ))
+        });
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LFloatCurveKey| Ok(*this == o));
     }
 }
