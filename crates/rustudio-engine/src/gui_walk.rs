@@ -538,20 +538,20 @@ pub(super) fn shown_rows(rows: usize, size: f32, line_height: f32, clip: f32) ->
     (2..=rows).take_while(|&k| text_rows_height(k, size, line_height) <= clip + 0.5).last().unwrap_or(1.min(rows))
 }
 
-/// The space an object may grow into along an axis: the space on both sides
-/// of its position blended by its AnchorPoint, (1 − a) × (available − p) +
-/// a × p (r-engine gui/layout/pass.rs `growth_space`).
-fn growth_space(available: f32, near: f32, anchor: f32) -> f32 {
-    let a = anchor.clamp(0.0, 1.0);
-    if a >= 1.0 {
-        near
-    } else if !available.is_finite() {
-        f32::INFINITY
-    } else if a <= 0.0 {
-        available - near
-    } else {
-        (1.0 - a) * (available - near) + a * near
+/// How far an object at `at` along an axis of `room` may grow: the room past
+/// its position, drawn toward the room before it as its AnchorPoint `anchor`
+/// moves to the far edge (all of it at 1; the rule the Anime-Vanguards
+/// r-interface project measured, RUR layout-probe-autoavail).
+fn room_to_grow(room: f32, at: f32, anchor: f32) -> f32 {
+    let pull = anchor.clamp(0.0, 1.0);
+    if pull == 1.0 {
+        return at;
     }
+    if room.is_infinite() {
+        return room;
+    }
+    let past = room - at;
+    past + pull * (at - past)
 }
 
 /// Applies `UISizeConstraint` and `UIAspectRatioConstraint` children of a
@@ -2557,11 +2557,10 @@ impl<M: AutoText> Sizer<'_, M> {
             // may grow into (RUR fixtures/layout-autotext-matrix.luau narrow_*;
             // r-engine `compute_size`, credit the Anime-Vanguards r-interface
             // project).
-            if auto == 3 && wrap.is_finite() && room.x.is_finite() {
-                let narrow = (room.x - pl - pr).max(0.0);
-                if narrow < wrap {
-                    ext.y = ext.y.max(self.m.measure_text(d, r, narrow, scale, clip).y);
-                }
+            let squeezed = (room.x - pl - pr).max(0.0);
+            if auto == 3 && wrap.is_finite() && squeezed < wrap {
+                let tight = self.m.measure_text(d, r, squeezed, scale, clip);
+                ext.y = ext.y.max(tight.y);
             }
         }
         let kids: Vec<Ref> = children(d, r)
@@ -2818,22 +2817,26 @@ impl<M: AutoText> Sizer<'_, M> {
             // (measured again on Y alone, it keeps what the measure on X gave it)
             return with_carry(s, self.m.carried(k));
         }
-        let sz = udim2(d, k, "Size");
-        let kid_auto = enum_u32(eff_prop(d, k, "AutomaticSize")).unwrap_or(0);
-        if sz[0] == 0.0 || kid_auto == 0 {
+        let size = udim2(d, k, "Size");
+        if size[0] == 0.0 {
             return s;
         }
-        if kid_auto == 2 {
-            if boolp(d, k, "TextWrapped", false) {
-                let box_w = (sz[0] * room.x + sz[1] * scale).max(0.0);
-                let base_h = sz[2] * inner.height() + sz[3] * scale;
-                let space_h = if auto & 2 != 0 { basis.y } else { inner.height() };
-                let h = base_h.max(self.m.measure_text(d, k, box_w, scale, space_h.max(base_h)).y);
-                self.m.note_carry(k, [None, Some(h)]);
-                s.y = h;
+        match enum_u32(eff_prop(d, k, "AutomaticSize")).unwrap_or(0) {
+            0 => {}
+            // growing on Y alone, a wrapped one keeps the height its text
+            // takes across the room's share of width, laid out in all the
+            // height it may take
+            2 => {
+                if boolp(d, k, "TextWrapped", false) {
+                    let across = (size[0] * room.x + size[1] * scale).max(0.0);
+                    let own_h = size[2] * inner.height() + size[3] * scale;
+                    let tall = if auto & 2 != 0 { basis.y } else { inner.height() }.max(own_h);
+                    s.y = own_h.max(self.m.measure_text(d, k, across, scale, tall).y);
+                    self.m.note_carry(k, [None, Some(s.y)]);
+                }
             }
-        } else {
-            self.m.note_carry(k, [Some(s.x), None]);
+            // growing on X, the width it measured
+            _ => self.m.note_carry(k, [Some(s.x), None]),
         }
         s
     }
@@ -2865,28 +2868,26 @@ impl<M: AutoText> Sizer<'_, M> {
             return None;
         }
         let wrapped = boolp(d, k, "TextWrapped", false);
-        let box_w = sz[0] * room.x + sz[1] * scale;
-        let wrap = if !wrapped {
-            f32::INFINITY
-        } else if kid_auto != 2 {
-            (sz[1] * scale).max(0.0)
-        } else {
-            box_w.max(0.0)
+        let across = sz[0] * room.x + sz[1] * scale;
+        let wrap = match (wrapped, kid_auto) {
+            (false, _) => f32::INFINITY,
+            (true, 2) => across.max(0.0),
+            (true, _) => (sz[1] * scale).max(0.0),
         };
-        // (laid out in its box's height, growing on Y the room below its
-        // position if that is more)
-        let base_h = sz[2] * inner.height() + sz[3] * scale;
-        let clip = if kid_auto == 2 { (room.y - udim2(d, k, "Position")[3] * scale).max(base_h) } else { base_h };
-        let measured = self.m.measure_text(d, k, wrap, scale, clip);
-        let mut text = measured.x;
-        if !wrapped {
-            text = text.min(box_w.max(0.0));
+        // (its lines counted in its own height, or growing on Y, in all the
+        // room below where it sits when that is taller)
+        let own_h = sz[2] * inner.height() + sz[3] * scale;
+        let tall = match kid_auto {
+            2 => own_h.max(room.y - udim2(d, k, "Position")[3] * scale),
+            _ => own_h,
+        };
+        let measured = self.m.measure_text(d, k, wrap, scale, tall);
+        let text = if wrapped { measured.x } else { measured.x.min(across.max(0.0)) };
+        let keep = (kid_auto == 2).then(|| own_h.max(measured.y));
+        if keep.is_some() {
+            self.m.note_carry(k, [None, keep]);
         }
-        let carry = (kid_auto == 2).then(|| base_h.max(measured.y));
-        if let Some(h) = carry {
-            self.m.note_carry(k, [None, Some(h)]);
-        }
-        Some(((sz[0] * inner.width() + sz[1] * scale).max(0.0), text, carry))
+        Some(((sz[0] * inner.width() + sz[1] * scale).max(0.0), text, keep))
     }
 
     /// A child's size as its AutomaticSize parent (growing on `auto`'s axes)
@@ -3103,9 +3104,9 @@ impl<M: AutoText> Sizer<'_, M> {
             }
             .min(parent_room.x)
             .max(0.0);
-            // (on Y the space below its position, blended by its AnchorPoint:
-            // r-engine `growth_space`)
-            let room_h = growth_space(parent_room.y, px[2] * parent.height() + px[3] * scale, anchor[1]).max(0.0);
+            // (on Y the room below its position, drawn toward the room above
+            // by its AnchorPoint, `room_to_grow`)
+            let room_h = room_to_grow(parent_room.y, px[2] * parent.height() + px[3] * scale, anchor[1]).max(0.0);
             let (room, room_h) = match child_of_class(d, r, "UISizeConstraint") {
                 Some(c) => {
                     let min = vec2(d, c, "MinSize", [0.0, 0.0]);
@@ -3142,24 +3143,22 @@ impl<M: AutoText> Sizer<'_, M> {
                     )
                 })
             });
-            let pads = child_of_class(d, r, "UIPadding").map_or(egui::Vec2::ZERO, |p| {
+            let pad_offsets = child_of_class(d, r, "UIPadding").map_or(egui::Vec2::ZERO, |p| {
                 let o = |n: &str| udim(d, p, n)[1] * scale;
                 egui::vec2(o("PaddingLeft") + o("PaddingRight"), o("PaddingTop") + o("PaddingBottom"))
             });
-            let ask = |c: egui::Vec2| match bounds {
-                Some((lo, hi)) => egui::vec2(
-                    (c.x - pads.x).clamp(lo.x, hi.x) + pads.x,
-                    (c.y - pads.y).clamp(lo.y, hi.y) + pads.y,
-                ),
-                None => c,
+            // (the padding comes off, the rest is held within the bounds, the
+            // padding goes back on)
+            let bound_content = |held: egui::Vec2| {
+                bounds.map_or(held, |(lo, hi)| (held - pad_offsets).clamp(lo, hi) + pad_offsets)
             };
             let old_x = size.x;
-            let c = ask(self.content_size_in(r, size, scale, auto, depth, egui::vec2(room, room_h)));
+            let c = bound_content(self.content_size_in(r, size, scale, auto, depth, egui::vec2(room, room_h)));
             if auto & 1 != 0 {
                 size.x = size.x.max(c.x);
             }
             if auto == 3 && size.x > old_x {
-                let c = ask(self.content_size_in(r, size, scale, 2, depth, egui::vec2(size.x, room_h)));
+                let c = bound_content(self.content_size_in(r, size, scale, 2, depth, egui::vec2(size.x, room_h)));
                 size.y = size.y.max(c.y);
             } else if auto & 2 != 0 {
                 size.y = size.y.max(c.y);
