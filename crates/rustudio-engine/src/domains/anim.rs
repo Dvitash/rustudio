@@ -663,7 +663,7 @@ fn hum_protected(d: &rustudio_core::doc::Document, hum: Ref) -> bool {
     false
 }
 
-fn hum_health(d: &rustudio_core::doc::Document, hum: Ref) -> f32 {
+pub(crate) fn hum_health(d: &rustudio_core::doc::Document, hum: Ref) -> f32 {
     match d.prop(hum, "Health").or_else(|| d.prop(hum, "Health_XML")) {
         Some(Variant::Float32(h)) => h,
         Some(Variant::Float64(h)) => h as f32,

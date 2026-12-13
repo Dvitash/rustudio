@@ -17234,6 +17234,23 @@ impl Runtime {
                 }
             })
             .flatten();
+        // A MaxHealth change fires HealthChanged with the Health it has
+        // (REE src/world/humanoid.rs "Health"; tools/parity/expected/loopback/
+        // humanoid_replication.txt "client: anchored HealthChanged (150) 250").
+        let max_health = (name == "MaxHealth")
+            .then(|| {
+                let w = world(&self.lua).ok()?;
+                let d = w.d();
+                if d.class_of(r).as_deref() != Some("Humanoid") {
+                    return None;
+                }
+                let changed = match (d.prop(r, "MaxHealth"), &v) {
+                    (Some(Variant::Float32(old)), Variant::Float32(new)) => old != *new,
+                    _ => true,
+                };
+                changed.then(|| domains::anim::hum_health(d, r))
+            })
+            .flatten();
         let character = match (name, &v) {
             ("Character", Variant::Ref(c)) if c.is_some() => Some(*c),
             _ => None,
@@ -17263,7 +17280,10 @@ impl Runtime {
                 w.queue_scripts(c);
             }
         }
-        if let (Some((old, new)), Ok(mut w)) = (health, world(&self.lua)) {
+        if let (Some(h), Ok(mut w)) = (max_health, world(&self.lua)) {
+            w.fire(r, "HealthChanged", vec![Value::Number(h as f64)]);
+        }
+        if let (Some((old, new, character)), Ok(mut w)) = (health, world(&self.lua)) {
             if new != old {
                 w.fire(r, "HealthChanged", vec![Value::Number(new as f64)]);
                 if new <= 0.0 && old > 0.0 {
