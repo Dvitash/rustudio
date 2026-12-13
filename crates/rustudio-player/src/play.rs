@@ -2345,9 +2345,13 @@ impl Game {
         } else {
             Vec::new()
         };
+        // Clients joined with given user ids (headless, no account) are all
+        // named "Player", as Roblox names such a client (REE
+        // tools/parity/expected/loopback/clients_relay.txt "me 2 Player",
+        // clients_wire.txt); a local test's are Player1..PlayerN.
         let client_names: Vec<String> = if multi_client {
-            if client_count == 1 && custom_user_ids.is_some() {
-                vec!["Player".to_string()]
+            if custom_user_ids.is_some() {
+                vec!["Player".to_string(); client_count]
             } else {
                 (0..client_count).map(|i| format!("Player{}", i + 1)).collect()
             }
