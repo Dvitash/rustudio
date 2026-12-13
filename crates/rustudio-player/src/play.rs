@@ -9066,6 +9066,12 @@ impl Game {
                 }
                 rustudio_engine::runtime::domains::gui_input::flush_style_signals(&rt.lua);
                 rt.dispatch();
+                // (the CurrentCamera gets the window once the PreRender
+                // handlers ran; its Changed handlers run next: REE
+                // camera_current_screen "preRender: New Changed ViewportSize")
+                if matches!(rustudio_engine::runtime::domains::world::render_step(&rt.lua), Ok(true)) {
+                    rt.dispatch();
+                }
                 rustudio_engine::runtime::domains::services::deliver_client_msg_out(&rt.lua, None);
                 rustudio_engine::runtime::domains::services::set_in_msg_out(&rt.lua, true);
                 rt.dispatch();

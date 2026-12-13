@@ -919,40 +919,54 @@ pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
     }
 }
 
-pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
-    // Admit newly parented parts into QueryCache on tree changes so they enter
-    // GetLargestCutoffDistance on the next frame without updating the spatial
-    // grid for CFrame-only frames when no spatial query is running.
+/// The render step, once the PreRender handlers ran: a client's
+/// CurrentCamera gets the window and a near plane 0.1 out, for good wherever
+/// it goes (ViewportSize's Changed, then NearPlaneZ's; a camera the engine
+/// made has the window already, so only NearPlaneZ's). REE
+/// camera_current_screen "preRender: New Changed ViewportSize | preRender:
+/// New Changed NearPlaneZ". Whether anything changed.
+pub fn screen_current(lua: &Lua) -> mlua::Result<bool> {
+    let cam = {
+        let w = world(lua)?;
+        if w.side == Side::Server {
+            return Ok(false);
+        }
+        match w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera")) {
+            Some(c) => c,
+            None => return Ok(false),
+        }
+    };
+    let before = viewport_raw(lua, cam)?;
+    let (added_screen, added_near) = with_cams(lua, |st| {
+        let s = st.start_cam != Some(cam) && st.screened.insert(cam);
+        let n = st.start_cam != Some(cam) && st.near_01.insert(cam);
+        (s, n)
+    })?;
+    if added_screen && viewport_raw(lua, cam)? != before {
+        notify_prop_in(lua, cam, "ViewportSize");
+    }
+    if added_near {
+        notify_prop_in(lua, cam, "NearPlaneZ");
+    }
+    Ok(added_screen || added_near)
+}
+
+/// The spatial index takes in what came since its last step: parts newly
+/// parented enter QueryCache (GetLargestCutoffDistance) without updating
+/// the spatial grid for CFrame-only frames when no spatial query runs, and
+/// the grid's waiting parts go in (spatial_grid::take_in_all). Each side
+/// does this at the frame's start (`step`), a server again after its waits
+/// resumed, before Heartbeat (runtime step_timers; REE camera_cutoff,
+/// server: "new, at the Heartbeat true 14.000"; client "0.000").
+pub(crate) fn take_in(lua: &Lua) {
     crate::runtime::ext::warm_cutoff_queries(lua);
-    // The frame's step takes the spatial grid's waiting parts in, as a
-    // client's physics step does (spatial_grid::take_in_all).
     if let Ok(w) = world(lua) {
         crate::spatial_grid::take_in_all(lua, w.d());
     }
-    let cur_cam = {
-        let w = match world(lua) {
-            Ok(w) => w,
-            Err(_) => return Ok(()),
-        };
-        if w.side == Side::Server {
-            None
-        } else {
-            w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera"))
-        }
-    };
-    if let Some(cam) = cur_cam {
-        let (added_screen, added_near) = with_cams(lua, |st| {
-            let s = st.start_cam != Some(cam) && st.screened.insert(cam);
-            let n = st.start_cam != Some(cam) && st.near_01.insert(cam);
-            (s, n)
-        })?;
-        if added_screen {
-            notify_prop_in(lua, cam, "ViewportSize");
-        }
-        if added_near {
-            notify_prop_in(lua, cam, "NearPlaneZ");
-        }
-    }
+}
+
+pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+    take_in(lua);
     let mut moves: Vec<(Ref, Option<(Xform, Xform)>, bool)> = Vec::new();
     // (only the CurrentCamera's tween runs, another's never reaches its end;
     // a Focus write ends either: REE camera_interpolate "other fired 1")

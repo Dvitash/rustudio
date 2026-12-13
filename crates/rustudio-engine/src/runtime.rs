@@ -15318,6 +15318,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             without_budget(lua, || domains::gui_input::flush_style_signals(lua));
         }
         drop(_s2);
+        // A server's spatial index takes in the parts its waits made before
+        // Heartbeat (domains::world::camera::take_in).
+        if which == Due::Tasks && lua.app_data_ref::<World>().is_some_and(|w| w.side == Side::Server) {
+            domains::world::camera::take_in(lua);
+        }
         ext::flush_terrain(lua);
     }
 

@@ -318,6 +318,12 @@ pub fn on_enter(lua: &Lua) {
     groups::on_enter(lua);
 }
 
+/// The render step's camera work after the PreRender handlers
+/// (camera::screen_current): whether it queued signals.
+pub fn render_step(lua: &Lua) -> mlua::Result<bool> {
+    camera::screen_current(lua)
+}
+
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     camera::step(lua, dt)?;
     terrain::step(lua)?;
