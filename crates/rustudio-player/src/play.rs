@@ -2504,6 +2504,9 @@ impl Game {
                 &server_doc,
                 format!("{base_title} ({label}: {tag})"),
             );
+            // (until its player joins, every player's private containers are
+            // another's: the clients join one a frame, step_join)
+            map.for_player = Some(Ref::none());
             let (s2c_lag, c2s_lag) = configured_network_lag();
             if s2c_lag > 0.0 || c2s_lag > 0.0 {
                 map.set_network_lag(s2c_lag, c2s_lag);
@@ -2773,8 +2776,12 @@ impl Game {
     }
 
     /// The local player(s) join a Play session once the server has run
-    /// `mech::PLAY_JOIN_DELAY_S` of game time: the server makes each Player
-    /// (PlayerAdded), then each client starts its scripts.
+    /// `mech::PLAY_JOIN_DELAY_S` of game time: the server makes the Player
+    /// (PlayerAdded), then its client starts its scripts. The server lets one
+    /// client in a frame, in slot order, as a real session's clients join one
+    /// after another (REE tools/parity/expected/loopback/starting_replicators.txt:
+    /// the first player's PlayerAdded runs before the next connection opens;
+    /// clients_order.txt: a later client lists the earlier players after its own).
     fn step_join(&mut self, host: &mut dyn GameHost) {
         let due = self
             .play
@@ -2792,10 +2799,13 @@ impl Game {
         self.server_front();
         {
             let mut joining: Vec<(usize, Ref, Vec<Ref>, CoreScriptsLoad)> = Vec::new();
-            // Pass 1: create every joining Player on the server and bind each
+            // Pass 1: create the joining Player on the server and bind its
             // client's RepMap.for_player BEFORE replicating so other players'
             // PlayerGui / Backpack / StarterGear are filtered from the start.
             for idx in 0..client_count {
+                if !joining.is_empty() {
+                    break;
+                }
                 self.swap_client(idx);
                 let Some(core_scripts) = self.play.as_mut().and_then(|s| s.join_pending.take()) else {
                     continue;
@@ -2838,12 +2848,12 @@ impl Game {
             // join snapshot across every client. Server PlayerAdded writes arrive
             // through the next replication phase, after clients start PlayerScripts.
             self.replicate_now();
-            // The clients join in turn: each lists its own Player first, then
-            // the players in the game before it, newest first, then those
-            // after it (REE tools/parity/expected/loopback/clients_relay.txt
+            // The joining client lists its own Player first, then the players
+            // in the game before it, newest first (those after it come in
+            // later: REE tools/parity/expected/loopback/clients_relay.txt
             // "client2: players 2,1,3", "client3: players 3,2,1").
             let listed: Vec<Ref> = match self.doc.find_child(self.doc.dom.root_ref(), "Players") {
-                Some(ps) if joining.len() > 1 => self
+                Some(ps) => self
                     .doc
                     .dom
                     .get_by_ref(ps)
@@ -2851,13 +2861,12 @@ impl Game {
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            for idx in 0..client_count {
+            for &(idx, own, _, _) in &joining {
                 self.swap_client(idx);
                 if let Some(s) = self.play.as_mut() {
                     s.map.joined = true;
                 }
-                let own = joining.iter().find(|j| j.0 == idx).map(|j| j.1);
-                let Some(at) = own.and_then(|own| listed.iter().position(|&p| p == own)) else {
+                let Some(at) = listed.iter().position(|&p| p == own).filter(|_| listed.len() > 1) else {
                     continue;
                 };
                 let order: Vec<Ref> = std::iter::once(listed[at])
@@ -3519,7 +3528,10 @@ impl Game {
             }
             if s.time >= mech::PLAY_JOIN_DELAY_S {
                 self.step_join(&mut ());
-                return;
+                // (one client a frame: the rest join on the frames that follow)
+                if !self.play.as_ref().is_some_and(|s| s.any_join_pending()) {
+                    return;
+                }
             }
             self.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         }
