@@ -6399,9 +6399,13 @@ fn store_prop_in_world(
         // between teams once Changed for it is queued (as in Roblox).
         let team_link = matches!(name, "TeamColor" | "Neutral") && class.is_some_and(|c| c == "Player" || c == "Team");
         let mark_locked = name == "RobloxLocked" && matches!(v, Variant::Bool(true));
+        // A Motor6D's or Bone's Transform fires no Changed, a script's write
+        // or an animator's (REE tools/parity/expected/animation_writes.txt).
+        let silent = name == "Transform"
+            && w.d().class_of(r).is_some_and(|c| matches!(c.as_str(), "Motor6D" | "Bone"));
         // Nobody listening to this instance or to game.ItemChanged
         // (services' on_fire), telemetry off: both fires below would do nothing.
-        if !w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on() {
+        if silent || (!w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on()) {
             if let Some(rg) = right_grip {
                 store_prop_in_world(lua, w, rg, ustr("C1"), v, pose_joints)?;
             } else {
