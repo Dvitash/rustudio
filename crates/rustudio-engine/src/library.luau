@@ -164,12 +164,13 @@ function LuaSignal:Fire(...)
 end
 
 -- UserSettings():GetService("UserGameSettings"): the player's client
--- settings with Studio's defaults (MouseSensitivity measured in an offline Studio);
+-- settings with a fresh client's defaults (REE tools/parity/expected/
+-- settings.txt: MouseSensitivity and GamepadCameraSensitivity 1);
 -- changes fire Changed / GetPropertyChangedSignal like an Instance. The
 -- engine reads RotationType (shift-lock and first person turn the
 -- character with the camera).
 local ugs_values = {
-    MouseSensitivity = 0.52,
+    MouseSensitivity = 1,
     MouseSensitivityFirstPerson = Vector2.new(1, 1),
     MouseSensitivityThirdPerson = Vector2.new(1, 1),
     ComputerCameraMovementMode = Enum.ComputerCameraMovementMode.Default,
@@ -187,7 +188,7 @@ local ugs_values = {
     PartyVoiceVolume = 1,
     VoiceChatVolume = 1,
     Fullscreen = false,
-    GamepadCameraSensitivity = 0.2,
+    GamepadCameraSensitivity = 1,
     CameraYInverted = false,
     IsUsingCameraYInverted = false,
     IsUsingGamepadCameraSensitivity = false,

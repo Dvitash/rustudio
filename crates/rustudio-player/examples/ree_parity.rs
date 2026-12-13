@@ -590,6 +590,8 @@ fn make_parity_device(id: &str, name: &str, form: rustudio_core::devices::Form, 
 fn configure_game_for_opts(game: &mut Game, opts: &ProbeOpts) {
     use rustudio_core::devices::{DisplaySize, Form, Platform};
     game.fixed_dt = Some(1.0 / 60.0);
+    // (a fresh client's settings: never the person's saved menu settings)
+    game.keep_game_settings = false;
     game.show_core_gui = false;
     if opts.device.as_deref() == Some("phone") {
         game.viewport_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(844.0, 390.0));
