@@ -9218,6 +9218,11 @@ pub(crate) fn is_known_reflection_name(name: &str) -> bool {
                 s.insert(item.to_string());
             }
         }
+        // Names the API dump has that a 0.747 client does not know (FindService and
+        // GetService raise for them: REE tools/parity/expected/service_names_newer.txt).
+        for newer in ["ImprovedAnimationConstraint", "UseInputSink"] {
+            s.remove(newer);
+        }
         s
     });
     NAMES.contains(name)
