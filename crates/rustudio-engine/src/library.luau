@@ -3113,7 +3113,10 @@ function M.__rs_install_params()
                 data.FilterType = Enum.RaycastFilterType.Exclude
                 data.FilterDescendantsInstances = {}
                 local idx_fn = function(_, key)
-                    if type(key) == "number" then key = tostring(key) end
+                    -- (a read takes strings only, a write numbers too: REE
+                    -- proxy_values "unknown RaycastParams ... @105: invalid
+                    -- argument #2 (string expected, got number)", "unknown-write
+                    -- RaycastParams ... 1 is not a valid member")
                     if type(key) ~= "string" then
                         error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
                     end
