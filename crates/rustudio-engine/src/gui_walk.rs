@@ -17,9 +17,15 @@ fn safe_font_size(size: f32) -> f32 {
     }
 }
 
-pub(super) fn constrain_font_size(size: f32, min: f32, max: f32) -> f32 {
-    let min = safe_font_size(min);
-    size.clamp(min, safe_font_size(max).max(min))
+/// A UITextSizeConstraint's bounds on the UIScale'd text size E
+/// (`scaled_text_size`): floor(MinTextSize) and floor(MaxTextSize), at least 1
+/// px and the max at least the min, the same under any UIScale, so capped
+/// text is as large whatever scales it (RUR native/src/engine/text/measure.rs,
+/// layout-probe-scaledcap, a Roblox 0.747 client). TextScaled's search runs
+/// between them too.
+pub(super) fn text_size_bounds(d: &Document, c: Ref) -> (f32, f32) {
+    let lo = num(d, c, "MinTextSize", 1.0).floor().max(1.0);
+    (lo, num(d, c, "MaxTextSize", 100.0).floor().max(lo))
 }
 
 /// A text object's UIScale'd text size E in logical px, as Roblox sizes it:
@@ -2082,11 +2088,8 @@ impl Walk<'_, '_> {
         let legacy_scale = legacy_text_scale(&font);
         let mut size = scaled_text_size(num(d, r, "TextSize", 14.0), scale);
         if let Some(c) = child_of_class(d, r, "UITextSizeConstraint") {
-            size = constrain_font_size(
-                size,
-                num(d, c, "MinTextSize", 1.0) * scale,
-                num(d, c, "MaxTextSize", 100.0) * scale,
-            );
+            let (lo, hi) = text_size_bounds(d, c);
+            size = size.clamp(lo, hi);
         }
         let ppp = self.ctx.pixels_per_point();
         let size = safe_font_size(device_text_size(size, legacy_scale, ppp));
@@ -4210,11 +4213,8 @@ impl Walk<'_, '_> {
         let mut size = scaled_text_size(num(d, r, "TextSize", 14.0), me.scale);
         if !scaled {
             if let Some(c) = tsc {
-                size = constrain_font_size(
-                    size,
-                    num(d, c, "MinTextSize", 1.0) * me.scale,
-                    num(d, c, "MaxTextSize", 100.0) * me.scale,
-                );
+                let (lo, hi) = text_size_bounds(d, c);
+                size = size.clamp(lo, hi);
             }
         }
         size = safe_font_size(device_text_size(size, legacy_scale, ppp));
@@ -4226,12 +4226,11 @@ impl Walk<'_, '_> {
         let simple = !rich && !truncate && single_line_ascii(&text);
         let mut fitted = Some(size);
         if scaled {
-            let max = (tsc
-                .map(|c| num(d, c, "MaxTextSize", 100.0))
-                .unwrap_or(100.0)
-                .min(100.0)
-                * me.scale.max(1.0))
-                .max(1.0);
+            let max = match tsc {
+                Some(c) => text_size_bounds(d, c).1.min(100.0),
+                None => 100.0 * me.scale.max(1.0),
+            }
+            .max(1.0);
             #[cfg(target_arch = "wasm32")]
             let max = if rustudio_core::rustudio_settings::mobile_ui() {
                 max.min(64.0)
@@ -4240,10 +4239,8 @@ impl Walk<'_, '_> {
             };
             fitted = self.gui.text_fit.size(ctx, rect.size(), max, simple, line_height, has_custom_size, &build);
             if let Some(fitted) = fitted {
-                size = device_text_size(fitted, 1.0, ppp);
-                if let Some(c) = tsc {
-                    size = size.max(num(d, c, "MinTextSize", 1.0) * me.scale);
-                }
+                let least = tsc.map_or(fitted, |c| fitted.max(text_size_bounds(d, c).0));
+                size = device_text_size(least, 1.0, ppp);
                 #[cfg(target_arch = "wasm32")]
                 if rustudio_core::rustudio_settings::mobile_ui() {
                     size = if self.screen.is_none() {
@@ -4815,7 +4812,7 @@ mod tests {
             assert_eq!(safe_font_size(size), mech::GUI_MIN_FONT_SIZE);
         }
         assert_eq!(safe_font_size(14.0), 14.0);
-        assert_eq!(safe_font_size(constrain_font_size(f32::NAN, 0.0, 0.0)), mech::GUI_MIN_FONT_SIZE);
+        assert_eq!(safe_font_size(device_text_size(f32::NAN, 1.0, 1.5)), mech::GUI_MIN_FONT_SIZE);
     }
 
     use super::*;

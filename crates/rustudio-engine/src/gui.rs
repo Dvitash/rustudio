@@ -5976,7 +5976,8 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
     let mut ts = walk::scaled_text_size(num(d, r, "TextSize", 14.0), ui_scale);
     if !scaled {
         if let Some(c) = tsc {
-            ts = walk::constrain_font_size(ts, num(d, c, "MinTextSize", 1.0) * ui_scale, num(d, c, "MaxTextSize", 100.0) * ui_scale);
+            let (lo, hi) = walk::text_size_bounds(d, c);
+            ts = ts.clamp(lo, hi);
         }
     }
     ts = walk::device_text_size(ts, legacy_scale, ppp);
@@ -5988,7 +5989,7 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
         read_layout(&text, ts, line_height, ui_scale, legacy_scale, max_w, rich, &font)
     };
     if scaled {
-        let max = tsc.map(|c| num(d, c, "MaxTextSize", 100.0)).unwrap_or(100.0).min(100.0) * ui_scale.max(1.0);
+        let max = tsc.map_or(100.0 * ui_scale.max(1.0), |c| walk::text_size_bounds(d, c).1.min(100.0));
         let mut lo = 1i32;
         let mut hi = (max.floor().max(1.0) as i32) + 1;
         while lo + 1 < hi {
@@ -6001,10 +6002,8 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
                 hi = mid;
             }
         }
-        ts = walk::device_text_size(lo as f32, 1.0, ppp);
-        if let Some(c) = tsc {
-            ts = ts.max(num(d, c, "MinTextSize", 1.0) * ui_scale);
-        }
+        let least = tsc.map_or(lo as f32, |c| (lo as f32).max(walk::text_size_bounds(d, c).0));
+        ts = walk::device_text_size(least, 1.0, ppp);
     }
     let (g, has_custom_size) = layout(ts, wrapped || scaled)?;
     let h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
@@ -6054,11 +6053,8 @@ impl walk::AutoText for FaceText {
         let legacy_scale = legacy_text_scale(&font);
         let mut size = walk::scaled_text_size(num(d, r, "TextSize", 14.0), scale);
         if let Some(c) = child_of_class(d, r, "UITextSizeConstraint") {
-            size = walk::constrain_font_size(
-                size,
-                num(d, c, "MinTextSize", 1.0) * scale,
-                num(d, c, "MaxTextSize", 100.0) * scale,
-            );
+            let (lo, hi) = walk::text_size_bounds(d, c);
+            size = size.clamp(lo, hi);
         }
         let ppp = TEXT_CTX.get().map_or(1.0, |c| c.pixels_per_point());
         let size = walk::device_text_size(size, legacy_scale, ppp);
