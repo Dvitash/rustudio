@@ -142,20 +142,29 @@ fn world_root_of(d: &Document, r: Ref) -> Option<Ref> {
 }
 
 /// WorldRoot that a joint/constraint belongs to: its enclosing WorldRoot, or
-/// `Workspace` when parented inside `JointsService` (matching Roblox).
+/// `Workspace` when a JointInstance is parented inside `JointsService`.
 fn joint_world_root(d: &Document, r: Ref) -> Option<Ref> {
-    let mut cur = d.dom.get_by_ref(r)?.parent();
+    let joint = d.dom.get_by_ref(r)?;
+    let mut cur = joint.parent();
     while cur.is_some() {
         let inst = d.dom.get_by_ref(cur)?;
         if doc::is_a(inst.class.as_str(), "WorldRoot") {
             return Some(cur);
         }
         if inst.class.as_str() == "JointsService" {
-            return d.workspace();
+            return works_in_joints_service(joint.class.as_str()).then(|| d.workspace()).flatten();
         }
         cur = inst.parent();
     }
     None
+}
+
+/// Whether a joint of `class` in JointsService links parts of the Workspace:
+/// a JointInstance (Weld, Snap, Glue, Motor6D...) does, a WeldConstraint or a
+/// constraint does nothing there (REE tools/parity/expected/assembly_roots.txt:
+/// "where Weld ws-js", "where WeldConstraint ws-js"; part_connected.txt "wc-in-js").
+fn works_in_joints_service(class: &str) -> bool {
+    doc::is_a(class, "JointInstance")
 }
 
 /// Joint class priority for multi-anchor claiming and spanning-tree selection
@@ -333,28 +342,28 @@ fn build(d: &Document) -> Graph {
     // Iterative DFS tracking the active WorldRoot (Workspace, WorldModel, or
     // JointsService -> Workspace) so we skip parent-chain walks and avoid
     // stamping parts outside any WorldRoot (e.g. CorePackages / ServerStorage).
-    let mut stack: Vec<(Ref, Option<Ref>)> = Vec::with_capacity(256);
-    stack.push((d.dom.root_ref(), None));
-    while let Some((r, active_wr)) = stack.pop() {
+    let mut stack: Vec<(Ref, Option<Ref>, bool)> = Vec::with_capacity(256);
+    stack.push((d.dom.root_ref(), None, false));
+    while let Some((r, active_wr, in_js)) = stack.pop() {
         let Some(inst) = d.dom.get_by_ref(r) else { continue };
         let class = inst.class;
         let cstr = class.as_str();
         if active_wr.is_none() && cstr == "CorePackages" {
             continue;
         }
-        let next_wr = if cstr == "Workspace" || cstr == "WorldModel" {
-            Some(r)
+        let (next_wr, next_js) = if cstr == "Workspace" || cstr == "WorldModel" {
+            (Some(r), false)
         } else if cstr == "JointsService" {
-            ws
+            (ws, true)
         } else {
-            active_wr
+            (active_wr, in_js)
         };
         if let Some(wr) = active_wr {
             let kind = *kinds.entry(class).or_insert_with(|| kind_of(cstr));
             if kind == 1 {
                 g.next_stamp += 1;
                 g.part_stamp.insert(r, g.next_stamp);
-            } else if kind >= 2 {
+            } else if kind >= 2 && (!in_js || works_in_joints_service(cstr)) {
                 let rec = joint_rec(d, wr, r, kind, cstr);
                 g.next_stamp += 1;
                 g.joint_stamp.insert(r, g.next_stamp);
@@ -368,7 +377,7 @@ fn build(d: &Document) -> Graph {
         }
         let children = inst.children();
         for &c in children.iter().rev() {
-            stack.push((c, next_wr));
+            stack.push((c, next_wr, next_js));
         }
     }
     // single-part assemblies: the lookups' fallback, so they get no entry.
