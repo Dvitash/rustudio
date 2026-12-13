@@ -2701,11 +2701,45 @@ impl Game {
             // join snapshot across every client. Server PlayerAdded writes arrive
             // through the next replication phase, after clients start PlayerScripts.
             self.replicate_now();
+            // The clients join in turn: each lists its own Player first, then
+            // the players in the game before it, newest first, then those
+            // after it (REE tools/parity/expected/loopback/clients_relay.txt
+            // "client2: players 2,1,3", "client3: players 3,2,1").
+            let listed: Vec<Ref> = match self.doc.find_child(self.doc.dom.root_ref(), "Players") {
+                Some(ps) if joining.len() > 1 => self
+                    .doc
+                    .dom
+                    .get_by_ref(ps)
+                    .map(|i| i.children().iter().copied().filter(|c| self.doc.class_of(*c).is_some_and(|k| k == "Player")).collect())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
             for idx in 0..client_count {
                 self.swap_client(idx);
                 if let Some(s) = self.play.as_mut() {
                     s.map.joined = true;
                 }
+                let own = joining.iter().find(|j| j.0 == idx).map(|j| j.1);
+                let Some(at) = own.and_then(|own| listed.iter().position(|&p| p == own)) else {
+                    continue;
+                };
+                let order: Vec<Ref> = std::iter::once(listed[at])
+                    .chain(listed[..at].iter().rev().copied())
+                    .chain(listed[at + 1..].iter().copied())
+                    .collect();
+                self.with_side(Side::Client, |rt, _, map| {
+                    let copies: Vec<Ref> = order.iter().filter_map(|s| map.s2c.get(s).copied()).collect();
+                    if let Some(mut w) = rt.world_mut() {
+                        let d = w.dm();
+                        let Some(ps) = copies.first().and_then(|r| d.dom.get_by_ref(*r)).map(|i| i.parent()) else {
+                            return;
+                        };
+                        for r in copies {
+                            d.dom.transfer_within(r, ps);
+                        }
+                        d.mark_tree(ps);
+                    }
+                });
             }
             // Pass 3: fire Players.PlayerAdded and start Backpack/PlayerGui server scripts.
             let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
