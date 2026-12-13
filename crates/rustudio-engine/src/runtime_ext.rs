@@ -6837,7 +6837,8 @@ struct AbsStart {
 /// A TextBounds measured for a read (`text_bounds_kept`), for the box size
 /// it was measured in, kept like `AbsMemo`.
 pub(crate) struct TextMemo {
-    size: [u32; 2],
+    /// The box size and UIScale product it was measured with (bits).
+    size: [u32; 3],
     at: u64,
     t: Option<[f32; 2]>,
 }
@@ -7147,21 +7148,24 @@ pub(crate) fn text_bounds_read(w: &mut World, r: Ref) -> [f32; 2] {
 }
 
 /// `gui::text_bounds_now` for a read in a box of `size` (right after
-/// `abs_now` read that box), kept until the object or one of its
-/// UIComponents changes (`stamp_change`) or the faces do (`AbsMemoKey`).
+/// `abs_now` read that box) under the UIScales above and on the object
+/// (`layout_scale`: its text is laid out at TextSize x their product, as
+/// the walk draws it), kept until the object or one of its UIComponents
+/// changes (`stamp_change`) or the faces do (`AbsMemoKey`).
 fn text_bounds_kept(w: &mut World, r: Ref, size: [f32; 2]) -> Option<[f32; 2]> {
+    let scale = layout_scale(w, r);
     if w.input.gui_layout_gen == 0 {
-        return crate::gui::text_bounds_now(w.d(), r, size, 1.0);
+        return crate::gui::text_bounds_now(w.d(), r, size, scale);
     }
-    let key = size.map(f32::to_bits);
+    let key = [size[0].to_bits(), size[1].to_bits(), scale.to_bits()];
     if let Some(m) = w.text_memo.get(&r) {
         if m.size == key && w.abs_stamps.get(&r).is_none_or(|&s| s <= m.at) {
             #[cfg(test)]
-            assert_eq!(crate::gui::text_bounds_now(w.d(), r, size, 1.0), m.t, "a kept TextBounds differs from measuring it");
+            assert_eq!(crate::gui::text_bounds_now(w.d(), r, size, scale), m.t, "a kept TextBounds differs from measuring it");
             return m.t;
         }
     }
-    let t = crate::gui::text_bounds_now(w.d(), r, size, 1.0);
+    let t = crate::gui::text_bounds_now(w.d(), r, size, scale);
     w.text_memo.insert(r, TextMemo { size: key, at: w.abs_clock, t });
     t
 }
