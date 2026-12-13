@@ -76,6 +76,11 @@ rustudio place.rbxl --play-only --window 1914x718 --device iphone_14 --portrait 
 rustudio --write-corpus tools/fidelity/corpus   # regenerate the demo / control places
 cargo test --workspace           # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)
 ```
+`RUSTUDIO_DETERMINISTIC=1` makes a run reproducible, for comparing with REE:
+the Play VM's random seed is fixed, objects get ids in creation order, and
+neither the settings file nor the game-settings file is read or written.
+Off by default; only the value `1` enables it. Any other value no longer
+skips loading the settings file, as it did before.
 `RUSTUDIO_GUI_DEBUG=1` logs GUI clicks and remote calls to Output;
 `RUSTUDIO_NO_GUI=1` hides every GUI (to tell GUI from 3D in a picture).
 `RUSTUDIO_HEADLESS_HZ=144` paces a headless run (and a `--bench` with it,

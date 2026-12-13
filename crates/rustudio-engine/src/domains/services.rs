@@ -4690,7 +4690,7 @@ fn ugs_settings_path() -> Option<std::path::PathBuf> {
             .load(std::sync::atomic::Ordering::Relaxed)
             .then_some(p);
     }
-    if cfg!(test) || std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some() {
+    if cfg!(test) || rustudio_core::deterministic() {
         return None;
     }
     if let Ok(p) = std::env::var("RUSTUDIO_GAME_SETTINGS_FILE") {

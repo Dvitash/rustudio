@@ -956,6 +956,7 @@ impl WorkerProc {
             .env("RUSTUDIO_CORE_SCRIPTS", "0")
             .env("RUSTUDIO_LOCAL_DATASTORE", "1")
             .env("RUSTUDIO_NO_HOST_GAMEPADS", "1")
+            .env("RUSTUDIO_DETERMINISTIC", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
