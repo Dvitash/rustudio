@@ -3180,6 +3180,14 @@ fn params_filter_from_table(data: &Table) -> (Filter, Option<String>) {
     )
 }
 
+/// What a query without params filters by: default params, whose
+/// CollisionGroup is "Default" (REE query_collision_groups: a Shapecast,
+/// GetPartsInPart and FindPartOnRay without params miss a part in a group
+/// Default does not collide with, whatever the caster's own group).
+fn default_params_filter(lua: &Lua) -> Filter {
+    params_filter_groups(lua, &Value::Nil)
+}
+
 /// A query's filter with its RaycastParams / OverlapParams CollisionGroup
 /// applied (groups set not to collide with it are skipped).
 fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
@@ -10520,7 +10528,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let origin = cast_vec3(&arg(args, 1), 1)?;
             let filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
-                None => Filter::none(),
+                None => default_params_filter(lua),
             };
             match cast_in(lua, this, origin, dir, &filter)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
@@ -10761,7 +10769,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             }
             let mut filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
-                None => Filter::none(),
+                None => default_params_filter(lua),
             };
             if let Some(p) = self_part {
                 if !filter.include {
@@ -11009,7 +11017,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 list,
                 include: name == "FindPartOnRayWithWhitelist",
                 ignore_water,
-                ..Filter::none()
+                ..default_params_filter(lua)
             };
             match cast_in(lua, this, origin, dir, &filter)? {
                 Some((r, p, n, _)) => {
@@ -11078,7 +11086,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let clamped = Vec3::new(clamp_axis(size.x), clamp_axis(size.y), clamp_axis(size.z));
             let filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
-                None => Filter::none(),
+                None => default_params_filter(lua),
             };
             let parts = overlap_in(
                 lua,
@@ -11102,7 +11110,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let r = if r.is_nan() || r < 0.0 { 0.0 } else { r.min(reach) };
             let filter = match params {
                 Some(ref p) => params_filter_groups(lua, p),
-                None => Filter::none(),
+                None => default_params_filter(lua),
             };
             let parts = overlap_in(
                 lua,
@@ -11194,7 +11202,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let (lo, hi) = QueryGrid::filed_box(&probe_part).unwrap_or_else(|| part_aabb(&probe_part));
             let params = arg(args, 2);
             let filter = match params {
-                Value::Nil => Filter::none(),
+                Value::Nil => default_params_filter(lua),
                 _ => params_filter_groups(lua, &params),
             };
             let max = filter.max_parts;
