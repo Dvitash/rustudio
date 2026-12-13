@@ -216,6 +216,10 @@ local function ensure_friend_list(player, probe_uid)
 		fail("thread is not yieldable")
 	end
 	if not st.done then
+		-- (the answer is on its way however soon an offline one comes: the
+		-- asker waits at least a resumption, REE loopback
+		-- player_friends_refused "after IsFriendsWithAsync 5 passes yielded")
+		task.wait()
 		local v, err = web("friend", player.UserId, probe_uid or 1)
 		if v == nil then
 			st.err = norm_http_err(err)
