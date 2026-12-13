@@ -2933,15 +2933,9 @@ from_ud!(LDockWidgetPluginGuiInfo, "DockWidgetPluginGuiInfo");
 
 impl UserData for LDockWidgetPluginGuiInfo {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+        // (no field reads: REE proxy_values "dock-members error
+        // 'InitialEnabled' is not a valid member of DockWidgetPluginGuiInfo")
         f.add_meta_field("__type", "DockWidgetPluginGuiInfo");
-        f.add_field_method_get("InitialEnabled", |_, this| Ok(this.initial_enabled));
-        f.add_field_method_get("InitialEnabledShouldOverrideRestore", |_, this| {
-            Ok(this.initial_enabled_should_override_restore)
-        });
-        f.add_field_method_get("FloatingXSize", |_, this| Ok(this.floating_x_size as f64));
-        f.add_field_method_get("FloatingYSize", |_, this| Ok(this.floating_y_size as f64));
-        f.add_field_method_get("MinWidth", |_, this| Ok(this.min_width as f64));
-        f.add_field_method_get("MinHeight", |_, this| Ok(this.min_height as f64));
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
@@ -5500,48 +5494,60 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     dwpgi.set(
         "new",
         lua.create_function(|_, a: mlua::Variadic<Value>| {
+            // Arguments given are checked, nil included; those left out take
+            // their defaults (REE proxy_values "dock-arguments", "dock-state":
+            // a number truncates toward zero, -1 / NaN / nil refuse).
+            const STATE_ERR: &str = "DockWidgetPluginGuiInfo.new first argument expects InitialDockState input";
             let dock_state = match a.first() {
-                None | Some(Value::Nil) => LEnumItem {
+                None => LEnumItem {
                     enum_type: "InitialDockState".into(),
                     name: "Right".into(),
                     value: 0,
                 },
-                Some(Value::Integer(n)) => {
-                    LEnumItem::from_value("InitialDockState", *n as u32).ok_or_else(|| {
-                        rt_err("DockWidgetPluginGuiInfo.new first argument expects InitialDockState input")
-                    })?
-                }
-                Some(Value::Number(n)) => {
-                    LEnumItem::from_value("InitialDockState", *n as u32).ok_or_else(|| {
-                        rt_err("DockWidgetPluginGuiInfo.new first argument expects InitialDockState input")
-                    })?
-                }
+                Some(Value::Integer(n)) => u32::try_from(*n)
+                    .ok()
+                    .and_then(|n| LEnumItem::from_value("InitialDockState", n))
+                    .ok_or_else(|| rt_err(STATE_ERR))?,
+                Some(Value::Number(n)) => Some(n.trunc())
+                    .filter(|t| (0.0..=u32::MAX as f64).contains(t))
+                    .and_then(|t| LEnumItem::from_value("InitialDockState", t as u32))
+                    .ok_or_else(|| rt_err(STATE_ERR))?,
                 Some(v) => match ud::<LEnumItem>(v) {
                     Some(e) if e.enum_type == "InitialDockState" => e,
-                    _ => {
-                        return Err(rt_err(
-                            "DockWidgetPluginGuiInfo.new first argument expects InitialDockState input",
-                        ))
-                    }
+                    _ => return Err(rt_err(STATE_ERR)),
                 },
             };
-            let n = |i: usize| -> i32 {
-                let v = a.get(i).and_then(num).unwrap_or(0.0);
-                if v >= i32::MIN as f64 && v <= i32::MAX as f64 {
-                    v as i32
-                } else {
-                    i32::MIN
-                }
+            let flag = |i: usize, nth: &str, field: &str| match a.get(i) {
+                None => Ok(false),
+                Some(Value::Boolean(b)) => Ok(*b),
+                Some(_) => Err(rt_err(format!(
+                    "DockWidgetPluginGuiInfo.new {nth} arg should be a boolean for {field}."
+                ))),
             };
-            let truthy = |i: usize| !matches!(a.get(i), None | Some(Value::Nil | Value::Boolean(false)));
+            // (a size past the 32-bit range, NaN too, is its minimum:
+            // "FloatingXSize:2147483647" for 2147483647.5, "-2147483648" for 3e9)
+            let size = |i: usize, nth: &str, field: &str| -> LResult<i32> {
+                let v = match a.get(i) {
+                    None => return Ok(0),
+                    Some(Value::Integer(n)) => *n as f64,
+                    Some(Value::Number(n)) => *n,
+                    Some(_) => {
+                        return Err(rt_err(format!(
+                            "DockWidgetPluginGuiInfo.new {nth} argument expects an int for {field}."
+                        )))
+                    }
+                };
+                let t = v.trunc();
+                Ok(if (i32::MIN as f64..=i32::MAX as f64).contains(&t) { t as i32 } else { i32::MIN })
+            };
             Ok(LDockWidgetPluginGuiInfo {
                 initial_dock_state: dock_state,
-                initial_enabled: truthy(1),
-                initial_enabled_should_override_restore: truthy(2),
-                floating_x_size: n(3),
-                floating_y_size: n(4),
-                min_width: n(5),
-                min_height: n(6),
+                initial_enabled: flag(1, "second", "InitialEnabled")?,
+                initial_enabled_should_override_restore: flag(2, "third", "InitialEnabledShouldOverrideRestore")?,
+                floating_x_size: size(3, "fourth", "FloatingXSize")?,
+                floating_y_size: size(4, "fifth", "FloatingYSize")?,
+                min_width: size(5, "sixth", "MinWidth")?,
+                min_height: size(6, "seventh", "MinHeight")?,
             })
         })?,
     )?;
