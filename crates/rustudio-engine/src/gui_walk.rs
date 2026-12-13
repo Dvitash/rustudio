@@ -4901,9 +4901,16 @@ impl Walk<'_, '_> {
         };
         let full_h = text_bound(raw_h);
         let fits = full_w <= rect.width() + 0.5 && raw_h <= rect.height() + 0.5;
-        let (tb_w, tb_h) = if wrapped && !scaled && galley.rows.len() > 1 && raw_h > rect.height() + 0.5 {
+        let (tb_w, tb_h) = if wrapped && !scaled && galley.rows.len() > 1 && raw_h > rect.height() + 0.5 && !(rich && trunc_mode == 0) {
             // Studio's TextBounds on overflowing wrapped text measures only the
-            // rows that fit vertically inside the box while TextFits is false.
+            // rows that fit vertically inside the box while TextFits is false;
+            // its width spans every line, the ones below the box too, unless
+            // the text is truncated (then only what shows). Rich text keeps
+            // every line when not truncated. (A Roblox 0.747 client: a (0.5, 0)
+            // "Hi there" label 5.5 px wide and 25 tall, one glyph a line below
+            // an empty first line, reads 11 x 20; RUR fixtures/
+            // layout-autotext-matrix.luau, the rule the Anime-Vanguards
+            // r-interface project measured, native/src/engine/text/layout.rs.)
             let mut fit_rows = 0usize;
             for k in 1..=galley.rows.len() {
                 if text_rows_height(k, size, line_height) <= rect.height() + 0.5 {
@@ -4913,11 +4920,12 @@ impl Walk<'_, '_> {
                 }
             }
             if fit_rows > 0 {
-                let vis_w = galley.rows[..fit_rows]
-                    .iter()
-                    .map(|pr| pr.rect().width())
-                    .fold(0.0f32, f32::max);
-                (text_bound(vis_w), text_bound(text_rows_height(fit_rows, size, line_height)))
+                let vis_w = if trunc_mode == 0 {
+                    full_w
+                } else {
+                    text_bound(galley.rows[..fit_rows].iter().map(|pr| pr.rect().width()).fold(0.0f32, f32::max))
+                };
+                (vis_w, text_bound(text_rows_height(fit_rows, size, line_height)))
             } else {
                 (full_w, full_h)
             }
