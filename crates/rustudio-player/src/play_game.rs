@@ -1352,6 +1352,24 @@ impl Game {
     /// Tells the client tool it was equipped once it has replicated: with
     /// or without a mouse over the view (a hotbar key with the pointer
     /// elsewhere, or a LockCenter grab not yet begun, still equips).
+    /// A client's EquipTool / UnequipTools at the server's receive point
+    /// (`receive_point`), for the client in front. A client may only
+    /// equip a tool from its own Backpack or straight from the Workspace.
+    pub(super) fn server_equip(&mut self, tool: Option<Ref>) {
+        match tool {
+            Some(t) => {
+                let p = self.doc.dom.get_by_ref(t).map(|i| i.parent());
+                if p != self.backpack() && p != self.doc.workspace() {
+                    return;
+                }
+                self.equip_tool(t);
+                // Its tool hears Equipped now with the client's PlayerMouse.
+                self.tell_client_equipped();
+            }
+            None => self.unequip_tool(),
+        }
+    }
+
     pub(super) fn tell_client_equipped(&mut self) {
         let pending = self.play.as_ref().and_then(|s| {
             s.game
@@ -1535,28 +1553,17 @@ impl Game {
                     _ => self.unequip_client_tool(true),
                 }
             }
-            let tool = match (side, tool) {
-                (Side::Client, Some(t)) => {
-                    let st = self.server_of(t);
-                    // Client may only replicate equipping tools from its own Backpack or Workspace directly.
-                    let allowed = st.is_some_and(|st| {
-                        let p = self.doc.dom.get_by_ref(st).map(|i| i.parent());
-                        p == self.backpack() || p == self.doc.workspace()
-                    });
-                    if allowed { st } else { continue }
+            if side == Side::Client {
+                // (the server takes it at its receive point, with what the
+                // client sent before it: `server_equip`)
+                let tool = tool.and_then(|t| self.server_of(t));
+                if let Some(s) = self.play.as_mut() {
+                    s.server_equips.push((idx, tool));
                 }
-                (_, t) => t,
-            };
+                continue;
+            }
             match tool {
-                Some(t) => {
-                    self.equip_tool(t);
-                    // A client script's EquipTool: its tool hears Equipped
-                    // now (Studio fires it right after the call) with the
-                    // client's PlayerMouse.
-                    if side == Side::Client {
-                        self.tell_client_equipped();
-                    }
-                }
+                Some(t) => self.equip_tool(t),
                 None => self.unequip_tool(),
             }
         }
@@ -3396,8 +3403,6 @@ impl Game {
                     .set_velocity(root, Vec3::new(dir.x * speed, v.y, dir.z * speed));
             }
         }
-        let mut told_clients = false;
-        let active = self.play.as_ref().map_or(0, |s| s.active_client);
         for (h, reached, side) in finished {
             if let Some(s) = self.play.as_mut() {
                 s.game.walks.remove(&h);
@@ -3411,19 +3416,15 @@ impl Game {
             if side != Side::Server {
                 continue;
             }
-            // A client's copy of a server's Humanoid hears its walk end too
-            // (REE tools/parity/expected/loopback/humanoid_replication.txt
-            // "client: anchored MoveToFinished (true)").
-            let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
-            for idx in 0..client_count {
-                self.swap_client(idx);
-                told_clients = true;
-                let Some(ch) = self.play.as_ref().and_then(|s| s.map.s2c.get(&h).copied()) else { continue };
-                self.with_side(Side::Client, |rt, _, _| rt.fire(ch, "MoveToFinished", vec![Value::Boolean(reached)]));
+            // A client's copy of a server's Humanoid hears its walk end too,
+            // at its receive point (REE tools/parity/expected/loopback/
+            // humanoid_replication.txt "client: anchored MoveToFinished
+            // (true)"; `ClientArrival`).
+            if let Some(s) = self.play.as_mut() {
+                for idx in 0..s.client_count {
+                    s.arrivals.push(super::ClientArrival { idx, walks: vec![(h, reached)], ..Default::default() });
+                }
             }
-        }
-        if told_clients {
-            self.swap_client(active);
         }
 
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);

@@ -91,6 +91,7 @@ struct NpcView {
     applied_freefall: Option<(rapier3d::prelude::RigidBodyHandle, bool)>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum NpcEvent {
     Prop(Ref, &'static str),
     State(Ref, State, State),

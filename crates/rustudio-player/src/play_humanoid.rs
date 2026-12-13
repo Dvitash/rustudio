@@ -360,10 +360,16 @@ impl Game {
                 let r = cd.dom.root_ref();
                 cd.find_child(r, "RunService")
             });
+            // (a client's game clock starts with its second frame: its
+            // time() runs a frame behind its server's, `clock_started`)
+            let started = phase != 0
+                || self.play.as_mut().is_some_and(|s| std::mem::replace(&mut s.clock_started, true));
             self.with_side(Side::Client, |rt, _, _| {
                 let Some(rs) = crs else { return };
                 if phase == 0 {
-                    rt.advance_time(dt as f64);
+                    if started {
+                        rt.advance_time(dt as f64);
+                    }
                     if let Some(mut w) = rt.world_mut() {
                         w.time_advanced_this_frame = true;
                     }

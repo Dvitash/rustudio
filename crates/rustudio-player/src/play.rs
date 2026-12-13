@@ -191,6 +191,7 @@ fn player_signal(rt: &Runtime, owner: Ref, signal: PlayerSignal, arg: Ref) {
 }
 
 /// A change of seat this frame: Humanoid.Seated(active, seat).
+#[derive(Clone)]
 struct SeatChange {
     active: bool,
     seat: Option<Ref>,
@@ -425,6 +426,7 @@ struct PendingPlayFrame {
 
 /// Per-client humanoid transition events collected in `finish_server_phase`
 /// and delivered to the server and each client.
+#[derive(Clone)]
 struct HumPhaseEvents {
     client_idx: usize,
     state_changes: Vec<(State, State)>,
@@ -436,6 +438,20 @@ struct HumPhaseEvents {
 }
 
 impl HumPhaseEvents {
+    /// The server seated the character: a client hears it as its copy of
+    /// the seat's weld and SeatPart arrive (`ClientArrival`).
+    fn server_seated(&self) -> bool {
+        self.seat_change.as_ref().is_some_and(|c| c.active)
+    }
+
+    /// The character stood up from its seat on its own client (a jump): its
+    /// SeatPart and Sit are the client's first, then its events (REE
+    /// loopback/seat_replication "Changed SeatPart part=nil ... Changed Sit
+    /// ... Seated false").
+    fn client_stood(&self) -> bool {
+        self.seat_change.as_ref().is_some_and(|c| !c.active)
+    }
+
     fn fire(&self, rt: &Runtime, h: Option<Ref>, seat: Option<Ref>, client: bool) {
         let Some(h) = h else { return };
         let seated = |active: bool| {
@@ -565,15 +581,15 @@ impl ServerPhase {
         }
     }
 
-    fn fire_npcs(&self, rt: &Runtime, map: Option<&rustudio_core::RefMap>) {
+    fn fire_npcs_list(events: &[npc::NpcEvent], rt: &Runtime, map: Option<&rustudio_core::RefMap>) {
         use rustudio_engine::runtime::PlayNpcEvent;
-        if self.npc_events.is_empty() {
+        if events.is_empty() {
             return;
         }
         if let Some(ids) = map {
             if let Some(mut w) = rt.world_mut() {
                 if let Some(peer) = w.play_peer.as_mut() {
-                    peer.npc_events.extend(self.npc_events.iter().filter_map(|ev| {
+                    peer.npc_events.extend(events.iter().filter_map(|ev| {
                         Some(match *ev {
                             npc::NpcEvent::State(h, old, new) => PlayNpcEvent::State(*ids.get(&h)?, old, new),
                             npc::NpcEvent::Running(h, speed) => PlayNpcEvent::Move(*ids.get(&h)?, State::Running, speed),
@@ -584,7 +600,7 @@ impl ServerPhase {
                 }
             }
         }
-        Self::fire_npc_list(&self.npc_events, rt, map);
+        Self::fire_npc_list(events, rt, map);
     }
 
     fn fire_touches(&self, rt: &Runtime, map: Option<&rustudio_core::RefMap>) {
@@ -631,11 +647,20 @@ impl ServerPhase {
     }
 
     fn fire_humanoid_all(&self, rt: &Runtime, map: Option<&rustudio_core::RefMap>, client: bool) {
+        Self::fire_humanoid_list(self.hum_events.iter(), rt, map, client);
+    }
+
+    fn fire_humanoid_list<'a>(
+        events: impl Iterator<Item = &'a HumPhaseEvents>,
+        rt: &Runtime,
+        map: Option<&rustudio_core::RefMap>,
+        client: bool,
+    ) {
         let m = |r: Ref| match map {
             Some(m) => m.get(&r).copied(),
             None => Some(r),
         };
-        for ev in &self.hum_events {
+        for ev in events {
             let h = ev.humanoid_server.and_then(&m);
             let seat = ev.seat_server.and_then(&m);
             if client && (!ev.state_changes.is_empty() || ev.seat_change.is_some()
@@ -653,9 +678,32 @@ impl ServerPhase {
                     }
                 }
             }
+            if client && ev.client_stood() {
+                if let Some(h) = h {
+                    if let (Ok(seat_part), Ok(sit)) = (rt.lua.create_string("SeatPart"), rt.lua.create_string("Sit")) {
+                        rt.spawn_global("__rs_set_raw", vec![rt.inst(h), Value::String(seat_part), Value::Nil]);
+                        rt.spawn_global("__rs_set_raw", vec![rt.inst(h), Value::String(sit), Value::Boolean(false)]);
+                    }
+                }
+            }
             ev.fire(rt, h, seat, client);
         }
     }
+}
+
+/// What a client hears of the server's frame through what arrives from it:
+/// the copies of the server's NPCs change state and end their walks, and a
+/// seating the server made shows, once the frame's changes are there, at
+/// the client's receive point (`receive_point`; REE loopback/
+/// humanoid_replication "== anchored here / anchored MoveToFinished (true)",
+/// seat_replication "added SeatWeld ... Seated true ... State Running Seated").
+#[derive(Default)]
+pub(crate) struct ClientArrival {
+    pub(crate) idx: usize,
+    hums: Vec<HumPhaseEvents>,
+    npcs: Vec<npc::NpcEvent>,
+    /// A server Humanoid's walk that ended, and whether it reached its goal.
+    pub(crate) walks: Vec<(Ref, bool)>,
 }
 
 /// Per-client state parked in `PlaySession::client_slots` for inactive clients
@@ -679,6 +727,7 @@ pub(super) struct ClientSlot {
     client_touches: Vec<(Ref, Ref, bool)>,
     game: game::GameState,
     spawns: u32,
+    clock_started: bool,
     mouse_delta: glam::Vec2,
     mouse_moved: bool,
     mouse_move_processed: bool,
@@ -979,6 +1028,11 @@ pub struct PlaySession {
     pub mouse_delta: glam::Vec2,
     /// Characters spawned so far (the first one keeps the joining Backpack).
     pub spawns: u32,
+    /// Whether this client's game clock has started: its first frame after
+    /// it joined does not move it, so a client's time() runs a frame behind
+    /// its server's (REE loopback/server_time "time(): client below the
+    /// server's true"; distributed_game_time).
+    pub clock_started: bool,
     pub mouse_moved: bool,
     pub mouse_move_processed: bool,
     /// Wheel events since the last frame, in notches each.
@@ -1011,6 +1065,14 @@ pub struct PlaySession {
     /// Number of clients in this session (`0` for Run, `1` for Play Solo,
     /// `1..=8` for Server & Clients).
     pub client_count: usize,
+    /// A client script's Humanoid:EquipTool / UnequipTools on its way to
+    /// the server: it arrives at the server's receive point, behind the
+    /// remotes the client sent before it (`receive_point`). The client slot
+    /// and the server's tool (None: unequip).
+    pub(crate) server_equips: Vec<(usize, Option<Ref>)>,
+    /// The server's frame as each client hears it at its receive point
+    /// (`ClientArrival`).
+    pub(crate) arrivals: Vec<ClientArrival>,
     /// Client slot currently loaded into `PlaySession`'s live per-client fields.
     pub active_client: usize,
     /// Client slot currently displayed/controlled when `showing == Side::Client`.
@@ -1153,6 +1215,7 @@ impl PlaySession {
             game: Default::default(),
             mouse_delta: glam::Vec2::ZERO,
             spawns: 0,
+            clock_started: false,
             mouse_moved: false,
             mouse_move_processed: false,
             wheel: Vec::new(),
@@ -1163,6 +1226,8 @@ impl PlaySession {
             cursor_image: None,
             camera_relative: false,
             client_count: if mode == RunMode::Play { 1 } else { 0 },
+            server_equips: Vec::new(),
+            arrivals: Vec::new(),
             active_client: 0,
             viewed_client: 0,
             multi_client: false,
@@ -1235,6 +1300,7 @@ impl PlaySession {
             client_touches: std::mem::replace(&mut self.client_touches, incoming.client_touches),
             game: std::mem::replace(&mut self.game, incoming.game),
             spawns: std::mem::replace(&mut self.spawns, incoming.spawns),
+            clock_started: std::mem::replace(&mut self.clock_started, incoming.clock_started),
             mouse_delta: std::mem::replace(&mut self.mouse_delta, incoming.mouse_delta),
             mouse_moved: std::mem::replace(&mut self.mouse_moved, incoming.mouse_moved),
             mouse_move_processed: std::mem::replace(
@@ -2602,6 +2668,7 @@ impl Game {
                 client_touches: Vec::new(),
                 game: Default::default(),
                 spawns: 0,
+                clock_started: false,
                 mouse_delta: glam::Vec2::ZERO,
                 mouse_moved: false,
                 mouse_move_processed: false,
@@ -2654,6 +2721,8 @@ impl Game {
             authority,
             fixed: authority.fixed_simulation.then(rustudio_core::fixed_sim::FixedSim::default),
             client_count,
+            server_equips: Vec::new(),
+            arrivals: Vec::new(),
             active_client: 0,
             viewed_client: 0,
             multi_client,
@@ -3113,6 +3182,7 @@ impl Game {
                     client_touches: Vec::new(),
                     game: Default::default(),
                     spawns: 0,
+                    clock_started: false,
                     mouse_delta: glam::Vec2::ZERO,
                     mouse_moved: false,
                     mouse_move_processed: false,
@@ -4493,16 +4563,18 @@ impl Game {
     /// Streams queued server changes to the client, within the frame's
     /// replication budget (`replicate::apply_budgeted`).
     fn replicate(&mut self) {
-        self.replicate_with(true);
+        self.replicate_with(true, true);
     }
 
     /// Applies every waiting server change now: engine steps that read the
     /// client copy right after (player join, character spawn).
     fn replicate_now(&mut self) {
-        self.replicate_with(false);
+        self.replicate_with(false, true);
     }
 
-    fn replicate_with(&mut self, budgeted: bool) {
+    /// `dispatch` false: the change handlers wait for the clients' dispatch
+    /// after their legacy queue (`receive_point`).
+    fn replicate_with(&mut self, budgeted: bool, dispatch: bool) {
         let (mut ops, mut requests) = match self.server_world() {
             Some(w) => (std::mem::take(&mut w.rep), std::mem::take(&mut w.stream_requests)),
             None => return,
@@ -4563,8 +4635,10 @@ impl Game {
                 if !control_schemas.is_empty() {
                     rustudio_engine::runtime::domains::world::controls::import_schemas(&rt.lua, &control_schemas, &map.s2c);
                 }
-                let _sc = rustudio_core::bench::scope("rep_dispatch");
-                rt.dispatch();
+                if dispatch {
+                    let _sc = rustudio_core::bench::scope("rep_dispatch");
+                    rt.dispatch();
+                }
             });
             return;
         }
@@ -4625,8 +4699,10 @@ impl Game {
                 if !control_schemas.is_empty() {
                     rustudio_engine::runtime::domains::world::controls::import_schemas(&rt.lua, &control_schemas, &map.s2c);
                 }
-                let _sc = rustudio_core::bench::scope("rep_dispatch");
-                rt.dispatch();
+                if dispatch {
+                    let _sc = rustudio_core::bench::scope("rep_dispatch");
+                    rt.dispatch();
+                }
             });
         }
         self.swap_client(prev_active);
@@ -4769,184 +4845,240 @@ impl Game {
 
     /// Carries remote calls across: every client → server first (so replies can
     /// come back in the same frame), then server → targeted or all clients.
-    fn deliver_remotes(&mut self) {
-        // A remote guest drains its outbox into the transport after this tick.
-        if self.play.as_ref().is_some_and(|s| s.server.is_none()) {
-            return;
-        }
-        let Some((client_count, prev_active)) = self.play.as_ref().map(|p| (p.client_count, p.active_client)) else {
+    /// Each side's receive point, at its frame's start (REE src/loopback/
+    /// mod.rs `receive`, scheduler.rs `heartbeat_timers`): what the other
+    /// side sent since its last one arrives, its RemoteFunction calls and
+    /// answers resuming at once, then the legacy wait / delay / spawn queue
+    /// resumes, then the event and change handlers run; all before
+    /// PreAnimation, reading the last frame's time(). The server's comes
+    /// first, and what it sends there reaches the clients at theirs in the
+    /// same frame (REE remote_phase "OnServerInvoke ... Heartbeat > wait",
+    /// "OnClientEvent ... wait > PreAnimation"; remote_time "time() of the
+    /// Heartbeat before true").
+    fn receive_point(&mut self, dt: f32) {
+        let Some((client_count, server)) = self.play.as_ref().map(|s| (s.client_count, s.server.is_some())) else {
             return;
         };
+        // (a remote guest's server is elsewhere: what it sent comes in
+        // through the transport)
+        if server {
+            self.deliver_to_server();
+            let equips = self.play.as_mut().map(|s| std::mem::take(&mut s.server_equips)).unwrap_or_default();
+            for (idx, tool) in equips {
+                self.swap_client(idx);
+                self.server_equip(tool);
+            }
+            self.with_side(Side::Server, |rt, _, _| {
+                rt.resume_legacy(dt as f64);
+                rt.dispatch();
+            });
+        }
         if client_count == 0 {
             return;
         }
-        for _ in 0..2 {
-            // 1. Client → Server across all clients.
-            for idx in 0..client_count {
-                self.swap_client(idx);
-                let Some(player) = self.play.as_ref().map(|p| p.player) else {
-                    continue;
-                };
-                let to_server = self
-                    .client_world()
-                    .map(|w| std::mem::take(&mut w.outbox))
-                    .unwrap_or_default();
-                let to_server = match self.play.as_mut() {
-                    Some(s) => s.map.gate_client_remotes(to_server),
-                    None => to_server,
-                };
-                rustudio_engine::runtime::domains::services::perf::remotes(false, &to_server);
-                if std::env::var_os("RUSTUDIO_GUI_DEBUG").is_some() {
-                    for m in &to_server {
-                        let name = self
-                            .play_other_doc()
-                            .and_then(|d| d.dom.get_by_ref(m.inst).map(|i| i.name.clone()))
-                            .unwrap_or_default();
-                        let mapped = self
-                            .play
-                            .as_ref()
-                            .is_some_and(|s| s.map.c2s.contains_key(&m.inst));
-                        self.info(format!(
-                            "[remote] client {} → server {name} ({:?}) mapped={mapped} args={:?}",
-                            idx + 1, m.kind, m.args
-                        ));
+        let viewed = self.play.as_ref().map_or(0, |s| s.viewed_client);
+        if server {
+            self.replicate_with(true, false);
+            self.deliver_to_clients();
+        }
+        let arrivals = self.play.as_mut().map(|s| std::mem::take(&mut s.arrivals)).unwrap_or_default();
+        for a in arrivals {
+            self.swap_client(a.idx);
+            let Some(s2c) = self.play.as_ref().map(|s| {
+                let refs = a.hums.iter().flat_map(|e| [e.humanoid_server, e.seat_server]).flatten().chain(a.npcs.iter().map(|e| match *e {
+                    npc::NpcEvent::Prop(h, _) | npc::NpcEvent::State(h, _, _) | npc::NpcEvent::Running(h, _) | npc::NpcEvent::Move(h, _, _) => h,
+                })).chain(a.walks.iter().map(|w| w.0));
+                refs.filter_map(|r| Some((r, *s.map.s2c.get(&r)?))).collect::<rustudio_core::RefMap>()
+            }) else {
+                continue;
+            };
+            self.with_side(Side::Client, |rt, _, _| {
+                ServerPhase::fire_humanoid_list(a.hums.iter(), rt, Some(&s2c), true);
+                ServerPhase::fire_npcs_list(&a.npcs, rt, Some(&s2c));
+                for &(h, reached) in &a.walks {
+                    if let Some(&ch) = s2c.get(&h) {
+                        rt.fire(ch, "MoveToFinished", vec![Value::Boolean(reached)]);
                     }
                 }
-                if !to_server.is_empty() {
-                    self.with_side(Side::Server, |rt, _, map| {
-                        let m: &RepMap = map;
-                        let c2s = |c: Ref| m.remote_server_ref(c);
-                        for mut msg in to_server {
-                            replicate::wire_xfer(&mut msg.args);
-                            if let RemoteKind::Reply(id, ok) = msg.kind {
-                                rt.finish_invoke(id, ok, &msg.args, &c2s);
-                                continue;
-                            }
-                            let Some(remote) = m.c2s.get(&msg.inst).copied() else {
-                                continue;
-                            };
-                            match msg.kind {
-                                RemoteKind::Event if rustudio_engine::runtime::domains::web_social::is_engine_msg(&msg.args) => {
-                                    rustudio_engine::runtime::domains::web_social::engine_message(rt, remote, player, &msg.args, &c2s)
-                                }
-                                RemoteKind::Event if rustudio_engine::runtime::domains::gui_input::is_engine_msg(&msg.args) => {
-                                    rustudio_engine::runtime::domains::gui_input::engine_message(rt, remote, player, &msg.args, &c2s)
-                                }
-                                RemoteKind::Event | RemoteKind::UnreliableEvent => rt.deliver_event(
-                                    remote,
-                                    "OnServerEvent",
-                                    Some(player),
-                                    &msg.args,
-                                    &c2s,
-                                ),
-                                RemoteKind::Invoke(id) => {
-                                    rt.serve_invoke(remote, player, id, &msg.args, &c2s)
-                                }
-                                RemoteKind::ToolEvent(ev) => {
-                                    // Only fire server Activated/Deactivated when the server actually has the tool in this player's character.
-                                    let in_char = rt.world_mut().is_some_and(|w| {
-                                        let d = w.d();
-                                        let ch = match d.prop(player, "Character") {
-                                            Some(Variant::Ref(c)) if c.is_some() => Some(c),
-                                            _ => None,
-                                        };
-                                        ch.is_some() && d.dom.get_by_ref(remote).map(|i| i.parent()) == ch
-                                    });
-                                    if in_char {
-                                        rt.fire(remote, ev, vec![]);
-                                    }
-                                }
-                                RemoteKind::Reply(..) => {}
-                            }
-                        }
-                        rt.dispatch();
-                    });
-                }
-            }
-            self.replicate();
-            // 2. Server → Clients (routed by `msg.target`: Some(player) to that
-            //    client only; None to every joined client).
-            let to_clients_raw = self
-                .server_world()
+            });
+        }
+        for idx in 0..client_count {
+            self.swap_client(idx);
+            self.with_side(Side::Client, |rt, _, _| {
+                rt.resume_legacy(dt as f64);
+                rt.dispatch();
+            });
+        }
+        self.swap_client(viewed);
+    }
+
+    /// What each client sent the server (`receive_point`).
+    fn deliver_to_server(&mut self) {
+        let Some((client_count, prev_active)) = self.play.as_ref().map(|p| (p.client_count, p.active_client)) else {
+            return;
+        };
+        // 1. Client → Server across all clients.
+        for idx in 0..client_count {
+            self.swap_client(idx);
+            let Some(player) = self.play.as_ref().map(|p| p.player) else {
+                continue;
+            };
+            let to_server = self
+                .client_world()
                 .map(|w| std::mem::take(&mut w.outbox))
                 .unwrap_or_default();
-            let mut per_client: Vec<Vec<rustudio_engine::runtime::RemoteMsg>> =
-                (0..client_count).map(|_| Vec::new()).collect();
-            if client_count == 1 {
-                per_client[0] = to_clients_raw;
-            } else {
-                for msg in to_clients_raw {
-                    if let Some(target_player) = msg.target {
-                        if let Some(idx) = self.play.as_ref().and_then(|s| s.client_of_player(target_player)) {
-                            per_client[idx].push(msg);
-                        }
-                    } else {
-                        for idx in 0..client_count {
-                            if idx + 1 == client_count {
-                                per_client[idx].push(msg);
-                                break;
-                            } else {
-                                per_client[idx].push(msg.clone());
-                            }
-                        }
-                    }
+            let to_server = match self.play.as_mut() {
+                Some(s) => s.map.gate_client_remotes(to_server),
+                None => to_server,
+            };
+            rustudio_engine::runtime::domains::services::perf::remotes(false, &to_server);
+            if std::env::var_os("RUSTUDIO_GUI_DEBUG").is_some() {
+                for m in &to_server {
+                    let name = self
+                        .play_other_doc()
+                        .and_then(|d| d.dom.get_by_ref(m.inst).map(|i| i.name.clone()))
+                        .unwrap_or_default();
+                    let mapped = self
+                        .play
+                        .as_ref()
+                        .is_some_and(|s| s.map.c2s.contains_key(&m.inst));
+                    self.info(format!(
+                        "[remote] client {} → server {name} ({:?}) mapped={mapped} args={:?}",
+                        idx + 1, m.kind, m.args
+                    ));
                 }
             }
-            let mut any_delivered = false;
-            let mut any_client_outbox = false;
-            for (idx, raw) in per_client.into_iter().enumerate() {
-                self.swap_client(idx);
-                // Behind the replication sent before them (Roblox keeps one order).
-                let to_client = match self.play.as_mut() {
-                    Some(s) => s.map.gate_remotes(raw),
-                    None => raw,
-                };
-                rustudio_engine::runtime::domains::services::perf::remotes(true, &to_client);
-                if !to_client.is_empty() {
-                    if let Some(peer) = self.client_world().and_then(|w| w.play_peer.as_deref_mut()) {
-                        peer.calls.extend(to_client);
-                        continue;
-                    }
-                    any_delivered = true;
-                    self.with_side(Side::Client, |rt, _, map| {
-                        let m: &RepMap = map;
-                        let s2c = |s: Ref| m.remote_client_ref(s);
-                        for mut msg in to_client {
-                            replicate::wire_xfer(&mut msg.args);
-                            match msg.kind {
-                                RemoteKind::Event if rustudio_engine::runtime::domains::web_social::is_engine_msg(&msg.args) => {
-                                    if let Some(remote) = m.s2c.get(&msg.inst).copied() {
-                                        rustudio_engine::runtime::domains::web_social::engine_message(rt, remote, Ref::none(), &msg.args, &s2c);
-                                    }
-                                }
-                                RemoteKind::Event | RemoteKind::UnreliableEvent => {
-                                    let target = if matches!(msg.kind, RemoteKind::Event) {
-                                        m.reliable_event_target(msg.inst)
-                                    } else {
-                                        m.s2c.get(&msg.inst).copied()
+            if !to_server.is_empty() {
+                self.with_side(Side::Server, |rt, _, map| {
+                    let m: &RepMap = map;
+                    let c2s = |c: Ref| m.remote_server_ref(c);
+                    for mut msg in to_server {
+                        replicate::wire_xfer(&mut msg.args);
+                        if let RemoteKind::Reply(id, ok) = msg.kind {
+                            rt.finish_invoke(id, ok, &msg.args, &c2s);
+                            continue;
+                        }
+                        let Some(remote) = m.c2s.get(&msg.inst).copied() else {
+                            continue;
+                        };
+                        match msg.kind {
+                            RemoteKind::Event if rustudio_engine::runtime::domains::web_social::is_engine_msg(&msg.args) => {
+                                rustudio_engine::runtime::domains::web_social::engine_message(rt, remote, player, &msg.args, &c2s)
+                            }
+                            RemoteKind::Event if rustudio_engine::runtime::domains::gui_input::is_engine_msg(&msg.args) => {
+                                rustudio_engine::runtime::domains::gui_input::engine_message(rt, remote, player, &msg.args, &c2s)
+                            }
+                            RemoteKind::Event | RemoteKind::UnreliableEvent => rt.deliver_event(
+                                remote,
+                                "OnServerEvent",
+                                Some(player),
+                                &msg.args,
+                                &c2s,
+                            ),
+                            RemoteKind::Invoke(id) => {
+                                rt.serve_invoke(remote, player, id, &msg.args, &c2s)
+                            }
+                            RemoteKind::ToolEvent(ev) => {
+                                // Only fire server Activated/Deactivated when the server actually has the tool in this player's character.
+                                let in_char = rt.world_mut().is_some_and(|w| {
+                                    let d = w.d();
+                                    let ch = match d.prop(player, "Character") {
+                                        Some(Variant::Ref(c)) if c.is_some() => Some(c),
+                                        _ => None,
                                     };
-                                    if let Some(remote) = target {
-                                        rt.deliver_event(remote, "OnClientEvent", None, &msg.args, &s2c);
-                                    }
+                                    ch.is_some() && d.dom.get_by_ref(remote).map(|i| i.parent()) == ch
+                                });
+                                if in_char {
+                                    rt.fire(remote, ev, vec![]);
                                 }
-                                RemoteKind::Reply(id, ok) => rt.finish_invoke(id, ok, &msg.args, &s2c),
-                                RemoteKind::Invoke(id) => {
-                                    if let Some(remote) = m.s2c.get(&msg.inst).copied() {
-                                        rt.serve_client_invoke(remote, id, &msg.args, &s2c);
-                                    }
-                                }
-                                RemoteKind::ToolEvent(..) => {}
                             }
+                            RemoteKind::Reply(..) => {}
                         }
-                        rt.dispatch();
-                    });
-                }
-                if self.client_world().is_some_and(|w| !w.outbox.is_empty()) {
-                    any_client_outbox = true;
+                    }
+                });
+            }
+        }
+        self.swap_client(prev_active);
+    }
+
+    /// What the server sent each client, by its target: Some(player) to
+    /// that client, None to every joined one (`receive_point`).
+    fn deliver_to_clients(&mut self) {
+        let Some((client_count, prev_active)) = self.play.as_ref().map(|p| (p.client_count, p.active_client)) else {
+            return;
+        };
+        // 2. Server → Clients (routed by `msg.target`: Some(player) to that
+        //    client only; None to every joined client).
+        let to_clients_raw = self
+            .server_world()
+            .map(|w| std::mem::take(&mut w.outbox))
+            .unwrap_or_default();
+        let mut per_client: Vec<Vec<rustudio_engine::runtime::RemoteMsg>> =
+            (0..client_count).map(|_| Vec::new()).collect();
+        if client_count == 1 {
+            per_client[0] = to_clients_raw;
+        } else {
+            for msg in to_clients_raw {
+                if let Some(target_player) = msg.target {
+                    if let Some(idx) = self.play.as_ref().and_then(|s| s.client_of_player(target_player)) {
+                        per_client[idx].push(msg);
+                    }
+                } else {
+                    for idx in 0..client_count {
+                        if idx + 1 == client_count {
+                            per_client[idx].push(msg);
+                            break;
+                        } else {
+                            per_client[idx].push(msg.clone());
+                        }
+                    }
                 }
             }
-            if !any_delivered && !any_client_outbox {
-                break;
+        }
+        for (idx, raw) in per_client.into_iter().enumerate() {
+            self.swap_client(idx);
+            // Behind the replication sent before them (Roblox keeps one order).
+            let to_client = match self.play.as_mut() {
+                Some(s) => s.map.gate_remotes(raw),
+                None => raw,
+            };
+            rustudio_engine::runtime::domains::services::perf::remotes(true, &to_client);
+            if !to_client.is_empty() {
+                if let Some(peer) = self.client_world().and_then(|w| w.play_peer.as_deref_mut()) {
+                    peer.calls.extend(to_client);
+                    continue;
+                }
+                self.with_side(Side::Client, |rt, _, map| {
+                    let m: &RepMap = map;
+                    let s2c = |s: Ref| m.remote_client_ref(s);
+                    for mut msg in to_client {
+                        replicate::wire_xfer(&mut msg.args);
+                        match msg.kind {
+                            RemoteKind::Event if rustudio_engine::runtime::domains::web_social::is_engine_msg(&msg.args) => {
+                                if let Some(remote) = m.s2c.get(&msg.inst).copied() {
+                                    rustudio_engine::runtime::domains::web_social::engine_message(rt, remote, Ref::none(), &msg.args, &s2c);
+                                }
+                            }
+                            RemoteKind::Event | RemoteKind::UnreliableEvent => {
+                                let target = if matches!(msg.kind, RemoteKind::Event) {
+                                    m.reliable_event_target(msg.inst)
+                                } else {
+                                    m.s2c.get(&msg.inst).copied()
+                                };
+                                if let Some(remote) = target {
+                                    rt.deliver_event(remote, "OnClientEvent", None, &msg.args, &s2c);
+                                }
+                            }
+                            RemoteKind::Reply(id, ok) => rt.finish_invoke(id, ok, &msg.args, &s2c),
+                            RemoteKind::Invoke(id) => {
+                                if let Some(remote) = m.s2c.get(&msg.inst).copied() {
+                                    rt.serve_client_invoke(remote, id, &msg.args, &s2c);
+                                }
+                            }
+                            RemoteKind::ToolEvent(..) => {}
+                        }
+                    }
+                });
             }
         }
         self.swap_client(prev_active);
@@ -7375,6 +7507,7 @@ impl Game {
         }
 
         drop(sc);
+        self.receive_point(dt);
         // Clicks, chat, tool keys and mouse buttons from the viewport (for viewed client).
         self.game_inputs();
         if let Some((k, first)) = fixed {
@@ -7785,7 +7918,6 @@ impl Game {
                 if let Some(rs) = run_service {
                     rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
                 }
-                rt.resume_legacy(dt as f64);
                 rt.world_mut()
                     .map(|mut w| {
                         (
@@ -7834,8 +7966,10 @@ impl Game {
                 sa_plans.push((idx, plan));
             }
             self.gather_stitch_keys_all();
+            // (Server Authority's stitching takes the frame's changes now;
+            // otherwise they reach the clients at their receive point)
+            self.replicate();
         }
-        self.replicate();
         if sa_active {
             for (idx, plan) in sa_plans {
                 self.swap_client(idx);
@@ -7946,7 +8080,6 @@ impl Game {
                 );
             }
             self.swap_client(viewed_client);
-            self.deliver_remotes();
             self.finalize_kicked_multi_clients();
         }
         drop(sc);
@@ -8104,7 +8237,7 @@ impl Game {
                 });
             }
         }
-        self.replicate();
+        // (the frame's changes reach the clients at their receive point)
 
         self.game_tick_end();
 
@@ -8246,6 +8379,12 @@ impl Game {
                 m
             })
             .unwrap_or_default();
+        if let Some(s) = self.play.as_mut() {
+            let hums: Vec<HumPhaseEvents> = phase.hum_events.iter().filter(|e| e.server_seated()).cloned().collect();
+            if !hums.is_empty() || !phase.npc_events.is_empty() {
+                s.arrivals.push(ClientArrival { idx: client_idx, hums, npcs: phase.npc_events.clone(), walks: Vec::new() });
+            }
+        }
         let (crs, cuis) = match self.play.as_ref().and_then(|s| s.other_doc.as_ref()) {
             Some(cd) => {
                 let r = cd.dom.root_ref();
@@ -8619,8 +8758,7 @@ impl Game {
                     rt.set(cam, "CameraSubject", rt.inst(subj));
                 }
             }
-            phase.fire_humanoid_all(rt, Some(&map_s2c), true);
-            phase.fire_npcs(rt, Some(&map_s2c));
+            ServerPhase::fire_humanoid_list(phase.hum_events.iter().filter(|e| !e.server_seated()), rt, Some(&map_s2c), true);
 
             // Finish the simulation half of the frame: PostSimulation -> task step -> Heartbeat.
             let d_val = || Value::Number(dt as f64);
@@ -8913,11 +9051,8 @@ impl Game {
                     w.time = t;
                 }
                 drop(render_float);
-                // A client's legacy queue (and the WaitForChild waits ended
-                // by then) resumes after its render step, before the next
-                // frame (Roblox 0.747: REE waiter_expiry "added at
-                // RenderStepped").
-                rt.resume_legacy(dt as f64);
+                // (its legacy queue, and the WaitForChild waits ended by
+                // then, resume at its receive point: `receive_point`)
             }
             if let Some(mut w) = rt.world_mut() {
                 w.realtime = realtime;
@@ -8929,9 +9064,6 @@ impl Game {
         }
         self.replicate_owner_props();
         self.fire_server_gui_buttons(server_buttons);
-        // Deliver client -> server remotes before draining client equip/tool requests so
-        // RemoteEvent:FireServer sent prior to Humanoid:EquipTool arrives on the server first.
-        self.deliver_remotes();
         let req = rustudio_core::bench::scope("p6c_requests");
         self.game_requests(Side::Client);
         self.read_client_input_state();
@@ -12985,10 +13117,10 @@ mod respawn_gui_tests {
             client_y(&game, "FallingBox")
         );
 
-        // Toggling back to Anchored = false resumes synced behavior with the server.
+        // Toggling back to Anchored = false resumes synced behavior with the server
+        // (as of the server's last frame: the client takes it in at its frame's start).
         game.doc.set_prop_live(falling_c, rbx_dom_weak::ustr("Anchored"), Variant::Bool(false));
-        tick(&mut game, 10);
-        let resumed_y = client_y(&game, "FallingBox");
+        tick(&mut game, 9);
         let server_y = {
             let sdoc = game.play.as_ref().unwrap().other_doc.as_ref().unwrap();
             let ws_s = sdoc.workspace().unwrap();
@@ -12998,6 +13130,8 @@ mod respawn_gui_tests {
                 other => panic!("missing server CFrame: {other:?}"),
             }
         };
+        tick(&mut game, 1);
+        let resumed_y = client_y(&game, "FallingBox");
         assert!(
             resumed_y < frozen_y - 5.0 && (resumed_y - server_y).abs() < 0.05,
             "Unanchoring back to match server should resume synced CFrame (frozen {frozen_y}, resumed {resumed_y}, server {server_y})"

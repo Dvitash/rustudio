@@ -14257,9 +14257,14 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 // Each call costs GAME_CLOCK_CALL of virtual script time, so a script that
                 // waits by spinning on os.clock (the probes' frame cap) ends its wait, and
                 // the frame it spent goes into the next frame's step (`take_game_clock_spent`).
+                // (on the simulated clock its frame time, which a frame's
+                // start already reads: a receive point's resumptions see the
+                // clock moved, as a real engine's do; REE long_frame
+                // "returned what the clock moved")
                 let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
                 *e += GAME_CLOCK_CALL;
-                return Ok(world(lua).map(|w| w.time).unwrap_or(0.0) + 1000.0 + *e);
+                let frame = rustudio_core::sim_clock::seconds().unwrap_or_else(|| world(lua).map(|w| w.time).unwrap_or(0.0));
+                return Ok(frame + 1000.0 + *e);
             }
             if instr_clock {
                 return Ok(rustudio_core::bench::instructions() as f64 * 1e-9);
