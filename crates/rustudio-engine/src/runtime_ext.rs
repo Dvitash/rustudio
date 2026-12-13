@@ -2619,7 +2619,9 @@ pub(crate) fn camera_cutoff_ray(
         if t < 0.0 || t > len || best.is_some_and(|bt| t >= bt) {
             return;
         }
-        if is_ignored(r) {
+        // (one that came back this frame waits for the spatial index again:
+        // REE camera_cutoff "back true 0.000", "back, a frame later 21.000")
+        if is_ignored(r) || crate::spatial_grid::is_waiting(lua, d, ws, r) {
             return;
         }
         best = Some(t);

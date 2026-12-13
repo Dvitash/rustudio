@@ -1753,6 +1753,20 @@ pub fn take_in_all(lua: &Lua, d: &Document) {
     }
 }
 
+/// Whether `part` waits in `root`'s grid to be taken in (false when the grid
+/// is not built or does not hold it).
+pub fn is_waiting(lua: &Lua, d: &Document, root: Ref, part: Ref) -> bool {
+    let Some(sg) = lua.app_data_ref::<SpatialGrid>() else { return false };
+    if sg.doc_id != d.id {
+        return false;
+    }
+    let Some(wg) = sg.worlds.get(&root) else { return false };
+    wg.unit_of
+        .get(&part)
+        .and_then(|&u| wg.units.get(u as usize)?.as_ref())
+        .is_some_and(|u| u.place == Place::Waits)
+}
+
 /// The grid level `part`'s unit is filed at in `root`'s grid.
 pub fn filed_level(lua: &Lua, d: &Document, root: Ref, part: Ref) -> Option<u8> {
     let sg = lua.app_data_ref::<SpatialGrid>()?;
