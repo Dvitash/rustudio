@@ -6618,6 +6618,29 @@ fn store_attachment_cframe_flags(
     Ok(())
 }
 
+/// A motor's live offset between its C0 and C1: a Motor6D's Transform (when
+/// not identity), else a Motor's or Motor6D's CurrentAngle about Z; None for
+/// other joints or no offset.
+fn motor_offset(d: &Document, j: Ref, class: &str) -> Option<Xform> {
+    if !matches!(class, "Motor" | "Motor6D") {
+        return None;
+    }
+    if class == "Motor6D" {
+        if let Some(Variant::CFrame(c)) = d.prop(j, "Transform") {
+            let t = Xform::from_cframe(&c);
+            if t.pos != Vec3::ZERO || t.rot != glam::Mat3::IDENTITY {
+                return Some(t);
+            }
+        }
+    }
+    let angle = match d.prop(j, "CurrentAngle") {
+        Some(Variant::Float32(a)) if a.is_finite() && a != 0.0 => a,
+        Some(Variant::Float64(a)) if a.is_finite() && a != 0.0 => a as f32,
+        _ => return None,
+    };
+    Some(Xform { pos: Vec3::ZERO, rot: glam::Mat3::from_rotation_z(angle) })
+}
+
 /// After a script sets `BasePart.Position`, `Orientation`, or `Rotation` on `r`
 /// (which moves only `r`, without carrying its assembly):
 /// - Active `WeldConstraint`s update `CFrame0` so the new offset persists across physics steps.
@@ -6664,11 +6687,19 @@ fn adjust_joints_after_part_move(lua: &Lua, r: Ref) -> mlua::Result<()> {
                     if let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames(d, j) {
                         if p0 != p1 && d.is_ancestor(ws, p0) && d.is_ancestor(ws, p1) {
                             if let (Some(xf0), Some(xf1)) = (cf(d, p0), cf(d, p1)) {
+                                // A Motor6D's Transform (a Motor's CurrentAngle about Z)
+                                // stays in the pose: the rewritten C1 or C0 keeps it
+                                // (REE tools/parity/expected/rigid_joints.txt "position-write").
+                                let live = motor_offset(d, j, cls.as_str());
                                 if r == p1 {
-                                    let new_c1 = compose(&xf1.inverse(), &compose(&xf0, &c0)).orthonormalized();
+                                    let at = compose(&xf0, &c0);
+                                    let at = live.map_or(at, |t| compose(&at, &t));
+                                    let new_c1 = compose(&xf1.inverse(), &at).orthonormalized();
                                     joint_updates.push((j, "C1", new_c1));
                                 } else if r == p0 {
-                                    let new_c0 = compose(&xf0.inverse(), &compose(&xf1, &c1)).orthonormalized();
+                                    let at = compose(&xf1, &c1);
+                                    let at = live.map_or(at, |t| compose(&at, &t.inverse()));
+                                    let new_c0 = compose(&xf0.inverse(), &at).orthonormalized();
                                     joint_updates.push((j, "C0", new_c0));
                                 }
                             }
