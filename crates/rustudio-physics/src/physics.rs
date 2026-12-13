@@ -103,6 +103,9 @@ pub fn phys_props(d: &Document, r: Ref) -> PhysicalProperties {
         p.elasticity = c.elasticity();
         p.friction_weight = c.friction_weight();
         p.elasticity_weight = c.elasticity_weight();
+        // (all six come from the custom value: Studio 0.747,
+        // instance_api_texts "physical custom 2, 0.4, 0.6, 3, 4, 1")
+        p.acoustic_absorption = c.acoustic_absorption();
         return p;
     }
     let mat = enum_u32(d.prop(r, "Material"))
