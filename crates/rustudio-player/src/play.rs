@@ -5440,10 +5440,6 @@ impl Game {
             }
             rt.dispatch();
         });
-        self.with_side(Side::Server, |rt, _, _| {
-            rt.spawn_global("__rs_character_appearance_loaded", vec![rt.inst(player), rt.inst(m)]);
-            rt.dispatch();
-        });
         // Replicate the new character, then the client's CharacterAdded and LocalScripts.
         // (Its LocalScripts wait for CharacterAdded and the GUI's: `held` below.)
         self.with_side(Side::Client, |rt, _, _| {
