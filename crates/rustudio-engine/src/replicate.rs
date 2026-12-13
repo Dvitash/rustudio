@@ -1080,6 +1080,37 @@ fn remap_refs(server: Option<&Document>, dst: &mut WeakDom, created: &[Ref], map
             i.properties.insert(k, Variant::Ref(t));
         }
     }
+    // (an attribute holding an instance: `attribute_ref`)
+    for c in created {
+        let Some(i) = dst.get_by_ref_mut(*c) else { continue };
+        let key = ustr("Attributes");
+        let Some(Variant::Attributes(a)) = i.properties.get(&key) else { continue };
+        if !a.iter().any(|(_, v)| matches!(v, Variant::Ref(_))) {
+            continue;
+        }
+        let mut a = a.clone();
+        let refs: Vec<(String, Ref)> = a
+            .iter()
+            .filter_map(|(k, v)| match v {
+                Variant::Ref(t) => Some((k.clone(), *t)),
+                _ => None,
+            })
+            .collect();
+        for (k, t) in refs {
+            a.insert(k, attribute_ref(map, t));
+        }
+        i.properties.insert(key, Variant::Attributes(a));
+    }
+}
+
+/// An attribute holding an instance (read as an InstanceHandle) arrives as
+/// the client's copy of it, else as none: one the client lacks (server-only,
+/// parentless, made after) is never filled in later (REE
+/// tools/parity/expected/loopback/remote_instance_handles.txt "attribute
+/// JoinedHolder Shared InstanceHandle(Shared in Workspace)", "Loose
+/// InstanceHandle(nil)").
+fn attribute_ref(map: &RepMap, t: Ref) -> Variant {
+    Variant::Ref(map.s2c.get(&t).copied().unwrap_or_else(Ref::none))
 }
 
 fn remap_value(server: &Document, c: Ref, name: &str, v: Variant, map: &mut RepMap) -> Variant {
@@ -2049,6 +2080,7 @@ fn apply_op(
                 Some(Variant::Attributes(a)) => a.get(name.as_str()).cloned().map(|v| match v {
                     Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(&cf, true)),
                     Variant::Float64(n) if n.is_subnormal() => Variant::Float64(0.0_f64.copysign(n)),
+                    Variant::Ref(t) => attribute_ref(map, t),
                     other => other,
                 }),
                 _ => None,
