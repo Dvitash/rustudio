@@ -12579,15 +12579,20 @@ mod tests {
         assert_eq!(snapshots(&actual), snapshots(include_str!("../../../checks/gui-midscript/studio-edit.txt")));
     }
 
-    /// A Play client on a simulated device (Device Simulator), its view the
-    /// device's safe area.
-    fn device_client(id: &str, portrait: bool) -> Runtime {
+    /// A place with the local Player and its PlayerGui.
+    fn place_with_player() -> Document {
         let mut d = Document::new_place();
         let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
         let p = d.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Local"));
         d.dom.insert(p, rbx_dom_weak::InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        d
+    }
+
+    /// A Play client on a simulated device (Device Simulator), its view the
+    /// device's safe area.
+    fn device_client(id: &str, portrait: bool) -> Runtime {
         let rt = Runtime::new().unwrap();
-        let mut w = World::new(d, RunMode::Play);
+        let mut w = World::new(place_with_player(), RunMode::Play);
         w.side = crate::runtime::Side::Client;
         rt.enter(w);
         rt.bind_globals().unwrap();
@@ -12651,14 +12656,17 @@ mod tests {
 
     #[test]
     fn screen_insets_follow_the_safe_area() {
-        // every number: Studio's Play, measurements "Per-device probe"
+        // every number: Studio's Play, measurements "Per-device probe". The
+        // ScreenGuis sit in the PlayerGui: one no player sees lays out on a
+        // bare 800 x 600 screen (REE tools/parity/expected/gui_layout.txt
+        // "loose ScreenGui ScreenGui 0 0 800 600").
         let rt = device_client("iphone_14", false);
         let probe = r#"
             local G = game:GetService("GuiService")
             local function gui(insets)
                 local g = Instance.new("ScreenGui")
                 g.ScreenInsets = insets
-                g.Parent = workspace
+                g.Parent = game:GetService("Players"):FindFirstChildOfClass("Player").PlayerGui
                 return g
             end
             local function box(g) return {g.AbsolutePosition.X, g.AbsolutePosition.Y, g.AbsoluteSize.X, g.AbsoluteSize.Y} end
@@ -12728,11 +12736,10 @@ mod tests {
 
     #[test]
     fn device_switch_fires_in_studios_order() {
-        let rt = Runtime::new().unwrap();
-        let mut w = World::new(Document::new_place(), RunMode::Play);
-        w.side = crate::runtime::Side::Client;
-        rt.enter(w);
-        rt.bind_globals().unwrap();
+        // (the ScreenGui sits in the PlayerGui: one no player sees keeps a
+        // bare 800 x 600 screen, REE tools/parity/expected/gui_layout.txt
+        // "loose ScreenGui ScreenGui 0 0 800 600")
+        let rt = device_client("hd_1080", false);
         set_device(&rt, None, false);
         let lua = &rt.lua;
         lua.load(r#"
@@ -12743,7 +12750,7 @@ mod tests {
             end
             workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function() table.insert(log, "ViewportSize") end)
             game:GetService("GuiService"):GetPropertyChangedSignal("TopbarInset"):Connect(function() table.insert(log, "TopbarInset") end)
-            local gui = Instance.new("ScreenGui", workspace)
+            local gui = Instance.new("ScreenGui", game:GetService("Players"):FindFirstChildOfClass("Player").PlayerGui)
             gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() table.insert(log, "AbsoluteSize") end)
             U.LastInputTypeChanged:Connect(function() lastInput += 1 end)
         "#).exec().unwrap();
@@ -13219,7 +13226,10 @@ mod tests {
     fn kept_box_reads_follow_what_they_depend_on() {
         crate::gui::prime_text_measure();
         let rt = Runtime::new().unwrap();
-        let mut w = World::new(Document::new_place(), RunMode::Play);
+        // (the ScreenGui sits in the PlayerGui: one no player sees lays out
+        // on a bare 800 x 600 screen, REE tools/parity/expected/gui_layout.txt
+        // "loose ScreenGui ScreenGui 0 0 800 600")
+        let mut w = World::new(place_with_player(), RunMode::Play);
         w.side = crate::runtime::Side::Client;
         w.input.view_size = [1000.0, 600.0];
         // (a host-numbered drawn layout, as Play hands over)
@@ -13248,7 +13258,7 @@ mod tests {
         };
         let worked_out = || ABS_WORKED_OUT.with(|n| n.replace(0));
         exec(r#"
-            screen = Instance.new("ScreenGui", workspace)
+            screen = Instance.new("ScreenGui", game:GetService("Players"):FindFirstChildOfClass("Player").PlayerGui)
             outer = Instance.new("Frame", screen)
             outer.Size = UDim2.new(0.5, 0, 0, 300)
             outer.Position = UDim2.fromOffset(10, 20)

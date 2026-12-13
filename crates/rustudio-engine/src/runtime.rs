@@ -17949,12 +17949,13 @@ mod tests {
     }
 
     /// TextFits before a label's first layout measures its text against its
-    /// box (Roblox answers at once; SettingsHub's version footer turns
-    /// TextScaled on for a label whose TextFits is false right after making
-    /// it).
+    /// box on a client (Roblox answers at once; SettingsHub's version footer
+    /// turns TextScaled on for a label whose TextFits is false right after
+    /// making it). A server measures no text: TextFits is false there (REE
+    /// tools/parity/expected/server/gui_server.txt "bounds 0 0 false").
     #[test]
     fn text_fits_before_the_first_layout() {
-        let out = run(r#"
+        let src = r#"
             local sg = Instance.new("ScreenGui", workspace)
             local roomy = Instance.new("TextLabel")
             roomy.Size = UDim2.fromOffset(300, 50)
@@ -17967,8 +17968,17 @@ mod tests {
             tight.Text = "A line of text far wider than its box"
             tight.Parent = sg
             print("fits", roomy.TextFits, tight.TextFits)
-        "#);
+        "#;
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(src).exec().unwrap();
+        let out = rt.leave().output;
         assert!(out.iter().any(|(_, t)| t.starts_with("fits true false")), "{out:?}");
+        let out = run(src);
+        assert!(out.iter().any(|(_, t)| t.starts_with("fits false false")), "{out:?}");
     }
 
     /// The Developer Console's Script Profiler tab: ClientStart / ClientStop
