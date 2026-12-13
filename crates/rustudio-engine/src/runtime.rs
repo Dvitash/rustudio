@@ -4657,7 +4657,7 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
                 _ => return None,
             };
             let found = if rec {
-                find_child(lua, r, |i| i.name == n, true)
+                find_named_descendant(lua, r, n)
             } else {
                 find_named_child(lua, r, n)
             };
@@ -9158,6 +9158,29 @@ fn find_child(
     })
 }
 
+/// FindFirstChild(name, true): depth first, in tree order (REE instances
+/// "recursive find -> Folder.b.deep.target" over a shallower Folder.c.target;
+/// FindFirstChildWhichIsA's recursive find stays `find_child`'s, REE
+/// part_rules "default-pivot folder-first").
+fn find_named_descendant(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<Ref>> {
+    let w = world(lua)?;
+    let d = w.d();
+    let hide_core = d.dom.root_ref() == r && security::hides_core_services(lua);
+    let Some(top) = d.dom.get_by_ref(r) else { return Ok(None) };
+    let mut stack: Vec<Ref> = top.children().iter().rev().copied().collect();
+    while let Some(x) = stack.pop() {
+        let Some(i) = d.dom.get_by_ref(x) else { continue };
+        if hide_core && i.parent() == r && security::is_hidden_service_class(&i.class) {
+            continue;
+        }
+        if i.name == name {
+            return Ok(Some(x));
+        }
+        stack.extend(i.children().iter().rev().copied());
+    }
+    Ok(None)
+}
+
 /// Children by name for parents with many children (Place B's Workspace:
 /// FindFirstChild scanned thousands per call). Kept from the document's
 /// journal: a child added, moved in or renamed is added to its parent's
@@ -10241,7 +10264,7 @@ fn part_size(lua: &Lua, r: Ref) -> mlua::Result<Vec3> {
 /// bytes (0x64), and only ASCII letters, digits, '_', '-', '.' and '/'.
 fn check_attribute_name(n: &str) -> mlua::Result<()> {
     if n.is_empty() {
-        return Err(rt_err("Attribute name cannot be empty"));
+        return Err(rt_err("Attribute name cannot be empty (\"\")"));
     }
     if n.len() > mech::ATTRIBUTE_NAME_MAX {
         return Err(rt_err(format!(
@@ -10253,10 +10276,10 @@ fn check_attribute_name(n: &str) -> mlua::Result<()> {
         .bytes()
         .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/')))
     {
-        return Err(rt_err(format!(
-            "Attribute name contains illegal character '{}' (\"{n}\")",
-            c as char
-        )));
+        // (a byte past ASCII prints as \xNN: REE instances "illegal character
+        // '\xC3' (\"Ünï\")")
+        let shown = if c.is_ascii() { (c as char).to_string() } else { format!("\\x{c:02X}") };
+        return Err(rt_err(format!("Attribute name contains illegal character '{shown}' (\"{n}\")")));
     }
     Ok(())
 }
@@ -10315,6 +10338,20 @@ fn omitted_from_clone(class: &str) -> bool {
             | "ServerReplicator"
     )
 }
+
+/// The services whose Clone refuses ("X cannot be cloned"); any other
+/// service scripts cannot create clones to nil (REE starting_tree "copies
+/// refused refused true {...}", "clone OpenCloudService false").
+const CLONE_REFUSING_SERVICES: &[&str] = &[
+    "AssetService", "Chat", "CollectionService", "ContextActionService", "CookiesService",
+    "DataStoreService", "Debris", "GamePassService", "GuidRegistryService", "HttpService",
+    "InsertService", "Lighting", "LocalizationService", "MaterialService", "OpenCloudService",
+    "Packages", "PermissionsService", "PhysicsService", "Players", "ReplicatedFirst",
+    "ReplicatedStorage", "ScriptService", "Selection", "ServerScriptService", "SoundService",
+    "StarterGui", "StarterPack", "StarterPlayer", "Teams", "TeleportService", "TextChatService",
+    "TimerService", "TouchInputService", "TweenService", "VRService", "VideoCaptureService",
+    "VideoService", "VoiceChatService", "Workspace",
+];
 
 /// Stitch keys (and client-made prediction markers) for a `Clone` copy made
 /// inside a simulation callback: walks `this` and `r` in lockstep, skipping
@@ -10518,10 +10555,10 @@ pub(crate) fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
                 return Err(rt_err("Array is not a supported attribute type"));
             } else {
                 crate::sharedtable::mark(v);
-                return Err(rt_err(format!(
-                    "{} is not a supported attribute type",
-                    v.type_name()
-                )));
+                // (REE instances "attribute function error Function is not a
+                // supported attribute type"; a buffer keeps its own name)
+                let name = if matches!(v, Value::Function(_)) { "Function".to_string() } else { crate::cmeta::type_name(v) };
+                return Err(rt_err(format!("{name} is not a supported attribute type")));
             }
         }
     })
@@ -10596,7 +10633,7 @@ fn call_method_routed(
             let n = arg_str_lua(lua, &args, 1)?;
             let rec = matches!(arg(&args, 2), Value::Boolean(true));
             let r = if rec {
-                find_child(lua, this, |i| i.name == n, rec)?
+                find_named_descendant(lua, this, &n)?
             } else {
                 find_named_child(lua, this, &n)?
             };
@@ -10690,24 +10727,41 @@ fn call_method_routed(
             if class == "Terrain" {
                 return Err(rt_err("Cannot Clone() Terrain"));
             }
-            // (an instance of a class scripts cannot create refuses, by its
-            // full name, unless it is a service or Studio leaves it out of
-            // copies: REE starting_place "TextChatService.ChatWindowConfiguration
-            // cannot be cloned", starting_tree "Stats.Network.Packets Thread
-            // cannot be cloned", "GuiService.ScreenshotHud … clone true nil")
-            if !omitted_from_clone(class)
-                && !doc::is_service(class)
-                && rustudio_core::api::get().and_then(|a| a.classes.get(class)).is_some_and(|c| !c.creatable)
-            {
-                let full = world(lua)?.full_name(this);
-                return Err(rt_err(format!("{full} cannot be cloned")));
-            }
+            // A service a place file keeps refuses by name, any other
+            // service a script cannot create answers nil (REE starting_tree
+            // "copies refused refused true {Workspace ...}", "copies nil
+            // refused true {Run Service GuiService ...}", "clone OpenCloudService
+            // false OpenCloudService cannot be cloned"; instances "clone-service
+            // error Lighting cannot be cloned").
             {
                 let w = world(lua)?;
                 if domains::services::settings::in_settings_tree(w.d(), this) {
                     let name = w.d().dom.get_by_ref(this).map(|i| i.name.clone()).unwrap_or_default();
                     return Err(rt_err(format!("{name} cannot be cloned")));
                 }
+            }
+            let not_creatable = rustudio_core::api::get().and_then(|a| a.classes.get(class)).is_some_and(|c| !c.creatable);
+            if doc::is_service(class) && not_creatable {
+                if CLONE_REFUSING_SERVICES.contains(&class) {
+                    let name = world(lua)?.d().dom.get_by_ref(this).map(|i| i.name.clone()).unwrap_or_default();
+                    return Err(rt_err(format!("{name} cannot be cloned")));
+                }
+                return one(Value::Nil);
+            }
+            // (any other instance of a class scripts cannot create refuses, by
+            // its full name, unless Studio leaves it out of copies: REE
+            // starting_place "TextChatService.ChatWindowConfiguration cannot be
+            // cloned", starting_tree "Stats.Network.Packets Thread cannot be
+            // cloned", "GuiService.ScreenshotHud … clone true nil")
+            if !omitted_from_clone(class) && !doc::is_service(class) && not_creatable {
+                // (the DataModel by its Name: REE starting_tree "clone
+                // DataModel <game> cannot be cloned")
+                let full = if class == "DataModel" {
+                    world(lua)?.d().dom.get_by_ref(this).map(|i| i.name.clone()).unwrap_or_default()
+                } else {
+                    world(lua)?.full_name(this)
+                };
+                return Err(rt_err(format!("{full} cannot be cloned")));
             }
             if omitted_from_clone(class)
                 || matches!(
@@ -12724,6 +12778,11 @@ impl Runtime {
                 actor_vm::require_serial(lua)?;
                 let src = opt_inst(&v).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
                 let class = world(lua)?.d().class_of(src).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+                // (a service is no class to make, before any capability:
+                // REE starting_tree "copies nil refused true {... NetworkClient ...}")
+                if doc::is_service(&class) && !doc::is_script_creatable(&class) {
+                    return Err(rt_err(format!("Unable to create an Instance of type \"{class}\"")));
+                }
                 security::check_create(lua, &class)?;
                 if security::is_sandboxed(lua) {
                     security::sandbox_check_create(lua, &class)?;
