@@ -4188,6 +4188,13 @@ impl Game {
             Some(w) => (std::mem::take(&mut w.rep), std::mem::take(&mut w.stream_requests)),
             None => return,
         };
+        // (the remotes with calls not yet delivered, which a destroy waits
+        // behind: `RepMap::calls_in_flight`)
+        let calls: Vec<Ref> = if ops.iter().any(|o| matches!(o, RepOp::Destroy(_))) {
+            self.server_world().map(|w| w.outbox.iter().map(|m| m.inst).collect()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let Some((client_count, prev_active)) = self.play.as_ref().map(|p| (p.client_count, p.active_client)) else {
             return;
         };
@@ -4212,6 +4219,7 @@ impl Game {
             }
             let player = play.player;
             self.with_side(Side::Client, |rt, server, map| {
+                map.calls_in_flight = calls;
                 if let Some(server) = server {
                     let immediate_len = ops.len();
                     if streaming {
@@ -4273,6 +4281,7 @@ impl Game {
                 continue;
             }
             self.with_side(Side::Client, |rt, server, map| {
+                map.calls_in_flight = calls.clone();
                 if let Some(server) = server {
                     let immediate_len = c_ops.len();
                     if streaming {

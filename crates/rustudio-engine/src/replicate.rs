@@ -339,6 +339,10 @@ pub struct RepMap {
     retired_client: rustudio_core::RefMap,
     /// Reliable calls already in flight may target a newly detached remote.
     detached_events: rustudio_core::RefMap,
+    /// The server remotes with calls sent this frame, not yet delivered
+    /// (set before each replication pass): a destroy of their copies only
+    /// takes them out of the tree (`RepOp::Destroy` in `apply_op`).
+    pub calls_in_flight: Vec<Ref>,
     streaming: Option<Streaming>,
     /// Server changes not yet applied to the client, oldest first.
     queue: VecDeque<Pending>,
@@ -2049,12 +2053,16 @@ fn apply_op(
                 }
             }
             // One DeleteInstance item, however big the subtree; the client
-            // only takes its copy out of the tree (Parent nil): no Destroy,
-            // so no Destroying, no parent lock, connections stay, and the
-            // copy keeps its children [verified: matches Roblox].
-            // A CollectionService removed handler that waits for a child of
-            // a deleted model finds it (a game's vehicle handler waited
-            // forever on `car:WaitForChild("Info")` for every car removed).
+            // takes its copy: one in the tree is destroyed as Destroy does
+            // (Destroying, then each descendant's, the descendants detached:
+            // REE tools/parity/expected/loopback/replication_hierarchy.txt
+            // "destroyed"); one the client already holds out of the tree keeps
+            // its Parent nil and what is in it (replication_client_moved.txt).
+            // A remote call the server sent before the destroy goes first in
+            // Roblox's one stream (remote_missing.txt "client got doomed"); here
+            // the calls go after the frame's replication, so a copy with one
+            // still to come is only taken out of the tree, its connections kept
+            // for the call.
             if let Some(hc) = map.hidden.remove(&r) {
                 map.hidden_client.remove(&hc);
                 map.retired.insert(r, hc);
@@ -2068,7 +2076,15 @@ fn apply_op(
                 .world_mut()
                 .map(|mut w| w.dm().subtree(c))
                 .unwrap_or_default();
-            client.apply_parent(c, Ref::none());
+            let in_tree = client
+                .world_mut()
+                .is_some_and(|w| w.d().dom.get_by_ref(c).is_some_and(|i| i.parent().is_some()));
+            let called = |s: Ref| map.calls_in_flight.contains(&s) || map.held.iter().any(|h| h.2.inst == s);
+            if in_tree && !subtree.iter().any(|d| map.c2s.get(d).is_some_and(|&s| called(s))) {
+                client.apply_destroy(c);
+            } else {
+                client.apply_parent(c, Ref::none());
+            }
             for d in subtree {
                 if let Some(s) = map.unlink_client(d) {
                     map.retired.insert(s, d);
@@ -2785,9 +2801,10 @@ mod tests {
     }
 
     /// A server Destroy reaches the client as one op (Studio's
-    /// DeleteInstance item), and the client only unparents its copy:
-    /// no Destroying, the copy keeps its descendants and isn't locked, and
-    /// a CollectionService removed handler still finds its children.
+    /// DeleteInstance item), and the client destroys its copy: Destroying,
+    /// the descendants detached and locked (REE
+    /// tools/parity/expected/loopback/replication_hierarchy.txt "destroyed"),
+    /// while a CollectionService removed handler still finds its children.
     #[test]
     fn destroy_replicates_as_one_op() {
         let (s, c, mut map) = pair();
@@ -2816,7 +2833,7 @@ mod tests {
             return table.concat(_G.log, ',') .. '|' .. tostring(_G.m.Parent) .. '|' .. tostring(p.Parent) ..\n\
             '|' .. #_G.m:GetChildren() .. '|' .. #p:GetChildren() .. '|' ..\n\
             tostring(pcall(function() p.Parent = workspace end))").eval::<String>().map(|x| vec![x]).unwrap();
-        assert_eq!(out[0], "removed:true|nil|Map|300|1|true");
+        assert_eq!(out[0], "destroying,removed:true|nil|nil|0|0|false");
         let w = c.world_mut().unwrap();
         assert!(w.d().find_named(w.d().workspace().unwrap(), "Map").is_none());
         assert_eq!(map.c2s.len(), map.s2c.len());
