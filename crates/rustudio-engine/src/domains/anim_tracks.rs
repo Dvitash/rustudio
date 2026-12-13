@@ -198,6 +198,8 @@ struct Track {
     cut: bool,
     /// Bumped on every Play() / explicit TimePosition write for replication.
     play_gen: u64,
+    /// When Play() last made it active, in order among all tracks.
+    played: Option<u64>,
     /// True for tracks created by anim_replicate::sync (never echoed back).
     mirrored: bool,
     /// When mirrored onto the Server from a client's character Animator,
@@ -231,6 +233,8 @@ pub struct Tracks {
     /// The step `load_ms` is for, and the time spent loading clips in it.
     load_step: u64,
     load_ms: f64,
+    /// Activations so far (Track::played's counter).
+    plays: u64,
     /// Reused per-frame scratch buffers for `step_filtered` (taken via
     /// `std::mem::take` so re-entrant `StepAnimations` calls stay isolated).
     scratch_order: Vec<Ref>,
@@ -2154,6 +2158,18 @@ pub fn step_animator(lua: &Lua, animator: Ref, dt: f64) -> mlua::Result<()> {
     step_filtered(lua, Some(animator), dt)
 }
 
+/// Whether `r` is inside the Workspace or a WorldModel.
+fn under_world_root(d: &rustudio_core::doc::Document, r: Ref) -> bool {
+    let mut cur = d.dom.get_by_ref(r).map_or_else(Ref::none, |i| i.parent());
+    while let Some(i) = d.dom.get_by_ref(cur) {
+        if matches!(i.class.as_str(), "Workspace" | "WorldModel") {
+            return true;
+        }
+        cur = i.parent();
+    }
+    false
+}
+
 fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()> {
     let _animator = rustudio_core::bench::scope("animator");
     let advance = rustudio_core::bench::scope("anim_tracks_advance");
@@ -2202,8 +2218,27 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         history.clear();
         (order, by_rig, track_vecs, rig_at, pose_tracks, rigs, history)
     };
+    // The engine steps an Animator only inside a world (the Workspace or a
+    // WorldModel): one in ReplicatedStorage or out of the DataModel holds its
+    // tracks where Play left them (REE tools/parity/expected/animation_stepping.txt).
+    // Animator:StepAnimations steps its own wherever it is.
+    let mut in_world: rustc_hash::FxHashMap<Ref, bool> = Default::default();
     // rig → tracks posing it, in step order.
     for &r in &order {
+        if only_owner.is_none() {
+            let owner = tracks(lua).all.get(&r).map_or_else(Ref::none, |s| s.owner);
+            let stepped = match in_world.get(&owner) {
+                Some(&on) => on,
+                None => {
+                    let on = owner.is_none() || under_world_root(world(lua)?.d(), owner);
+                    in_world.insert(owner, on);
+                    on
+                }
+            };
+            if !stepped {
+                continue;
+            }
+        }
         if let Some(rig) = step_track(lua, r, dt)? {
             match rig_at.get(&rig) {
                 Some(&i) => by_rig[i].1.push(r),
@@ -2642,6 +2677,7 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         priority_set: false,
         cut: false,
         play_gen: 0,
+        played: None,
         mirrored: false,
         origin_player: None,
     };
@@ -2673,6 +2709,11 @@ fn play(lua: &Lua, (me, fade, weight, speed): (Value, Option<f64>, Option<f64>, 
         None => return Ok((true, Value::Nil, Value::Nil)),
     };
     let count = t.all.values().filter(|s| s.active && s.owner == owner).count();
+    let activating = t.all.get(&r).is_some_and(|s| !s.active);
+    if activating {
+        t.plays += 1;
+    }
+    let order = t.plays;
     let st = t.all.get_mut(&r).expect("track");
     let spd = speed.unwrap_or(1.0);
     // Studio restarts a playing track too; negative speed starts at Length.
@@ -2703,6 +2744,7 @@ fn play(lua: &Lua, (me, fade, weight, speed): (Value, Option<f64>, Option<f64>, 
             return Ok((false, anim, inst_value(lua, rig)?));
         }
         st.active = true;
+        st.played = Some(order);
     }
     st.me = me.clone();
     st.speed = spd;
@@ -2848,14 +2890,20 @@ fn keyframe_time(lua: &Lua, (me, name): (Value, String)) -> mlua::Result<Value> 
 /// Animator:GetTrackByAnimationId: an active track of this Animator.
 fn by_id(lua: &Lua, (owner, id): (Value, String)) -> mlua::Result<Value> {
     let Some(o) = me_ref(&owner) else { return Ok(Value::Nil) };
+    // The Animator's active tracks, the first activated first (REE
+    // tools/parity/expected/animation_members.txt: "playing"); a stopped
+    // one leaves at the Animator's next step.
     let cands: Vec<(Ref, Value)> = {
         let t = tracks(lua);
-        t.order
+        let mut found: Vec<(u64, Ref, Value)> = t
+            .order
             .iter()
             .filter_map(|r| t.all.get(r).map(|s| (*r, s)))
-            .filter(|(_, s)| s.active && s.owner == o)
-            .map(|(r, s)| (r, s.anim.clone()))
-            .collect()
+            .filter(|(_, s)| s.owner == o && s.active)
+            .map(|(r, s)| (s.played.unwrap_or(u64::MAX), r, s.anim.clone()))
+            .collect();
+        found.sort_by_key(|(order, _, _)| *order);
+        found.into_iter().map(|(_, r, anim)| (r, anim)).collect()
     };
     for (r, anim) in cands {
         if let Some(a) = opt_inst(&anim) {
@@ -2966,6 +3014,7 @@ mod tests {
                     priority_set: true,
                     cut: false,
                     play_gen: 0,
+                    played: None,
                     mirrored: false,
                     origin_player: None,
                 },
