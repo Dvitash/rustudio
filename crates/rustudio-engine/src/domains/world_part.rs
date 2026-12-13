@@ -601,19 +601,24 @@ impl Graph {
 
     /// Notes what a change to `x` can affect: joints to look at again, parts
     /// whose assembly (or its root) to redo.
-    fn touch(&self, d: &Document, x: Ref, dj: &mut HashSet<Ref>, dp: &mut HashSet<Ref>) {
+    fn touch(&self, d: &Document, x: Ref, dj: &mut HashSet<Ref>, order: &mut Vec<Ref>, dp: &mut HashSet<Ref>) {
+        let mut note = |j: Ref| {
+            if dj.insert(j) {
+                order.push(j);
+            }
+        };
         if self.recs.contains_key(&x) || d.class_of(x).is_some_and(|c| joint_class(c.as_str())) {
-            dj.insert(x);
+            note(x);
         }
         if let Some(js) = self.att.get(&x) {
-            dj.extend(js.iter().copied());
+            js.iter().copied().for_each(&mut note);
         }
         if let Some(js) = self.joints.get(&x) {
-            dj.extend(js.iter().copied());
+            js.iter().copied().for_each(&mut note);
             dp.insert(x);
         }
         if let Some(js) = self.watch.get(&x) {
-            dj.extend(js.iter().copied());
+            js.iter().copied().for_each(&mut note);
             dp.insert(x);
         }
         if self.group.contains_key(&x) {
@@ -624,6 +629,11 @@ impl Graph {
     /// touch are read again, only the assemblies those change are redone.
     fn update(&mut self, d: &Document, marks: &[doc::Mark]) {
         let mut dj: HashSet<Ref> = HashSet::new();
+        // The same joints in the order the marks reached them: they link, and
+        // join their parts' GetJoints lists, in that order on every run (REE
+        // tools/parity/expected/assembly_roots.txt "many-js": the last of several
+        // welds made before their part entered claims it).
+        let mut dj_order: Vec<Ref> = Vec::new();
         let mut dp: HashSet<Ref> = HashSet::new();
         let touching = rustudio_core::bench::scope("jg_touch");
         for m in marks {
@@ -634,7 +644,7 @@ impl Graph {
                         self.masses.get_mut().remove(&r);
                     }
                     if structural_prop(n) {
-                        self.touch(d, r, &mut dj, &mut dp);
+                        self.touch(d, r, &mut dj, &mut dj_order, &mut dp);
                     } else if (n == "Size" || n == "Name") && self.in_multi(r) {
                         // the root pick weighs each joined part's largest face,
                         // and its name (HumanoidRootPart, Torso)
@@ -655,7 +665,7 @@ impl Graph {
                         self.next_stamp += 1;
                         self.part_stamp.insert(r, self.next_stamp);
                     }
-                    self.touch(d, r, &mut dj, &mut dp);
+                    self.touch(d, r, &mut dj, &mut dj_order, &mut dp);
                     for x in d.subtree(r) {
                         if d.class_of(x).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
                             && !self.part_stamp.contains_key(&x)
@@ -663,7 +673,7 @@ impl Graph {
                             self.next_stamp += 1;
                             self.part_stamp.insert(x, self.next_stamp);
                         }
-                        self.touch(d, x, &mut dj, &mut dp);
+                        self.touch(d, x, &mut dj, &mut dj_order, &mut dp);
                     }
                 }
             }
@@ -687,7 +697,7 @@ impl Graph {
             (None, None) => true,
             _ => false,
         };
-        for &j in &dj {
+        for &j in &dj_order {
             let old = self.remove_rec(j).and_then(|old| old.edge);
             if let Some((a, b)) = old {
                 dp.insert(a);
@@ -697,16 +707,21 @@ impl Graph {
             if let Some(inst) = d.dom.get_by_ref(j) {
                 let kind = kind_of(inst.class.as_str());
                 if kind >= 2 {
+                    // A joint's place among several claiming one part is its
+                    // age: stamped when first seen (made and given its parts,
+                    // in a world or not), kept as it is re-pointed, moved or
+                    // given a Part1 later (REE tools/parity/expected/assembly_roots.txt:
+                    // "fan-parented", "fan-part1").
+                    if !self.joint_stamp.contains_key(&j) {
+                        self.next_stamp += 1;
+                        self.joint_stamp.insert(j, self.next_stamp);
+                    }
                     if let Some(wr) = joint_world_root(d, j) {
                         let rec = joint_rec(d, wr, j, kind, inst.class.as_str());
                         new = rec.edge;
                         if let Some((a, b)) = rec.edge {
                             dp.insert(a);
                             dp.insert(b);
-                        }
-                        if !same(old, new) || !self.joint_stamp.contains_key(&j) {
-                            self.next_stamp += 1;
-                            self.joint_stamp.insert(j, self.next_stamp);
                         }
                         self.add_rec(j, rec);
                     }
