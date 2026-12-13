@@ -3263,24 +3263,22 @@ function step_styles(style_rev, w, h, hover_sig)
         for inst in merged do cand[inst] = true end
         for inst in styled do cand[inst] = true end
     end
+    -- Each instance takes the values of the nearest link above it only: a
+    -- nested link replaces the outer one in its subtree, even for the
+    -- properties its sheet does not set (Studio 0.747, REE style_reach
+    -- "an inner link", style_cascade "outer S1 and Base2 linked in A").
+    -- `ran` lists shallower links first. (A link's want tables are replaced,
+    -- never changed in place, so they are shared.)
     for inst in cand do
         local m, mtr
-        for _, link in ran do
-            local c = match_cache[link]
-            local p = c.want[inst]
-            if p then
-                if not m then m = {} end
-                local ptr = c.want_tr[inst]
-                for k, v in p do
-                    m[k] = v
-                    local tw = ptr and ptr[k]
-                    if tw then
-                        if not mtr then mtr = {} end
-                        mtr[k] = tw
-                    elseif mtr then
-                        mtr[k] = nil
-                    end
-                end
+        local owner = pseudo_owner[inst]
+        local host = if owner then owner[1] else inst
+        for i = #ran, 1, -1 do
+            local c = match_cache[ran[i]]
+            local root = c.root
+            if host == root or host:IsDescendantOf(root) then
+                m, mtr = c.want[inst], c.want_tr[inst]
+                break
             end
         end
         merged[inst], merged_tr[inst] = m, mtr

@@ -1722,11 +1722,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     .filter_map(opt_inst)
                     .filter_map(|link| {
                         let inst = d.dom.get_by_ref(link)?;
+                        let root = inst.parent();
+                        // Only a parent's first StyleLink child styles; the
+                        // rest do nothing, even when the first has no sheet
+                        // (Studio 0.747, REE style_reach and style_cascade "links").
+                        let first = d.dom.get_by_ref(root)?.children().iter().copied().find(|&c| {
+                            d.dom.get_by_ref(c).is_some_and(|i| i.class.as_str() == "StyleLink")
+                        });
+                        if first != Some(link) {
+                            return None;
+                        }
                         let sheet = match inst.properties.get(&k_sheet) {
                             Some(Variant::Ref(s)) if d.dom.get_by_ref(*s).is_some() => *s,
                             _ => return None,
                         };
-                        let root = inst.parent();
                         // The sheet can live in storage. Its link must be in a
                         // styling tree (Studio's service-scope measurements).
                         let mut top = root;
@@ -1747,8 +1756,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         d.is_ancestor(dm, sheet).then_some((link, sheet, root, depth))
                     })
                     .collect();
-                // Later values win when merging. A nested link overrides
-                // its ancestor independently of Lua table traversal order.
+                // Shallower links first: each instance takes the values of
+                // the nearest link above it only (step_styles' merge).
                 live.sort_by_key(|&(_, _, _, depth)| depth);
                 let mut roots: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<Ref>> = Default::default();
                 for &(_, sheet, root, _) in &live {
