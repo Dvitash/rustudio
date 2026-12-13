@@ -85,6 +85,8 @@ impl GridNode {
 struct UnitGrid {
     levels: [FxHashMap<Key, GridNode>; LEVELS],
     counts: [u32; LEVELS],
+    /// The highest level filed since the last frame step (`top`).
+    held_top: u8,
 }
 
 impl UnitGrid {
@@ -182,13 +184,26 @@ impl UnitGrid {
         lo[0] <= k[0] && k[0] <= hi[0] && lo[1] <= k[1] && k[1] <= hi[1] && lo[2] <= k[2] && k[2] <= hi[2]
     }
 
+    /// The top level a walk starts at: raised the moment a unit is filed
+    /// above it, lowered only at the next frame step after the last one
+    /// there left (`settle_top`; REE grid_walk "top, the level-6 part
+    /// destroyed this frame" walks as before, "a frame after it went" not).
     #[inline]
     fn top(&self) -> u8 {
+        self.filled_top().max(self.held_top)
+    }
+
+    #[inline]
+    fn filled_top(&self) -> u8 {
         (0..LEVELS)
             .rev()
             .find(|&l| self.counts[l] > 0)
             .map_or(0, |l| l as u8)
             .max(TOP_FLOOR)
+    }
+
+    fn settle_top(&mut self) {
+        self.held_top = self.filled_top();
     }
 
     fn link(&mut self, mut level: u8, mut key: Key) {
@@ -275,6 +290,7 @@ impl UnitGrid {
             }
         }
         self.counts[f.level as usize] += 1;
+        self.held_top = self.held_top.max(f.level);
     }
 
     fn unfile(&mut self, unit: u32, f: &Filing) {
@@ -1702,13 +1718,21 @@ pub fn walk_box_parts(
     ok
 }
 
-/// Takes waiting units into every active world's grid (called on a physics step).
+/// The frame's step, as a client's physics step: each grid's top level
+/// settles (`UnitGrid::top`), and waiting units are taken in (REE
+/// mouse_index "target across, a frame later true").
 pub fn take_in_all(lua: &Lua, d: &Document) {
     let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
     if sg.doc_id != d.id {
         return;
     }
-    let roots: Vec<Ref> = sg.worlds.keys().copied().collect();
+    for wg in sg.worlds.values_mut() {
+        wg.grid.settle_top();
+    }
+    if sg.worlds.values().all(|wg| wg.wait.is_empty()) {
+        return;
+    }
+    let roots: Vec<Ref> = sg.worlds.iter().filter(|(_, wg)| !wg.wait.is_empty()).map(|(&r, _)| r).collect();
     for root in roots {
         sg.take_in(d, root);
     }

@@ -906,6 +906,11 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // GetLargestCutoffDistance on the next frame without updating the spatial
     // grid for CFrame-only frames when no spatial query is running.
     crate::runtime::ext::warm_cutoff_queries(lua);
+    // The frame's step takes the spatial grid's waiting parts in, as a
+    // client's physics step does (spatial_grid::take_in_all).
+    if let Ok(w) = world(lua) {
+        crate::spatial_grid::take_in_all(lua, w.d());
+    }
     let cur_cam = {
         let w = match world(lua) {
             Ok(w) => w,
