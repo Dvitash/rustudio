@@ -14182,14 +14182,27 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if let Ok(os) = g.get::<Table>("os") {
             os.set_readonly(false);
             os.set("clock", clock)?;
-            // on the simulated clock.
-            if rustudio_core::sim_clock::on() {
-                let date: Function = os.get("date")?;
-                let date_wrapped = lua.create_function(move |_, (fmt, t): (Value, Option<f64>)| {
-                    let t = t.unwrap_or_else(|| rustudio_core::sim_clock::epoch_secs().floor());
-                    date.call::<mlua::MultiValue>((fmt, t))
-                })?;
-                os.set("date", crate::cmeta::wrap_named(lua, "date", date_wrapped)?)?;
+            // os.date: Luau's, on the simulated clock when it is on, and nil
+            // for a time outside what Studio's C runtime converts
+            // (mech::OS_DATE_MIN_TIME..=OS_DATE_MAX_TIME). Anything else goes
+            // to Luau's as it came, so its errors name 'date'.
+            let sim = rustudio_core::sim_clock::on();
+            let date: Function = os.get("date")?;
+            let date_wrapped = lua.create_function(move |_, (fmt, t): (Value, Value)| {
+                let t = match t {
+                    Value::Nil if sim => Value::Number(rustudio_core::sim_clock::epoch_secs().floor()),
+                    Value::Number(n) if !(mech::OS_DATE_MIN_TIME..=mech::OS_DATE_MAX_TIME).contains(&n) => {
+                        return Ok(mlua::MultiValue::from_vec(vec![Value::Nil]));
+                    }
+                    Value::Integer(n) if !(mech::OS_DATE_MIN_TIME..=mech::OS_DATE_MAX_TIME).contains(&(n as f64)) => {
+                        return Ok(mlua::MultiValue::from_vec(vec![Value::Nil]));
+                    }
+                    other => other,
+                };
+                date.call::<mlua::MultiValue>((fmt, t))
+            })?;
+            os.set("date", crate::cmeta::wrap_named(lua, "date", date_wrapped)?)?;
+            if sim {
                 let orig: Function = os.get("time")?;
                 let time_wrapped = lua.create_function(move |_, t: mlua::MultiValue| {
                     if t.is_empty() || matches!(t.front(), Some(Value::Nil)) {

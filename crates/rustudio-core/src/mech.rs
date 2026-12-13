@@ -4,6 +4,13 @@
 // Player ping refresh in the transport statistics path, Studio 0.750.
 pub const PLAYER_PING_INTERVAL_S: f64 = 0.5;
 
+// The times os.date converts (Studio's C runtime gmtime: from 12 hours before
+// 1970 to 3000-12-31 23:59:59 UTC); outside them it gives nil. REE
+// tools/parity/expected/buffer_vector_time.txt ("-86400 nil", "253402300799
+// nil") and datetime.txt (-1 is 1969), Studio 0.747.
+pub const OS_DATE_MIN_TIME: f64 = -43_200.0;
+pub const OS_DATE_MAX_TIME: f64 = 32_535_215_999.0;
+
 // GCJob::updateReplicationFocusTracking, Studio 0.750.
 pub const STREAM_FOCUS_LIMIT: f32 = 1_000_000.0;
 // Workspace radius validators, Studio 0.750.

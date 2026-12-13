@@ -2,6 +2,7 @@
  "version": 1,
  "values": [
   {"group":"networking","name":"Player transport ping sample interval","value":0.5,"unit":"s","source":"Studio 0.750"},
+  {"group":"scripting","name":"os.date convertible time range (nil outside)","value":[-43200,32535215999],"unit":"s","source":"REE tools/parity/expected/buffer_vector_time.txt and datetime.txt, Studio 0.747"},
   {"group":"streaming","name":"Workspace streaming radius bounds","value":[64,2097088],"unit":"studs","source":"Studio 0.750, target at least minimum"},
   {"group":"streaming","name":"Absolute limit for occupied focus coordinates","value":1000000,"unit":"studs","source":"Studio 0.750 replication focus tracking"},
   {"group":"geometry","name":"EditableImage maximum side in experience and Edit","value":[1024,2048],"unit":"pixels","source":"Studio 0.750"},
