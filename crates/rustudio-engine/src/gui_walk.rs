@@ -471,6 +471,47 @@ fn apply_cell_constraints(
     (cw, ch)
 }
 
+/// A `UIGridLayout` item with its own `UISizeConstraint` /
+/// `UIAspectRatioConstraint`: the cell's size constrained (the size
+/// constraint first, then the ratio), centred in the cell, whatever the
+/// item's own Size, Position and AnchorPoint (Studio 0.747: REE
+/// tools/parity/expected/gui_grid_constraints.txt "ImageButton ratio 1 | 80 80
+/// @ 10 0", "ratio 1 and max 60 wide | 60 60 @ 20 10").
+fn grid_item_rect(d: &Document, k: Ref, cell: Rect, scale: f32) -> Rect {
+    let size_c = child_of_class(d, k, "UISizeConstraint");
+    let ratio_c = child_of_class(d, k, "UIAspectRatioConstraint");
+    if size_c.is_none() && ratio_c.is_none() {
+        return cell;
+    }
+    let (mut w, mut h) = (cell.width(), cell.height());
+    if let Some(c) = size_c {
+        let min = vec2(d, c, "MinSize", [0.0, 0.0]);
+        let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
+        if min[0] <= max[0] && min[1] <= max[1] {
+            w = w.clamp(constraint_bound(min[0], scale), constraint_bound(max[0], scale));
+            h = h.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
+        }
+    }
+    if let Some(c) = ratio_c {
+        let ratio = num(d, c, "AspectRatio", 1.0).max(1e-3);
+        if enum_u32(eff_prop(d, c, "AspectType")) == Some(1) {
+            if enum_u32(eff_prop(d, c, "DominantAxis")) == Some(1) {
+                w = h * ratio;
+            } else {
+                h = w / ratio;
+            }
+        } else if w / h.max(1e-3) > ratio {
+            w = h * ratio;
+        } else {
+            h = w / ratio;
+        }
+    }
+    Rect::from_min_size(
+        Pos2::new(cell.left() + (cell.width() - w) * 0.5, cell.top() + (cell.height() - h) * 0.5),
+        egui::vec2(w, h),
+    )
+}
+
 /// Sort children of a `UIGridStyleLayout` according to `SortOrder` (0 Name, 1 Custom, 2 LayoutOrder).
 fn sort_layout_order(d: &Document, lay: Ref, sort_order: u32, order: &mut Vec<Ref>) {
     match sort_order {
@@ -1150,13 +1191,11 @@ impl Walk<'_, '_> {
                     }
                     let w = sx as f32 * cw + sx.saturating_sub(1) as f32 * px;
                     let h = sy as f32 * ch + sy.saturating_sub(1) as f32 * py;
-                    placed.insert(
-                        *k,
-                        Rect::from_min_size(
-                            Pos2::new(x0 + c as f32 * (cw + px), y0 + r as f32 * (ch + py)),
-                            egui::vec2(w, h),
-                        ),
+                    let cell = Rect::from_min_size(
+                        Pos2::new(x0 + c as f32 * (cw + px), y0 + r as f32 * (ch + py)),
+                        egui::vec2(w, h),
                     );
+                    placed.insert(*k, grid_item_rect(d, *k, cell, scale));
                 }
                 let lay_box = GuiBox {
                     size: if n > 0 { [total_w, total_h] } else { [0.0, 0.0] },
