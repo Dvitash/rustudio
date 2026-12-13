@@ -2632,8 +2632,13 @@ fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> m
     // (at most 400 entries in either curve, counted as given: REE
     // audio_attenuation "size 401 false false")
     const MAX_POINTS: usize = 400;
-    // Studio takes a non-table silently.
-    let Value::Table(t) = arg(args, 1) else { return Ok(MultiValue::new()) };
+    // Anything not a table (nil, a number, nothing) sets no points: the
+    // curve clears without an error (REE audio_attenuation "set nil ok(0)",
+    // then "get is a copy ok(1) #0").
+    let t = match arg(args, 1) {
+        Value::Table(t) => t,
+        _ => lua.create_table()?,
+    };
     let parse_num = |v: &Value| -> Option<f64> {
         match v {
             Value::Number(n) => Some(*n),
