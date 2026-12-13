@@ -7287,7 +7287,10 @@ fn newindex_routed(
             "The current thread cannot access 'DebrisService MaxItems is restricted' (lacking capability LocalUser)",
         ));
     }
-    if class == "Player" && matches!(key, "UserId" | "userId") && security::current(lua) == security::GAME && !security::internal(lua) {
+    // A Player's writes need WritePlayer (or RobloxScript), which neither a game script nor the
+    // command bar (identity 4) holds (REE tools/parity/expected/refused_writes_four.txt).
+    let lacks_write_player = matches!(security::current(lua), security::GAME | security::COMMAND) && !security::internal(lua);
+    if class == "Player" && matches!(key, "UserId" | "userId") && lacks_write_player {
         let cur = match world(lua)?.d().prop(r, "UserId") {
             Some(Variant::Int64(n)) => n,
             Some(Variant::Int32(n)) => n as i64,
@@ -7352,7 +7355,7 @@ fn newindex_routed(
         None
     };
     let mut v = lua_to_variant_for(class, key, &value, ty, enum_name, existing.as_ref())?;
-    if class == "Player" && security::current(lua) == security::GAME && !security::internal(lua) {
+    if class == "Player" && lacks_write_player {
         if canon == "DisplayName" {
             let cur = match world(lua)?.d().prop(r, "DisplayName") {
                 Some(Variant::String(s)) => s,
