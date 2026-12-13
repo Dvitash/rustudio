@@ -568,11 +568,18 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             Ok(MultiValue::from_iter([v2_new.call::<Value>((w as f64, h as f64))?]))
         }
         "GetTextBoundsAsync" => {
+            // The argument is checked first, a server's refusal after (REE
+            // text_bounds, server: "a Part: error Argument 1 is invalid").
+            let p = match arg(args, 1) {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => opt_inst(&v).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
+            };
+            if world(lua)?.d().class_of(p).as_deref() != Some("GetTextBoundsParams") {
+                return Err(rt_err("Argument 1 is invalid: expected 'GetTextBoundsParams' instance type"));
+            }
             if world(lua).is_ok_and(|w| w.side == Side::Server) {
                 return Err(rt_err("Typesetting is not enabled in this DataModel"));
             }
-            let p = opt_inst(&arg(args, 1))
-                .ok_or_else(|| rt_err("GetTextBoundsAsync: GetTextBoundsParams expected"))?;
             let (text, size, fk, width, rich) = {
                 let w = world(lua)?;
                 let d = w.d();
