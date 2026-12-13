@@ -10690,8 +10690,11 @@ fn call_method_routed(
             let a = arg(&args, 1);
             let is_nil_like = a.is_nil()
                 || matches!(&a, Value::Thread(_))
+                // (exact typeof: a RaycastParams proxy refuses, REE
+                // object_parameter_casts "descendant RaycastParams error
+                // Unable to cast value to Object")
                 || matches!(
-                    crate::cmeta::type_name(&a).as_str(),
+                    crate::cmeta::lua_typeof(lua, &a).as_str(),
                     "userdata" | "Enum" | "Enums"
                 );
             if is_nil_like {
@@ -10711,7 +10714,7 @@ fn call_method_routed(
             let is_nil_like = a.is_nil()
                 || matches!(&a, Value::Thread(_))
                 || matches!(
-                    crate::cmeta::type_name(&a).as_str(),
+                    crate::cmeta::lua_typeof(lua, &a).as_str(),
                     "userdata" | "Enum" | "Enums"
                 );
             if is_nil_like {
