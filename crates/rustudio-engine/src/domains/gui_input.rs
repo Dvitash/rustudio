@@ -1202,6 +1202,25 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             })
         })?,
     )?;
+    // A UIGridLayout's AbsoluteCellSize (unscaled) and AbsoluteCellCount as a
+    // script reads them now: cell w, cell h, count x, count y, or nothing
+    // for a grid outside a GuiBase2d (`runtime::ext::layout_box_now`).
+    g.set(
+        "grid_now",
+        lua.create_function(|lua, inst: Value| {
+            let r = opt_inst(&inst).ok_or_else(|| rt_err("Instance expected"))?;
+            let b = {
+                let mut w = world(lua)?;
+                let d = w.d();
+                let in_gui = d.dom.get_by_ref(r).and_then(|i| d.class_of(i.parent())).is_some_and(|c| rustudio_core::doc::is_a(&c, "GuiBase2d"));
+                if in_gui { crate::runtime::ext::layout_box_now(&mut w, r) } else { None }
+            };
+            Ok(match b.and_then(|b| b.window.zip(b.canvas)) {
+                Some((cell, count)) => MultiValue::from_iter(cell.into_iter().chain(count).map(|v| Value::Number(v as f64))),
+                None => MultiValue::new(),
+            })
+        })?,
+    )?;
     // objects_at({LayerCollector…}, x, y): GetGuiObjectsAtPosition's walk
     // (gui_input.luau), native: a test place's PlayerGui has ~4,600 GuiObjects and
     // Kohl's Admin asks on every mouse move over its buttons; walked in Luau

@@ -8457,16 +8457,29 @@ pub(crate) fn content_size(w: &World, r: Ref) -> [f32; 2] {
 }
 
 fn content_size_now(w: &mut World, r: Ref) -> [f32; 2] {
-    let (parent, _) = layout_parent_and_children(w.d(), r);
-    if !matches!(w.d().class_of(r).as_deref(), Some("UIListLayout" | "UIGridLayout"))
-        || parent.is_none()
-    {
+    if !matches!(w.d().class_of(r).as_deref(), Some("UIListLayout" | "UIGridLayout")) {
         return content_size(w, r);
+    }
+    match layout_box_now(w, r) {
+        Some(b) => b.size,
+        None => content_size(w, r),
+    }
+}
+
+/// A UIListLayout's or UIGridLayout's box as a script reads it now: the drawn
+/// one while its parent's layout is current, else laid out again from the
+/// document (`ReadLayout`). Its size is the AbsoluteContentSize; a grid's
+/// `canvas` and `window` are its AbsoluteCellCount and AbsoluteCellSize.
+/// None for a layout with no parent.
+pub(crate) fn layout_box_now(w: &mut World, r: Ref) -> Option<crate::gui::GuiBox> {
+    let (parent, _) = layout_parent_and_children(w.d(), r);
+    if parent.is_none() {
+        return None;
     }
     abs_scan(w);
     if !layout_needs_read(w, parent) {
-        if let Some(b) = drawn_box(w, r) {
-            return b.size;
+        if let Some(b) = w.input.gui_layout.get(&r) {
+            return Some(*b);
         }
     }
     let mut size = abs_now(w, parent).size;
@@ -8479,7 +8492,7 @@ fn content_size_now(w: &mut World, r: Ref) -> [f32; 2] {
     let padded = crate::gui::read_padding(d, parent, rect, scale);
     let slots = ReadLayout::entry(&mut w.read_layout, d, parent);
     slots.resolve(d, parent, [padded.width(), padded.height()], scale);
-    slots.extents.iter().find(|(lay, _)| *lay == r).map_or([0.0; 2], |(_, b)| b.size)
+    Some(slots.extents.iter().find(|(lay, _)| *lay == r).map_or_else(Default::default, |(_, b)| *b))
 }
 
 /// The screen a client's ScreenGuis lay out on: a play server has no window

@@ -6224,9 +6224,11 @@ pub(crate) fn layout_slots(
         abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: parent, rec: Vec::new(),
         replaying: 0, table_cells: HashMap::new(),
     };
-    // (at scale 1 the content's size is its local size: lists and grids are
-    // laid out in float32 in it as the walk lays them out, `place_children`)
-    let slots = walk.place_children(parent, rect, scale, true, (scale == 1.0).then_some(rect.size()));
+    // (the content's local size, as the walk carries it, where the document
+    // gives it; else at scale 1 the content's size: lists and grids are laid
+    // out in float32 in it as the walk lays them out, `place_children`)
+    let basis = walk::read_content_basis(d, parent).or_else(|| (scale == 1.0).then_some(rect.size()));
+    let slots = walk.place_children(parent, rect, scale, true, basis);
     (slots, walk.boxes)
 }
 

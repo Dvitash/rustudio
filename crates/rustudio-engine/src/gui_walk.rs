@@ -500,6 +500,42 @@ fn content_local(d: &Document, r: Ref, own: egui::Vec2) -> Option<(egui::Vec2, e
     (w >= 0.0 && h >= 0.0).then(|| (egui::vec2(left, top), egui::vec2(w, h)))
 }
 
+/// The local size `r`'s children size against, as the walk carries it down
+/// (`Walk::object`), worked out from the document alone for a script's read
+/// between walks (`gui::layout_slots`): its Size against its parent's, before
+/// UIScale, less its padding. Known only down a chain of plain objects from
+/// one sized by offsets alone (an object sized by Scale under a ScreenGui, a
+/// laid out, automatic or constrained one, or a canvas ends it: None).
+pub(super) fn read_content_basis(d: &Document, r: Ref) -> Option<egui::Vec2> {
+    fn own(d: &Document, r: Ref, depth: usize) -> Option<egui::Vec2> {
+        let class = d.class_of(r)?;
+        if depth > 64
+            || !doc::is_a(&class, "GuiObject")
+            || class == "ScrollingFrame"
+            || enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0) != 0
+            || ["UISizeConstraint", "UIAspectRatioConstraint"].iter().any(|c| child_of_class(d, r, c).is_some())
+        {
+            return None;
+        }
+        let parent = d.dom.get_by_ref(r)?.parent();
+        if ["UIListLayout", "UIGridLayout", "UITableLayout", "UIPageLayout"].iter().any(|c| child_of_class(d, parent, c).is_some()) {
+            return None;
+        }
+        let s = udim2(d, r, "Size");
+        if s[0] == 0.0 && s[2] == 0.0 {
+            return Some(egui::vec2(s[1].abs(), s[3].abs()));
+        }
+        let above = own(d, parent, depth + 1).and_then(|o| content_local(d, parent, o))?.1;
+        let (along_x, along_y) = match enum_u32(eff_prop(d, r, "SizeConstraint")) {
+            Some(1) => (above.x, above.x),
+            Some(2) => (above.y, above.y),
+            _ => (above.x, above.y),
+        };
+        Some(egui::vec2((s[0] * along_x + s[1]).abs(), (s[2] * along_y + s[3]).abs()))
+    }
+    own(d, r, 0).and_then(|o| content_local(d, r, o)).map(|(_, size)| size)
+}
+
 /// A UIListLayout `lay` laying out `items` with none of its flex settings
 /// (Wraps, HorizontalFlex, VerticalFlex, ItemLineAlignment) and items sized
 /// by their own Size alone (no AutomaticSize, size or aspect constraint,
@@ -1323,7 +1359,7 @@ impl Walk<'_, '_> {
                             ["UISizeConstraint", "UIAspectRatioConstraint", "UIScale"].iter().all(|c| child_of_class(d, *k, c).is_none())
                         })
                 });
-                if let Some(b) = exact {
+                let exact_box = if let Some(b) = exact {
                     let (cell_w, cell_h) = (cell[0] * b.x + cell[1], cell[2] * b.y + cell[3]);
                     let (pad_x, pad_y) = (pad[0] * b.x + pad[1], pad[2] * b.y + pad[3]);
                     let (stride_x, stride_y) = (cell_w + pad_x, cell_h + pad_y);
@@ -1368,6 +1404,14 @@ impl Walk<'_, '_> {
                         placed.insert(*k, Rect::from_min_size(min, abs_size));
                         self.gui.laid_sizes.insert(*k, abs_size);
                     }
+                    // (AbsoluteCellSize unscaled, AbsoluteContentSize the
+                    // grid's local extent through the scale)
+                    (n > 0).then(|| GuiBox {
+                        size: [grid_w * scale, grid_h * scale],
+                        canvas: Some([columns as f32, rows as f32]),
+                        window: Some([cell_w, cell_h]),
+                        ..Default::default()
+                    })
                 } else {
                     for (i, k) in order.iter().enumerate() {
                         let (mut c, mut r, sx, sy) = placements[i];
@@ -1385,13 +1429,14 @@ impl Walk<'_, '_> {
                         );
                         placed.insert(*k, grid_item_rect(d, *k, cell, scale));
                     }
-                }
-                let lay_box = GuiBox {
+                    None
+                };
+                let lay_box = exact_box.unwrap_or(GuiBox {
                     size: if n > 0 { [total_w, total_h] } else { [0.0, 0.0] },
                     canvas: Some(if n > 0 { [cols as f32, rows as f32] } else { [0.0, 0.0] }),
                     window: Some([cw / scale.max(1e-6), ch / scale.max(1e-6)]),
                     ..Default::default()
-                };
+                });
                 self.gui.layout.insert(lay, lay_box);
                 self.boxes.push((lay, lay_box));
             } else if Some(lay) == table_layout {

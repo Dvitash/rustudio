@@ -1229,14 +1229,15 @@ local function grid_cells(g)
     if vertical then return Vector2.new(lines, along), Vector2.new(cw, ch) end
     return Vector2.new(along, lines), Vector2.new(cw, ch)
 end
+-- (the grid laid out now, `G.grid_now`; with no parent, what grid_cells works out)
 get["UIGridLayout.AbsoluteCellCount"] = function(g)
-    local x, _, _, _, cx, cy = G.layout(g)
-    if x ~= nil and cx >= 0 then return Vector2.new(cx, cy) end
+    local _, _, cx, cy = G.grid_now(g)
+    if cx ~= nil then return Vector2.new(cx, cy) end
     return (grid_cells(g))
 end
 get["UIGridLayout.AbsoluteCellSize"] = function(g)
-    local x, _, _, _, _, _, _, _, wx, wy = G.layout(g)
-    if x ~= nil and wx >= 0 then return Vector2.new(wx, wy) end
+    local cw, ch = G.grid_now(g)
+    if cw ~= nil then return Vector2.new(cw, ch) end
     return select(2, grid_cells(g))
 end
 local sort_fns = setmetatable({}, { __mode = "k" })
