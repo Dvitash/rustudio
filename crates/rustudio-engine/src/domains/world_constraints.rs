@@ -427,15 +427,17 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             };
             list(lua, found).map(Value::Table).and_then(one)
         }
+        // SetAxis / SetSecondaryAxis store what an Axis / SecondaryAxis write
+        // stores (REE tools/parity/expected/attachment_axes.txt: every
+        // `setaxis` line equals its `axis` line, `setsecondary` its `secondary`).
         "SetAxis" | "SetSecondaryAxis" if doc::is_a(class, "Attachment") => (|| {
+            use rustudio_core::math::cf32;
             let v = vec3_arg(args, 1)?;
             let cur = xf(world(lua)?.d(), this, "CFrame")
                 .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-            let new = if name == "SetAxis" { with_axis(cur.rot, v) } else { with_secondary(cur.rot, v) };
-            if let Some(rot) = new {
-                let key = if name == "SetAxis" { "Axis" } else { "SecondaryAxis" };
-                store_attachment_cframe(lua, this, key, Xform { pos: cur.pos, rot })?;
-            }
+            let (key, new) =
+                if name == "SetAxis" { ("Axis", cf32::with_axis(cur, v)) } else { ("SecondaryAxis", cf32::with_secondary_axis(cur, v)) };
+            store_attachment_cframe(lua, this, key, new)?;
             none()
         })(),
         "GetLastForce" | "lastForce" if matches!(class, "BodyPosition" | "BodyVelocity") => {

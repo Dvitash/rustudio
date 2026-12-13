@@ -81,15 +81,6 @@ pub fn g9(x: f32) -> String {
     fmt_g(x as f64, 9)
 }
 
-fn fmt_num(f: f32) -> String {
-    let s = format!("{f}");
-    if s == "-0" {
-        "0".into()
-    } else {
-        s
-    }
-}
-
 fn ud<T: 'static + Clone>(v: &Value) -> Option<T> {
     if let Some(x) = vec_any::<T>(v) {
         return Some(x);
@@ -233,7 +224,7 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
             None
         };
         let c = a.cross(o);
-        let mut ang = c.length().atan2(a.dot(o));
+        let mut ang = rustudio_core::crt32::atan2(c.length(), a.dot(o));
         if let Some(ax) = axis {
             if c.dot(ax) < 0.0 {
                 ang = -ang;
@@ -347,7 +338,7 @@ impl UserData for LVector2 {
                 Some(Value::Boolean(s)) => *s,
                 Some(_) => return Err(luau_arg_err(&args, 3, "Angle", "boolean")),
             };
-            let ang = (a.x * b.y - a.y * b.x).atan2(a.x * b.x + a.y * b.y);
+            let ang = rustudio_core::crt32::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y);
             Ok((if signed { ang } else { ang.abs() }) as f64)
         });
         m.add_function("FuzzyEq", |lua, args: mlua::MultiValue| {
@@ -2427,10 +2418,6 @@ macro_rules! from_ud {
     };
 }
 
-fn fnum(x: f32) -> String {
-    fmt_num(x)
-}
-
 /// `Enum.RotationOrder` argument (EnumItem or omitted → "XYZ").
 fn rotation_order(v: Option<&Value>) -> LResult<&'static str> {
     match v {
@@ -2664,12 +2651,12 @@ impl UserData for LRay {
             let (o, d) = (this.origin, this.direction);
             Ok(format!(
                 "{{{}, {}, {}}}, {{{}, {}, {}}}",
-                fnum(o.x),
-                fnum(o.y),
-                fnum(o.z),
-                fnum(d.x),
-                fnum(d.y),
-                fnum(d.z)
+                g9(o.x),
+                g9(o.y),
+                g9(o.z),
+                g9(d.x),
+                g9(d.y),
+                g9(d.z)
             ))
         });
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LRay| Ok(*this == o));
@@ -2718,12 +2705,12 @@ impl UserData for LRegion3 {
             Ok(format!(
                 "{}; {}, {}, {}",
                 c.iter()
-                    .map(|v| fnum(*v as f32))
+                    .map(|v| g9(*v as f32))
                     .collect::<Vec<_>>()
                     .join(", "),
-                fnum(s.x),
-                fnum(s.y),
-                fnum(s.z)
+                g9(s.x),
+                g9(s.y),
+                g9(s.z)
             ))
         });
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LRegion3| Ok(*this == o));
@@ -3203,10 +3190,10 @@ impl UserData for LRect {
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             Ok(format!(
                 "{}, {}, {}, {}",
-                fnum(this.min.x),
-                fnum(this.min.y),
-                fnum(this.max.x),
-                fnum(this.max.y)
+                g9(this.min.x),
+                g9(this.min.y),
+                g9(this.max.x),
+                g9(this.max.y)
             ))
         });
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LRect| Ok(*this == o));

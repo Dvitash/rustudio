@@ -619,8 +619,11 @@ fn step_one(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<bool> {
         (tw.inst, list, k, rep_end)
     };
     for (key, a, b, int) in list {
-        // A repetition's end writes the end value itself.
-        let v = if rep_end && !int {
+        // A repetition's end writes the end value itself, but a Color3 ends on
+        // its blend at the end alpha in float32 (200/255 → 40/255 ends on
+        // 0.156862736, not the goal's 0.156862751: REE
+        // tools/parity/expected/tween_color.txt `end`).
+        let v = if rep_end && !int && ud::<LColor3>(&b).is_none() {
             if k == 1.0 { b } else { a }
         } else {
             lerp(lua, &a, &b, k, int)?

@@ -58,11 +58,6 @@ fn action_item(v: u32) -> LEnumItem {
     })
 }
 
-fn fmt_f(f: f32) -> String {
-    let s = format!("{f}");
-    if s == "-0" { "0".into() } else { s }
-}
-
 impl UserData for LPathWaypoint {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "PathWaypoint");
@@ -71,12 +66,15 @@ impl UserData for LPathWaypoint {
         f.add_field_method_get("Label", |_, w| Ok(w.label.clone()));
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        // `%.9g` of each float, as Roblox prints "{0.333333343, 2, 3}, Jump, label"
+        // (REE tools/parity/expected/tostring.txt `pathwaypoint`).
         m.add_meta_method("__tostring", |_, w, ()| {
+            let g9 = crate::ltypes::g9;
             Ok(format!(
                 "{{{}, {}, {}}}, {}, {}",
-                fmt_f(w.pos.x),
-                fmt_f(w.pos.y),
-                fmt_f(w.pos.z),
+                g9(w.pos.x),
+                g9(w.pos.y),
+                g9(w.pos.z),
                 action_item(w.action).name,
                 w.label
             ))
