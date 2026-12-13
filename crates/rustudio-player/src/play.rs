@@ -9784,7 +9784,8 @@ mod client_start_order_tests {
             _G.resumedLoaded = game:IsLoaded()
         "#));
         game.start_play_joined();
-        assert_eq!(game.run_luau(Side::Server, "assert(game:IsLoaded())"), None);
+        // (a server's game is never loaded: REE tools/parity/expected/server/game_loaded.txt)
+        assert_eq!(game.run_luau(Side::Server, "assert(not game:IsLoaded())"), None);
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         for _ in 0..30 {

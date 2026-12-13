@@ -11307,7 +11307,14 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             world(lua)?.d().prop(this, "InternalCharacterAppearanceLoaded"),
             Some(Variant::Bool(true))
         ))),
-        "IsLoaded" => one(Value::Boolean(world(lua)?.loading_scripts.is_none())),
+        // A server's game is never loaded (REE tools/parity/expected/server/
+        // game_loaded.txt "start false", "ten frames false 0"); a client's
+        // once its first replication finished (finish_client_loading).
+        "IsLoaded" => {
+            let w = world(lua)?;
+            let server = w.side == Side::Server && w.mode != RunMode::Edit;
+            one(Value::Boolean(!server && w.loading_scripts.is_none()))
+        }
         "SetCoreGuiEnabled" | "GetCoreGuiEnabled" => {
             // Adapted from roblox-engine-emulator (services/mod.rs install_starter_debris):
             // SetCoreGuiEnabled casts enabled (arg 2) first, then CoreGuiType (arg 1).
