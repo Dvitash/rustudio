@@ -73,6 +73,12 @@ rustudio place.rbxl --play --from-play --shots 5 --screenshot t.png \
 # --ldrag alt+X1,Y1>X2,Y2@S / alt+shift+… pinches / pans with two fingers:
 rustudio place.rbxl --play-only --window 1914x718 --device iphone_14 --portrait \
   --action device:xbox@8 --screenshot d.png --shot-after 10
+# A Roblox client at a device pixel scale (a HiDPI display, headless only):
+# the GUI lays out in the 1200x900 logical view (--click positions too) and
+# draws 1.5 device px per px, so the shots are 1800x1350. Text sizes, line
+# heights and TextBounds follow the device px as Roblox's do.
+rustudio place.rbxl --headless --play-only --window 1200x900 --device-scale 1.5 \
+  --screenshot hidpi.png --shot-after 2
 rustudio --write-corpus tools/fidelity/corpus   # regenerate the demo / control places
 cargo test --workspace           # unit tests (undo/redo, files, Luau runtime, physics, meshes, FBX, GUI, PKCE)
 ```
