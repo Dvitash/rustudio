@@ -410,7 +410,7 @@ fn is_null_cast(lua: &Lua, v: &Value) -> bool {
     }
 }
 
-fn lua_basic_type(v: &Value) -> &'static str {
+pub(crate) fn lua_basic_type(v: &Value) -> &'static str {
     match v {
         Value::Nil => "nil",
         Value::Boolean(_) => "boolean",
@@ -615,7 +615,6 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
             | ("CollectionService", "GetCollections")
             | ("ConfigService", "GetConfigForPlayerAsync" | "SetTestingValue")
             | ("ContentProvider", "PreloadAsync")
-            | ("ContextActionService", "SetPosition")
             | ("ControlState", "AddBoolField" | "AddCFrameField" | "AddIntField" | "AddNumberField" | "AddUnitVector3Field" | "AddVector2Field" | "AddVector3Field" | "SetField" | "UpdateFields")
             | ("CornerWedgePart", "BindToCollisionSummaries" | "IntersectAsync" | "SubtractAsync")
             | ("DataModel", "BindToClose")
@@ -803,8 +802,10 @@ pub fn prevalidate_method_args(
     {
         return Ok(None);
     }
-    // Lightweight string-parameter coercion for any other reflected method when
-    // a non-string value is passed to a `string` parameter (zero cost on normal calls).
+    // A `string` parameter given something else (or nothing): Roblox's
+    // reflection checks every argument right to left, so a later parameter's
+    // error wins over the string's cast warning (REE encoding_hash,
+    // teleport_calls). Zero cost on normal calls.
     let needs_str = m.params.iter().enumerate().any(|(i, p)| {
         let (ty, opt_suffix) = match p.type_name.strip_suffix('?') {
             Some(t) => (t, true),
@@ -820,52 +821,11 @@ pub fn prevalidate_method_args(
                 Some(_) => true,
             }
     });
-    if !needs_str {
-        if let Some(msg) = client_side_refusal(lua, owner_class, member) {
-            return Err(rt_err(msg));
-        }
-        return Ok(None);
-    }
-    let yields = is_yielding_method(owner_class, member) || is_yielding_method(class, member);
-    let mut coerced: Option<Vec<Value>> = None;
-    for (i, param) in m.params.iter().enumerate().rev() {
-        let (ty, opt_suffix) = match param.type_name.strip_suffix('?') {
-            Some(t) => (t, true),
-            None => (param.type_name.as_str(), false),
-        };
-        let optional = param.optional || opt_suffix;
-        if ty == "Variant" {
-            if let Some(v) = args.get(i + 1) {
-                super::table_copy::validate_table(lua, v, args.len())?;
-            }
-            continue;
-        }
-        if param.category != "Primitive" || ty != "string" {
-            continue;
-        }
-        let pos = i + 1;
-        let v = args.get(pos);
-        let is_nil = v.is_none() || v.is_some_and(Value::is_nil);
-        if is_nil {
-            if optional {
-                continue;
-            }
-            return Err(rt_err(format!("Argument {pos} missing or nil")));
-        }
-        let v = v.unwrap();
-        if !matches!(v, Value::String(_)) {
-            let text = super::string_param(lua, v, pos, !yields, args.len())?;
-            let s = Value::String(lua.create_string(&text)?);
-            let vec = coerced.get_or_insert_with(|| args.iter().cloned().collect());
-            if pos < vec.len() {
-                vec[pos] = s;
-            }
-        }
-    }
+    let res = if needs_str { validate_method_args(lua, owner_class, member, args)? } else { None };
     if let Some(msg) = client_side_refusal(lua, owner_class, member) {
         return Err(rt_err(msg));
     }
-    Ok(coerced.map(MultiValue::from_vec))
+    Ok(res)
 }
 
 /// Server-only methods that refuse client calls immediately after argument validation (Studio 0.747).
@@ -1064,8 +1024,18 @@ pub fn validate_method_args(
         };
         let optional = param.optional || opt_suffix;
         if ty == "Variant" {
-            if let Some(v) = v {
-                super::table_copy::validate_table(lua, v, height)?;
+            match v {
+                Some(v) => super::table_copy::validate_table(lua, v, height)?,
+                // A call with no arguments at all reports its absent Variant
+                // (REE teleport_calls SetTeleportSetting(),
+                // argument_checks_members FireEvent()); trailing Variants left
+                // off after other arguments pass (argument_checks
+                // FireInGameEconomyEvent). StarterGui:SetCore() reports its
+                // name first (set_core_args).
+                None if !optional && args.len() <= 1 && !(class == "StarterGui" && member == "SetCore") => {
+                    return Err(rt_err(format!("Argument {pos} missing or nil")));
+                }
+                None => {}
             }
             continue;
         }
