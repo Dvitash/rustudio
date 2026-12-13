@@ -862,8 +862,18 @@ methods["ContextActionService.GetCurrentLocalToolIcon"] = function()
 end
 
 ------------------------------------------------------------ GuiObject state
-local function compute_gui_state(o, interactable)
+-- NonInteractable while the object or a GuiObject above it is not
+-- Interactable (REE style_reach "states ... OffKid NonInteractable": a
+-- label in a frame that isn't); `as_obj` reads as `as_val` (a write still
+-- under way).
+local function compute_gui_state(o, interactable, as_obj, as_val)
     if not interactable then return Enum.GuiState.NonInteractable end
+    local p = o.Parent
+    while p and p:IsA("GuiObject") do
+        local on = if p == as_obj then as_val else p.Interactable
+        if not on then return Enum.GuiState.NonInteractable end
+        p = p.Parent
+    end
     local hovered, pressed = G.hover_state(o)
     if pressed then return Enum.GuiState.Press end
     if hovered then return Enum.GuiState.Hover end
@@ -888,10 +898,24 @@ set["GuiObject.Interactable"] = function(o, _, v)
     if type(v) ~= "boolean" then
         error("Unable to assign property Interactable. bool expected, got " .. typeof(v), 0)
     end
-    -- Studio queues the derived state before the property that caused it.
+    -- Studio queues the derived state before the property that caused it:
+    -- the object's, then each GuiObject's below it whose state follows, in
+    -- tree order (REE style_reach "events of the parent's Interactable off
+    -- and on 2 2 2 Top.GuiState,Child.GuiState,Deep.GuiState,
+    -- Top.Interactable").
     if o.Interactable ~= v then
         last_gui_state[o] = compute_gui_state(o, v)
         changed(o, "GuiState")
+        for _, d in o:GetDescendants() do
+            if d:IsA("GuiObject") then
+                local own = d.Interactable
+                local now = compute_gui_state(d, own, o, v)
+                if compute_gui_state(d, own) ~= now then
+                    last_gui_state[d] = now
+                    changed(d, "GuiState")
+                end
+            end
+        end
         __rs_set_raw(o, "Interactable", v)
     end
     return true

@@ -161,9 +161,18 @@ impl<'a> RootIndex<'a> {
     }
 
     fn gui_state_bit(&self, r: Ref) -> u8 {
-        // Idle=0, Hover=1, Press=2, NonInteractable=3
-        if matches!(self.d.prop(r, "Interactable"), Some(Variant::Bool(false))) {
-            return 1 << 3;
+        // Idle=0, Hover=1, Press=2, NonInteractable=3; NonInteractable while
+        // it or a GuiObject above it is not Interactable (REE style_reach
+        // "OffKid NonInteractable bsp=8", gui_input.luau compute_gui_state)
+        let mut cur = r;
+        while let Some(i) = self.d.dom.get_by_ref(cur) {
+            if !doc::is_a(&i.class, "GuiObject") {
+                break;
+            }
+            if matches!(self.d.prop(cur, "Interactable"), Some(Variant::Bool(false))) {
+                return 1 << 3;
+            }
+            cur = i.parent();
         }
         if self.pressed == Some(r) {
             return 1 << 2;
