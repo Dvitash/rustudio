@@ -2596,7 +2596,8 @@ mod tests {
         "#).exec().unwrap();
         stream_at(&server, &client, &mut map, player, 1.0);
         let events: String = client.lua.load("return table.concat(_G.leafEvents, ',')").eval().unwrap();
-        assert_eq!(events, "child:true:true,descendant:true:true");
+        // DescendantAdded is queued before ChildAdded (Studio, REE hierarchy).
+        assert_eq!(events, "descendant:true:true,child:true:true");
     }
 
     #[test]
