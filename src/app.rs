@@ -6379,7 +6379,7 @@ impl RustudioApp {
         if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
-                *ed.harness.run.play_game_time.get_or_insert(0.0) += step;
+                *ed.harness.run.play_game_time.get_or_insert(0.0) += f64::from(step);
             }
             let _p = rustudio_core::bench::scope("play_tick");
             crate::present_trace::mark("sim0");

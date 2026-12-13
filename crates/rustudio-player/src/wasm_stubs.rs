@@ -753,7 +753,7 @@ pub mod run_harness {
         pub shot_lines: Vec<String>,
         pub from_play: bool,
         pub play_started: Option<rustudio_core::time::Instant>,
-        pub play_game_time: Option<f32>,
+        pub play_game_time: Option<f64>,
         pub frame_ms: Vec<f32>,
         pub last_frame: Option<rustudio_core::time::Instant>,
         pub no_ui: bool,
