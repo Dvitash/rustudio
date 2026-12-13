@@ -536,6 +536,17 @@ pub(super) fn read_content_basis(d: &Document, r: Ref) -> Option<egui::Vec2> {
     own(d, r, 0).and_then(|o| content_local(d, r, o)).map(|(_, size)| size)
 }
 
+/// A frame a measure looks through to what it holds (`Sizer::held_extent`):
+/// a plain GuiObject, not text, a canvas, automatic, constrained, scaled or
+/// laying its children out.
+fn plain_holder(d: &Document, k: Ref) -> bool {
+    d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject") && !matches!(c.as_str(), "ScrollingFrame" | "TextLabel" | "TextButton" | "TextBox"))
+        && enum_u32(eff_prop(d, k, "AutomaticSize")).unwrap_or(0) == 0
+        && ["UIListLayout", "UIGridLayout", "UITableLayout", "UIPageLayout", "UISizeConstraint", "UIAspectRatioConstraint", "UIScale"]
+            .iter()
+            .all(|c| child_of_class(d, k, c).is_none())
+}
+
 /// A UIListLayout `lay` laying out `items` with none of its flex settings
 /// (Wraps, HorizontalFlex, VerticalFlex, ItemLineAlignment) and items sized
 /// by their own Size alone (no AutomaticSize, size or aspect constraint,
@@ -2847,6 +2858,31 @@ impl<M: AutoText> Sizer<'_, M> {
             for k in kids {
                 let leaf = !children(d, k).into_iter().any(|c| d.class_of(c).is_some_and(|x| doc::is_a(&x, "GuiObject")));
                 let mut s = self.auto_child_size(k, if leaf { leaf_basis } else { inner }, kid_room, scale, auto, depth + 1);
+                // A plain frame holding children (not automatic itself) counts
+                // on the axes the object grows on by what it holds, laid out
+                // in its Size against the room to grow into (`held_extent`);
+                // its box counts too where that Size has no Scale part. A Roblox
+                // 0.747 client (RUR fixtures/layout-autonested-scalepos.luau,
+                // the rule the Anime-Vanguards r-interface project measured): a
+                // 40 x 20 frame holding a 100 x 90 one makes an automatic frame
+                // 100 x 90; a (0.5, 0.5) one holding a (1, 1) one in 190 x 155 of
+                // room counts 47.5 x 38.75.
+                let grows = auto & enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
+                if !leaf && grows != 0 && depth < 24 && plain_holder(d, k) {
+                    let deep = egui::vec2(
+                        if grows & 1 != 0 && kid_room.x.is_finite() { kid_room.x } else { inner.width() },
+                        if grows & 2 != 0 && kid_room.y.is_finite() { kid_room.y } else { inner.height() },
+                    );
+                    let boxed = self.own_size_in_auto(k, Rect::from_min_size(Pos2::ZERO, deep), scale, depth + 1, 0, deep).max(egui::Vec2::ZERO);
+                    let held = self.held_extent(k, boxed, scale, depth + 1);
+                    let sz = udim2(d, k, "Size");
+                    if grows & 1 != 0 {
+                        s.x = if sz[0] != 0.0 { held.x } else { boxed.x.max(held.x) };
+                    }
+                    if grows & 2 != 0 {
+                        s.y = if sz[2] != 0.0 { held.y } else { boxed.y.max(held.y) };
+                    }
+                }
                 let p = udim2(d, k, "Position");
                 let anchor = anchor_point(d, k);
                 let at = egui::vec2(
@@ -2872,6 +2908,47 @@ impl<M: AutoText> Sizer<'_, M> {
             self.memo.insert(memo_key, out);
         }
         out
+    }
+
+    /// Where what `k` holds ends, from its corner, when it is `boxed` big:
+    /// its children that hold children size against its content box (less
+    /// its padding's offsets) and count by what they hold in turn, plain
+    /// holders sized by Scale only by that; its childless children size
+    /// against its own Size resolved against `boxed`; the padding's offsets
+    /// count on both sides. A Roblox 0.747 client (RUR
+    /// fixtures/layout-autonested-scalepos.luau, as the Anime-Vanguards
+    /// r-interface project measured): (0.8, 0.8) frames three deep holding a
+    /// (1, 1) frame count 0.8⁴ of the room; a 60 x 60 frame with 10 px of
+    /// padding holding a (1, 1) frame counts 10 + 60 + 10.
+    fn held_extent(&mut self, k: Ref, boxed: egui::Vec2, scale: f32, depth: usize) -> egui::Vec2 {
+        let d = self.d;
+        let pad = child_of_class(d, k, "UIPadding");
+        let off = |name: &str| pad.map_or(0.0, |p| udim(d, p, name)[1] * scale);
+        let (near, far) = (egui::vec2(off("PaddingLeft"), off("PaddingTop")), egui::vec2(off("PaddingRight"), off("PaddingBottom")));
+        let content = (boxed - near - far).max(egui::Vec2::ZERO);
+        let size = udim2(d, k, "Size");
+        let resolved = egui::vec2(size[0] * boxed.x + size[1] * scale, size[2] * boxed.y + size[3] * scale).max(egui::Vec2::ZERO);
+        let mut end: Option<egui::Vec2> = None;
+        for c in children(d, k) {
+            if !d.class_of(c).is_some_and(|x| doc::is_a(&x, "GuiObject")) || !boolp(d, c, "Visible", true) {
+                continue;
+            }
+            let holds = children(d, c).into_iter().any(|g| d.class_of(g).is_some_and(|x| doc::is_a(&x, "GuiObject")));
+            let basis = if holds { content } else { resolved };
+            let s = self.own_size_in_auto(c, Rect::from_min_size(Pos2::ZERO, basis), scale, depth, 0, basis).max(egui::Vec2::ZERO);
+            let p = udim2(d, c, "Position");
+            let anchor = anchor_point(d, c);
+            let corner = near + egui::vec2(p[0] * content.x + p[1] * scale - anchor[0] * s.x, p[2] * content.y + p[3] * scale - anchor[1] * s.y);
+            let mut reach = corner + s;
+            if holds && depth < 24 && plain_holder(d, c) {
+                let inside = corner + self.held_extent(c, s, scale, depth + 1);
+                let csize = udim2(d, c, "Size");
+                reach.x = if csize[0] != 0.0 { inside.x } else { reach.x.max(inside.x) };
+                reach.y = if csize[2] != 0.0 { inside.y } else { reach.y.max(inside.y) };
+            }
+            end = Some(end.map_or(reach, |e| e.max(reach)));
+        }
+        end.map_or(egui::Vec2::ZERO, |e| e + far)
     }
 
     /// A UIListLayout item's size as its AutomaticSize container measures it
