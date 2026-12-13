@@ -3436,7 +3436,17 @@ function step_styles(style_rev, w, h, hover_sig)
             end
         end
     end
-    if not same_list(ran, last_ran) then
+    -- (a link joining or leaving restyles every instance in reach, even one
+    -- a link to the same sheet above already covers: REE style_link_signals
+    -- "another link in A, the same sheet | A.spc=1 ... B.spc=1")
+    rule_state.links_moved = false
+    if links_redone then
+        local now = table.create(#active_links)
+        for _, al in active_links do table.insert(now, al.link) end
+        rule_state.links_moved = not same_list(now, rule_state.links_seen or {})
+        rule_state.links_seen = now
+    end
+    if rule_state.links_moved or not same_list(ran, last_ran) then
         -- Another link order merges differently: every want again.
         for _, link in ran do
             for inst in match_cache[link].want do cand[inst] = true end
