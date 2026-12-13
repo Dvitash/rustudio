@@ -2127,11 +2127,16 @@ impl World {
     /// 0, 0, 0, 0 GetGuiInset 0, 0 0, 0"); Roblox's 58 px bar on one with a
     /// window (topbar_inset.txt: "GetGuiInset 0 58 0 0").
     pub fn gui_inset(&self) -> f32 {
-        if self.mode == RunMode::Edit || (self.side == Side::Client && !(self.input.view_size[0] > 0.0)) {
+        if self.mode == RunMode::Edit || self.windowless_client() {
             0.0
         } else {
             mech::GUI_TOP_INSET
         }
+    }
+
+    /// A client with no window (a headless one: REE's parity runs).
+    pub fn windowless_client(&self) -> bool {
+        self.side == Side::Client && !(self.input.view_size[0] > 0.0)
     }
 
     pub fn topbar_inset(&self, width: f32) -> LRect {

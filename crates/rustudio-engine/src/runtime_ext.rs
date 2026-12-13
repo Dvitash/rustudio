@@ -9049,7 +9049,12 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             "MembershipType" => {
                 return stored_or(lua, r, key, |l| enum_item(l, "MembershipType", "None"))
             }
-            "LocaleId" => Some(Value::String(lua.create_string("en-us")?)),
+            // (none on a client with no window: REE tools/parity/expected/
+            // localization_lookup.txt, a headless client, "Player.LocaleId ok \"\"")
+            "LocaleId" => {
+                let locale = if world(lua)?.windowless_client() { "" } else { "en-us" };
+                Some(Value::String(lua.create_string(locale)?))
+            }
             "PartyId" => Some(Value::String(lua.create_string("")?)),
             "CanLoadCharacterAppearance" => {
                 return stored_or(lua, r, key, |_| Ok(Value::Boolean(true)))
