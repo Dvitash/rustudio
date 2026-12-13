@@ -1376,6 +1376,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "style_member_kind",
         lua.create_function(|_, (class, prop): (String, String)| {
+            // (a name scripts cannot use is none: Studio 0.747,
+            // instance_api_texts "styled Part Origin error GetStyled(): No
+            // such property named `Origin`")
+            if crate::runtime::prop_hidden_from_scripts(&class, &prop) {
+                return Ok(false);
+            }
             let is_prop = rustudio_core::api::get()
                 .and_then(|a| a.lookup(&class, &prop))
                 .is_some_and(|(_, m)| m.kind == rustudio_core::api::Kind::Property)
