@@ -2380,7 +2380,6 @@ fn restore_hidden(
             }
         }
     }
-    client.apply_parent_replicated(c, cp);
     for (sr, cr) in pairs {
         let Some(si) = server.dom.get_by_ref(sr) else { continue };
         let cls = si.class.as_str();
@@ -2418,6 +2417,13 @@ fn restore_hidden(
                     }
                 }
             }
+        }
+        // (the copy takes the server's values, then its place: a client
+        // hears a write made while it was away before AncestryChanged; REE
+        // loopback/clients_private "log value written,ancestry
+        // ReplicatedStorage")
+        if sr == r {
+            client.apply_parent_replicated(c, cp);
         }
         let new_children: Vec<Ref> = si
             .children()
