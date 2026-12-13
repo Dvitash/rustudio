@@ -239,6 +239,13 @@ pub struct Mesh {
     /// GetVertexColors per vertex of a 7000-face mesh was 0.3 s). Built on
     /// first use; dropped by every call that can change a face (`call`).
     vert_faces: std::cell::OnceCell<HashMap<u64, Vec<u64>>>,
+    /// (face, vertex) → when that corner was made or last given another
+    /// attribute: a vertex's faces list the latest first, and its next new
+    /// face takes the latest one's values (REE editable_mesh_vertex_batch
+    /// "touch-*": "which edits bring a face's corner to the front of its
+    /// vertex's faces"). A corner of a loaded mesh has none (0).
+    corner_stamps: HashMap<(u64, u64), u64>,
+    corner_clock: u64,
 }
 
 /// sin² of the angle at `p` between `a - p` and `b - p`: a corner's weight
@@ -289,6 +296,8 @@ impl Default for Mesh {
             vert_faces: Default::default(),
             facs: BTreeMap::new(),
             correctives: Vec::new(),
+            corner_stamps: HashMap::new(),
+            corner_clock: 0,
         }
     }
 }
@@ -535,6 +544,74 @@ impl Mesh {
         id
     }
 
+    /// After a face goes, each of its vertices gives its next face the values
+    /// of its newest remaining face, or new ones when none is left, the old
+    /// ones staying until RemoveUnused (REE editable_mesh_batch "removed-face
+    /// ok 6v 6n 6u 6c 1f ... n{2:4,2:5,2:6}"; editable_mesh_vertex_batch
+    /// "reuse-one ... n{2:1,2:3,2:7}").
+    fn forget_unused_defaults(&mut self, fid: u64, vs: &[u64]) {
+        for v in vs {
+            self.corner_stamps.remove(&(fid, *v));
+        }
+        for v in vs {
+            let latest = self.vertex_corners_latest(*v).first().copied();
+            let dflt = match latest.and_then(|(fid, k)| self.faces.get(fid).map(|f| (f, k))) {
+                Some((f, k)) => [Some(f.n[k]), Some(f.uv[k]), Some(f.c[k])],
+                None => [None; 3],
+            };
+            if let Some(x) = self.verts.get_mut(*v) {
+                x.dflt = dflt;
+            }
+        }
+    }
+
+    /// `v`'s corners as (face, corner), the latest made or changed first
+    /// (`corner_stamps`; equal stamps: the newer face first).
+    fn vertex_corners_latest(&self, v: u64) -> Vec<(u64, usize)> {
+        let mut out: Vec<(u64, usize, u64, usize)> = Vec::new();
+        for (rank, (fid, f)) in self.faces.iter().enumerate() {
+            for (k, x) in f.v.iter().enumerate() {
+                if *x == v {
+                    out.push((self.corner_stamps.get(&(fid, v)).copied().unwrap_or(0), rank, fid, k));
+                }
+            }
+        }
+        out.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        out.into_iter().map(|(_, _, fid, k)| (fid, k)).collect()
+    }
+
+    fn stamp_corner(&mut self, fid: u64, v: u64) {
+        self.corner_clock += 1;
+        self.corner_stamps.insert((fid, v), self.corner_clock);
+    }
+
+    fn stamp_face(&mut self, fid: u64) {
+        let vs = self.faces.get(fid).map(|f| f.v.clone()).unwrap_or_default();
+        for v in vs {
+            self.stamp_corner(fid, v);
+        }
+    }
+
+    /// Sets corner `k` of face `fid` (`which`: normal 0, UV 1, colour 2);
+    /// the corner's vertex gives its next new face that value, and a new
+    /// value brings the face to the front of the vertex's faces (REE
+    /// editable_mesh_batch "set-normal ... n{2:4,2:3,2:5}", "newest-face",
+    /// "set-uv-color"; editable_mesh_vertex_batch "set-then-triangle",
+    /// "touch-normals", "touch-normals-same").
+    fn set_corner(&mut self, fid: u64, k: usize, which: usize, id: u64) {
+        let Some(f) = self.faces.get_mut(fid) else { return };
+        let list = corner_list_mut(f, which);
+        let changed = list[k] != id;
+        list[k] = id;
+        let v = f.v[k];
+        if let Some(x) = self.verts.get_mut(v) {
+            x.dflt[which] = Some(id);
+        }
+        if changed {
+            self.stamp_corner(fid, v);
+        }
+    }
+
     pub fn add_face(&mut self, vs: &[u64]) -> mlua::Result<u64> {
         for v in vs {
             if self.verts.get(*v).is_none() {
@@ -544,7 +621,9 @@ impl Mesh {
         let n = vs.iter().map(|v| self.vertex_default(*v, 0)).collect();
         let uv = vs.iter().map(|v| self.vertex_default(*v, 1)).collect();
         let c = vs.iter().map(|v| self.vertex_default(*v, 2)).collect();
-        Ok(self.faces.add(Face { v: vs.to_vec(), n, uv, c }))
+        let fid = self.faces.add(Face { v: vs.to_vec(), n, uv, c });
+        self.stamp_face(fid);
+        Ok(fid)
     }
     fn build_face_data(&mut self, vs: &[u64]) -> Face {
         let n = vs.iter().map(|v| self.vertex_default(*v, 0)).collect();
@@ -1621,16 +1700,10 @@ impl Mesh {
     }
 
     fn vertex_faces_lifo(&self, v: u64, include_duplicates: bool) -> Vec<u64> {
-        let faces: Vec<(u64, &Face)> = self.faces.iter().collect();
+        // (the latest made or changed corner first: `corner_stamps`)
         let mut out = Vec::new();
-        for (fid, f) in faces.into_iter().rev() {
-            if include_duplicates {
-                for &x in &f.v {
-                    if x == v {
-                        out.push(fid);
-                    }
-                }
-            } else if f.v.contains(&v) {
+        for (fid, _) in self.vertex_corners_latest(v) {
+            if include_duplicates || !out.contains(&fid) {
                 out.push(fid);
             }
         }
@@ -1845,7 +1918,9 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             if m.faces.get(fid).is_none() {
                 return Err(rt_err("Invalid faceId"));
             }
-            m.faces.remove(fid);
+            if let Some(f) = m.faces.remove(fid) {
+                m.forget_unused_defaults(fid, &f.v);
+            }
             none()
         }
         "BatchRemove" => {
@@ -1870,7 +1945,9 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 ok.push(fid);
             }
             for f in ok {
-                m.faces.remove(f);
+                if let Some(face) = m.faces.remove(f) {
+                    m.forget_unused_defaults(f, &face.v);
+                }
             }
             none()
         }
@@ -2030,6 +2107,10 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 f.uv.truncate(len);
                 f.c.truncate(len);
             }
+            // (every corner comes to the front of its vertex's faces: REE
+            // editable_mesh_vertex_batch "touch-vertices-same",
+            // "vertex-attributes-moved-face")
+            m.stamp_face(fid);
             none()
         }
         "SetFaceNormals" | "SetFaceUVs" | "SetFaceColors" => {
@@ -2051,8 +2132,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 let raw: Value = t.raw_get(i)?;
                 let id = loose_id(&raw);
                 let checked = m.check(id, kind)?;
-                let f = m.faces.get_mut(fid).expect("checked");
-                corner_list_mut(f, which)[i - 1] = checked;
+                m.set_corner(fid, i - 1, which, checked);
             }
             none()
         }
@@ -2289,7 +2369,9 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                     }
                     let mut ids = Vec::with_capacity(faces.len());
                     for (face, slot) in made.into_iter().zip(slots) {
-                        ids.push(m.faces.put_slot(slot, face.expect("made")));
+                        let id = m.faces.put_slot(slot, face.expect("made"));
+                        m.stamp_face(id);
+                        ids.push(id);
                     }
                     ids
                 }
@@ -2542,6 +2624,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                         ok.push(m.check(id, K_VERTEX)?);
                     }
                     m.faces.get_mut(fid).expect("checked").v = ok;
+                    m.stamp_face(fid);
                 } else {
                     let w = attr_slot(kind).unwrap();
                     for c in 1..=corners {
@@ -2549,7 +2632,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                         let id = elem_id_num(&cv, METHOD, "attributeId", c)
                             .map_err(|_| rt_err(format!("{METHOD}: attributeId at face {i} corner {c} is not a number")))?;
                         let checked = m.check(id, kind)?;
-                        corner_list_mut(m.faces.get_mut(fid).expect("checked"), w)[c - 1] = checked;
+                        m.set_corner(fid, c - 1, w, checked);
                     }
                 }
             }
@@ -2595,7 +2678,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 let x = elem_id_num(&xr, METHOD, "attributeId", i)?;
                 let (fid, k) = m.pair_corner(METHOD, i, v, f)?;
                 let checked = m.check(x, kind)?;
-                corner_list_mut(m.faces.get_mut(fid).expect("checked"), which)[k] = checked;
+                m.set_corner(fid, k, which, checked);
             }
             none()
         }
@@ -2616,7 +2699,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 _ => (2, K_COLOR),
             };
             let x = m.check(idv(&a3), kind)?;
-            corner_list_mut(m.faces.get_mut(fid).expect("checked"), w)[k] = x;
+            m.set_corner(fid, k, w, x);
             none()
         }
         "GetVertexNormals" | "GetVertexUVs" | "GetVertexColors" => {
@@ -2813,9 +2896,16 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(Value::Table(t))
         }
         "Triangulate" => {
+            // The quads leave first; their triangles then take ids from the
+            // end of the new list back and sit where their quad was (REE
+            // editable_mesh_quads "triangulate ... 5:1 5:5=v{1,2,3}
+            // 5:4=v{3,4,1} 13:2=v{3,6,5} 13:3=v{5,2,3}").
+            let mut layout: Vec<(u64, Option<Face>)> = Vec::new();
+            let mut quads = Vec::new();
             for fid in m.faces.ids() {
                 let f = m.faces.get(fid).expect("listed").clone();
                 if f.v.len() != 4 {
+                    layout.push((fid, None));
                     continue;
                 }
                 let p = |i: usize| m.pos(f.v[i]).unwrap_or(Vec3::ZERO);
@@ -2826,10 +2916,24 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 };
                 let pick = |l: &Vec<u64>, k: [usize; 3]| k.iter().map(|&i| l[i]).collect::<Vec<_>>();
                 let tri = |k: [usize; 3]| Face { v: pick(&f.v, k), n: pick(&f.n, k), uv: pick(&f.uv, k), c: pick(&f.c, k) };
-                m.faces.remove(fid);
-                m.faces.add(tri(k1));
-                m.faces.add(tri(k2));
+                layout.push((0, Some(tri(k1))));
+                layout.push((0, Some(tri(k2))));
+                quads.push(fid);
             }
+            if quads.is_empty() {
+                return none().map(Some);
+            }
+            for q in quads {
+                m.faces.remove(q);
+            }
+            for item in layout.iter_mut().rev() {
+                if let Some(f) = item.1.take() {
+                    item.0 = m.faces.add(f);
+                    m.stamp_face(item.0);
+                }
+            }
+            let order: Vec<u32> = layout.iter().filter_map(|(id, _)| m.faces.slot(*id).map(|s| s as u32)).collect();
+            m.faces.order = order;
             none()
         }
         // ---------------------------------------------------------- bones

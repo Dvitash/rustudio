@@ -91,9 +91,11 @@ print("fixed", em.FixedSize)
         "quad 21474836481 8589934593,8589934594,8589934595,8589934596",
         "AddFace called with 2 vertices, currently only supports 3 or 4 vertices",
         "counts 4 4 4",
+        // (Triangulate: the quad's triangles take ids from the back, the
+        // first a new slot, the second the quad's; they list where it was)
+        "face f3 4294967297,4294967298,4294967300",
+        "face f1,2 4294967300,4294967299,4294967297",
         "face f2 4294967297,4294967298,4294967299",
-        "face f1,2 4294967297,4294967298,4294967300",
-        "face f3 4294967300,4294967299,4294967297",
         "false Invalid id",
         "Expected Vertex id, received value that doesn't appear to be an id",
         "Expected Vertex id, received Face id",
