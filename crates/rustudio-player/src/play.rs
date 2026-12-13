@@ -13273,7 +13273,10 @@ mod autoplay_sound_tests {
                 end)
                 rs.PreRender:Connect(function() push("PreRender") end)
                 rs.PreAnimation:Connect(function() push("PreAnimation") end)
-                rs.Stepped:Connect(function() push("Stepped") end)
+                rs.Stepped:Connect(function()
+                    push("Stepped")
+                    task.defer(function() push("SteppedDefer") end)
+                end)
                 rs.PreSimulation:Connect(function() push("PreSimulation") end)
                 rs.PostSimulation:Connect(function() push("PostSimulation") end)
                 rs.Heartbeat:Connect(function() push("Heartbeat") end)
@@ -13308,9 +13311,9 @@ mod autoplay_sound_tests {
             game.run_luau(Side::Client, r#"
                 local seq = table.concat(_G.log, ",")
                 local expected = table.concat({
-                    "PreAnimation", "Stepped", "PreSimulation", "PostSimulation", "Heartbeat",
+                    "PreAnimation", "Stepped", "PreSimulation", "SteppedDefer", "PostSimulation", "Heartbeat",
                     "InputBegan", "BindToRenderStep", "RenderStepped", "PreRender", "RenderSteppedDefer",
-                    "PreAnimation", "Stepped", "PreSimulation", "PostSimulation", "Heartbeat",
+                    "PreAnimation", "Stepped", "PreSimulation", "SteppedDefer", "PostSimulation", "Heartbeat",
                     "BindToRenderStep", "RenderStepped", "PreRender", "RenderSteppedDefer",
                 }, ",")
                 assert(seq == expected, "unexpected client step order:\n got: " .. seq .. "\nwant: " .. expected)

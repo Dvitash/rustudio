@@ -200,8 +200,11 @@ impl Game {
                     rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
                     rt.dispatch();
                 }
+                // Stepped and PreSimulation are one invocation point: work
+                // deferred in Stepped runs after PreSimulation's handlers
+                // (Studio 0.747: REE frame_phases "simulation-step",
+                // deferred_points "from-Stepped").
                 rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
-                rt.dispatch();
                 rt.fire(rs, "PreSimulation", vec![d.clone()]);
             }
             rt.dispatch();
@@ -233,7 +236,6 @@ impl Game {
                         rt.dispatch();
                     }
                     rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
-                    rt.dispatch();
                     rt.fire(rs, "PreSimulation", vec![d.clone()]);
                 }
                 rt.dispatch();
