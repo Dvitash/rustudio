@@ -1162,28 +1162,36 @@ fn flush_refs(client: &Runtime, map: &mut RepMap) {
 /// A joining client's lists in the order their children came into the
 /// server's replicated containers (`ranks`, `World::note_rep_rank`): a list
 /// the server reordered (out of a long one, its last child took the taken
-/// one's place) comes in as it was filled. Children without a place (there
-/// from the start, made by the engine, the client's own) keep theirs (REE
+/// one's place) comes in as it was filled. A child without a rank (there
+/// from the start, made by the engine, the client's own) comes right after
+/// the child before it (REE src/loopback/replicate.rs `rank_children`;
 /// loopback/child_order "ready").
 pub fn join_order(ranks: &rustc_hash::FxHashMap<Ref, u64>, server: &Document, client: &mut Document, map: &RepMap) {
     let parents: rustc_hash::FxHashSet<Ref> =
         ranks.keys().filter_map(|&r| server.dom.get_by_ref(r)).map(|i| i.parent()).collect();
+    let mut keyed: Vec<(u64, Ref)> = Vec::new();
     for sp in parents {
         let Some(&cp) = map.s2c.get(&sp) else { continue };
-        let Some(kids) = client.dom.get_by_ref(cp).map(|i| i.children().to_vec()) else { continue };
-        let rank = |c: &Ref| map.c2s.get(c).and_then(|s| ranks.get(s)).copied();
-        let mut ranked: Vec<(u64, Ref)> = kids.iter().filter_map(|c| rank(c).map(|k| (k, *c))).collect();
-        if ranked.len() < 2 || ranked.is_sorted_by_key(|&(k, _)| k) {
+        let Some(kids) = client.dom.get_by_ref(cp).map(|i| i.children()) else { continue };
+        keyed.clear();
+        let (mut key, mut sorted) = (0, true);
+        for &c in kids {
+            if let Some(&rank) = map.c2s.get(&c).and_then(|s| ranks.get(s)) {
+                sorted &= rank > key;
+                key = rank;
+            }
+            keyed.push((key, c));
+        }
+        if sorted {
             continue;
         }
-        ranked.sort_unstable_by_key(|&(k, _)| k);
-        let mut next = ranked.into_iter().map(|(_, c)| c);
-        let order: Vec<Ref> = kids.iter().map(|c| if rank(c).is_some() { next.next().unwrap_or(*c) } else { *c }).collect();
+        keyed.sort_by_key(|&(k, _)| k);
         // (all out from the last, so no removal moves another, then back in order)
+        let kids = kids.to_vec();
         for &c in kids.iter().rev() {
             client.dom.transfer_within(c, Ref::none());
         }
-        for c in order {
+        for &(_, c) in &keyed {
             client.dom.transfer_within(c, cp);
         }
         client.mark_tree(cp);
