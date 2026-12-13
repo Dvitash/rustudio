@@ -1389,14 +1389,29 @@ fn params_fields(lua: &Lua, v: &Value) -> Option<Table> {
         .find_map(|k| all.raw_get::<Table>(k).ok()?.raw_get::<Option<Table>>(v.clone()).ok().flatten())
 }
 
+/// The type a RaycastParams / OverlapParams cast failure names: the other
+/// params kind by its own name (Studio: "Unable to cast OverlapParams to
+/// RaycastParams", REE query_args), anything else as usual.
+fn params_cast_type(lua: &Lua, v: &Value) -> String {
+    for kind in ["RaycastParams", "OverlapParams"] {
+        if is_params_proxy(lua, v, kind) {
+            return kind.to_string();
+        }
+    }
+    if opt_ud::<crate::ltypes::LRaycastParams>(v).is_some() {
+        return "RaycastParams".into();
+    }
+    if opt_ud::<crate::ltypes::LOverlapParams>(v).is_some() {
+        return "OverlapParams".into();
+    }
+    roblox_cast_type(v)
+}
+
 fn cast_opt_raycast_params(lua: &Lua, v: &Value) -> mlua::Result<Option<Value>> {
     match v {
         Value::Nil => Ok(None),
         _ if opt_ud::<crate::ltypes::LRaycastParams>(v).is_some() || is_params_proxy(lua, v, "RaycastParams") => Ok(Some(v.clone())),
-        other => Err(rt_err(format!(
-            "Unable to cast {} to RaycastParams",
-            roblox_cast_type(other)
-        ))),
+        other => Err(rt_err(format!("Unable to cast {} to RaycastParams", params_cast_type(lua, other)))),
     }
 }
 
@@ -1404,10 +1419,7 @@ fn cast_opt_overlap_params(lua: &Lua, v: &Value) -> mlua::Result<Option<Value>> 
     match v {
         Value::Nil => Ok(None),
         _ if opt_ud::<crate::ltypes::LOverlapParams>(v).is_some() || is_params_proxy(lua, v, "OverlapParams") => Ok(Some(v.clone())),
-        other => Err(rt_err(format!(
-            "Unable to cast {} to OverlapParams",
-            roblox_cast_type(other)
-        ))),
+        other => Err(rt_err(format!("Unable to cast {} to OverlapParams", params_cast_type(lua, other)))),
     }
 }
 
@@ -1426,10 +1438,8 @@ fn cast_instance_list(v: &Value, arg_present: bool) -> mlua::Result<Vec<Ref>> {
         return Err(rt_err("Argument 2 missing or nil"));
     }
     let Value::Table(t) = v else {
-        return Err(rt_err(format!(
-            "Expected table argument, got {}",
-            crate::cmeta::type_name(v)
-        )));
+        // (Lua's own type name: an Instance is "userdata", REE query_args.)
+        return Err(rt_err(format!("Expected table argument, got {}", super::stubs::lua_basic_type(v))));
     };
     let mut out = Vec::new();
     for pair in t.pairs::<Value, Value>() {
@@ -5620,8 +5630,11 @@ fn sound_key_of(r: Ref) -> u64 {
 
 /// A parentless instance of any class (Mouse, Tween, AnimationTrack…).
 pub fn create_any(lua: &Lua, class: &str) -> mlua::Result<Ref> {
+    // The engine's mice keep the default Name "Instance" (Studio 0.747: REE
+    // parent_locks, "The Parent property of Instance is locked").
+    let name = if class == "PlayerMouse" { "Instance" } else { class };
     let mut w = world(lua)?;
-    let r=w.dm().dom.insert(Ref::none(), InstanceBuilder::new(class).with_name(class));
+    let r=w.dm().dom.insert(Ref::none(), InstanceBuilder::new(class).with_name(name));
     drop(w);
     super::domains::assets_cloud::scene::track_instance(lua,r)?;
     Ok(r)
@@ -9715,9 +9728,9 @@ pub(crate) fn cast_bytes_param(lua: &Lua, value: &Value, arg_idx: usize, warn_no
             }
         }
         if !frames.is_empty() {
-            msg.push_str("\nStack Begin\n");
+            msg.push_str("\n    Stack Begin\n");
             msg.push_str(&frames.join("\n"));
-            msg.push_str("\nStack End");
+            msg.push_str("\n    Stack End");
         }
         world(lua)?.output.push((rustudio_core::log::Level::Warn, msg));
     }

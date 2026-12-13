@@ -1343,12 +1343,19 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             let new_team = match value {
                 Value::Nil => Ref::none(),
                 v => {
+                    // Studio 0.747's object-property texts (REE teams).
                     let tr = opt_inst(v).ok_or_else(|| {
-                        rt_err(format!("Unable to assign property Team. Object expected, got {}", v.type_name()))
+                        rt_err(format!(
+                            "Unable to assign property Team. Team expected, got {}",
+                            crate::cmeta::type_name(v)
+                        ))
                     })?;
-                    let is_team = world(lua)?.d().class_of(tr).is_some_and(|c| c == "Team");
-                    if !is_team {
-                        return Err(rt_err("Unable to assign property Team. Team expected"));
+                    let got = world(lua)?.d().class_of(tr);
+                    if got.as_deref() != Some("Team") {
+                        return Err(rt_err(format!(
+                            "Expected Team got {} for Player.Team.",
+                            got.as_deref().unwrap_or("Instance")
+                        )));
                     }
                     tr
                 }

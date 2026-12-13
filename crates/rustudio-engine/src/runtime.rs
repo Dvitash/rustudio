@@ -8000,14 +8000,16 @@ pub(crate) fn warn_string_param(lua: &Lua, value: &Value, arg_idx: usize) {
     let full = if frames.is_empty() {
         header
     } else {
-        let mut out = String::with_capacity(header.len() + 32 + frames.len() * 48);
+        // Studio indents the trace (REE logservice_methods keeps the text).
+        let mut out = String::with_capacity(header.len() + 40 + frames.len() * 52);
         out.push_str(&header);
-        out.push_str("\nStack Begin\n");
+        out.push_str("\n    Stack Begin\n");
         for f in &frames {
+            out.push_str("    ");
             out.push_str(f);
             out.push('\n');
         }
-        out.push_str("Stack End");
+        out.push_str("    Stack End");
         out
     };
     if let Ok(mut w) = world(lua) {
@@ -15128,6 +15130,11 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
                 w.output.push((Level::Info, format!("{mark}{text}  —  {path}:{line}")));
             }
             w.output.push((Level::Info, format!("{mark}Stack End")));
+        } else if frames.is_empty() {
+            // No script frame (a legacy spawn of a value that is no
+            // function): Studio prints the indent of an empty trace and no
+            // Stack Begin / End (REE legacy_spawn_args).
+            w.output.push((Level::Error, format!("{msg}\n    ")));
         } else {
             let mut combined = format!("{msg}\n    Stack Begin");
             for (path, line, func) in &frames {

@@ -507,37 +507,15 @@ fn parse_filter(v: &Value, what: &str, is_class_filter: bool) -> mlua::Result<Fi
     })
 }
 
+/// The class name argument: cast as any reflected `string` parameter is,
+/// with the engine's warning and script stack for a value that is no
+/// string (an EnumItem names its item, an Instance "Instance": REE
+/// string_parameter_methods).
 fn class_name_arg(lua: &Lua, v: &Value) -> mlua::Result<Option<String>> {
     match v {
         Value::Nil => Err(mlua::Error::RuntimeError("Argument 2 missing or nil".into())),
         Value::String(s) => Ok(Some(s.to_string_lossy())),
-        Value::Number(n) => Ok(Some(format!("{n}"))),
-        Value::Integer(n) => Ok(Some(format!("{n}"))),
-        Value::UserData(u) => {
-            if u.is::<crate::runtime::LInst>() {
-                return Ok(Some("Instance".to_string()));
-            }
-            Ok(None)
-        }
-        Value::Boolean(_) => {
-            if let Ok(mut w) = crate::runtime::world(lua) {
-                w.output.push((
-                    rustudio_core::log::Level::Warn,
-                    "argument #1 expects a string, but boolean was passed".to_string(),
-                ));
-            }
-            Ok(None)
-        }
-        Value::Table(_) => {
-            if let Ok(mut w) = crate::runtime::world(lua) {
-                w.output.push((
-                    rustudio_core::log::Level::Warn,
-                    "argument #1 expects a string, but table was passed".to_string(),
-                ));
-            }
-            Ok(None)
-        }
-        _ => Ok(None),
+        other => crate::runtime::string_param(lua, other, 1, true, 2).map(Some),
     }
 }
 
