@@ -2090,9 +2090,16 @@ M.GetTranslatorForLocaleAsync = function(self, locale)
     local s
     if type(locale) == "string" then s = locale
     elseif type(locale) == "table" then s = "{}"
+    -- (an Instance casts as its type: REE translator_wait "locale instance
+    -- ok … instance")
+    elseif typeof(locale) == "Instance" then s = "Instance"
     else s = tostring(locale) end
     if #s < 2 then error("Too few characters in locale id!", 0) end
-    task.wait()
+    -- The request waits for the experience's table, which an unpublished
+    -- place never has, until it gives up (REE translator_wait "locale fr-fr
+    -- ok … after 10.0 s", on a client and a server alike; arg_checks
+    -- "translator-for-locale 3 pending").
+    if game.GameId == 0 then task.wait(10) else task.wait() end
     return __rs_pc_translator(nil, s)
 end
 -- The player's country from their locale (Studio's test player: US).

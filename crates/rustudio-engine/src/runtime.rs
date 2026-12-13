@@ -20387,8 +20387,9 @@ mod legacy_tests {
         rt.enter(World::new(d, RunMode::Run));
         rt.bind_globals().unwrap();
         rt.run_script(s);
-        for _ in 0..10 {
-            rt.step(1.0 / 60.0);
+        // (past GetTranslatorForLocaleAsync's 10 s wait in an unpublished place)
+        for _ in 0..50 {
+            rt.step(0.25);
         }
         let out = rt.leave().output;
         let text: Vec<String> = out
