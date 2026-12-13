@@ -2672,6 +2672,7 @@ impl Game {
                 let Some(core_scripts) = self.play.as_mut().and_then(|s| s.join_pending.take()) else {
                     continue;
                 };
+                let connection = self.open_server_connection();
                 self.create_player();
                 if self.play.as_ref().is_some_and(|s| s.map.streaming()) {
                     let (position, _, _) = self.character_spawn_point();
@@ -2687,6 +2688,14 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     s.map.for_player = Some(player);
                 }
+                // (its replicator's GetPlayer answers the player from now on)
+                self.with_side(Side::Server, |rt, _, _| {
+                    if let Some(mut c) = rt.lua.app_data_mut::<rustudio_engine::runtime::domains::services::Connections>() {
+                        if let Some(c) = c.0.iter_mut().find(|c| c.replicator == connection) {
+                            c.player = player;
+                        }
+                    }
+                });
                 // Tool scripts run from the player's Backpack, and legacy
                 // Scripts from its PlayerGui too (Place B Newer's StarterGui
                 // "version" label: Studio shows "server version: 0").
@@ -3277,11 +3286,28 @@ impl Game {
         }
         let players_svc = self.doc.find_child(self.doc.dom.root_ref(), "Players");
         for (kicked_idx, player, pname) in to_remove {
+            // The leave: PlayerRemoving, the waiting InvokeClient calls fail,
+            // and the Player leaves Players, its handlers running after, so
+            // they find it out of GetPlayers (REE
+            // tools/parity/expected/loopback/clients_leave.txt "server:
+            // removing 2 players 2").
+            let listed = self.doc.exists(player);
             self.with_side(Side::Server, |rt, _, _| {
+                if let Some(ps) = players_svc {
+                    let reason = rt
+                        .lua
+                        .load("return Enum.PlayerExitReason.CreatorKick")
+                        .eval::<Value>()
+                        .unwrap_or(Value::Nil);
+                    rt.fire(ps, "PlayerRemoving", vec![rt.inst(player), reason]);
+                }
                 rt.fail_invokes_for_player(
                     player,
                     &format!("Player {pname} disconnected during remote call"),
                 );
+                if listed {
+                    rt.apply_parent(player, Ref::none());
+                }
                 rt.dispatch();
             });
             if let Some(ps) = players_svc {
@@ -3301,12 +3327,7 @@ impl Game {
                     }
                 }
             }
-            if self.doc.exists(player) {
-                self.with_side(Side::Server, |rt, _, _| {
-                    rt.apply_parent(player, Ref::none());
-                    rt.dispatch();
-                });
-            }
+            self.close_server_connection(player);
         }
         self.swap_client(prev_active);
         self.replicate();
@@ -3421,6 +3442,7 @@ impl Game {
                 rt.dispatch();
             }
         });
+        self.close_server_connection(player);
         // The session stops driving the character it no longer has.
         if let Some(s) = self.play.as_mut() {
             s.character = None;
@@ -3455,7 +3477,11 @@ impl Game {
                 })
                 .unwrap_or_default();
             for &player in &all_players {
-                if kicked_players.contains(&player) {
+                // (with other clients a kick's PlayerRemoving comes at the
+                // leave, which takes the Player out of Players)
+                let fired = kicked_players.contains(&player)
+                    && (count <= 1 || self.doc.dom.get_by_ref(player).map(|i| i.parent()) != Some(ps));
+                if fired {
                     continue;
                 }
                 self.with_side(Side::Server, |rt, _, _| {
@@ -3759,6 +3785,75 @@ impl Game {
                 .unwrap_or(-(s.active_client as i64 + 1));
         }
         self.account.user_id().unwrap_or(1) as i64
+    }
+
+    /// A player's connection opens on the server before its Player is made:
+    /// a ServerReplicator comes into the NetworkServer (its ChildAdded runs
+    /// now, GetPlayer nil and the player not in Players yet) and the
+    /// connection's item under the Stats' Network (REE
+    /// tools/parity/expected/loopback/starting_replicators.txt). Returns the
+    /// replicator, whose player the join sets once the Player is made.
+    fn open_server_connection(&mut self) -> Ref {
+        use rustudio_engine::runtime::domains::services;
+        let root = self.doc.dom.root_ref();
+        let ns = match self.doc.find_child(root, "NetworkServer") {
+            Some(ns) => ns,
+            None => self.doc.dom.insert(root, InstanceBuilder::new("NetworkServer").with_name("NetworkServer")),
+        };
+        let replicator = self.doc.dom.insert(ns, InstanceBuilder::new("ServerReplicator").with_name("ServerReplicator"));
+        self.doc.mark_tree(replicator);
+        let network = self.doc.find_child(root, "Stats").and_then(|s| self.doc.find_child(s, "Network"));
+        let stats = network.map(|net| {
+            let item = services::connection_stats_item(&mut self.doc, net, Side::Server);
+            self.doc.mark_tree(item);
+            let below: Vec<Ref> = self.doc.dom.descendants_of(item).map(|i| i.referent()).collect();
+            (net, item, below)
+        });
+        self.with_side(Side::Server, |rt, _, _| {
+            let item = stats.as_ref().map_or(Ref::none(), |s| s.1);
+            match rt.lua.app_data_mut::<services::Connections>() {
+                Some(mut c) => c.0.push(services::Connection { player: Ref::none(), replicator, stats: item }),
+                None => {
+                    rt.lua.set_app_data(services::Connections(vec![services::Connection {
+                        player: Ref::none(),
+                        replicator,
+                        stats: item,
+                    }]));
+                }
+            }
+            rt.notify_parent(replicator, Ref::none(), ns, Vec::new());
+            if let Some((net, item, below)) = stats {
+                rt.notify_parent(item, Ref::none(), net, below);
+            }
+            rt.dispatch();
+        });
+        replicator
+    }
+
+    /// A player's connection ends after its leave's events: its
+    /// ServerReplicator and Stats item go.
+    fn close_server_connection(&mut self, player: Ref) {
+        use rustudio_engine::runtime::domains::services;
+        self.with_side(Side::Server, |rt, _, _| {
+            let gone: Vec<Ref> = match rt.lua.app_data_mut::<services::Connections>() {
+                Some(mut c) => {
+                    let mut gone = Vec::new();
+                    c.0.retain(|c| {
+                        let ends = c.player == player;
+                        if ends {
+                            gone.extend([c.replicator, c.stats]);
+                        }
+                        !ends
+                    });
+                    gone
+                }
+                None => return,
+            };
+            for r in gone.into_iter().filter(|r| r.is_some()) {
+                rt.apply_parent(r, Ref::none());
+            }
+            rt.dispatch();
+        });
     }
 
     /// Creates Players.<name> on the server with Backpack and PlayerGui

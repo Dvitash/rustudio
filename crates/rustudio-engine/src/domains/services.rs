@@ -45,7 +45,7 @@ pub(crate) mod utf8_norm;
 mod starting;
 #[path = "services_query.rs"]
 mod query;
-pub use starting::populate_starting_tree;
+pub use starting::{connection_stats_item, populate_starting_tree};
 
 /// The web answer Roblox's CoreScripts wait on first as they start (the
 /// GUAC app policy), fetched on a thread of its own so a client about to
@@ -1018,6 +1018,20 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
     Some(call_inner(lua, name, owner, &class, this, args))
 }
 
+/// A server's connections, one a player: its ServerReplicator in the
+/// NetworkServer and its item under the Stats' Network, made before the
+/// player's PlayerAdded and taken out after its leave (REE
+/// tools/parity/expected/loopback/starting_replicators.txt). Lua app data.
+#[derive(Default)]
+pub struct Connections(pub Vec<Connection>);
+
+pub struct Connection {
+    /// The player, once it came into Players (none before).
+    pub player: Ref,
+    pub replicator: Ref,
+    pub stats: Ref,
+}
+
 fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     let me = arg(args, 0);
     match (owner, name) {
@@ -1642,7 +1656,11 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
                             _ => None,
                         })
                 } else {
-                    None
+                    // (a server's: its connection's player, from when it came
+                    // into Players, after the leave too)
+                    lua.app_data_ref::<Connections>()
+                        .and_then(|c| c.0.iter().find(|c| c.replicator == this).map(|c| c.player))
+                        .filter(|p| p.is_some() && d.dom.get_by_ref(*p).is_some())
                 }
             };
             match player {

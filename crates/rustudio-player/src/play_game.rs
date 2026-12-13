@@ -904,15 +904,20 @@ impl Game {
                 }
                 let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
                 if let Some(ps) = players {
-                    self.with_side(Side::Server, |rt, _, _| {
-                        let reason = rt
-                            .lua
-                            .load("return Enum.PlayerExitReason.CreatorKick")
-                            .eval::<Value>()
-                            .unwrap_or(Value::Nil);
-                        rt.fire(ps, "PlayerRemoving", vec![rt.inst(kicked_player), reason]);
-                        rt.dispatch();
-                    });
+                    // (with other clients, the server's comes at the leave:
+                    // `finalize_kicked_multi_clients`)
+                    let multi = self.play.as_ref().is_some_and(|s| s.client_count > 1);
+                    if !multi {
+                        self.with_side(Side::Server, |rt, _, _| {
+                            let reason = rt
+                                .lua
+                                .load("return Enum.PlayerExitReason.CreatorKick")
+                                .eval::<Value>()
+                                .unwrap_or(Value::Nil);
+                            rt.fire(ps, "PlayerRemoving", vec![rt.inst(kicked_player), reason]);
+                            rt.dispatch();
+                        });
+                    }
                     let client_pair = self.play.as_ref().and_then(|s| {
                         Some((s.map.s2c.get(&ps).copied()?, s.map.s2c.get(&kicked_player).copied()?))
                     });
