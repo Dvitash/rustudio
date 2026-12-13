@@ -9645,7 +9645,8 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             }
             Ok(false)
         }
-        (_, "ZIndex") if doc::is_a(class, "GuiObject") => {
+        // (Path2D's too: REE tools/parity/expected/path2d.txt "zindex 2 -5 2 3")
+        (_, "ZIndex") if doc::is_a(class, "GuiObject") || class == "Path2D" => {
             if let Some(v) = num(value) {
                 let z = if !v.is_finite() { 0 } else { v.trunc() as i32 };
                 store_prop(lua, r, key, Variant::Int32(z))?;
