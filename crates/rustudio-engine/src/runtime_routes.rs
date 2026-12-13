@@ -1852,6 +1852,9 @@ unsafe fn fast_namecall(
                                                 ffi::lua_pushnil(l);
                                                 Some(())
                                             }
+                                            // An Instance attribute reads as a new InstanceHandle (the
+                                            // method's own path makes it): not pushed here.
+                                            Some(Variant::Ref(_)) => None,
                                             Some(v) => push_variant_direct(l, 7, v, None).then_some(()),
                                         },
                                         _ => {
