@@ -30,7 +30,14 @@ use crate::runtime::domains::services::reflect::LCaps;
 use crate::runtime::editable::LContent;
 use crate::runtime::{LInst, World, inst_value, rt_err};
 
-/// Maximum table recursion depth before raising `"Max lua stack size reached"`.
+/// The Lua stack slot no copied table may sit above (`"Max lua stack size
+/// reached"`): the outermost table sits at the height of the call's frame
+/// (`self` and the arguments, the player among them; a callback's results
+/// alone), a table in an array one slot above its parent, one in a
+/// dictionary two, and the outermost is never refused. So FireServer takes
+/// an array nested 299 deep and a dictionary 150, FireClient 298 and 149
+/// (REE tools/parity/expected/loopback/remote_depth.txt, remote_nesting.txt;
+/// as `table_copy`'s BindableEvent copy counts it).
 const MAX_TABLE_DEPTH: usize = 300;
 /// Maximum total visited Lua values in one exported payload before raising `"table too large"`.
 const MAX_COPY_VALUES: u64 = 1 << 22;
@@ -654,7 +661,7 @@ fn export_userdata(v: &Value, u: &AnyUserData) -> mlua::Result<Xfer> {
     Ok(Xfer::Nil)
 }
 
-fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut u64) -> mlua::Result<Xfer> {
+fn export_inner(v: &Value, height: usize, root: bool, active: &mut ActiveTables, tally: &mut u64) -> mlua::Result<Xfer> {
     *tally += 1;
     if *tally > MAX_COPY_VALUES {
         return Err(rt_err("table too large"));
@@ -668,7 +675,7 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut 
         Value::Buffer(b) => Ok(Xfer::Buffer(b.to_vec().into_boxed_slice())),
         Value::Vector(_) => Ok(Xfer::V3(v3_opt(v).map(|x| x.0).unwrap_or_default())),
         Value::Table(t) => {
-            if depth >= MAX_TABLE_DEPTH {
+            if !root && height > MAX_TABLE_DEPTH {
                 return Err(rt_err("Max lua stack size reached"));
             }
             let id = t.to_pointer() as usize;
@@ -682,7 +689,7 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut 
                     let mut out = Vec::with_capacity(array_len);
                     for i in 1..=array_len {
                         let elem: Value = t.raw_get(i)?;
-                        out.push(export_inner(&elem, depth + 1, active, tally)?);
+                        out.push(export_inner(&elem, height + 1, false, active, tally)?);
                     }
                     Ok(Xfer::Array(out.into_boxed_slice()))
                 } else {
@@ -696,7 +703,7 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut 
                             break;
                         }
                         let kb = key_to_bytes(&lua, &k)?;
-                        let xv = export_inner(&val, depth + 1, active, tally)?;
+                        let xv = export_inner(&val, height + 2, false, active, tally)?;
                         out.push((kb, xv));
                         cur_key = k;
                     }
@@ -721,7 +728,7 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut 
 pub fn export(v: &Value) -> mlua::Result<Xfer> {
     let mut active = ActiveTables::new();
     let mut tally = 0u64;
-    export_inner(v, 0, &mut active, &mut tally)
+    export_inner(v, 1, true, &mut active, &mut tally)
 }
 
 /// Converts a sequence of Lua remote arguments, reusing one stack-allocated
@@ -740,7 +747,7 @@ pub fn export_args_with_depth<'a>(
     let mut active = ActiveTables::new();
     let mut tally = 0u64;
     for v in it {
-        out.push(export_inner(v, initial_depth, &mut active, &mut tally)?);
+        out.push(export_inner(v, initial_depth, true, &mut active, &mut tally)?);
     }
     Ok(out)
 }

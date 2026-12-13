@@ -16877,7 +16877,9 @@ impl Runtime {
                     return Err(rt_err("InvokeClient can only be called from the server"));
                 }
                 let rest: Vec<Value> = it.collect();
-                let payload = export_args(rest.iter())?;
+                // (the call's frame: self, the player for InvokeClient, the arguments)
+                let height = rest.len() + 1 + usize::from(target.is_some());
+                let payload = remote_xfer::export_args_with_depth(rest.iter(), height)?;
                 let id = {
                     let mut inv = lua
                         .app_data_mut::<Invokes>()
@@ -16909,7 +16911,8 @@ impl Runtime {
                 let ok = matches!(it.next(), Some(Value::Boolean(true)));
                 let target = it.next().and_then(|v| opt_inst(&v));
                 let rest: Vec<Value> = it.collect();
-                let (reply_ok, payload) = match export_args(rest.iter()) {
+                // (a callback's results sit alone in the frame)
+                let (reply_ok, payload) = match remote_xfer::export_args_with_depth(rest.iter(), rest.len()) {
                     Ok(p) => (ok, p),
                     Err(e) => (false, vec![Xfer::Str(error_message(&e).into_bytes().into_boxed_slice())]),
                 };
