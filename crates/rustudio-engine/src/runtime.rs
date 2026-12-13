@@ -9438,7 +9438,13 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     }
     // Reject parent-locked services and singletons before firing `Destroying`
     // or recording replication ops.
-    if !matches!(class_str.as_str(), "PlayerGui" | "PlayerScripts" | "Translator") {
+    // (BubbleChatConfiguration and ScreenshotHud go, though their Parent is
+    // locked: REE starting_place "BubbleChatConfiguration … destroy true",
+    // starting_tree "GuiService.ScreenshotHud … destroy true nil")
+    if !matches!(
+        class_str.as_str(),
+        "PlayerGui" | "PlayerScripts" | "Translator" | "BubbleChatConfiguration" | "ScreenshotHud"
+    ) {
         let w = world(lua)?;
         let root = w.d().dom.root_ref();
         let (old, inst_name) = w
@@ -9447,11 +9453,16 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             .get_by_ref(r)
             .map(|i| (i.parent(), i.name.clone()))
             .unwrap_or((Ref::none(), String::new()));
-        if is_class_parent_locked(&class_str, is_service_root(w.d(), old), security::internal(lua)) {
-            // Destroy words it apart from a Parent write (Studio 0.747: REE
-            // hierarchy "destroy-service", global_settings_tree "destroy child
-            // error The Parent property of Lua is locked").
-            return Err(rt_err(format!("The Parent property of {inst_name} is locked")));
+        let under_root = is_service_root(w.d(), old);
+        if is_class_parent_locked(&class_str, under_root, security::internal(lua)) {
+            // Destroy words it apart from a Parent write, naming what is not
+            // a service by its full name (Studio 0.747: REE hierarchy
+            // "destroy-service", global_settings_tree "destroy child error
+            // The Parent property of Lua is locked", starting_place "The
+            // Parent property of TextChatService.ChatWindowConfiguration is
+            // locked").
+            let shown = if under_root { inst_name } else { w.full_name(r) };
+            return Err(rt_err(format!("The Parent property of {shown} is locked")));
         }
         // (its services are destroyed first: the first refuses, REE
         // global_settings_tree "root error The Parent property of Game
@@ -9508,7 +9519,9 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             w.structure_changed = true;
         }
     } else {
-        set_parent_opts(lua, r, Ref::none(), true, false, domains::world::part::EnterPose::Full, false)?;
+        // (those whose Parent is locked yet Destroy takes, above)
+        let past_lock = matches!(class_str.as_str(), "BubbleChatConfiguration" | "ScreenshotHud");
+        set_parent_opts(lua, r, Ref::none(), true, false, domains::world::part::EnterPose::Full, past_lock)?;
     }
     domains::services::note_collection_event(lua, "destroy", r, None);
     let immediate = {
@@ -9892,7 +9905,12 @@ pub(crate) fn is_known_reflection_name(name: &str) -> bool {
 // Studio omits these runtime objects even with Archivable set. A Path
 // also returns nil through its own Clone method in the services domain.
 fn omitted_from_clone(class: &str) -> bool {
-    matches!(class, "Player" | "Path" | "PlayerGui" | "PlayerScripts" | "GetTextBoundsParams")
+    // (ScreenshotHud, the replicators: REE starting_tree "clone true nil")
+    matches!(
+        class,
+        "Player" | "Path" | "PlayerGui" | "PlayerScripts" | "GetTextBoundsParams" | "ScreenshotHud" | "ClientReplicator"
+            | "ServerReplicator"
+    )
 }
 
 /// Stitch keys (and client-made prediction markers) for a `Clone` copy made
@@ -10269,7 +10287,15 @@ fn call_method_routed(
             if class == "Terrain" {
                 return Err(rt_err("Cannot Clone() Terrain"));
             }
-            if matches!(class, "StarterPlayerScripts" | "StarterCharacterScripts") {
+            // (an instance of a class scripts cannot create refuses, by its
+            // full name, unless it is a service or Studio leaves it out of
+            // copies: REE starting_place "TextChatService.ChatWindowConfiguration
+            // cannot be cloned", starting_tree "Stats.Network.Packets Thread
+            // cannot be cloned", "GuiService.ScreenshotHud … clone true nil")
+            if !omitted_from_clone(class)
+                && !doc::is_service(class)
+                && rustudio_core::api::get().and_then(|a| a.classes.get(class)).is_some_and(|c| !c.creatable)
+            {
                 let full = world(lua)?.full_name(this);
                 return Err(rt_err(format!("{full} cannot be cloned")));
             }
