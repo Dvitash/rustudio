@@ -825,21 +825,16 @@ end
 methods["ContextActionService.FireActionButtonFoundSignal"] = function(self, name, button)
     return LM.FireActionButtonFoundSignal(self, name, button)
 end
-local equipped_tool = nil
+-- The current local tool: the LocalPlayer's Character's first Tool (a Flag
+-- too), an icon only while it is enabled (REE context_action_tools
+-- "disabled | | icon []"). LocalToolEquipped / LocalToolUnequipped fire as a
+-- Tool enters or leaves the Character (runtime.rs cas_tool_event).
 methods["ContextActionService.GetCurrentLocalToolIcon"] = function()
-    if equipped_tool and equipped_tool.Parent then return equipped_tool.TextureId end
-    return ""
-end
-local function step_tools()
     local p = local_player()
     local char = p and p.Character
-    local tool = char and char:FindFirstChildOfClass("Tool")
-    if tool ~= equipped_tool then
-        local cas = svc("ContextActionService")
-        if equipped_tool then fire(cas, "LocalToolUnequipped", equipped_tool) end
-        equipped_tool = tool
-        if tool then fire(cas, "LocalToolEquipped", tool) end
-    end
+    local tool = char and char:FindFirstChildWhichIsA("Tool")
+    if tool and tool.Enabled then return tool.TextureId end
+    return ""
 end
 
 ------------------------------------------------------------ GuiObject state
@@ -5478,7 +5473,6 @@ local function step_all(dt)
     G.profile_step(14, start_tracking)
     if not edit then G.profile_step(15, step_topbar) end
     G.profile_step(16, step_focus)
-    if not edit then G.profile_step(17, step_tools) end
     G.profile_step(18, step_pages, dt)
     G.profile_step(19, step_drags)
     G.profile_step(20, step_adorns)

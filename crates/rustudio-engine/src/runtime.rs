@@ -380,6 +380,9 @@ side {
     pub time_advanced_this_frame: bool,
     /// ScriptContext:SetTimeout's limit in seconds, over the Studio setting.
     pub script_timeout: Option<f64>,
+    /// The last Character the LocalPlayer had: ContextActionService's local
+    /// tool events follow it while the Character reads nil (cas_tool_event).
+    pub(crate) cas_character: Option<Ref>,
     /// The timer flush's timeout point is still open for Heartbeat
     /// (`Runtime::step_tasks`, closed by `close_open_point`).
     pub open_point: bool,
@@ -717,8 +720,8 @@ impl World {
         }
     }
 
-    /// Whether `r` is in the LocalPlayer's Character (client).
-    fn in_local_character(&self, r: Ref) -> bool {
+    /// The LocalPlayer's Character (client).
+    fn local_character(&self) -> Option<Ref> {
         let d = self.d();
         let root = d.dom.root_ref();
         d.find_child(root, "Players")
@@ -730,7 +733,11 @@ impl World {
                 Some(Variant::Ref(c)) if d.exists(c) => Some(c),
                 _ => None,
             })
-            .is_some_and(|c| d.is_ancestor(c, r))
+    }
+
+    /// Whether `r` is in the LocalPlayer's Character (client).
+    fn in_local_character(&self, r: Ref) -> bool {
+        self.local_character().is_some_and(|c| self.d().is_ancestor(c, r))
     }
 
     /// Queues scripts at and under `r` that now run here.
@@ -2093,6 +2100,7 @@ impl World {
             distributed_game_time: 0.0,
             time_advanced_this_frame: false,
             script_timeout: None,
+            cas_character: None,
             open_point: false,
             realtime: false,
             display_command_as_4: false,
@@ -6681,6 +6689,8 @@ fn fire_parent_signals_slice_ex(
             child_wait_named(lua, new_parent, r, &name);
         }
     }
+    let cas_out = if old.is_some() { cas_tool_event(lua, r, old)? } else { None };
+    let cas_in = if new_parent.is_some() { cas_tool_event(lua, r, new_parent)? } else { None };
     let mut w = world(lua)?;
     // A rule's owner changes at reparent time. Waiting for a class-watch
     // callback would put this signal a full round behind the Parent write.
@@ -6709,6 +6719,9 @@ fn fire_parent_signals_slice_ex(
         for (a, name, v) in watch_out {
             w.fire(a, &name, vec![v]);
         }
+        if let Some((cas, tool)) = cas_out {
+            w.fire(cas, "LocalToolUnequipped", vec![tool]);
+        }
         w.fire(old, "ChildRemoved", vec![me.clone()]);
     }
     if new_parent.is_some() {
@@ -6717,6 +6730,9 @@ fn fire_parent_signals_slice_ex(
         }
         for (a, name, v) in watch_in {
             w.fire(a, &name, vec![v]);
+        }
+        if let Some((cas, tool)) = cas_in {
+            w.fire(cas, "LocalToolEquipped", vec![tool]);
         }
         w.fire(new_parent, "ChildAdded", vec![me.clone()]);
     }
@@ -6741,6 +6757,33 @@ fn fire_parent_signals_slice_ex(
     w.property_changed(r, "Parent", pname);
     drop(w);
     domains::players_chat::team_link_after_parent(lua, r, old, new_parent)
+}
+
+/// ContextActionService.LocalToolEquipped / LocalToolUnequipped for `tool`
+/// (a Tool or Flag) entering or leaving `parent` when `parent` is the
+/// LocalPlayer's Character, or the last one it had while it reads nil,
+/// whether in the Workspace or not: queued right after the character's
+/// DescendantAdded / DescendantRemoving for it and before its ChildAdded /
+/// ChildRemoved (REE context_action_tools "A.DescendantAdded One, equipped 1
+/// One ..., A.ChildAdded One"; Character nil, then B destroyed: "B.
+/// DescendantRemoving One, unequipped 1 One"). The CAS instance and the
+/// tool's value, or None.
+fn cas_tool_event(lua: &Lua, tool: Ref, parent: Ref) -> mlua::Result<Option<(Ref, Value)>> {
+    let cas = {
+        let w = world(lua)?;
+        let d = w.d();
+        if w.side != Side::Client || !d.dom.get_by_ref(tool).is_some_and(|i| doc::is_a(&i.class, "Tool")) {
+            return Ok(None);
+        }
+        if w.local_character().or(w.cas_character) != Some(parent) {
+            return Ok(None);
+        }
+        match d.find_child(d.dom.root_ref(), "ContextActionService") {
+            Some(c) => c,
+            None => return Ok(None),
+        }
+    };
+    Ok(Some((cas, inst_value(lua, tool)?)))
 }
 
 /// UICorner's per-corner radii (API dump): top left, top right, bottom
@@ -7103,6 +7146,12 @@ fn store_prop_in_world(
         if name == "PlaybackSpeed" && w.d().class_of(r).is_some_and(|c| c == "Sound") {
             w.fire(r, "Changed", vec![Value::String(lua.create_string("Pitch")?)]);
             w.fire(r, "Changed:Pitch", vec![]);
+        }
+        // (the last Character the LocalPlayer had: cas_tool_event)
+        if name == "Character" {
+            if let Some(c) = w.local_character() {
+                w.cas_character = Some(c);
+            }
         }
         w.property_changed(r, name, pname);
         // (a Content property's legacy string view changes with it: REE
@@ -9921,7 +9970,15 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
         let item_changed = w.item_changed;
         (order, listens, item_changed)
     };
-    if !item_changed && !listens.iter().any(|x| *x) {
+    // (a Tool leaving the LocalPlayer's Character with it: cas_tool_event)
+    let mut cas: Vec<Option<(Ref, Value)>> = Vec::new();
+    if world(lua)?.side == Side::Client {
+        for (d, p) in &order {
+            cas.push(cas_tool_event(lua, *d, *p)?);
+        }
+    }
+    let any_cas = cas.iter().any(Option::is_some);
+    if !item_changed && !any_cas && !listens.iter().any(|x| *x) {
         return Ok(order);
     }
     // Pre-order: each subtree is a contiguous run order[i..end[i]].
@@ -9963,7 +10020,8 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
         let start = ancestry.partition_point(|&j| j < i);
         let stop = ancestry.partition_point(|&j| j < end[i]);
         let mut targets = ancestry[start..stop].to_vec();
-        if !listens[i] && !item_changed && targets.is_empty() {
+        let cas_out = cas.get_mut(i).and_then(Option::take);
+        if !listens[i] && !item_changed && targets.is_empty() && cas_out.is_none() {
             continue;
         }
         // A parent and its last child share an end index.
@@ -9985,6 +10043,9 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
             for v in subtree {
                 w.fire(p, "DescendantRemoving", vec![v]);
             }
+        }
+        if let Some((cas_r, tool)) = cas_out {
+            world(lua)?.fire(cas_r, "LocalToolUnequipped", vec![tool]);
         }
         if p_hears && hears(lua, p, "ChildRemoved") {
             let me = value_of(d)?;
@@ -17718,6 +17779,9 @@ impl Runtime {
         if let (Some(c), Ok(mut w)) = (character, world(&self.lua)) {
             if w.d().exists(c) {
                 w.queue_scripts(c);
+            }
+            if let Some(local) = w.local_character() {
+                w.cas_character = Some(local);
             }
         }
         if let (Some(h), Ok(mut w)) = (max_health, world(&self.lua)) {
