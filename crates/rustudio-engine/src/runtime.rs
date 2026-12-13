@@ -21203,11 +21203,13 @@ mod weld_offset_tests {
                     local changed = 0
                     gs:GetPropertyChangedSignal("TopbarInset"):Connect(function() changed += 1 end)
                     local r1 = gs.TopbarInset
-                    assert(r1.Min.X == 128 and r1.Height == 58 and r1.Max.X == 1000, tostring(r1))
+                    -- (Studio 0.747: REE tools/parity/expected/topbar_inset.txt,
+                    -- the band starts at 164 with chat, 120 without)
+                    assert(r1.Min.X == 164 and r1.Height == 58 and r1.Max.X == 1000, tostring(r1))
                     local area = gs:GetInsetArea(Enum.ScreenInsets.TopbarSafeInsets)
-                    assert(area.Min.X == 128 and area.Min.Y == -58 and area.Max.Y == 0, tostring(area))
-                    assert(gui.AbsolutePosition.X == 128 and gui.AbsolutePosition.Y == -58, tostring(gui.AbsolutePosition))
-                    assert(gui.AbsoluteSize.X == 872 and gui.AbsoluteSize.Y == 58, tostring(gui.AbsoluteSize))
+                    assert(area.Min.X == 164 and area.Min.Y == -58 and area.Max.Y == 0, tostring(area))
+                    assert(gui.AbsolutePosition.X == 164 and gui.AbsolutePosition.Y == -58, tostring(gui.AbsolutePosition))
+                    assert(gui.AbsoluteSize.X == 836 and gui.AbsoluteSize.Y == 58, tostring(gui.AbsoluteSize))
                     assert(sg:GetCore("TopbarEnabled") == true)
                     sg:SetCore("TopbarEnabled", false)
                     assert(sg:GetCore("TopbarEnabled") == false)
@@ -21215,7 +21217,7 @@ mod weld_offset_tests {
                     sg:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false)
                     task.wait()
                     local r2 = gs.TopbarInset
-                    assert(r2.Min.X == 72 and r2.Height == 58 and changed >= 1, tostring(r2) .. " ch=" .. tostring(changed))
+                    assert(r2.Min.X == 120 and r2.Height == 58 and changed >= 1, tostring(r2) .. " ch=" .. tostring(changed))
                     print("TOPBAR", r1.Min.X, r2.Min.X, changed)
                 "#
                 .to_string(),
@@ -21236,7 +21238,7 @@ mod weld_offset_tests {
         assert!(w.topbar_off, "TopbarEnabled=false reflected in World::topbar_off");
         let out = w.output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
-        assert!(out.iter().any(|(_, s)| s.starts_with("TOPBAR 128 72")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("TOPBAR 164 120")), "{out:?}");
     }
 
     /// A client with no window builds no top bar: GetGuiInset (0, 0), an

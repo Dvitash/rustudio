@@ -852,8 +852,8 @@ pub fn service_class_for_name(name: &str) -> Option<&'static str> {
 
 // GUI (gui.rs)
 pub const GUI_TOP_INSET: f32 = 58.0; // GuiService:GetGuiInset() in Studio's Play (Studio, 863x675 view): ScreenGuis without IgnoreGuiInset start this far down
-pub const GUI_TOPBAR_LEFT: f32 = 72.0; // GuiService.TopbarInset.Min.X with Roblox's chat off: the free top-bar area starts past the Roblox button (ScreenSideOffset 16 in, TopBarButtonHeight 44 wide) and TopBarPadding 12
-pub const GUI_TOPBAR_LEFT_CHAT: f32 = 128.0; // ... with the chat button (TopBarPadding 12 + 44) before it; a ScreenGui with ScreenInsets TopbarSafeInsets (TopbarPlus) is the TopbarInset rect: it starts here and is GUI_TOP_INSET tall
+pub const GUI_TOPBAR_LEFT: f32 = 120.0; // GuiService.TopbarInset.Min.X with Roblox's chat off: the free top-bar area starts past Roblox's buttons (Studio 0.747, REE tools/parity/expected/topbar_inset.txt "chat off TopbarInset 120,0,1280,58")
+pub const GUI_TOPBAR_LEFT_CHAT: f32 = 164.0; // ... with the chat button before it (topbar_inset.txt "start TopbarInset 164,0,1280,58"); a ScreenGui with ScreenInsets TopbarSafeInsets (TopbarPlus) is the TopbarInset rect: it starts here and is GUI_TOP_INSET tall
 /// GuiService.TopbarInset's left edge: where the top bar's free area starts
 /// past Roblox's buttons, with or without the chat button.
 pub fn gui_topbar_left(chat: bool) -> f32 {
