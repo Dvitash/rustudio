@@ -65,6 +65,11 @@ struct ProbeOpts {
     topbar: Option<String>,
     capture: Option<String>,
     flag: Option<String>,
+    /// `place=studio`: the place as Studio makes it, with the default player
+    /// scripts a server puts into StarterPlayerScripts (REE's captures say
+    /// "the place with StarterPlayer's script folders ... as Studio makes
+    /// them"); without it, none (REE loopback/clients_private "PlayerScripts={}").
+    studio_place: bool,
 }
 
 impl ProbeOpts {
@@ -109,6 +114,7 @@ impl ProbeOpts {
                                 "topbar" => opts.topbar = Some(v.to_string()),
                                 "capture" => opts.capture = Some(v.to_string()),
                                 "flag" => opts.flag = Some(v.to_string()),
+                                "place" => opts.studio_place = v == "studio",
                                 _ => {}
                             }
                         } else {
@@ -760,8 +766,11 @@ fn run_loopback_probe(
     game.doc = make_parity_doc(include_baseplate, opts.joints_off, true, true);
     configure_game_for_opts(&mut game, &opts);
 
-    // Put server script in ServerScriptService (starts before players join)
-    // and client script in StarterPlayerScripts (runs on every client on join).
+    // The server's half a Script in ServerScriptService (it starts before
+    // the players join); each client's half a job in the client once it has
+    // joined, as REE's captures run it ("the client's half a job in the
+    // client"): nothing in its PlayerScripts, and none of the default player
+    // scripts there either (REE loopback/clients_private "PlayerScripts={}").
     let root = game.doc.dom.root_ref();
     let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
     game.doc.dom.insert(
@@ -770,23 +779,21 @@ fn run_loopback_probe(
             .with_name("__ParityServer")
             .with_property("Source", Variant::String(server_code)),
     );
-    let sp = game.doc.find_child(root, "StarterPlayer").unwrap();
-    let _ = rustudio_core::default_scripts::insert_player_scripts(&mut game.doc);
-    let sps = game.doc.find_child(sp, "StarterPlayerScripts").unwrap();
-    game.doc.dom.insert(
-        sps,
-        InstanceBuilder::new("LocalScript")
-            .with_name("__ParityClient")
-            .with_property("Source", Variant::String(client_code)),
-    );
 
+    game.default_player_scripts = opts.studio_place;
     let user_ids: Vec<i64> = (1..=total_players as i64).collect();
-    if total_players == 1 {
-        game.start_play_multi_joined_with_user_ids(&user_ids);
-    } else {
-        game.start_play_multi_joined_with_user_ids(&user_ids);
-    }
+    game.start_play_multi_joined_with_user_ids(&user_ids);
     apply_world_opts(&mut game, &opts);
+    for idx in 0..clients {
+        let err = if clients == 1 {
+            game.run_luau_as(Side::Client, &client_code, security::GAME)
+        } else {
+            game.run_luau_client_as(idx, &client_code, security::GAME)
+        };
+        if let Some(err) = err {
+            return (vec![format!("client {} driver error: {err}", idx + 1)], false, None);
+        }
+    }
 
     let mut lines = Vec::new();
     let mut done = false;

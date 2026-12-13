@@ -2499,7 +2499,7 @@ impl Game {
             }
         }
         rustudio_core::load_trace::mark("play: server DataModel copied");
-        let mut defaults = if two {
+        let mut defaults = if two && self.default_player_scripts {
             match rustudio_core::default_scripts::insert_player_scripts(&mut server_doc) {
                 Ok(added) => added,
                 Err(error) => {
