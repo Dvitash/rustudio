@@ -47,32 +47,46 @@ impl LCaps {
     }
 }
 
-fn cap_name(v: &Value) -> mlua::Result<String> {
-    match v {
-        Value::UserData(u) => {
-            if let Ok(e) = u.borrow::<crate::ltypes::LEnumItem>() {
-                if e.enum_type == "SecurityCapability" {
-                    return Ok(e.name.clone());
-                }
-            }
-            Err(mlua::Error::runtime("Expected Enum.SecurityCapability"))
-        }
-        Value::String(s) => Ok(s.to_string_lossy()),
-        _ => Err(mlua::Error::runtime("Expected Enum.SecurityCapability")),
+/// The capability an argument names: an EnumItem of SecurityCapability only,
+/// under the name Studio's sets keep it by (AssetRequire is
+/// LoadUnownedAsset, Avatar AvatarAppearance: REE proxy_values
+/// "capabilities-items AssetRequire=ok LoadUnownedAsset", "Avatar=ok
+/// AvatarAppearance"; "capabilities-errors": a string, a number, nil or a
+/// set is an invalid value, another enum's item an invalid type).
+pub fn cap_name(v: &Value) -> mlua::Result<String> {
+    const ENUM: &str = "SecurityCapability";
+    let item = match v {
+        Value::UserData(u) => u.borrow::<crate::ltypes::LEnumItem>().ok().map(|e| e.clone()),
+        _ => None,
+    };
+    match item {
+        Some(e) if e.enum_type == ENUM => Ok(canonical_cap(&e.name).to_string()),
+        Some(e) => Err(mlua::Error::runtime(format!("Invalid type '{}' for enum '{ENUM}'", e.enum_type))),
+        None => Err(mlua::Error::runtime(format!("Invalid value for enum '{ENUM}'"))),
     }
 }
 
+/// A capability's name as a set holds it.
+pub fn canonical_cap(name: &str) -> &str {
+    match name {
+        "AssetRequire" => "LoadUnownedAsset",
+        "Avatar" => "AvatarAppearance",
+        other => other,
+    }
+}
+
+/// Every capability, in the order Studio prints a set (REE proxy_values
+/// "capabilities-all ok Plugin | LocalUser | WritePlayer | ...").
 const ALL_SECURITY_CAPABILITIES: &[&str] = &[
-    "RunClientScript", "RunServerScript", "AccessOutsideWrite", "AssetRequire", "LoadString",
-    "ScriptGlobals", "CreateInstances", "Basic", "Audio", "DataStore", "Network", "Physics",
-    "UI", "CSG", "Chat", "Animation", "Avatar", "Input", "Environment", "RemoteEvent",
-    "LegacySound", "Players", "CapabilityControl", "Plugin", "LocalUser", "WritePlayer",
-    "RobloxScript", "RobloxEngine", "Unassigned", "InternalTest", "PluginOrOpenCloud",
-    "Assistant", "RemoteCommand", "AssetRead", "AssetManagement", "DynamicGeneration",
-    "PlatformAvatarEditing", "AssetCreateUpdate", "Capture", "SensitiveInput", "Monetization",
-    "LoadOwnedAsset", "Social", "ServerCommunication", "Logging", "PromptExternalPurchase",
-    "Groups", "Teleport", "Consequences", "Material", "AvatarBehavior", "AvatarAppearance",
-    "LoadUnownedAsset",
+    "Plugin", "LocalUser", "WritePlayer", "RobloxScript", "RobloxEngine", "RunClientScript",
+    "RunServerScript", "AccessOutsideWrite", "Unassigned", "LoadUnownedAsset", "LoadString",
+    "ScriptGlobals", "CreateInstances", "Basic", "Audio", "DataStore", "Network", "Physics", "UI",
+    "CSG", "Chat", "Animation", "AvatarAppearance", "Input", "Environment", "RemoteEvent",
+    "LegacySound", "Players", "CapabilityControl", "AssetRead", "AssetManagement",
+    "DynamicGeneration", "PlatformAvatarEditing", "AssetCreateUpdate", "Capture", "SensitiveInput",
+    "Monetization", "LoadOwnedAsset", "Social", "ServerCommunication", "Logging",
+    "PromptExternalPurchase", "Groups", "Teleport", "Consequences", "Material", "AvatarBehavior",
+    "RemoteCommand", "InternalTest", "PluginOrOpenCloud", "Assistant",
 ];
 
 impl UserData for LCaps {
@@ -113,38 +127,34 @@ impl UserData for LCaps {
                 o.0.len() == this.0.len() && o.0.iter().all(|c| this.0.contains(c))
             }).unwrap_or(false))
         });
+        // (Contains with nothing is true; Add and Remove answer a new set:
+        // REE proxy_values "capabilities-methods ... Network Network | UI
+        // SecurityCapabilities false", "UI false true")
         m.add_method("Contains", |_, this, args: mlua::MultiValue| {
             for v in args {
-                if let Value::UserData(u) = &v {
-                    if let Ok(o) = u.borrow::<LCaps>() {
-                        if !o.0.iter().all(|c| this.0.contains(c)) {
-                            return Ok(false);
-                        }
-                        continue;
-                    }
-                }
-                let name = cap_name(&v)?;
-                if !this.0.contains(&name) {
+                if !this.0.contains(&cap_name(&v)?) {
                     return Ok(false);
                 }
             }
             Ok(true)
         });
-        m.add_method_mut("Add", |_, this, args: mlua::MultiValue| {
+        m.add_method("Add", |_, this, args: mlua::MultiValue| {
+            let mut out = this.clone();
             for v in args {
                 let name = cap_name(&v)?;
-                if !this.0.contains(&name) {
-                    this.0.push(name);
+                if !out.0.contains(&name) {
+                    out.0.push(name);
                 }
             }
-            Ok(())
+            Ok(out)
         });
-        m.add_method_mut("Remove", |_, this, args: mlua::MultiValue| {
+        m.add_method("Remove", |_, this, args: mlua::MultiValue| {
+            let mut out = this.clone();
             for v in args {
                 let name = cap_name(&v)?;
-                this.0.retain(|c| c != &name);
+                out.0.retain(|c| c != &name);
             }
-            Ok(())
+            Ok(out)
         });
     }
 }

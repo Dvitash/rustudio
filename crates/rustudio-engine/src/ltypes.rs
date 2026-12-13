@@ -5462,19 +5462,7 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
         lua.create_function(|_, args: mlua::MultiValue| {
             let mut out = Vec::new();
             for v in args {
-                let name = match &v {
-                    Value::UserData(u) => {
-                        let e = u
-                            .borrow::<LEnumItem>()
-                            .map_err(|_| mlua::Error::runtime("Expected Enum.SecurityCapability"))?;
-                        if e.enum_type != "SecurityCapability" {
-                            return Err(mlua::Error::runtime("Expected Enum.SecurityCapability"));
-                        }
-                        e.name.clone()
-                    }
-                    Value::String(s) => s.to_string_lossy(),
-                    _ => return Err(mlua::Error::runtime("Expected Enum.SecurityCapability")),
-                };
+                let name = crate::runtime::domains::services::reflect::cap_name(&v)?;
                 if !out.contains(&name) {
                     out.push(name);
                 }
@@ -5486,7 +5474,14 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
         "fromCurrent",
         lua.create_function(|lua, ()| {
             let bits = crate::runtime::security::current_capabilities_bits(lua);
-            Ok(crate::runtime::domains::services::reflect::LCaps::from_bits(bits))
+            let mut caps = crate::runtime::domains::services::reflect::LCaps::from_bits(bits);
+            // (an unsandboxed script holds Unassigned too, which has no bit
+            // of the wire's: REE proxy_values "capabilities-sets ...
+            // AccessOutsideWrite | Unassigned | LoadUnownedAsset ...")
+            if crate::runtime::security::thread_sandbox_caps(lua).is_none() {
+                caps.0.push("Unassigned".to_string());
+            }
+            Ok(caps)
         })?,
     )?;
     g.set("SecurityCapabilities", sc)?;
