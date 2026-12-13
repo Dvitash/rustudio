@@ -5256,9 +5256,12 @@ fn set_parent_opts(
                 ));
             }
             if w.d().is_ancestor(r, new_parent) {
-                return Err(rt_err(
-                    "Attempt to set parent of an Instance to itself or one of its descendants",
-                ));
+                // Studio 0.747 (REE hierarchy, animation_lists).
+                return Err(rt_err(format!(
+                    "Attempt to set parent of {} to {} would result in circular reference",
+                    w.full_name(r),
+                    w.full_name(new_parent)
+                )));
             }
             let Some(p_inst) = w.d().dom.get_by_ref(new_parent) else {
                 return Err(rt_err("The new parent no longer exists"));
@@ -5948,9 +5951,13 @@ fn fire_parent_signals_slice_ex(
     } else {
         get_service(lua, "CollectionService", false)?
     };
-    // DescendantAdded / DescendantRemoving fire on every ancestor for the
-    // moved instance and each of its descendants, as in Roblox. Values are
-    // only made for ancestors someone listens to (maps move thousands).
+    // DescendantRemoving / DescendantAdded go to the ancestors the subtree
+    // left / joined (not those above the common ancestor of both chains:
+    // a move within Root fires neither on Root), node by node in pre-order,
+    // nearest ancestor first, and CollectionService's tag signals for a
+    // node right after its ancestors' (Studio's order, hierarchy and
+    // collection_updates in REE). Values are only made for ancestors
+    // someone listens to (maps move thousands).
     let mut values: HashMap<Ref, Value> = HashMap::new();
     let mut value_of = |d: Ref| -> mlua::Result<Value> {
         if let Some(v) = values.get(&d) {
@@ -5971,26 +5978,43 @@ fn fire_parent_signals_slice_ex(
             .filter(|a| w.listening.contains(a) && hears(lua, *a, event))
             .collect())
     };
-    let old_listen = if removing { listening(&old_chain, "DescendantRemoving")? } else { Vec::new() };
-    let new_listen = listening(&new_chain, "DescendantAdded")?;
-    let mut fires: Vec<(Ref, &'static str, Value)> = Vec::new();
-    for a in &old_listen {
-        for d in descendants {
-            fires.push((*a, "DescendantRemoving", value_of(*d)?));
+    let old_only = old_chain.iter().position(|a| new_chain.contains(a)).unwrap_or(old_chain.len());
+    let new_only = new_chain.iter().position(|a| old_chain.contains(a)).unwrap_or(new_chain.len());
+    let old_listen = if removing { listening(&old_chain[..old_only], "DescendantRemoving")? } else { Vec::new() };
+    let new_listen = listening(&new_chain[..new_only], "DescendantAdded")?;
+    let preorder: Vec<Ref>;
+    let nodes: &[Ref] = if descendants.len() > 1 && (!old_listen.is_empty() || !new_listen.is_empty() || cs.is_some()) {
+        let w = world(lua)?;
+        let d = w.d();
+        let mut out = Vec::with_capacity(descendants.len());
+        let mut stack = vec![r];
+        while let Some(x) = stack.pop() {
+            out.push(x);
+            if let Some(i) = d.dom.get_by_ref(x) {
+                stack.extend(i.children().iter().rev().copied());
+            }
         }
-    }
-    let mut add_fires: Vec<(Ref, &'static str, Value)> = Vec::new();
-    for a in &new_listen {
-        for d in descendants {
-            add_fires.push((*a, "DescendantAdded", value_of(*d)?));
+        preorder = out;
+        &preorder
+    } else {
+        descendants
+    };
+    let tag_map: HashMap<Ref, &[String]> = tagged_moved.iter().map(|(t, tags)| (*t, tags.as_slice())).collect();
+    let mut fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
+    let mut add_fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
+    let busy = !old_listen.is_empty() || !new_listen.is_empty() || !tag_map.is_empty();
+    for &d in if busy { nodes } else { &[] } {
+        for a in &old_listen {
+            fires.push((*a, "DescendantRemoving".into(), value_of(d)?));
         }
-    }
-    let mut tag_fires: Vec<(Ref, String, Value)> = Vec::new();
-    if let Some(cs) = cs {
-        let ev = if now_in { "TagAdded:" } else { "TagRemoved:" };
-        for (d, tags) in &tagged_moved {
+        for a in &new_listen {
+            add_fires.push((*a, "DescendantAdded".into(), value_of(d)?));
+        }
+        if let (Some(cs), Some(tags)) = (cs, tag_map.get(&d)) {
+            let tags: &[String] = tags;
+            let (ev, out) = if now_in { ("TagAdded:", &mut add_fires) } else { ("TagRemoved:", &mut fires) };
             for t in tags {
-                tag_fires.push((cs, format!("{ev}{t}"), value_of(*d)?));
+                out.push((cs, format!("{ev}{t}").into(), value_of(d)?));
             }
         }
     }
@@ -6060,28 +6084,27 @@ fn fire_parent_signals_slice_ex(
             }
         }
     }
+    // Studio's order: the subtree's DescendantRemoving (and tag removals),
+    // ChildRemoved, its DescendantAdded (and tag additions), ChildAdded,
+    // AncestryChanged, then Changed("Parent") (REE hierarchy).
     if old.is_some() {
-        w.fire(old, "ChildRemoved", vec![me.clone()]);
         for (a, name, v) in fires {
-            w.fire(a, name, vec![v]);
+            w.fire(a, &name, vec![v]);
         }
         for (a, name, v) in watch_out {
             w.fire(a, &name, vec![v]);
         }
+        w.fire(old, "ChildRemoved", vec![me.clone()]);
     }
     if new_parent.is_some() {
-        w.fire(new_parent, "ChildAdded", vec![me.clone()]);
         for (a, name, v) in add_fires {
-            w.fire(a, name, vec![v]);
+            w.fire(a, &name, vec![v]);
         }
         for (a, name, v) in watch_in {
             w.fire(a, &name, vec![v]);
         }
+        w.fire(new_parent, "ChildAdded", vec![me.clone()]);
     }
-    for (cs, name, v) in tag_fires {
-        w.fire(cs, &name, vec![v]);
-    }
-    w.property_changed(r, "Parent", pname);
     if pre_ancestry_unequip.is_some() || !pre_ancestry_ungripped.is_empty() {
         drop(w);
         for &weld in pre_ancestry_ungripped {
@@ -6090,22 +6113,18 @@ fn fire_parent_signals_slice_ex(
                 set_parent_opts(lua, weld, Ref::none(), replicate, false, domains::world::part::EnterPose::Full, false)?;
             }
         }
-        let mut w = world(lua)?;
+        w = world(lua)?;
         if let Some(tool) = pre_ancestry_unequip {
             w.unequipped_fired.insert(tool);
             w.equipped_fired.remove(&tool);
             w.fire(tool, "Unequipped", vec![]);
         }
-        for d in ancestry {
-            w.fire(d, "AncestryChanged", vec![me.clone(), parent.clone()]);
-        }
-        drop(w);
-    } else {
-        for d in ancestry {
-            w.fire(d, "AncestryChanged", vec![me.clone(), parent.clone()]);
-        }
-        drop(w);
     }
+    for d in ancestry {
+        w.fire(d, "AncestryChanged", vec![me.clone(), parent.clone()]);
+    }
+    w.property_changed(r, "Parent", pname);
+    drop(w);
     domains::players_chat::team_link_after_parent(lua, r, old, new_parent)
 }
 
@@ -8791,7 +8810,9 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             .map(|i| (i.parent(), i.name.clone()))
             .unwrap_or((Ref::none(), String::new()));
         if is_class_parent_locked(&class_str, old == root, security::internal(lua)) {
-            return Err(rt_err(format!("Cannot change Parent of type {class_str}")));
+            // Destroy words it apart from a Parent write (Studio 0.747: REE
+            // hierarchy "destroy-service", global_settings_tree).
+            return Err(rt_err(format!("The Parent property of {inst_name} is locked")));
         }
         let is_service = doc::is_service(&class_str);
         let inst_locked = old.is_some()
@@ -8878,20 +8899,8 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         }
         order
     } else {
-        // Descendant Destroying is queued before replaying the detach signals.
-        {
-            let mut w = world(lua)?;
-            let heard: Vec<Ref> = w
-                .d()
-                .dom
-                .descendants_of(r)
-                .map(|i| i.referent())
-                .filter(|d| *d != r && w.listening.contains(d) && hears(lua, *d, "Destroying"))
-                .collect();
-            for d in heard {
-                w.fire(d, "Destroying", vec![]);
-            }
-        }
+        // Each descendant's Destroying runs just before its own detach
+        // signals (detach_descendants).
         detach_descendants(lua, r)?
     };
     // A destroyed MeshPart made from an EditableMesh leaves the link table.
@@ -9098,9 +9107,11 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
             let w = world(lua)?;
             (w.listening.contains(&p), w.listening.contains(&d))
         };
-        if p_hears && hears(lua, p, "ChildRemoved") {
-            let me = value_of(d)?;
-            world(lua)?.fire(p, "ChildRemoved", vec![me]);
+        // Studio's order for each one, parent before children: its
+        // Destroying, DescendantRemoving on its old parent, ChildRemoved,
+        // AncestryChanged, then Changed("Parent") (REE hierarchy).
+        if d_hears && hears(lua, d, "Destroying") {
+            world(lua)?.fire(d, "Destroying", vec![]);
         }
         if p_hears && hears(lua, p, "DescendantRemoving") {
             let subtree: Vec<Value> = (i..end[i]).map(|j| value_of(order[j].0)).collect::<mlua::Result<_>>()?;
@@ -9109,12 +9120,16 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
                 w.fire(p, "DescendantRemoving", vec![v]);
             }
         }
-        let mut w = world(lua)?;
-        if d_hears || item_changed {
-            w.property_changed(d, "Parent", pname.clone());
+        if p_hears && hears(lua, p, "ChildRemoved") {
+            let me = value_of(d)?;
+            world(lua)?.fire(p, "ChildRemoved", vec![me]);
         }
+        let mut w = world(lua)?;
         for j in targets {
             w.fire(order[j].0, "AncestryChanged", vec![child.clone(), Value::Nil]);
+        }
+        if d_hears || item_changed {
+            w.property_changed(d, "Parent", pname.clone());
         }
     }
     Ok(order)
@@ -19479,7 +19494,7 @@ mod legacy_tests {
             )
         "#);
         assert!(out.iter().any(|(_, t)| t.contains("td false Cannot Destroy() Terrain")), "{out:?}");
-        assert!(out.iter().any(|(_, t)| t.contains("ld false Cannot change Parent of type Lighting")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.contains("ld false The Parent property of Lighting is locked")), "{out:?}");
         assert!(out.iter().any(|(_, t)| t.contains("wd false The Parent property of Workspace is locked")), "{out:?}");
         assert!(out.iter().any(|(_, t)| t.contains("lp false Cannot change Parent of type Lighting")), "{out:?}");
         assert!(out.iter().any(|(_, t)| t.contains("tp false Cannot change Parent of type Terrain")), "{out:?}");
