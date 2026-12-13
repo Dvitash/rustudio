@@ -16507,9 +16507,10 @@ pub(crate) fn start_core_script(lua: &Lua, name: &str, parent: Ref) -> mlua::Res
 #[derive(Default)]
 struct Invokes {
     waiting: HashMap<u64, Thread>,
-    /// Target `Player` ref for server-side `InvokeClient` calls so disconnecting
-    /// a player can resume waiting callers with an error instead of hanging.
-    targets: HashMap<u64, Ref>,
+    /// Target `Player` and the RemoteFunction of each server-side `InvokeClient`
+    /// call, so disconnecting a player can resume waiting callers with an error
+    /// naming the remote instead of hanging.
+    targets: HashMap<u64, (Ref, Ref)>,
     next: u64,
 }
 
@@ -16608,7 +16609,7 @@ impl Runtime {
                     let id = inv.next;
                     inv.waiting.insert(id, th);
                     if let Some(t) = target.filter(|r| r.is_some()) {
-                        inv.targets.insert(id, t);
+                        inv.targets.insert(id, (t, remote));
                     }
                     id
                 };
@@ -16849,25 +16850,27 @@ impl Runtime {
 
     /// Fails all pending server-side `InvokeClient` coroutines targeting `player`
     /// (called when a client disconnects mid-session).
+    /// Resumes the server's InvokeClient calls waiting on a player who left,
+    /// with `"<reason> to <remote's full name>"` (REE
+    /// tools/parity/expected/loopback/clients_leave.txt: "Player <name>
+    /// disconnected during remote call to ReplicatedStorage.Ask").
     pub fn fail_invokes_for_player(&self, player: Ref, reason: &str) {
         if player.is_none() {
             return;
         }
-        let ids: Vec<u64> = self
+        let calls: Vec<(u64, Ref)> = self
             .lua
             .app_data_ref::<Invokes>()
             .map(|i| {
                 i.targets
                     .iter()
-                    .filter_map(|(&id, &t)| (t == player).then_some(id))
+                    .filter_map(|(&id, &(t, remote))| (t == player).then_some((id, remote)))
                     .collect()
             })
             .unwrap_or_default();
-        if ids.is_empty() {
-            return;
-        }
-        let err_args = [Xfer::Str(reason.as_bytes().into())];
-        for id in ids {
+        for (id, remote) in calls {
+            let name = world(&self.lua).map(|w| w.full_name(remote)).unwrap_or_default();
+            let err_args = [Xfer::Str(format!("{reason} to {name}").into_bytes().into())];
             self.finish_invoke(id, false, &err_args, &|_| None);
         }
     }
