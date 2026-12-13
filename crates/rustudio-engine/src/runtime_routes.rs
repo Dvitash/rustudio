@@ -1434,7 +1434,10 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         if new_parent.is_some() {
                             let Some(pinst) = d.dom.get_by_ref(new_parent) else { return false };
                             if w.destroyed.contains(&new_parent)
-                                || matches!(pinst.class.as_str(), "StyleSheet" | "StyleRule" | "StyleLink" | "GlobalSettings" | "UserSettings")
+                                || matches!(
+                                    pinst.class.as_str(),
+                                    "StyleSheet" | "StyleRule" | "StyleLink" | "GlobalSettings" | "UserSettings" | "TextChannelWindow"
+                                )
                                 || domains::services::settings::is_settings_service(d, new_parent)
                             {
                                 return false;
