@@ -4037,7 +4037,7 @@ fn parent_write(lua: &Lua, r: Ref, key: &str, atom: i32, p: Ref) -> Option<mlua:
     let (class_u, same, old_is_root) = {
         let w = world(lua).ok()?;
         let i = w.d().dom.get_by_ref(r)?;
-        (i.class, i.parent() == p, i.parent() == w.d().dom.root_ref())
+        (i.class, i.parent() == p, is_service_root(w.d(), i.parent()))
     };
     let rt = routes::route(class_u, key, atom);
     if !rt.plain_parent_write {
@@ -5159,6 +5159,14 @@ fn is_class_parent_locked(class_str: &str, old_is_root: bool, is_internal: bool)
     CLASS_LOCKED_PARENTS.contains(&class_str)
         || (old_is_root && is_svc && !INSTANCE_LOCKED_SERVICES.contains(&class_str))
 }
+
+/// Whether `parent` holds services whose Parent is locked: the DataModel, and
+/// settings()'s GlobalSettings (REE tools/parity/expected/parent_locks_settings.txt:
+/// every write to one of its services is refused, the same parent too).
+fn is_service_root(d: &Document, parent: Ref) -> bool {
+    parent.is_some()
+        && (parent == d.dom.root_ref() || d.class_of(parent).is_some_and(|c| c.as_str() == "GlobalSettings"))
+}
 pub fn set_parent(lua: &Lua, r: Ref, new_parent: Ref) -> mlua::Result<()> {
     set_parent_opts(lua, r, new_parent, true, true, domains::world::part::EnterPose::Full, false)
 }
@@ -5199,7 +5207,7 @@ fn set_parent_opts(
         // (destroy_inst, Immediate signals) is the engine's own detach, not
         // a script's Parent write: the class lock does not stop it. A
         // handler's write during that Destroy is still a script's.
-        if !destroy_detach && is_class_parent_locked(class_str, old == root, security::internal(lua)) {
+        if !destroy_detach && is_class_parent_locked(class_str, is_service_root(w.d(), old), security::internal(lua)) {
             return Err(rt_err(format!("Cannot change Parent of type {class_str}")));
         }
         // Assigning the existing parent is a no-op, including nil after
@@ -5250,10 +5258,15 @@ fn set_parent_opts(
                 let shown = if full.is_empty() { inst_name.clone() } else { full };
                 return Err(rt_err(format!("Attempt to set {shown} as its own parent")));
             }
-            if class_str == "UserSettings" && security::current(lua) < security::CORE && !security::internal(lua) {
-                return Err(rt_err(
-                    "The current thread cannot set 'UserSettings parent' (lacking capability RobloxScript)",
-                ));
+            // The settings roots take a new parent only with RobloxScript; the label is Roblox's.
+            const ROOT_PARENT_LABELS: &[(&str, &str)] =
+                &[("UserSettings", "UserSettings parent"), ("GlobalSettings", "settings parent")];
+            if let Some((_, label)) = ROOT_PARENT_LABELS.iter().find(|(c, _)| *c == class_str) {
+                if security::current(lua) < security::CORE && !security::internal(lua) {
+                    return Err(rt_err(format!(
+                        "The current thread cannot set '{label}' (lacking capability RobloxScript)"
+                    )));
+                }
             }
             if w.d().is_ancestor(r, new_parent) {
                 // Studio 0.747 (REE hierarchy, animation_lists).
