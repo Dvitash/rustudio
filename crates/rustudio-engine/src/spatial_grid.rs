@@ -1090,6 +1090,9 @@ impl SpatialGrid {
                 wg.free_unit(*uid);
             }
         }
+        // The units kept for their roots go first, then the new ones (REE
+        // grid_assemblies N3 "v-anchored x,A,v,u").
+        root_order.sort_by_key(|ar| !kept_for_root.contains_key(ar));
         for ar in root_order {
             let group = by_root.remove(&ar).unwrap_or_default();
             let anc = group.iter().filter(|&&p| is_anchored(d, p)).count() as u32;
@@ -1241,6 +1244,7 @@ impl SpatialGrid {
         comps.sort_by_key(|&(rank, _)| std::cmp::Reverse(rank));
         let kept_anc = kept_parts.iter().filter(|&&p| is_anchored(d, p)).count() as u32;
         let kept_root = pick_best_root(d, &kept_parts, &self.part_serial);
+        let mut split_off: Vec<Ref> = Vec::new();
         if let Some(wg) = self.worlds.get_mut(&root) {
             if let Some(u) = wg.units[uid as usize].as_mut() {
                 u.parts = kept_parts;
@@ -1258,7 +1262,18 @@ impl SpatialGrid {
                     wg.unit_of.insert(p, new_uid);
                 }
                 wg.set_place(new_uid, Place::Waits, true);
+                split_off.extend_from_slice(&piece);
             }
+        }
+        // The joins the split asks for: a piece still linked to a part of
+        // another unit (one two anchored parts reach, now the other's) joins
+        // it (REE grid_assemblies N1 "w2-ends x,B,A,u", N2 "x,A,B,u").
+        let pairs: Vec<(Ref, Ref)> = split_off
+            .iter()
+            .flat_map(|&p| self.part_links.get(&p).into_iter().flatten().map(move |&(_, o)| (p, o)))
+            .collect();
+        for (p, o) in pairs {
+            self.join_parts(d, root, p, o);
         }
     }
 
