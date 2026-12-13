@@ -480,6 +480,26 @@ pub(crate) fn padded(d: &Document, r: Ref, rect: Rect, scale: f32) -> Rect {
     )
 }
 
+/// The content box of an object `own` local px big (its Size resolved,
+/// before UIScale), in local px: where it starts (its left and top UIPadding)
+/// and its size, the padding's scale parts against `own`, subtracted in
+/// float32 left then right as a Roblox client does (r-engine
+/// gui/layout/pass.rs `place_child_resolved`). None when the padding is
+/// wider than the object (its children use the content rect).
+fn content_local(d: &Document, r: Ref, own: egui::Vec2) -> Option<(egui::Vec2, egui::Vec2)> {
+    let Some(p) = child_of_class(d, r, "UIPadding") else {
+        return Some((egui::Vec2::ZERO, own));
+    };
+    let side = |name: &str, along: f32| {
+        let u = udim(d, p, name);
+        u[0] * along + u[1]
+    };
+    let (left, top) = (side("PaddingLeft", own.x), side("PaddingTop", own.y));
+    let w = (own.x - left) - side("PaddingRight", own.x);
+    let h = (own.y - top) - side("PaddingBottom", own.y);
+    (w >= 0.0 && h >= 0.0).then(|| (egui::vec2(left, top), egui::vec2(w, h)))
+}
+
 /// Roblox multiline text height: `LineHeight` scales the spacing between lines
 /// only, not the final line's height (`(rows - 1) * size * line_height + size`).
 pub(super) fn text_rows_height(rows: usize, size: f32, line_height: f32) -> f32 {
@@ -1118,7 +1138,7 @@ impl Walk<'_, '_> {
         }
         let mut kids = Vec::new();
         gui_children(d, parent, &mut kids, self.gui, self.cur);
-        let placed = self.place_children(parent, content, dn.scale, false);
+        let placed = self.place_children(parent, content, dn.scale, false, canvas);
         // Under ZIndexBehavior.Sibling, siblings draw and hit-test in ZIndex
         // order (ties by child order). Under ZIndexBehavior.Global, items and
         // hits are stably sorted by ZIndex across the entire root after walking,
@@ -1137,7 +1157,8 @@ impl Walk<'_, '_> {
     }
 
     /// Computes layout slots and their content extent without visiting or painting the slots.
-    pub(super) fn place_children(&mut self, parent: Ref, content: Rect, scale: f32, reading: bool) -> HashMap<Ref, Rect> {
+    /// `basis`: the content's local size when the walk carries it (`children_in`'s `canvas`).
+    pub(super) fn place_children(&mut self, parent: Ref, content: Rect, scale: f32, reading: bool, basis: Option<egui::Vec2>) -> HashMap<Ref, Rect> {
         let d = self.input.doc;
         // UIGridStyleLayouts lay out only direct visible GuiObject children of
         // `parent` (not GuiObjects nested inside a Folder child, though those
@@ -1243,21 +1264,83 @@ impl Walk<'_, '_> {
                     };
                 let flip_x = matches!(start_corner, 1 | 3);
                 let flip_y = matches!(start_corner, 2 | 3);
-                for (i, k) in order.iter().enumerate() {
-                    let (mut c, mut r, sx, sy) = placements[i];
-                    if flip_x {
-                        c = cols.saturating_sub(c + sx);
+                // With the container's content carried in local units (`basis`),
+                // its cells are worked out in float32 in those units and each
+                // item is placed by its centre and sized from them, as a Roblox
+                // 0.747 client does (RUR fixtures/layout-f32-grids.luau; r-engine
+                // gui/layout/pass.rs `grid_layout`, `place_child_resolved`,
+                // `locate`): f32(f32(content + f32(cx × s)) − f32(f32(w / 2) × s))
+                // and f32(w × s), not the corners of rects built in absolute px.
+                let exact = basis.filter(|_| {
+                    !any_multi
+                        && child_of_class(d, lay, "UIAspectRatioConstraint").is_none()
+                        && child_of_class(d, lay, "UISizeConstraint").is_none()
+                        && order.iter().all(|k| {
+                            ["UISizeConstraint", "UIAspectRatioConstraint", "UIScale"].iter().all(|c| child_of_class(d, *k, c).is_none())
+                        })
+                });
+                if let Some(b) = exact {
+                    let (cell_w, cell_h) = (cell[0] * b.x + cell[1], cell[2] * b.y + cell[3]);
+                    let (pad_x, pad_y) = (pad[0] * b.x + pad[1], pad[2] * b.y + pad[3]);
+                    let (stride_x, stride_y) = (cell_w + pad_x, cell_h + pad_y);
+                    let size = egui::vec2(stride_x - pad_x, stride_y - pad_y);
+                    let fit = if vertical {
+                        ((b.y + pad_y) / (cell_h + pad_y).max(1e-9) + 1e-5).floor()
+                    } else {
+                        ((b.x + pad_x) / (cell_w + pad_x).max(1e-9) + 1e-5).floor()
+                    };
+                    let mut per = (fit as usize).max(1);
+                    if max_cells > 0 {
+                        per = per.min(max_cells);
                     }
-                    if flip_y {
-                        r = rows.saturating_sub(r + sy);
+                    let lines = n.div_ceil(per).max(1);
+                    let (columns, rows) = if vertical { (lines, per.min(n.max(1))) } else { (per.min(n.max(1)), lines) };
+                    let grid_w = columns as f32 * stride_x - pad_x;
+                    let grid_h = rows as f32 * stride_y - pad_y;
+                    let start_x = match halign {
+                        0 => (b.x - grid_w) * 0.5,
+                        2 => b.x - grid_w,
+                        _ => 0.0,
+                    };
+                    let start_y = match valign {
+                        0 => (b.y - grid_h) * 0.5,
+                        2 => b.y - grid_h,
+                        _ => 0.0,
+                    };
+                    let half = size * 0.5;
+                    let abs_size = size * scale;
+                    let anchor = egui::vec2((0.5 * size.x) * scale, (0.5 * size.y) * scale);
+                    for (i, k) in order.iter().enumerate() {
+                        let (line, slot) = (i / per, i % per);
+                        let (mut column, mut row) = if vertical { (line, slot) } else { (slot, line) };
+                        if flip_x {
+                            column = columns - 1 - column;
+                        }
+                        if flip_y {
+                            row = rows - 1 - row;
+                        }
+                        let centre = egui::vec2(start_x + column as f32 * stride_x + half.x, start_y + row as f32 * stride_y + half.y);
+                        let min = Pos2::new((content.min.x + centre.x * scale) - anchor.x, (content.min.y + centre.y * scale) - anchor.y);
+                        placed.insert(*k, Rect::from_min_size(min, abs_size));
+                        self.gui.laid_sizes.insert(*k, abs_size);
                     }
-                    let w = sx as f32 * cw + sx.saturating_sub(1) as f32 * px;
-                    let h = sy as f32 * ch + sy.saturating_sub(1) as f32 * py;
-                    let cell = Rect::from_min_size(
-                        Pos2::new(x0 + c as f32 * (cw + px), y0 + r as f32 * (ch + py)),
-                        egui::vec2(w, h),
-                    );
-                    placed.insert(*k, grid_item_rect(d, *k, cell, scale));
+                } else {
+                    for (i, k) in order.iter().enumerate() {
+                        let (mut c, mut r, sx, sy) = placements[i];
+                        if flip_x {
+                            c = cols.saturating_sub(c + sx);
+                        }
+                        if flip_y {
+                            r = rows.saturating_sub(r + sy);
+                        }
+                        let w = sx as f32 * cw + sx.saturating_sub(1) as f32 * px;
+                        let h = sy as f32 * ch + sy.saturating_sub(1) as f32 * py;
+                        let cell = Rect::from_min_size(
+                            Pos2::new(x0 + c as f32 * (cw + px), y0 + r as f32 * (ch + py)),
+                            egui::vec2(w, h),
+                        );
+                        placed.insert(*k, grid_item_rect(d, *k, cell, scale));
+                    }
                 }
                 let lay_box = GuiBox {
                     size: if n > 0 { [total_w, total_h] } else { [0.0, 0.0] },
@@ -1523,12 +1606,15 @@ impl Walk<'_, '_> {
                 self.gui.layout.insert(lay, lay_box);
                 self.boxes.push((lay, lay_box));
             } else {
+                // (with the content's local size carried, `basis`, its extents
+                // and the items' sizes come from it in float32, as for a grid)
+                let (content_w, content_h) = basis.map_or((content.width(), content.height()), |b| (b.x * scale, b.y * scale));
                 let pad = udim(d, lay, "Padding");
                 let gap = pad[0]
                     * if vertical {
-                        content.height()
+                        content_h
                     } else {
-                        content.width()
+                        content_w
                     }
                     + pad[1] * scale;
                 // The flex settings (list-flex-layouts): Wraps breaks the
@@ -1557,13 +1643,21 @@ impl Walk<'_, '_> {
                     a => a,
                 };
                 let (room_main, room_cross) = if vertical {
-                    (content.height(), content.width())
+                    (content_h, content_w)
                 } else {
-                    (content.width(), content.height())
+                    (content_w, content_h)
                 };
                 let mut sizes: Vec<egui::Vec2> = order
                     .iter()
-                    .map(|k| self.layout_item_size(*k, content, scale, reading))
+                    .map(|k| match basis {
+                        Some(b) if !reading
+                            && enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) == 0
+                            && ["UISizeConstraint", "UIAspectRatioConstraint", "UIScale"].iter().all(|c| child_of_class(d, *k, c).is_none()) =>
+                        {
+                            self.own_size_signed(*k, Rect::from_min_size(Pos2::ZERO, b), 1.0, 0).max(egui::Vec2::ZERO) * scale
+                        }
+                        _ => self.layout_item_size(*k, content, scale, reading),
+                    })
                     .collect();
                 struct FlexItemMeta {
                     gr: f32,
@@ -2023,6 +2117,9 @@ impl Walk<'_, '_> {
                             )
                         };
                         placed.insert(order[i], r);
+                        if !reading {
+                            self.gui.laid_sizes.insert(order[i], if vertical { egui::vec2(size, along) } else { egui::vec2(along, size) });
+                        }
                         at += along + main_gap;
                     }
                     cross_at += line_across + cross_gap;
@@ -3004,7 +3101,7 @@ impl Walk<'_, '_> {
         // while preserving signed `AbsoluteSize` / `AbsolutePosition` below.
         let (rect, abs_min, abs_size) = match laid {
             // Layouts own both position and size (UIGridLayout overrides Size).
-            Some(l) => (l, l.min, l.size()),
+            Some(l) => (l, l.min, self.gui.laid_sizes.remove(&r).unwrap_or(l.size())),
             None => {
                 let p = udim2(d, r, "Position");
                 let anchor = anchor_point(d, r);
@@ -3083,6 +3180,8 @@ impl Walk<'_, '_> {
         // Studio's box under turned ancestors: its centre turned with them,
         // the size unturned; AbsoluteRotation is every Rotation summed.
         // (a negative size is reported, and places the box, as in Studio)
+        // (Studio places the box through its centre too: f32(f32(x + w/2) − w/2),
+        // r-engine gui/layout/pass.rs `locate`)
         let centre = dn.aff.apply(abs_min + abs_size * 0.5);
         let mut gb = GuiBox {
             pos: [
@@ -3718,21 +3817,40 @@ impl Walk<'_, '_> {
                 }
             }
         } else {
-            // Keep the original parent dimensions when a UIScale is the
-            // only transform. Subtracting a large screen origin loses bits.
-            let basis = if me.scale > 0.0 && me.scale != 1.0 && content == rect && laid.is_none()
-                && enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0) == 0
-                && child_of_class(d, r, "UISizeConstraint").is_none()
-                && child_of_class(d, r, "UIAspectRatioConstraint").is_none()
-            {
-                let size = udim2(d, r, "Size");
-                if size[0] == 0.0 && size[2] == 0.0 {
-                    Some(egui::vec2(size[1].abs(), size[3].abs()))
-                } else {
-                    Some(egui::vec2(abs_size.x.abs(), abs_size.y.abs()) / me.scale)
+            // Children size and place against the content's local size,
+            // carried from the object's own, rather than the content rect's
+            // max − min: subtracting a large screen origin loses bits. And
+            // unturned, they start where the box was placed (through its
+            // centre, as its AbsolutePosition) plus its padding through the
+            // scale. As a Roblox 0.747 client does, in float32 (RUR
+            // fixtures/layout-f32-grids.luau, -lists; r-engine
+            // gui/layout/pass.rs `place_child_resolved`, `locate`).
+            let local = (me.scale > 0.0 && border_inset <= 0.0 && !chat_style && !drop_shadow_style && !matches!(button_style, 1..=5))
+                .then(|| {
+                    let size = udim2(d, r, "Size");
+                    let own = if me.scale != 1.0 && laid.is_none() && size[0] == 0.0 && size[2] == 0.0
+                        && enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0) == 0
+                        && child_of_class(d, r, "UISizeConstraint").is_none()
+                        && child_of_class(d, r, "UIAspectRatioConstraint").is_none()
+                    {
+                        egui::vec2(size[1].abs(), size[3].abs())
+                    } else if let (Some(ls), None) = (local_size, self.gui.auto_bases.get(&r)) {
+                        // (its own Size resolved against its parent's carried basis)
+                        egui::vec2(ls.x.abs(), ls.y.abs()) / child_of_class(d, r, "UIScale").map_or(1.0, |s| num(d, s, "Scale", 1.0))
+                    } else {
+                        self.gui.auto_bases.get(&r).copied().unwrap_or(egui::vec2(abs_size.x.abs(), abs_size.y.abs())) / me.scale
+                    };
+                    content_local(d, r, own)
+                })
+                .flatten();
+            let content = match local {
+                Some((pad, size)) if dn.aff.is_id() && abs_size.x >= 0.0 && abs_size.y >= 0.0 => {
+                    let corner = (abs_min + abs_size * 0.5) - abs_size * 0.5;
+                    Rect::from_min_size(corner + pad * me.scale, size * me.scale)
                 }
-            } else { None };
-            self.children_in(r, content, child_me, basis);
+                _ => content,
+            };
+            self.children_in(r, content, child_me, local.map(|(_, size)| size));
         }
         if let Some((prev_len, prev_arc)) = rot_clip_restore {
             self.gui.rot_clips.truncate(prev_len);

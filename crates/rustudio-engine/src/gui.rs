@@ -6196,7 +6196,7 @@ pub(crate) fn layout_slots(
         abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: parent, rec: Vec::new(),
         replaying: 0, table_cells: HashMap::new(),
     };
-    let slots = walk.place_children(parent, rect, scale, true);
+    let slots = walk.place_children(parent, rect, scale, true, None);
     (slots, walk.boxes)
 }
 
