@@ -5811,6 +5811,10 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
     if world(lua)?.mode == RunMode::Edit && matches!(cmd, SoundCmd::Play | SoundCmd::Resume) {
         super::domains::media::touch_sound(lua, r)?;
     }
+    // A Sound with no parent fires none of its transport events, though its
+    // Playing changes (REE sound_outside "empty unparented play Playing=true
+    // | Changed(Playing)"); one in a parentless Folder fires them.
+    let events = events && world(lua)?.d().dom.get_by_ref(r).is_some_and(|i| i.parent().is_some());
     if events && (cmd != SoundCmd::Play || !was_playing) {
         let ev = match cmd {
             SoundCmd::Play => "Played",
