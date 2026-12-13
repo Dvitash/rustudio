@@ -2343,8 +2343,31 @@ __rs_ps_modes = {
     TouchCamera = {},
     TouchMovement = {},
 }
+-- The argument casts to the bucket's enum as a C++ method's would (REE
+-- player_scripts_modes "big number error Unable to cast double to
+-- ComputerMovementMode", "other enum error Unable to cast KeyCode to ...",
+-- "table error Unable to cast Array to ...", "nothing error Argument 1
+-- missing or nil").
+local function ps_mode_item(e, mode)
+    if mode == nil then error("Argument 1 missing or nil", 0) end
+    local t = typeof(mode)
+    if t == "EnumItem" then
+        if tostring(mode.EnumType) ~= e then
+            error("Unable to cast " .. tostring(mode.EnumType) .. " to " .. e, 0)
+        end
+        return mode
+    elseif t == "number" or t == "string" then
+        for _, item in Enum[e]:GetEnumItems() do
+            if (t == "number" and item.Value == mode) or (t == "string" and item.Name == mode) then
+                return item
+            end
+        end
+    end
+    error("Unable to cast " .. gui_cast_name(mode) .. " to " .. e, 0)
+end
 local function reg_ps_mode(self, bucket, event_name, mode)
-    if mode == nil then return end
+    local e = if string.find(bucket, "Movement$") then bucket .. "Mode" else bucket .. "MovementMode"
+    mode = ps_mode_item(e, mode)
     local list = __rs_ps_modes[bucket]
     for _, v in ipairs(list) do
         if v == mode then return end

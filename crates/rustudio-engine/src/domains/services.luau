@@ -284,10 +284,12 @@ function logger_methods.GetLogger(self, ...)
 	local st = logger_self(self, "GetLogger")
 	local name = ...
 	if type(name) ~= "string" and type(name) ~= "number" then
+		-- (a Logger's names no function: REE logger_members "GetLogger():
+		-- error @147: missing argument #2 (string expected)")
 		if select("#", ...) == 0 then
-			error("missing argument #2 to 'GetLogger' (string expected)", 2)
+			error("missing argument #2 (string expected)", 2)
 		else
-			error("invalid argument #2 to 'GetLogger' (string expected, got " .. typeof(name) .. ")", 2)
+			error("invalid argument #2 (string expected, got " .. typeof(name) .. ")", 2)
 		end
 	end
 	name = logger_name(name)

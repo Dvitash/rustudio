@@ -1755,27 +1755,34 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
                 _ => String::new(),
             };
             // Run callback in a fresh non-yieldable thread so yielding raises
-            // "Incorrect number of return values." as Roblox Studio does.
-            let th = lua.create_thread(cb)?;
-            let res = th.resume::<MultiValue>(cur);
+            // "Incorrect number of return values." as Roblox Studio does. A
+            // pcall inside keeps the error as raised: its message alone, a
+            // non-string error none (REE script_editor "error ... Unexpected
+            // error (@86: bad callback) while invoking callback", "error-table
+            // ... Unexpected error () while invoking callback").
+            let guarded: Function = lua
+                .load("local cb, src = ... return pcall(cb, src)")
+                .set_name("=ScriptEditorService")
+                .into_function()?;
+            let th = lua.create_thread(guarded)?;
+            let res = th.resume::<MultiValue>((cb, cur));
             let vals = match res {
                 Ok(_) if th.status() == mlua::thread::ThreadStatus::Resumable => {
                     return Err(rt_err("ScriptEditorService: Unexpected error (Incorrect number of return values.) while invoking UpdateSourceAsync"));
                 }
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = match &e {
-                        mlua::Error::RuntimeError(s) => s.clone(),
-                        mlua::Error::CallbackError { cause, .. } => match cause.as_ref() {
-                            mlua::Error::RuntimeError(s) => s.clone(),
+                Ok(mut v) => {
+                    if !matches!(v.pop_front(), Some(Value::Boolean(true))) {
+                        let msg = match v.pop_front() {
+                            Some(Value::String(s)) => s.to_string_lossy(),
                             _ => String::new(),
-                        },
-                        _ => String::new(),
-                    };
-                    return Err(rt_err(format!(
-                        "ScriptEditorService: Unexpected error (Unexpected error ({msg}) while invoking callback) while invoking UpdateSourceAsync"
-                    )));
+                        };
+                        return Err(rt_err(format!(
+                            "ScriptEditorService: Unexpected error (Unexpected error ({msg}) while invoking callback) while invoking UpdateSourceAsync"
+                        )));
+                    }
+                    v
                 }
+                Err(e) => return Err(e),
             };
             if vals.len() != 1 {
                 return Err(rt_err("ScriptEditorService: Unexpected error (Incorrect number of return values.) while invoking UpdateSourceAsync"));
