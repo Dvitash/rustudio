@@ -3965,7 +3965,11 @@ impl Game {
         };
         let replicator = self.doc.dom.insert(ns, InstanceBuilder::new("ServerReplicator").with_name("ServerReplicator"));
         self.doc.mark_tree(replicator);
-        let network = self.doc.find_child(root, "Stats").and_then(|s| self.doc.find_child(s, "Network"));
+        // (the Stats' Network is a StatsItem: found by its name)
+        let network = self.doc.find_child(root, "Stats").and_then(|s| {
+            let stats = self.doc.dom.get_by_ref(s)?;
+            stats.children().iter().copied().find(|&c| self.doc.dom.get_by_ref(c).is_some_and(|i| i.name == "Network"))
+        });
         let stats = network.map(|net| {
             let item = services::connection_stats_item(&mut self.doc, net, Side::Server);
             self.doc.mark_tree(item);
