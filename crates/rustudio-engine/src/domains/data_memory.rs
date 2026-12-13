@@ -57,6 +57,11 @@ local function open(self,class,name,invisibility)
     if class=='MemoryStoreDistributedCounter' and (not localMode or typeof(self)=='Instance') then
         error('MemoryStoreDistributedCounter is not enabled.',0)
     end
+    -- A client gets no handle (REE tools/parity/expected/stores_sync.txt: GetQueue,
+    -- GetSortedMap and GetHashMap after their argument checks, no children made).
+    if not game:GetService('RunService'):IsServer() then
+        error('MemoryStoreService must be called from a Server.',0)
+    end
     if not localMode then
         if game.PlaceId==0 then error('You must publish this place to use MemoryStoreService.',0) end
         error('rustudio: session MemoryStore backend is not implemented',0)
