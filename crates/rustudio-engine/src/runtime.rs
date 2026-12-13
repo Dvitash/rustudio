@@ -15181,6 +15181,10 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     }
 
     pub fn fire(&self, r: Ref, name: &str, args: Vec<Value>) {
+        // (a physics step: GetAudibilityFor reads its frames again)
+        if name == "Stepped" {
+            domains::media::audio_new_step(&self.lua);
+        }
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
             // (a server's tween step goes ahead of Heartbeat's handlers:
             // domains::anim::hook_before)

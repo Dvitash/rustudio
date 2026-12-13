@@ -2693,14 +2693,17 @@ fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> m
 
 /// World frame an emitter / listener sounds from (PositionType Parent or
 /// Instance → PositionInstance): a part, attachment, camera or model.
-fn node_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
+/// `by_parent`: the parent's frame whatever PositionType says, as
+/// GetAudibilityFor reads it (REE audio_attenuation "instance spot next
+/// frame 0.4", "instance nil next frame 0.4").
+fn node_frame(lua: &Lua, r: Ref, by_parent: bool) -> mlua::Result<Option<Xform>> {
     let target = {
         let w = world(lua)?;
         let d = w.d();
         if !in_dm(d, r) {
             return Ok(None);
         }
-        if pe(d, r, "PositionType", 0) == 1 {
+        if !by_parent && pe(d, r, "PositionType", 0) == 1 {
             pref(d, r, "PositionInstance")
         } else {
             d.dom.get_by_ref(r).map(|i| i.parent()).filter(|p| !p.is_none())
@@ -2739,6 +2742,39 @@ fn angle_between(a: glam::Vec3, b: glam::Vec3) -> f32 {
     a.dot(b).clamp(-1.0, 1.0).acos().to_degrees()
 }
 
+/// GetAudibilityFor's emitter / listener frames as the frame's audio step
+/// sees them: the first read after a physics step takes them and they hold
+/// until the next Stepped (`audio_new_step`) — REE audio_attenuation "[0]
+/// moved to 20, same frame 0.4", "phases write 40 0.2 | heartbeat 0.2 |
+/// render 0.2 | stepped 0.1".
+#[derive(Default)]
+pub struct AudioFrames(rustc_hash::FxHashMap<Ref, Option<Xform>>);
+
+/// A physics step begins: the audio frames are read again.
+pub fn audio_new_step(lua: &Lua) {
+    if let Some(mut f) = lua.app_data_mut::<AudioFrames>() {
+        f.0.clear();
+    }
+}
+
+fn step_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
+    // (out of the DataModel answers at once: "emitter in a parentless part 0")
+    if !in_dm(world(lua)?.d(), r) {
+        return Ok(None);
+    }
+    if let Some(f) = lua.app_data_ref::<AudioFrames>().and_then(|f| f.0.get(&r).cloned()) {
+        return Ok(f);
+    }
+    let f = node_frame(lua, r, true)?;
+    if lua.app_data_ref::<AudioFrames>().is_none() {
+        lua.set_app_data(AudioFrames::default());
+    }
+    if let Some(mut c) = lua.app_data_mut::<AudioFrames>() {
+        c.0.insert(r, f.clone());
+    }
+    Ok(f)
+}
+
 /// GetAudibilityFor: emitter distance·angle curves × listener distance·angle
 /// curves (empty listener curves are 1), 0 across interaction groups or
 /// when either has no position.
@@ -2750,7 +2786,7 @@ fn audibility(lua: &Lua, em: Ref, li: Ref) -> mlua::Result<f32> {
     if ge != gl {
         return Ok(0.0);
     }
-    let (Some(fe), Some(fl)) = (node_frame(lua, em)?, node_frame(lua, li)?) else {
+    let (Some(fe), Some(fl)) = (step_frame(lua, em)?, step_frame(lua, li)?) else {
         return Ok(0.0);
     };
     let delta = fl.pos - fe.pos;
@@ -3726,7 +3762,7 @@ fn frame_cached(ctx: &mut Ctx, r: Ref) -> mlua::Result<Option<Xform>> {
     if let Some(f) = ctx.frames.get(&r) {
         return Ok(*f);
     }
-    let f = node_frame(ctx.lua, r)?;
+    let f = node_frame(ctx.lua, r, false)?;
     ctx.frames.insert(r, f);
     Ok(f)
 }
