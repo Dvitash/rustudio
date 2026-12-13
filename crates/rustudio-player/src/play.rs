@@ -1072,6 +1072,12 @@ pub struct PlaySession {
     /// remotes the client sent before it (`receive_point`). The client slot
     /// and the server's tool (None: unequip).
     pub(crate) server_equips: Vec<(usize, Option<Ref>)>,
+    /// The server's replication of a client's own tool moves it took
+    /// (`server_equip`): the client slot and the positions in the server's
+    /// waiting ops. That client has made the moves, and its grip, already and
+    /// takes none of them back; the others do (REE services/tools.rs "A
+    /// client's own tools").
+    pub(crate) own_tool_moves: Vec<(usize, std::ops::Range<usize>)>,
     /// The server's frame as each client hears it at its receive point
     /// (`ClientArrival`).
     pub(crate) arrivals: Vec<ClientArrival>,
@@ -1229,6 +1235,7 @@ impl PlaySession {
             camera_relative: false,
             client_count: if mode == RunMode::Play { 1 } else { 0 },
             server_equips: Vec::new(),
+            own_tool_moves: Vec::new(),
             arrivals: Vec::new(),
             active_client: 0,
             viewed_client: 0,
@@ -2724,6 +2731,7 @@ impl Game {
             fixed: authority.fixed_simulation.then(rustudio_core::fixed_sim::FixedSim::default),
             client_count,
             server_equips: Vec::new(),
+            own_tool_moves: Vec::new(),
             arrivals: Vec::new(),
             active_client: 0,
             viewed_client: 0,
@@ -4574,6 +4582,46 @@ impl Game {
         );
     }
 
+    /// The server's grips a client's own equip made (its waiting ops in
+    /// `ops`), paired with the client's grip of that tool: the client's grip
+    /// arrives with its move (REE services/tools.rs "A client's own tools"),
+    /// and the server's later removal takes it away. A client that took its
+    /// own away meanwhile takes nothing.
+    fn pair_own_grips(&mut self, ops: std::ops::Range<usize>) {
+        let grips: Vec<(Ref, Ref)> = self
+            .with_side(Side::Server, |rt, _, _| {
+                let Some(server) = rt.world_mut() else { return Vec::new() };
+                let d = server.d();
+                server.rep.get(ops).unwrap_or(&[])
+                    .iter()
+                    .filter_map(|op| match op {
+                        RepOp::ParentTo(r, ..) | RepOp::Parent(r) => Some(*r),
+                        _ => None,
+                    })
+                    .filter_map(|r| {
+                        let i = d.dom.get_by_ref(r)?;
+                        if i.name != "RightGrip" || !doc::is_a(&i.class, "Weld") {
+                            return None;
+                        }
+                        let Some(Variant::Ref(handle)) = d.prop(r, "Part1") else { return None };
+                        Some((r, d.dom.get_by_ref(handle)?.parent()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if grips.is_empty() {
+            return;
+        }
+        self.with_side(Side::Client, |rt, _, map| {
+            for (grip, tool) in grips {
+                let own = map.s2c.get(&tool).and_then(|ct| rt.world_mut()?.own_grip_of.get(ct).copied());
+                if let Some(own) = own.filter(|_| !map.s2c.contains_key(&grip)) {
+                    map.adopt(grip, own);
+                }
+            }
+        });
+    }
+
     /// Streams queued server changes to the client, within the frame's
     /// replication budget (`replicate::apply_budgeted`).
     fn replicate(&mut self) {
@@ -4610,6 +4658,31 @@ impl Game {
         if client_count == 0 {
             return;
         }
+        let own_moves = self.play.as_mut().map(|p| std::mem::take(&mut p.own_tool_moves)).unwrap_or_default();
+        // (the ops of a client's own tool moves, which that client skips)
+        let skips = |idx: usize, ops: &[RepOp], doc: Option<&Document>| -> Vec<usize> {
+            let Some(doc) = doc else { return Vec::new() };
+            own_moves
+                .iter()
+                .filter(|(i, _)| *i == idx)
+                .flat_map(|(_, range)| range.clone())
+                .filter(|&at| match ops.get(at) {
+                    Some(RepOp::ParentTo(r, ..) | RepOp::Parent(r)) => doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "Tool")),
+                    _ => false,
+                })
+                .collect()
+        };
+        let drop_at = |ops: &mut Vec<RepOp>, at: Vec<usize>| {
+            if at.is_empty() {
+                return;
+            }
+            let mut i = 0;
+            ops.retain(|_| {
+                let keep = !at.contains(&i);
+                i += 1;
+                keep
+            });
+        };
         let server_authority = self.play.as_ref().is_some_and(|p| p.authority.server);
         let control_schemas = if server_authority {
             self.with_side(Side::Server, |rt, _, _| {
@@ -4630,6 +4703,10 @@ impl Game {
             self.with_side_physics(Side::Client, |rt, server, map, physics| {
                 map.calls_in_flight = calls;
                 map.destroyed_trees.extend(trees);
+                if !own_moves.is_empty() {
+                    let at = skips(0, &ops, server);
+                    drop_at(&mut ops, at);
+                }
                 if let Some(server) = server {
                     let immediate_len = ops.len();
                     if streaming {
@@ -4650,6 +4727,7 @@ impl Game {
                     if streaming {
                         replicate::finish_streaming(server, rt, map);
                     }
+                    rt.settle_tool_arrivals();
                 }
                 if !control_schemas.is_empty() {
                     rustudio_engine::runtime::domains::world::controls::import_schemas(&rt.lua, &control_schemas, &map.s2c);
@@ -4695,6 +4773,10 @@ impl Game {
             self.with_side_physics(Side::Client, |rt, server, map, physics| {
                 map.calls_in_flight = calls.clone();
                 map.destroyed_trees.extend(trees.iter().map(|(k, v)| (*k, v.clone())));
+                if !own_moves.is_empty() {
+                    let at = skips(idx, &c_ops, server);
+                    drop_at(&mut c_ops, at);
+                }
                 if let Some(server) = server {
                     let immediate_len = c_ops.len();
                     if streaming {
@@ -4715,6 +4797,7 @@ impl Game {
                     if streaming {
                         replicate::finish_streaming(server, rt, map);
                     }
+                    rt.settle_tool_arrivals();
                 }
                 if !control_schemas.is_empty() {
                     rustudio_engine::runtime::domains::world::controls::import_schemas(&rt.lua, &control_schemas, &map.s2c);
@@ -4886,7 +4969,15 @@ impl Game {
             let equips = self.play.as_mut().map(|s| std::mem::take(&mut s.server_equips)).unwrap_or_default();
             for (idx, tool) in equips {
                 self.swap_client(idx);
+                let start = self.server_world().map_or(0, |w| w.rep.len());
                 self.server_equip(tool);
+                let end = self.server_world().map_or(0, |w| w.rep.len());
+                if end > start {
+                    self.pair_own_grips(start..end);
+                    if let Some(s) = self.play.as_mut() {
+                        s.own_tool_moves.push((idx, start..end));
+                    }
+                }
             }
             self.with_side(Side::Server, |rt, _, _| {
                 rt.resume_legacy(dt as f64);
@@ -4977,9 +5068,29 @@ impl Game {
             }
             if !to_server.is_empty() {
                 self.with_side(Side::Server, |rt, _, map| {
+                    let mut adopted = Vec::new();
                     let m: &RepMap = map;
                     let c2s = |c: Ref| m.remote_server_ref(c);
                     for mut msg in to_server {
+                        // (a client's grip of its own tool: the server's copy,
+                        // paired with the client's)
+                        if let RemoteKind::ToolGrip = msg.kind {
+                            let (Some(tool), Some(rustudio_engine::runtime::Xfer::Inst(holder))) =
+                                (m.c2s.get(&msg.inst).copied(), msg.args.first())
+                            else {
+                                continue;
+                            };
+                            let Some(holder) = m.c2s.get(holder).copied() else { continue };
+                            if let Some(made) = rt.take_client_grip(tool, holder) {
+                                // (an in-process client names its grip, even one it
+                                // has taken away since; a networked guest's arrives
+                                // as the one it made: replicate.rs `own_grip`)
+                                if let Some(rustudio_engine::runtime::Xfer::Inst(grip)) = msg.args.get(1) {
+                                    adopted.push((made, *grip));
+                                }
+                            }
+                            continue;
+                        }
                         replicate::wire_xfer(&mut msg.args);
                         if let RemoteKind::Reply(id, ok) = msg.kind {
                             rt.finish_invoke(id, ok, &msg.args, &c2s);
@@ -5019,8 +5130,11 @@ impl Game {
                                     rt.fire(remote, ev, vec![]);
                                 }
                             }
-                            RemoteKind::Reply(..) => {}
+                            RemoteKind::Reply(..) | RemoteKind::ToolGrip => {}
                         }
+                    }
+                    for (made, grip) in adopted {
+                        map.adopt(made, grip);
                     }
                 });
             }
@@ -5102,7 +5216,7 @@ impl Game {
                                     rt.serve_client_invoke(remote, id, &msg.args, &s2c);
                                 }
                             }
-                            RemoteKind::ToolEvent(..) => {}
+                            RemoteKind::ToolEvent(..) | RemoteKind::ToolGrip => {}
                         }
                     }
                 });

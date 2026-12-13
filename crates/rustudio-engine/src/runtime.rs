@@ -137,6 +137,10 @@ pub enum RemoteKind {
     Reply(u64, bool),
     /// Client-side Tool:Activate() / Tool:Deactivate() replicated to the server.
     ToolEvent(&'static str),
+    /// A client's grip of its player's own tool (`inst`), for its server
+    /// (`Runtime::send_grips`): args the model holding it and the client's
+    /// grip.
+    ToolGrip,
 }
 
 /// Explicit player lifecycle notifications from a filtered client replica.
@@ -408,6 +412,24 @@ side {
     pub layout_left: (u64, rustc_hash::FxHashMap<Ref, [f32; 4]>),
     /// Tools whose `Equipped`/`Unequipped` was already fired synchronously in `set_parent_opts`.
     pub equipped_fired: rustc_hash::FxHashSet<Ref>,
+    /// A Play client's own grips for its server, by the scheduler step each
+    /// was made in: (step, tool, holder, grip), sent the step after
+    /// (`Runtime::send_grips`).
+    pub outgoing_grips: Vec<(u64, Ref, Ref, Ref)>,
+    /// The grips a Play client made of its player's own tools, while they
+    /// last (a client's own move takes away only these).
+    pub own_grips: HashSet<Ref>,
+    /// Each tool's latest grip this Play client made of it, for the server's
+    /// copy taking a client's own equip to pair with (play.rs
+    /// `own_tool_moves`), gone by then or not.
+    pub own_grip_of: HashMap<Ref, Ref>,
+    /// A server taking a client's own move of its player's tool
+    /// (`Runtime::set_client_tool_move`): the client's grip of the equip
+    /// arrives with it.
+    pub client_tool_move: bool,
+    /// Tools new to this linked client that arrived in a character with the
+    /// server's replication, and the model: `Runtime::settle_tool_arrivals`.
+    pub unsettled_tools: Vec<(Ref, Ref)>,
     /// The connections the next Heartbeat reaches (`step_timers`).
     pub heartbeat_seq: Option<u64>,
     /// Tools whose Equipped was heard since their last Unequipped
@@ -2126,6 +2148,11 @@ impl World {
             equipped_fired: Default::default(),
             tools_equipped: Default::default(),
             heartbeat_seq: None,
+            outgoing_grips: Vec::new(),
+            own_grips: HashSet::new(),
+            own_grip_of: HashMap::new(),
+            client_tool_move: false,
+            unsettled_tools: Vec::new(),
             unequipped_fired: Default::default(),
             drop_deferred: false,
             hold_events: false,
@@ -6215,8 +6242,21 @@ fn set_parent_opts(
                 Vec::new()
             }
         };
-        let gripped = if w.mode != RunMode::Edit { crate::tool_grip::gripped_tools(w.d(), r, enters_ws) } else { Vec::new() };
-        let ungripped = if w.mode != RunMode::Edit { crate::tool_grip::ungripped_welds(w.d(), r, old) } else { Vec::new() };
+        let gripped = if w.mode != RunMode::Edit { crate::tool_grip::gripped_tools(w.d(), r, enters_ws, old) } else { Vec::new() };
+        let mut ungripped = if w.mode != RunMode::Edit { crate::tool_grip::ungripped_welds(w.d(), r, old) } else { Vec::new() };
+        // (a Play client's own move takes away only its own grip, and only as
+        // the tool goes elsewhere in the DataModel than the Workspace (its
+        // Backpack, ReplicatedStorage); a drop's grip and any of the server's
+        // its server's removal takes, a tool gone to nil keeps it: REE
+        // services/tools.rs `left`)
+        if w.side == Side::Client && w.has_peer && !matches!(pose, domains::world::part::EnterPose::Replicated) && !ungripped.is_empty() {
+            let d = w.d();
+            let elsewhere = new_parent.is_some()
+                && d.is_ancestor(d.dom.root_ref(), new_parent)
+                && !d.workspace().is_some_and(|ws| ws == new_parent || d.is_ancestor(ws, new_parent));
+            let own = &w.own_grips;
+            ungripped.retain(|g| elsewhere && own.contains(g));
+        }
         let (tool_equip, tool_unequip) = if w.mode != RunMode::Edit
             && w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "Tool"))
         {
@@ -6239,8 +6279,27 @@ fn set_parent_opts(
                             .is_some_and(|hi| hi.name == "Handle" && doc::is_a(&hi.class, "BasePart"))
                     })
                 });
-            let eq = (is_char_model(new_parent) && in_ws(new_parent) && has_handle_ok).then_some(r);
-            let un = (is_char_model(old) && !is_char_model(new_parent) && (in_ws(old) || w.equipped_fired.contains(&r))).then_some(r);
+            // (a Play client's own move equips only in its own character, and
+            // unequips a tool it held: one it puts in an NPC is no equip; REE
+            // services/tools.rs `entered`)
+            let own_move = w.side == Side::Client && w.has_peer && !matches!(pose, domains::world::part::EnterPose::Replicated);
+            let local_character = || {
+                let lp = d.find_child(d.dom.root_ref(), "Players").and_then(|p| match d.prop(p, "LocalPlayer") {
+                    Some(Variant::Ref(lp)) => Some(lp),
+                    _ => None,
+                })?;
+                match d.prop(lp, "Character") {
+                    Some(Variant::Ref(c)) if c.is_some() => Some(c),
+                    _ => None,
+                }
+            };
+            let holds = |m: Ref| is_char_model(m) && (!own_move || local_character() == Some(m));
+            let eq = (holds(new_parent) && in_ws(new_parent) && has_handle_ok).then_some(r);
+            let un = (is_char_model(old)
+                && !holds(new_parent)
+                && (!own_move || local_character() == Some(old) || w.equipped_fired.contains(&r))
+                && (in_ws(old) || w.equipped_fired.contains(&r)))
+                .then_some(r);
             (eq, un)
         } else {
             (None, None)
@@ -6284,8 +6343,13 @@ fn set_parent_opts(
     if old_in_dm != new_in_dm {
         domains::media::on_parent_changed(lua, r, old_in_dm, new_in_dm, descendants.as_slice())?;
     }
+    // (a server removes a leaving tool's grip before its Unequipped, a
+    // client its own and its copy of the server's after the tool's
+    // AncestryChanged: REE services/tools.rs "Its removal")
+    let ungrip_late = tool_unequip.is_none() || world(lua).is_ok_and(|w| w.side == Side::Client);
     if tool_unequip.is_some() {
-        fire_parent_signals_slice_ex(lua, r, old, new_parent, descendants.as_slice(), true, &ungripped, tool_unequip, replicate)?;
+        let early: &[Ref] = if ungrip_late { &[] } else { &ungripped };
+        fire_parent_signals_slice_ex(lua, r, old, new_parent, descendants.as_slice(), true, early, tool_unequip, replicate)?;
     } else {
         fire_parent_signals_slice(lua, r, old, new_parent, descendants.as_slice(), true)?;
     }
@@ -6295,13 +6359,24 @@ fn set_parent_opts(
     // After the hierarchy signals (Studio: an AncestryChanged handler on the Tool still
     // reads CanCollide true; EquipTool has returned with it false): the queued
     // Immediate fires run first.
-    if !gripped.is_empty() || (!ungripped.is_empty() && tool_unequip.is_none()) {
+    if !gripped.is_empty() || (!ungripped.is_empty() && ungrip_late) {
         signal_timing::flush_immediate(lua);
     }
-    if tool_unequip.is_none() {
+    if ungrip_late {
+        let client = world(lua).is_ok_and(|w| w.side == Side::Client);
         for weld in ungripped {
             let still_exists = world(lua).is_ok_and(|w| w.d().exists(weld));
-            if still_exists {
+            if !still_exists {
+                continue;
+            }
+            // (a client's grips go for good: a server's copy of its own grip
+            // arriving later finds none to come back as)
+            if client {
+                if let Ok(mut w) = world(lua) {
+                    w.own_grips.remove(&weld);
+                }
+                destroy_inst(lua, weld)?;
+            } else {
                 set_parent_opts(lua, weld, Ref::none(), replicate, false, domains::world::part::EnterPose::Full, false)?;
             }
         }
@@ -6327,6 +6402,53 @@ fn set_parent_opts(
         if g.turn_off_collide {
             store_prop(lua, g.handle, "CanCollide", Variant::Bool(false))?;
         }
+        // Who makes the grip (REE services/tools.rs "Who makes it"): a
+        // player's own tool from its Backpack its client grips, in its own
+        // form, and sends it (`send_grips`); the server takes that grip as
+        // it arrives (`grip_arrived`). Every other tool the server grips and
+        // a client takes the server's copy; a side with no other makes the
+        // other's grip as it would arrive.
+        let mut unsettled_tool = None;
+        let (form, outgoing, own) = {
+            let w = world(lua)?;
+            let d = w.d();
+            let local = || {
+                d.find_child(d.dom.root_ref(), "Players").and_then(|p| match d.prop(p, "LocalPlayer") {
+                    Some(Variant::Ref(lp)) if lp.is_some() => Some(lp),
+                    _ => None,
+                })
+            };
+            // (a client sends a grip of a move it took from its server; its own
+            // move carries it: REE services/tools.rs "A client's own tools")
+            let received = matches!(pose, domains::world::part::EnterPose::Replicated);
+            // (a tool new to a linked client arriving in a character: whether
+            // its server grips it or waits for this client's grip shows once
+            // the replication that brought it is in, `settle_tool_arrivals`)
+            let unsettled = w.side == Side::Client && w.has_peer && w.play_peer.is_none() && received && g.owner.is_none() && old.is_none();
+            match (w.side, g.owner) {
+                (Side::Client, None) if unsettled => {
+                    unsettled_tool = d.dom.get_by_ref(g.tool).map(|i| (g.tool, i.parent()));
+                    (crate::tool_grip::Form::OWN, false, false)
+                }
+                (Side::Server, Some(_)) if w.has_peer && !w.client_tool_move => continue,
+                (Side::Server, Some(_)) => (crate::tool_grip::Form::RECEIVED, false, false),
+                (Side::Server, None) => (crate::tool_grip::Form::OWN, false, false),
+                (Side::Client, _) if w.play_peer.is_some() => continue,
+                (Side::Client, Some(owner)) if Some(owner) == local() => {
+                    (crate::tool_grip::Form { network: !w.has_peer, plus_zero: false }, w.has_peer && received, w.has_peer)
+                }
+                (Side::Client, _) if w.has_peer => continue,
+                (Side::Client, _) => (crate::tool_grip::Form::RECEIVED, false, false),
+            }
+        };
+        if let Some(arrival) = unsettled_tool {
+            world(lua)?.unsettled_tools.push(arrival);
+            continue;
+        }
+        let c0 = {
+            let w = world(lua)?;
+            crate::tool_grip::grip_c0(w.d(), g.hand, g.r15, form)
+        };
         let existing = {
             let w = world(lua)?;
             let d = w.d();
@@ -6340,26 +6462,24 @@ fn set_parent_opts(
                 })
             })
         };
-        if let Some(weld) = existing {
+        let weld = if let Some(weld) = existing {
             store_prop(lua, weld, "Part0", Variant::Ref(g.hand))?;
-            store_prop(lua, weld, "C0", Variant::CFrame(g.c0))?;
+            store_prop(lua, weld, "C0", Variant::CFrame(c0))?;
             store_prop(lua, weld, "C1", Variant::CFrame(g.c1))?;
+            weld
         } else {
-            let weld = {
-                let mut w = world(lua)?;
-                let b = rbx_dom_weak::InstanceBuilder::new("Weld")
-                    .with_name("RightGrip")
-                    .with_property("Part0", Variant::Ref(g.hand))
-                    .with_property("Part1", Variant::Ref(g.handle))
-                    .with_property("C0", Variant::CFrame(g.c0))
-                    .with_property("C1", Variant::CFrame(g.c1));
-                let root = w.d().dom.root_ref();
-                let wref = w.dm().dom.insert(root, b);
-                w.dm().dom.transfer_within(wref, Ref::none());
-                w.orphans.insert(wref);
-                wref
-            };
-            set_parent_opts(lua, weld, g.hand, replicate, false, domains::world::part::EnterPose::Full, false)?;
+            new_grip(lua, g.hand, g.handle, c0, g.c1, replicate)?
+        };
+        if own {
+            let mut w = world(lua)?;
+            w.own_grips.insert(weld);
+            w.own_grip_of.insert(g.tool, weld);
+        }
+        if outgoing {
+            let step = sched(lua).map_or(0, |s| s.step);
+            let mut w = world(lua)?;
+            let holder = w.d().dom.get_by_ref(g.tool).map(|i| i.parent()).unwrap_or_else(Ref::none);
+            w.outgoing_grips.push((step, g.tool, holder, weld));
         }
     }
     if !stopped.is_empty() {
@@ -6369,6 +6489,81 @@ fn set_parent_opts(
     Ok(())
 }
 
+
+/// A RightGrip Weld holding `handle` in `hand`, parented there.
+fn new_grip(
+    lua: &Lua,
+    hand: Ref,
+    handle: Ref,
+    c0: rbx_dom_weak::types::CFrame,
+    c1: rbx_dom_weak::types::CFrame,
+    replicate: bool,
+) -> mlua::Result<Ref> {
+    let weld = {
+        let mut w = world(lua)?;
+        let b = rbx_dom_weak::InstanceBuilder::new("Weld")
+            .with_name("RightGrip")
+            .with_property("Part0", Variant::Ref(hand))
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property("C0", Variant::CFrame(c0))
+            .with_property("C1", Variant::CFrame(c1));
+        let root = w.d().dom.root_ref();
+        let wref = w.dm().dom.insert(root, b);
+        w.dm().dom.transfer_within(wref, Ref::none());
+        w.orphans.insert(wref);
+        wref
+    };
+    set_parent_opts(lua, weld, hand, replicate, false, domains::world::part::EnterPose::Full, false)?;
+    Ok(weld)
+}
+
+/// A client's grip of its player's own tool reaching its server (`send_grips`;
+/// REE services/tools.rs `grip_arrived`): the server's copy of it, in the
+/// form a grip that crossed the network has. It comes when the tool left
+/// `holder` meanwhile too, and stays; an arm already holding the handle makes
+/// none. The new grip, for the replication map to pair with the client's.
+pub fn grip_arrived(lua: &Lua, tool: Ref, holder: Ref) -> mlua::Result<Option<Ref>> {
+    grip_tool(lua, tool, holder, crate::tool_grip::Form::RECEIVED, true)
+}
+
+/// A RightGrip of `tool`'s handle in `holder`'s arm, in `form`, unless the arm
+/// holds that handle already.
+fn grip_tool(lua: &Lua, tool: Ref, holder: Ref, form: crate::tool_grip::Form, replicate: bool) -> mlua::Result<Option<Ref>> {
+    let made = {
+        let w = world(lua)?;
+        let d = w.d();
+        let child = |p: Ref, name: &str| {
+            d.dom.get_by_ref(p)?.children().iter().copied().find(|&c| {
+                d.dom.get_by_ref(c).is_some_and(|i| i.name == name && doc::is_a(&i.class, "BasePart"))
+            })
+        };
+        let Some(handle) = child(tool, "Handle") else { return Ok(None) };
+        let Some(hum) = d.dom.get_by_ref(holder).and_then(|m| {
+            m.children().iter().copied().find(|&c| d.class_of(c).is_some_and(|k| doc::is_a(&k, "Humanoid")))
+        }) else {
+            return Ok(None);
+        };
+        let r15 = rustudio_render::scene::enum_u32(d.prop(hum, "RigType")).unwrap_or(0) != 0;
+        let Some(hand) = child(holder, if r15 { "RightHand" } else { "Right Arm" }) else { return Ok(None) };
+        let held = d.dom.get_by_ref(hand).is_some_and(|h| {
+            h.children().iter().any(|&c| {
+                d.dom.get_by_ref(c).is_some_and(|i| {
+                    i.name == "RightGrip" && doc::is_a(&i.class, "Weld") && matches!(d.prop(c, "Part1"), Some(Variant::Ref(p)) if p == handle)
+                })
+            })
+        });
+        if held {
+            return Ok(None);
+        }
+        let c1 = match d.prop(tool, "Grip") {
+            Some(Variant::CFrame(cf)) => cf,
+            _ => Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY }.to_cframe(),
+        };
+        (hand, handle, crate::tool_grip::grip_c0(d, hand, r15, form), c1)
+    };
+    let (hand, handle, c0, c1) = made;
+    new_grip(lua, hand, handle, c0, c1, replicate).map(Some)
+}
 
 /// Parts of `r`'s tree that its saved WeldConstraints place as it enters the
 /// Workspace, and the welds of the tree that take their offset now. A
@@ -15519,6 +15714,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// `resume_legacy` instead.
     pub fn step(&self, dt: f64) {
         self.advance_unless_advanced(dt);
+        self.send_grips();
         self.step_timers(dt, Due::All);
         if self.resume_parked_paths() {
             self.dispatch();
@@ -15531,7 +15727,93 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// `resume_legacy` after Heartbeat.
     pub fn step_tasks(&self, dt: f64) {
         self.advance_unless_advanced(dt);
+        self.send_grips();
         self.step_timers(dt, Due::Tasks);
+    }
+
+    /// A Play client's own grips made in an earlier step go to its server
+    /// (REE services/tools.rs `send_grips`: the server has a client's grip 2
+    /// to 3 frames after the call that put the tool in, a frame later than a
+    /// remote event fired as the tool arrived). None waiting: one check.
+    fn send_grips(&self) {
+        let step = sched(&self.lua).map_or(0, |s| s.step);
+        let Some(mut w) = self.lua.app_data_mut::<World>() else { return };
+        if w.outgoing_grips.is_empty() {
+            return;
+        }
+        let mut sent = Vec::new();
+        w.outgoing_grips.retain(|&(made, tool, holder, grip)| {
+            if made >= step {
+                return true;
+            }
+            sent.push(RemoteMsg { inst: tool, target: None, kind: RemoteKind::ToolGrip, args: vec![Xfer::Inst(holder), Xfer::Inst(grip)] });
+            false
+        });
+        w.outbox.extend(sent);
+    }
+
+    /// After a replication batch: each tool that arrived new in this linked
+    /// client's own character whose handle no grip holds yet. Its server
+    /// grips a tool it put there from anywhere but the player's Backpack at
+    /// once, and that grip came in the same batch; one from the Backpack
+    /// it leaves to this client (REE services/tools.rs "Who makes it"), which
+    /// grips it now in its own form and sends that. None waiting: one check.
+    pub fn settle_tool_arrivals(&self) {
+        let arrivals = match self.lua.app_data_mut::<World>() {
+            Some(mut w) if !w.unsettled_tools.is_empty() => std::mem::take(&mut w.unsettled_tools),
+            _ => return,
+        };
+        for (tool, holder) in arrivals {
+            let own = self.lua.app_data_ref::<World>().is_some_and(|w| {
+                let d = w.d();
+                let character = d.find_child(d.dom.root_ref(), "Players").and_then(|p| match d.prop(p, "LocalPlayer") {
+                    Some(Variant::Ref(lp)) if lp.is_some() => match d.prop(lp, "Character") {
+                        Some(Variant::Ref(c)) => Some(c),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                character == Some(holder) && d.dom.get_by_ref(tool).map(|i| i.parent()) == Some(holder)
+            });
+            if !own {
+                continue;
+            }
+            let made = grip_tool(&self.lua, tool, holder, crate::tool_grip::Form { network: false, plus_zero: false }, false);
+            match made {
+                Ok(Some(grip)) => {
+                    let step = sched(&self.lua).map_or(0, |s| s.step);
+                    if let Some(mut w) = self.lua.app_data_mut::<World>() {
+                        w.own_grips.insert(grip);
+                        w.own_grip_of.insert(tool, grip);
+                        w.outgoing_grips.push((step, tool, holder, grip));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => report(&self.lua, &e),
+            }
+        }
+    }
+
+    /// Whether this server's moves now are a client's own moves of its
+    /// player's tool it takes: the client's grip of an equip comes with the
+    /// move (REE services/tools.rs "A client's own tools").
+    pub fn set_client_tool_move(&self, on: bool) {
+        if let Some(mut w) = self.lua.app_data_mut::<World>() {
+            w.client_tool_move = on;
+        }
+    }
+
+    /// A client's grip of its player's own `tool` in `holder` reaching this
+    /// server (`grip_arrived`): the server's grip made for it, to pair with
+    /// the client's.
+    pub fn take_client_grip(&self, tool: Ref, holder: Ref) -> Option<Ref> {
+        match grip_arrived(&self.lua, tool, holder) {
+            Ok(made) => made,
+            Err(e) => {
+                report(&self.lua, &e);
+                None
+            }
+        }
     }
 
     fn advance_unless_advanced(&self, dt: f64) {

@@ -653,6 +653,16 @@ impl RepMap {
             || !self.stitch_server.is_empty()
     }
 
+    /// Pairs a client's own instance with the server's copy made of it
+    /// before that copy enters the server's tree (a player's RightGrip,
+    /// which its client makes: runtime.rs `grip_arrived`), so that client
+    /// is sent no copy and takes the server's later changes to its own (REE
+    /// loopback/replicate.rs `adopt`). A client that no longer has its own
+    /// takes nothing.
+    pub fn adopt(&mut self, s: Ref, c: Ref) {
+        self.link(s, c);
+    }
+
     fn link(&mut self, s: Ref, c: Ref) {
         self.revision += 1;
         if let Some(host) = &mut self.host_stream {
@@ -2484,12 +2494,20 @@ fn apply_parent_op(
         };
     let cp = map.s2c.get(&sp).copied();
     match (visible, map.s2c.get(&r).copied(), cp) {
+        // (an adopted copy whose client instance is gone: `RepMap::adopt`)
+        (true, Some(c), Some(_)) if client.world_mut().is_some_and(|w| !w.d().exists(c)) => {}
         (true, Some(c), Some(cp)) => {
             let _sc = rustudio_core::bench::scope("rep_reparent");
             crate::runtime::domains::services::perf::net(true, false, 10);
             client.apply_parent_replicated(c, cp)
         }
         (true, None, Some(cp)) => {
+            // (the server's copy of the client's own grip: its client takes
+            // it as the one it made, REE services/tools.rs `grip_arrived`)
+            if let Some(c) = own_grip(server, client, map, r, cp) {
+                map.link(r, c);
+                return;
+            }
             // Top-level DataModel service lazily created on server: link to
             // existing client service of the same class if already present.
             if sp == server.dom.root_ref() {
@@ -2565,6 +2583,28 @@ fn apply_parent_op(
         }
         (_, None, _) => detach_moved_parked(client, map, r, sp),
     }
+}
+
+/// The client's own RightGrip that the server's new grip `r` arriving under
+/// `cp` is a copy of: a Weld of that name in `cp` holding the same handle,
+/// which the client made itself (no server instance is paired with it).
+fn own_grip(server: &Document, client: &Runtime, map: &RepMap, r: Ref, cp: Ref) -> Option<Ref> {
+    let si = server.dom.get_by_ref(r)?;
+    if si.name != "RightGrip" || !rustudio_core::doc::is_a(&si.class, "Weld") {
+        return None;
+    }
+    let Some(Variant::Ref(handle)) = si.properties.get(&ustr("Part1")) else { return None };
+    let handle = *map.s2c.get(handle)?;
+    let w = client.world_mut()?;
+    let d = w.d();
+    d.dom.get_by_ref(cp)?.children().iter().copied().find(|&c| {
+        !map.c2s.contains_key(&c)
+            && d.dom.get_by_ref(c).is_some_and(|i| {
+                i.name == "RightGrip"
+                    && rustudio_core::doc::is_a(&i.class, "Weld")
+                    && matches!(i.properties.get(&ustr("Part1")), Some(Variant::Ref(p)) if *p == handle)
+            })
+    })
 }
 
 /// An instance the client has a copy of coming back into the containers

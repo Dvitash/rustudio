@@ -1375,7 +1375,11 @@ impl Game {
                 if p != self.backpack() && p != self.doc.workspace() {
                     return;
                 }
+                // (the client's grip of an equip from its Backpack comes with
+                // the move: REE services/tools.rs "A client's own tools")
+                self.with_side(Side::Server, |rt, _, _| rt.set_client_tool_move(true));
                 self.equip_tool(t);
+                self.with_side(Side::Server, |rt, _, _| rt.set_client_tool_move(false));
                 // Its tool hears Equipped now with the client's PlayerMouse.
                 self.tell_client_equipped();
             }
@@ -1820,7 +1824,10 @@ impl Game {
             if let (true, Some(bp)) = (to_backpack, bp) {
                 rt.apply_parent(tool, bp);
             }
-            rt.fire(tool, "Unequipped", vec![]);
+            // (its move out of the character fired it already: once only)
+            if !rt.take_unequipped_fired(tool) {
+                rt.fire(tool, "Unequipped", vec![]);
+            }
             rt.end_tool_mouse();
         });
     }
@@ -1925,7 +1932,9 @@ impl Game {
         });
         // Also detect client-side unequip of a server-backed tool so its scoped
         // PlayerMouse disconnects immediately instead of firing while unequipped.
-        let held_client = s
+        // (Until the move that equipped it has reached the client, its copy is
+        // where it was: a Workspace tool the server equips is no drop.)
+        let held_client = !e.client_told || s
             .other_doc
             .as_ref()
             .zip(model.and_then(|m| s.map.s2c.get(&m).copied()))
@@ -2295,7 +2304,10 @@ impl Game {
                 s.physics.refresh(parts);
                 s.game.dropped_tools.insert(e.tool, now);
             }
-            self.fire_unequipped(e.tool);
+            // (the move out of the character fired it already: once only)
+            if self.with_side(Side::Server, |rt, _, _| rt.take_unequipped_fired(e.tool)) != Some(true) {
+                self.fire_unequipped(e.tool);
+            }
             self.end_client_tool_mouse();
             return;
         }

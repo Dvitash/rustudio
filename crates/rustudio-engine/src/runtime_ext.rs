@@ -11457,7 +11457,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // the rest (grip, server copy, events) from the request.
         "EquipTool" => {
             let tool = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("EquipTool: Tool expected"))?;
-            equip_now(lua, this, Some(tool))?;
+            // (a Play client's EquipTool of a tool in the Workspace moves
+            // nothing itself: its server equips a dropped one and the client
+            // takes that move; one an NPC holds stays. REE services/tools.rs
+            // "A client's own tools")
+            let leaves_it = {
+                let w = world(lua)?;
+                let d = w.d();
+                w.side == Side::Client && w.has_peer && d.workspace().is_some_and(|ws| d.is_ancestor(ws, tool))
+            };
+            if !leaves_it {
+                equip_now(lua, this, Some(tool))?;
+            }
             world(lua)?.requests.equip.push((this, Some(tool)));
             none()
         }

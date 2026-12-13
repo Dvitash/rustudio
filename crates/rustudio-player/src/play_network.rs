@@ -450,6 +450,7 @@ impl Peer {
                             CallKind::Tool(on) if class == "Tool" => {
                                 RemoteKind::ToolEvent(if on { "Activated" } else { "Deactivated" })
                             }
+                            CallKind::Grip if class == "Tool" => RemoteKind::ToolGrip,
                             // An instance may have left the interest set in flight.
                             _ => continue,
                         };
@@ -631,6 +632,7 @@ impl Guest {
             }
             if !delta.ops.is_empty() {
                 replicate::apply(mirror.unwrap(), rt, map, delta.ops);
+                rt.settle_tool_arrivals();
             }
             for event in delta.departures {
                 map.guest_departure(rt, mirror.unwrap(), event);

@@ -15,6 +15,9 @@ pub(super) enum CallKind {
     Invoke(u64),
     Reply(u64, bool),
     Tool(bool),
+    /// A client's grip of its player's own tool (`RemoteKind::ToolGrip`):
+    /// the model holding it is the call's argument.
+    Grip,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -32,6 +35,7 @@ impl Call {
             RemoteKind::Invoke(id) => CallKind::Invoke(id),
             RemoteKind::Reply(id, ok) => CallKind::Reply(id, ok),
             RemoteKind::ToolEvent(name) => CallKind::Tool(name == "Activated"),
+            RemoteKind::ToolGrip => CallKind::Grip,
         };
         let inst = if matches!(kind, CallKind::Reply(..)) {
             Ref::none()
@@ -706,6 +710,25 @@ mod tests {
     fn copy(doc: &mut Document, publisher: &mut Publisher) -> Document {
         let b = encode(&publisher.changes(doc)).unwrap();
         bootstrap("copy".into(), decode(&b).unwrap()).unwrap()
+    }
+
+    /// A guest's grip of its player's own tool crosses as a Grip call on the
+    /// tool naming the model that holds it; the guest-local grip has no wire
+    /// id and arrives as nil (the host's copy pairs with it on its way back:
+    /// replicate.rs `own_grip`).
+    #[test]
+    fn a_guest_grip_crosses_the_wire_with_its_holder() {
+        use rustudio_engine::runtime::{RemoteKind, RemoteMsg, Xfer};
+        let (tool, holder, grip) = (Ref::new(), Ref::new(), Ref::new());
+        let (wire_tool, wire_holder) = (Ref::new(), Ref::new());
+        let refs: rustudio_core::RefMap = [(tool, wire_tool), (holder, wire_holder)].into_iter().collect();
+        let msg = RemoteMsg { inst: tool, target: None, kind: RemoteKind::ToolGrip, args: vec![Xfer::Inst(holder), Xfer::Inst(grip)] };
+        let call = Call::from_vm(msg, &refs).unwrap();
+        let bytes = encode(&ToHost::Calls(vec![call])).unwrap();
+        let ToHost::Calls(calls) = decode::<ToHost>(&bytes).unwrap() else { panic!("not calls") };
+        let [call] = calls.as_slice() else { panic!("one call") };
+        assert!(call.inst == wire_tool && matches!(call.kind, CallKind::Grip));
+        assert!(matches!(call.args.as_slice(), [Xfer::Inst(h), Xfer::Nil] if *h == wire_holder));
     }
 
     #[test]
