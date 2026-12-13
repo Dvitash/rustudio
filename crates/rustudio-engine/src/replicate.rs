@@ -218,9 +218,28 @@ pub fn replicated_cframe(cf: &rbx_dom_weak::types::CFrame, attribute: bool) -> r
 }
 
 /// Applies wire encoding to a property `Variant` (CFrames and Attributes).
-fn wire_prop_variant(_class: &str, _prop: &str, v: Variant) -> Variant {
+/// A CFrame is then stored as the client stores one a script writes there:
+/// an Attachment's orthonormalized from its axes, a part's and a joint's
+/// past their tolerances (REE src/loopback/wire.rs portable_property;
+/// tools/parity/expected/loopback/cframe_wire.txt "Attachment").
+fn wire_prop_variant(class: &str, prop: &str, v: Variant) -> Variant {
     match v {
-        Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(&cf, false)),
+        Variant::CFrame(cf) => {
+            use rustudio_core::math::{cf32, Xform};
+            let cf = replicated_cframe(&cf, false);
+            let stored = if prop != "CFrame" && !matches!(prop, "C0" | "C1") {
+                None
+            } else if prop == "CFrame" && rustudio_core::doc::is_a(class, "Attachment") {
+                Some(cf32::stored_attachment(Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY }, Xform::from_cframe(&cf)))
+            } else if prop == "CFrame" && rustudio_core::doc::is_a(class, "BasePart") {
+                Some(cf32::stored_part(Xform::from_cframe(&cf)))
+            } else if prop != "CFrame" && rustudio_core::doc::is_a(class, "JointInstance") {
+                Some(cf32::stored_joint(Xform::from_cframe(&cf)))
+            } else {
+                None
+            };
+            Variant::CFrame(stored.map_or(cf, |x| x.to_cframe()))
+        }
         Variant::OptionalCFrame(Some(cf)) => Variant::OptionalCFrame(Some(replicated_cframe(&cf, false))),
         Variant::Attributes(mut attrs) => {
             let mut updates: Vec<(String, Variant)> = Vec::new();
