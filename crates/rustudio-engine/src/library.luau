@@ -432,7 +432,8 @@ local function gui_cast_name(v)
     elseif t == "Enum" or t == "Enums" or t == "thread" or t == "userdata" then return "null"
     else return t end
 end
-local function gui_tween(obj, method_name, goals, dir, style, t, override, cb)
+-- `ends`: the method's UDim2 arguments, { property, value } each in order.
+local function gui_tween(obj, method_name, ends, dir, style, t, override, cb)
     if cb ~= nil and type(cb) ~= "function" then
         local cn = gui_cast_name(cb)
         if cn ~= "null" then
@@ -443,6 +444,10 @@ local function gui_tween(obj, method_name, goals, dir, style, t, override, cb)
     if override ~= nil then
         if type(override) == "boolean" then
             -- ok
+        elseif type(override) == "number" then
+            -- (a number casts as C does: REE tween_args "override-number ok
+            -- true", "override-zero ok true")
+            override = override ~= 0
         elseif type(override) == "string" and (override:lower() == "true" or override:lower() == "false") then
             override = override:lower() == "true"
         else
@@ -474,6 +479,18 @@ local function gui_tween(obj, method_name, goals, dir, style, t, override, cb)
     end
     local style_item = enum_of("EasingStyle", style, Enum.EasingStyle.Quad)
     local dir_item = enum_of("EasingDirection", dir, Enum.EasingDirection.Out)
+    -- The ends are cast after the rest, last first (REE tween_args "order
+    -- udim-dir … EasingDirection", "order size-pos … double to UDim2").
+    local goals = {}
+    for i = #ends, 1, -1 do
+        local v = ends[i][2]
+        if v == nil then
+            error("Argument " .. i .. " missing or nil", 0)
+        elseif typeof(v) ~= "UDim2" then
+            error("Unable to cast " .. gui_cast_name(v) .. " to UDim2", 0)
+        end
+        goals[ends[i][1]] = v
+    end
     if style_item == Enum.EasingStyle.Spring or style_item == Enum.EasingStyle.Bezier then
         error("GuiObject:" .. method_name .. " does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier", 0)
     end
@@ -499,15 +516,15 @@ local function gui_tween(obj, method_name, goals, dir, style, t, override, cb)
     return true
 end
 function M.TweenPosition(self, pos, dir, style, t, override, cb)
-    return gui_tween(self, "TweenPosition", { Position = pos }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenPosition", { { "Position", pos } }, dir, style, t, override, cb)
 end
 M.TweenPositionInternal = M.TweenPosition
 function M.TweenSize(self, size, dir, style, t, override, cb)
-    return gui_tween(self, "TweenSize", { Size = size }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenSize", { { "Size", size } }, dir, style, t, override, cb)
 end
 M.TweenSizeInternal = M.TweenSize
 function M.TweenSizeAndPosition(self, size, pos, dir, style, t, override, cb)
-    return gui_tween(self, "TweenSizeAndPosition", { Size = size, Position = pos }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenSizeAndPosition", { { "Size", size }, { "Position", pos } }, dir, style, t, override, cb)
 end
 M.TweenSizeAndPositionInternal = M.TweenSizeAndPosition
 

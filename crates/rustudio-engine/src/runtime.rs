@@ -11701,27 +11701,16 @@ pub(crate) fn parse_udim2_text(text: &[u8]) -> Option<LUDim2> {
     })
 }
 
-fn convert_udim2_arg(lua: &Lua, v: Value, idx: usize) -> mlua::Result<Value> {
-    if opt_ud::<LUDim2>(&v).is_some() {
-        return Ok(v);
-    }
-    if v.is_nil() {
-        return Err(rt_err(format!("Argument {idx} missing or nil")));
-    }
-    if let Value::String(ref s) = v {
+/// A GUI tween's UDim2 argument written as text ("{0,1},{0,2}") becomes the
+/// UDim2; anything else goes on as given, for the library's casts, which
+/// come in Studio's order (library.luau gui_tween).
+fn udim2_text_arg(lua: &Lua, v: Value) -> mlua::Result<Value> {
+    if let Value::String(s) = &v {
         if let Some(u) = parse_udim2_text(&s.as_bytes()) {
             return Ok(Value::UserData(lua.create_userdata(u)?));
         }
-        return Err(rt_err("Unable to cast string to UDim2"));
     }
-    let tn = match &v {
-        Value::Boolean(_) => "bool".to_string(),
-        Value::Number(_) | Value::Integer(_) => "double".to_string(),
-        Value::Function(_) => "Function".to_string(),
-        Value::Table(t) => if t.raw_len() > 0 || t.is_empty() { "Array".to_string() } else { "Dictionary".to_string() },
-        _ => crate::cmeta::type_name(&v),
-    };
-    Err(rt_err(format!("Unable to cast {tn} to UDim2")))
+    Ok(v)
 }
 
 fn install_udim2_tween_hooks(lua: &Lua, lm: &Table) -> mlua::Result<()> {
@@ -11736,17 +11725,8 @@ fn install_udim2_tween_hooks(lua: &Lua, lm: &Table) -> mlua::Result<()> {
         if let Ok(orig) = lm.get::<Function>(name) {
             let wrapped = lua.create_function(move |lua, args: MultiValue| {
                 let mut vec: Vec<Value> = args.into_iter().collect();
-                for i in (1..=count).rev() {
-                    let val = vec.get(i).cloned().unwrap_or(Value::Nil);
-                    let conv = convert_udim2_arg(lua, val, i)?;
-                    if i < vec.len() {
-                        vec[i] = conv;
-                    } else {
-                        while vec.len() < i {
-                            vec.push(Value::Nil);
-                        }
-                        vec.push(conv);
-                    }
+                for i in 1..=count.min(vec.len().saturating_sub(1)) {
+                    vec[i] = udim2_text_arg(lua, std::mem::replace(&mut vec[i], Value::Nil))?;
                 }
                 orig.call::<MultiValue>(MultiValue::from_vec(vec))
             })?;

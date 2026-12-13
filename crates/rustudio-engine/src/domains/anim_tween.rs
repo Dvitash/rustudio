@@ -317,13 +317,17 @@ fn create(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
         Value::Nil => return Err(rt_err("Argument 2 missing or nil")),
         _ if ud::<LTweenInfo>(&info).is_some() => (info.clone(), ud::<LTweenInfo>(&info).unwrap()),
         Value::String(s) if !s.as_bytes().is_empty() => {
-            let time = lua.coerce_number(info.clone())?.unwrap_or(0.0);
-            let target_is_nil = inst.is_nil();
+            // (a string casts to a TweenInfo of its number, 1 for blank
+            // text, with no valid easing until a tween of a target and goals
+            // takes it as Linear: REE tween_args "string-info [ ] … Time=1",
+            // "EasingStyle=error Invalid value for enum EasingStyle", "create
+            // info-string … EasingStyle:Linear")
+            let time = if s.to_str()?.trim().is_empty() { 1.0 } else { lua.coerce_number(info.clone())?.unwrap_or(0.0) };
             let ti = LTweenInfo {
                 time,
                 easing_style: LEnumItem {
                     enum_type: "EasingStyle".into(),
-                    name: if target_is_nil { String::new() } else { "Linear".into() },
+                    name: if inst.is_nil() || list.is_empty() { String::new() } else { "Linear".into() },
                     value: 0,
                 },
                 easing_direction: LEnumItem {

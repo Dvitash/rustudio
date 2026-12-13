@@ -3341,8 +3341,18 @@ impl UserData for LTweenInfo {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "TweenInfo");
         f.add_field_method_get("Time", |_, this| Ok(this.time));
-        f.add_field_method_get("EasingStyle", |_, this| Ok(this.easing_style.clone()));
+        // (a TweenInfo cast from text has no valid easing: REE tween_args
+        // "EasingStyle=error Invalid value for enum EasingStyle")
+        f.add_field_method_get("EasingStyle", |_, this| {
+            if this.easing_style.name.is_empty() {
+                return Err(mlua::Error::RuntimeError("Invalid value for enum EasingStyle".into()));
+            }
+            Ok(this.easing_style.clone())
+        });
         f.add_field_method_get("EasingDirection", |_, this| {
+            if this.easing_direction.name.is_empty() {
+                return Err(mlua::Error::RuntimeError("Invalid value for enum EasingDirection".into()));
+            }
             Ok(this.easing_direction.clone())
         });
         f.add_field_method_get("RepeatCount", |_, this| Ok(this.repeat_count as f64));
