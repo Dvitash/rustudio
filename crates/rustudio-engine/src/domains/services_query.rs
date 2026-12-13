@@ -1049,7 +1049,9 @@ pub(super) fn parse_selector_str(raw: &[u8]) -> Result<(), String> {
     Parser::new(raw).parse().map(|_| ())
 }
 
-pub(super) fn eval_selector_str(lua: &Lua, root: Ref, raw: &[u8]) -> mlua::Result<Table> {
+/// `tree_order`: the matches in the order a walk of `root`'s tree meets
+/// them (a tag's own list keeps no such order).
+pub(super) fn eval_selector_str(lua: &Lua, root: Ref, raw: &[u8], tree_order: bool) -> mlua::Result<Table> {
     if raw.iter().all(|b| b.is_ascii_whitespace()) {
         return lua.create_table();
     }
@@ -1080,7 +1082,31 @@ pub(super) fn eval_selector_str(lua: &Lua, root: Ref, raw: &[u8]) -> mlua::Resul
             }
         }
     }
+    if tree_order && matched.len() > 1 {
+        matched = in_tree_order(lua, root, matched)?;
+    }
     list(lua, matched)
+}
+
+/// `refs` (all under `root`) in pre-order of `root`'s tree.
+fn in_tree_order(lua: &Lua, root: Ref, refs: Vec<Ref>) -> mlua::Result<Vec<Ref>> {
+    let mut want: FxHashSet<Ref> = refs.into_iter().collect();
+    let mut out = Vec::with_capacity(want.len());
+    let w = world(lua)?;
+    let d = w.d();
+    let mut stack: Vec<Ref> = d.dom.get_by_ref(root).map(|i| i.children().iter().rev().copied().collect()).unwrap_or_default();
+    while let Some(r) = stack.pop() {
+        if want.remove(&r) {
+            out.push(r);
+            if want.is_empty() {
+                break;
+            }
+        }
+        if let Some(i) = d.dom.get_by_ref(r) {
+            stack.extend(i.children().iter().rev().copied());
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn matches_one_str(lua: &Lua, root: Ref, raw: &[u8], target: Ref) -> mlua::Result<bool> {

@@ -915,8 +915,10 @@ local col_order = {}
 local col_next_id = 0
 local col_callbacks = { OnAdded = true, OnRemoved = true, OnChanged = true, OnItemAdded = true, OnItemRemoved = true }
 
-local function col_compute(entry)
-	local order = rs.query_eval(entry.root, entry.query)
+-- (`first`: a new collection's members in tree order, as its first OnAdded
+-- calls come: REE collection_changed "after assigning OnAdded(A) OnAdded(B)")
+local function col_compute(entry, first)
+	local order = rs.query_eval(entry.root, entry.query, first)
 	local members = {}
 	for _, inst in order do
 		members[inst] = true
@@ -1140,7 +1142,7 @@ function M.CreateCollection(self, ...)
 		cbs = {},
 		handle = nil,
 	}
-	local members, order = col_compute(entry)
+	local members, order = col_compute(entry, true)
 	entry.members = members
 	entry.order = order
 	local mt = {}

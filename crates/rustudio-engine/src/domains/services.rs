@@ -4354,11 +4354,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     rs.set(
         "query_eval",
-        lua.create_function(|lua, (root, q): (Value, mlua::LuaString)| {
+        lua.create_function(|lua, (root, q, tree_order): (Value, mlua::LuaString, Option<bool>)| {
             let Some(r) = opt_inst(&root) else {
                 return Ok(lua.create_table()?);
             };
-            query::eval_selector_str(lua, r, &q.as_bytes())
+            query::eval_selector_str(lua, r, &q.as_bytes(), tree_order.unwrap_or(false))
         })?,
     )?;
     rs.set(
