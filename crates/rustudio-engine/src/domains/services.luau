@@ -302,7 +302,15 @@ function logger_methods.GetPropertyChangedSignal(self, ...)
 	local prop = ...
 	if prop == nil then fail("Argument 1 missing or nil") end
 	if not logger_props[prop] then fail(tostring(prop) .. " is not a valid property name.") end
-	return logger_new_signal(prop .. "Changed")
+	-- Each call is a new signal, == (not rawequal) to the last one for the same property
+	-- (REE tools/parity/expected/logger_members.txt `GetPropertyChangedSignal`).
+	st.prop_signals = st.prop_signals or {}
+	local data = st.prop_signals[prop]
+	if not data then
+		data = { handlers = {}, waiters = {}, __name = prop .. "Changed" }
+		st.prop_signals[prop] = data
+	end
+	return rs.make_signal(data, logger_sig_mt)
 end
 
 local function logger_member(st, key)
@@ -319,8 +327,8 @@ local function logger_member(st, key)
 end
 
 new_logger = function(name, parent)
-	local proxy = newproxy(true)
-	local mt = getmetatable(proxy)
+	local mt = {}
+	local proxy = rs.typed_object(mt)
 	mt.__type = "Object"
 	mt.__tostring = function() return "Logger" end
 	mt.__metatable = "The metatable is locked"
@@ -1087,8 +1095,8 @@ function M.CreateCollection(self, ...)
 	local members, order = col_compute(entry)
 	entry.members = members
 	entry.order = order
-	local handle = newproxy(true)
-	local mt = getmetatable(handle)
+	local mt = {}
+	local handle = rs.typed_object(mt)
 	mt.__type = "CollectionHandle"
 	mt.__tostring = function() return "Collection" end
 	mt.__metatable = "The metatable is locked"

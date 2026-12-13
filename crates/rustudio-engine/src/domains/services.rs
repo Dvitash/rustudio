@@ -4177,6 +4177,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // A plain userdata carrying the metatable it is given: typeof reads its
+    // `__type` ("Object" for a Logger, "CollectionHandle"), which Luau ignores
+    // on a newproxy (REE tools/parity/expected/logger_members.txt `root:`,
+    // collection_handles.txt `type`).
+    rs.set(
+        "typed_object",
+        lua.create_function(|lua, mt: Table| unsafe {
+            lua.exec_raw::<Value>(mt, |l| {
+                mlua::ffi::lua_newuserdata(l, 0);
+                mlua::ffi::lua_insert(l, 1);
+                mlua::ffi::lua_setmetatable(l, 1);
+            })
+        })?,
+    )?;
     rs.set(
         "create_logger",
         lua.create_function(|lua, (name, path): (String, String)| {
