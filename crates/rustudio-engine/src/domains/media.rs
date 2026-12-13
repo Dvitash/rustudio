@@ -2559,7 +2559,9 @@ fn get_curve(lua: &Lua, r: Ref, angle: bool) -> mlua::Result<MultiValue> {
 
 fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
     let angle = name == "SetAngleAttenuation";
-    let max_pts = if angle { 180 } else { 400 };
+    // (at most 400 entries in either curve, counted as given: REE
+    // audio_attenuation "size 401 false false")
+    const MAX_POINTS: usize = 400;
     // Studio takes a non-table silently.
     let Value::Table(t) = arg(args, 1) else { return Ok(MultiValue::new()) };
     let parse_num = |v: &Value| -> Option<f64> {
@@ -2570,12 +2572,13 @@ fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> m
             _ => None,
         }
     };
-    let mut pts: Vec<(f32, f32)> = Vec::new();
+    // (written key, clamped key, value)
+    let mut given: Vec<(f64, f32, f32)> = Vec::new();
     for pair in t.pairs::<Value, Value>() {
         let (k, v) = pair?;
         let k = parse_num(&k).ok_or_else(|| rt_err(format!("{class}:{name}: numeric key expected.")))?;
         let v = parse_num(&v).ok_or_else(|| rt_err(format!("{class}:{name}: numeric value expected.")))?;
-        let k = if k.is_nan() {
+        let key = if k.is_nan() {
             0.0f32
         } else if angle {
             (k as f32).clamp(0.0, 180.0)
@@ -2585,11 +2588,20 @@ fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &MultiValue) -> m
             (k as f32).clamp(0.0, f32::MAX)
         };
         let v = if v.is_nan() { 0.0f32 } else { (v as f32).clamp(0.0, 1.0) };
-        pts.retain(|p| p.0 != k);
-        pts.push((k, v));
+        given.push((if k.is_nan() { 0.0 } else { k }, key, v));
     }
-    if pts.len() > max_pts {
+    if given.len() > MAX_POINTS {
         return Err(rt_err(format!("{class}:{name} called with too many points")));
+    }
+    // Keys clamped together keep the value of the largest written one (REE
+    // audio_attenuation "three past 180 180=0.2", "two negatives 0=0.2").
+    given.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(given.len());
+    for (_, k, v) in given {
+        match pts.iter_mut().find(|p| p.0 == k) {
+            Some(p) => p.1 = v,
+            None => pts.push((k, v)),
+        }
     }
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Into the instance (saved with the place, replicated), without a
