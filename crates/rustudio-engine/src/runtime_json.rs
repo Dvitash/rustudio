@@ -516,10 +516,6 @@ impl Parser<'_> {
         if value.is_infinite() {
             return None;
         }
-        // Studio's JSON conversion underflows subnormal doubles to signed zero.
-        if value.is_subnormal() {
-            return Some(Json::Number(0.0_f64.copysign(value)));
-        }
         Some(Json::Number(if integer && value == 0.0 { 0.0 } else { value }))
     }
 

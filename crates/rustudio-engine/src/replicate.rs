@@ -250,10 +250,8 @@ fn wire_prop_variant(class: &str, prop: &str, v: Variant) -> Variant {
         Variant::Attributes(mut attrs) => {
             let mut updates: Vec<(String, Variant)> = Vec::new();
             for (k, av) in attrs.iter() {
-                match av {
-                    Variant::CFrame(cf) => updates.push((k.clone(), Variant::CFrame(replicated_cframe(cf, true)))),
-                    Variant::Float64(n) if n.is_subnormal() => updates.push((k.clone(), Variant::Float64(0.0_f64.copysign(*n)))),
-                    _ => {}
+                if let Variant::CFrame(cf) = av {
+                    updates.push((k.clone(), Variant::CFrame(replicated_cframe(cf, true))));
                 }
             }
             for (k, av) in updates {
@@ -275,9 +273,6 @@ fn flush_sub_f32(x: f32) -> f32 {
 pub fn wire_xfer(args: &mut [crate::runtime::Xfer]) {
     for a in args.iter_mut() {
         match a {
-            crate::runtime::Xfer::Num(n) if n.is_subnormal() => {
-                *n = 0.0_f64.copysign(*n);
-            }
             crate::runtime::Xfer::V3(v) => {
                 v.x = flush_sub_f32(v.x);
                 v.y = flush_sub_f32(v.y);
@@ -2104,7 +2099,6 @@ fn apply_op(
             let val = match inst.properties.get(&ustr("Attributes")) {
                 Some(Variant::Attributes(a)) => a.get(name.as_str()).cloned().map(|v| match v {
                     Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(&cf, true)),
-                    Variant::Float64(n) if n.is_subnormal() => Variant::Float64(0.0_f64.copysign(n)),
                     Variant::Ref(t) => attribute_ref(map, t),
                     other => other,
                 }),

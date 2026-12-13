@@ -19041,7 +19041,8 @@ mod tests {
     }
 
     #[test]
-    fn json_decode_preserves_normal_numbers_and_flushes_underflow() {
+    fn json_decode_keeps_subnormal_numbers() {
+        // (REE float_flush "json 0000000000000001 000012688B70E62B")
         let out = run(r#"
             local t = game:GetService('HttpService'):JSONDecode('[5e-324,-1e-310,2.2250738585072014e-308]')
             assert(t[1] == 0 and 1/t[2] == -math.huge and t[3] > 0)
