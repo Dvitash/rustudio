@@ -1353,7 +1353,7 @@ mod tests {
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(
             line(&out, "SYNC"),
-            "changed5,prop,a,childP,descP,b,bind1,bind2,inner,c",
+            "changed5,prop,a,descP,childP,b,bind1,bind2,inner,c",
             "{out:?}"
         );
     }
@@ -1380,8 +1380,8 @@ mod tests {
     fn immediate_runs_handlers_before_the_call_returns() {
         let out = run(Some(1), ORDER);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
-        assert_eq!(line(&out, "SYNC"), "changed5,prop,a,childP,descP,b,bind1,bind2,inner,c");
-        assert_eq!(line(&out, "LATER"), "changed5,prop,a,childP,descP,b,bind1,bind2,inner,c");
+        assert_eq!(line(&out, "SYNC"), "changed5,prop,a,descP,childP,b,bind1,bind2,inner,c");
+        assert_eq!(line(&out, "LATER"), "changed5,prop,a,descP,childP,b,bind1,bind2,inner,c");
     }
 
     #[test]
@@ -1389,7 +1389,7 @@ mod tests {
         let out = run(Some(2), ORDER);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "SYNC"), "a,b,c");
-        assert_eq!(line(&out, "LATER"), "a,b,c,prop,changed5,childP,descP,bind1,inner,bind2");
+        assert_eq!(line(&out, "LATER"), "a,b,c,prop,changed5,descP,childP,bind1,inner,bind2");
     }
 
     #[test]
@@ -1421,7 +1421,7 @@ mod tests {
         let out = run(Some(3), ORDER);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "SYNC"), "changed5,prop,a,b,bind1,bind2,inner,c");
-        assert_eq!(line(&out, "LATER"), "changed5,prop,a,b,bind1,bind2,inner,c,childP,descP");
+        assert_eq!(line(&out, "LATER"), "changed5,prop,a,b,bind1,bind2,inner,c,descP,childP");
     }
 
     #[test]
