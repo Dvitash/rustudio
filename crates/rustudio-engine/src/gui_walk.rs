@@ -500,6 +500,20 @@ fn content_local(d: &Document, r: Ref, own: egui::Vec2) -> Option<(egui::Vec2, e
     (w >= 0.0 && h >= 0.0).then(|| (egui::vec2(left, top), egui::vec2(w, h)))
 }
 
+/// A UIListLayout `lay` laying out `items` with none of its flex settings
+/// (Wraps, HorizontalFlex, VerticalFlex, ItemLineAlignment) and items sized
+/// by their own Size alone (no AutomaticSize, size or aspect constraint,
+/// UIScale or UIFlexItem): `Walk::place_children` lays those out exactly in
+/// float32 local units.
+fn simple_list(d: &Document, lay: Ref, items: &[Ref]) -> bool {
+    !boolp(d, lay, "Wraps", false)
+        && ["HorizontalFlex", "VerticalFlex", "ItemLineAlignment"].iter().all(|p| enum_u32(eff_prop(d, lay, p)).unwrap_or(0) == 0)
+        && items.iter().all(|k| {
+            enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) == 0
+                && ["UISizeConstraint", "UIAspectRatioConstraint", "UIScale", "UIFlexItem"].iter().all(|c| child_of_class(d, *k, c).is_none())
+        })
+}
+
 /// Roblox multiline text height: `LineHeight` scales the spacing between lines
 /// only, not the final line's height (`(rows - 1) * size * line_height + size`).
 pub(super) fn text_rows_height(rows: usize, size: f32, line_height: f32) -> f32 {
@@ -1601,6 +1615,69 @@ impl Walk<'_, '_> {
                     } else {
                         [total_main, slot_h]
                     }
+                };
+                let lay_box = GuiBox { size: acs, ..Default::default() };
+                self.gui.layout.insert(lay, lay_box);
+                self.boxes.push((lay, lay_box));
+            } else if let Some(b) = basis.filter(|_| Some(lay) == list_layout && simple_list(d, lay, &order)) {
+                // A plain list (no flex, wrapping or line alignment, items of
+                // their own Size) with the container's content carried in local
+                // units: laid out there in float32 as a Roblox 0.747 client does
+                // (RUR fixtures/layout-f32-lists.luau, -lists2; r-engine
+                // gui/layout/pass.rs `list_layout`, the reference the
+                // Anime-Vanguards r-interface project measured): the gap
+                // f32(f32(Padding.Scale × main) + Offset), the content where the
+                // last item ends walked item by item, the block centred at
+                // f32(f32(main − content) × 0.5), an item at f32(start + cursor)
+                // with the cursor f32(f32(cursor + size) + gap), and one line
+                // aligned across in one step, f32(f32(cross − size) × 0.5).
+                let pad = udim(d, lay, "Padding");
+                let (main, cross) = if vertical { (b.y, b.x) } else { (b.x, b.y) };
+                let gap = pad[0] * main + pad[1];
+                let sizes: Vec<egui::Vec2> = order
+                    .iter()
+                    .map(|k| {
+                        self.gui.walk_kids.push(*k);
+                        self.own_size_signed(*k, Rect::from_min_size(Pos2::ZERO, b), 1.0, 0).max(egui::Vec2::ZERO)
+                    })
+                    .collect();
+                let along = |s: egui::Vec2| if vertical { s.y } else { s.x };
+                let across = |s: egui::Vec2| if vertical { s.x } else { s.y };
+                let mut used = 0.0f32;
+                let mut thick = 0.0f32;
+                for (i, s) in sizes.iter().enumerate() {
+                    if i > 0 {
+                        used += gap;
+                    }
+                    used += along(*s);
+                    thick = thick.max(across(*s));
+                }
+                let (main_align, cross_align) = if vertical { (valign, halign) } else { (halign, valign) };
+                let start = match main_align {
+                    0 => (main - used) * 0.5,
+                    2 => main - used,
+                    _ => 0.0,
+                };
+                let mut cursor = 0.0f32;
+                for (k, s) in order.iter().zip(&sizes) {
+                    let main_at = start + cursor;
+                    let cross_at = match cross_align {
+                        0 => (cross - across(*s)) * 0.5,
+                        2 => cross - across(*s),
+                        _ => 0.0,
+                    };
+                    let local = if vertical { egui::vec2(cross_at, main_at) } else { egui::vec2(main_at, cross_at) };
+                    let size = *s * scale;
+                    placed.insert(*k, Rect::from_min_size(Pos2::new(content.min.x + local.x * scale, content.min.y + local.y * scale), size));
+                    self.gui.laid_sizes.insert(*k, size);
+                    cursor = (cursor + along(*s)) + gap;
+                }
+                let acs = if order.is_empty() {
+                    [0.0, 0.0]
+                } else if vertical {
+                    [thick * scale, used * scale]
+                } else {
+                    [used * scale, thick * scale]
                 };
                 let lay_box = GuiBox { size: acs, ..Default::default() };
                 self.gui.layout.insert(lay, lay_box);

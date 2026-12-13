@@ -6196,7 +6196,9 @@ pub(crate) fn layout_slots(
         abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: parent, rec: Vec::new(),
         replaying: 0, table_cells: HashMap::new(),
     };
-    let slots = walk.place_children(parent, rect, scale, true, None);
+    // (at scale 1 the content's size is its local size: lists and grids are
+    // laid out in float32 in it as the walk lays them out, `place_children`)
+    let slots = walk.place_children(parent, rect, scale, true, (scale == 1.0).then_some(rect.size()));
     (slots, walk.boxes)
 }
 
