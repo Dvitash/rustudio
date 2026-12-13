@@ -452,7 +452,6 @@ pub struct Media {
     /// (emitter, listener) → the L/R gains the last block ended on.
     pans: HashMap<(Ref, Ref), (f32, f32)>,
     access: HashMap<Ref, Vec<i64>>,
-    mixer_time: f64,
     carry: f64,
     actions: Vec<Action>,
     next_action: i64,
@@ -491,10 +490,9 @@ impl Default for Media {
             readers: HashMap::new(),
             pans: HashMap::new(),
             access: HashMap::new(),
-            mixer_time: 0.0,
             carry: 0.0,
             actions: Vec::new(),
-            next_action: 1,
+            next_action: 0,
             sound_assets: HashMap::new(),
             sound_loads: HashMap::new(),
             loudness_loads: HashMap::new(),
@@ -1113,7 +1111,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         "GetUserIdAccessList" if class == "AudioDeviceInput" => get_access(lua, this),
         "SetUserIdAccessList" if class == "AudioDeviceInput" => set_access(lua, this, args),
         "GetMixerTime" if class == "SoundService" => {
-            media(lua).map(|m| one(Value::Number(m.mixer_time)))
+            mixer_now(lua).map(|t| one(Value::Number(t)))
         }
         // Studio (2026-11, game and command bar alike).
         "SetInputDevice" if class == "SoundService" => Err(rt_err(
@@ -2362,15 +2360,36 @@ fn player_play(lua: &Lua, r: Ref, play: bool, args: &MultiValue) -> mlua::Result
         }
     }
     ensure_player(lua, r)?;
+    // A time ahead on the mixer clock takes an action id (one count a
+    // session, from 0) and Cancel can take it back; a Play plays from the
+    // call all the same, a Stop waits for its time. A time not ahead acts
+    // now and takes no id (REE audio_mixer "play ahead true 0 true",
+    // "played from the call true true", "play past ok nil true").
     if let Some(at) = crate::ltypes::num(&arg(args, 1)) {
-        let mut m = media(lua)?;
-        let id = m.next_action;
-        m.next_action += 1;
-        m.actions.push(Action { id, target: r, play, at });
-        return Ok(one(crate::lua_int(id)));
+        if at > mixer_now(lua)? {
+            if play {
+                set_playing(lua, r, true)?;
+            }
+            let mut m = media(lua)?;
+            let id = m.next_action;
+            m.next_action += 1;
+            m.actions.push(Action { id, target: r, play, at });
+            return Ok(one(crate::lua_int(id)));
+        }
     }
     set_playing(lua, r, play)?;
     Ok(one(Value::Nil))
+}
+
+/// SoundService:GetMixerTime: the mixer's clock in whole 1,024-sample blocks
+/// at 48 kHz, less 2^32. It reads the clock os.clock does, so it moves
+/// within a frame, with a script's time on the simulated clock (REE
+/// audio_mixer "seconds in 0..1e6 true", "by whole blocks true", "moves
+/// within a frame true").
+fn mixer_now(lua: &Lua) -> mlua::Result<f64> {
+    const BLOCK: f64 = 1024.0 / 48000.0;
+    let secs: f64 = lua.globals().get::<Table>("os")?.get::<Function>("clock")?.call(())?;
+    Ok((secs / BLOCK).floor() * BLOCK - 4_294_967_296.0)
 }
 
 fn cancel(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
@@ -2966,10 +2985,11 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     // Scheduled Play / Stop (atTime on the mixer clock).
-    let due: Vec<Action> = {
+    let due: Vec<Action> = if media(lua)?.actions.is_empty() {
+        Vec::new()
+    } else {
+        let t = mixer_now(lua)?;
         let mut m = media(lua)?;
-        m.mixer_time += dt;
-        let t = m.mixer_time;
         let (due, keep): (Vec<Action>, Vec<Action>) = std::mem::take(&mut m.actions).into_iter().partition(|a| a.at <= t);
         m.actions = keep;
         due
