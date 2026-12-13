@@ -173,6 +173,144 @@ fn senses_ladder(s: State) -> bool {
     matches!(s, State::Running | State::Freefall | State::Climbing)
 }
 
+impl HumDyn {
+    /// The per-frame sensors, state machine and force controller shared by
+    /// live Play and Aurora prediction. No replication or gameplay events.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn drive(
+        &mut self,
+        physics: &mut Physics,
+        doc: &Document,
+        model: Ref,
+        root: Ref,
+        shape: rustudio_physics::physics::HumShape,
+        own: &HashSet<Ref>,
+        states_off: &HashSet<String>,
+        forced_req: Option<String>,
+        requires_neck: bool,
+        ladder_hit: &mut Option<Vec3>,
+        ladder_wait: &mut u8,
+        mut inp: FrameIn,
+    ) -> Option<(State, State)> {
+        let root_xf = Xform { pos: inp.root_pos, rot: inp.root_rot };
+        let rot = glam::Quat::from_mat3(&root_xf.rot);
+        let head_y = inp.scale;
+        let found_neck = if requires_neck {
+            rustudio_engine::runtime::domains::anim::find_neck_joint(doc, model, !shape.r6, self.neck_joint)
+        } else {
+            None
+        };
+        let has_neck = found_neck.is_some();
+        let no_neck = requires_neck && self.had_neck && !has_neck;
+        self.had_neck = has_neck;
+        self.neck_joint = found_neck;
+        // Sensors (Studio, per frame): the floor rays, the ladder.
+        let state = self.hum.state;
+        let sensors = rustudio_core::bench::scope("hum_sensors");
+        let floor: Option<(Floor, Option<Ref>)> = if senses_floor(state) {
+            physics.humanoid_floor(doc, model, root_xf.pos, rot, &shape, self.had_floor, own)
+        } else {
+            None
+        };
+        self.had_floor = floor.is_some();
+        self.floor_part = floor.and_then(|f| f.1);
+        if rustudio_physics::physics::hum_debug() {
+            eprintln!("HUMFRAME root={:.4},{:.4},{:.4} floor={:?}", root_xf.pos.x, root_xf.pos.y, root_xf.pos.z, floor.map(|f| (f.0.y, f.0.normal, f.0.point)));
+        }
+        let facing = -root_xf.rot.z_axis;
+        let facing = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
+        if !senses_ladder(state) {
+            *ladder_wait = 0;
+        } else if *ladder_wait > 0 {
+            *ladder_wait -= 1;
+        } else {
+            *ladder_hit = physics.ladder_normal_scaled(
+                doc,
+                root_xf.pos,
+                facing,
+                shape.hip + shape.root_size.y * 0.5,
+                (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * head_y,
+                own,
+            );
+            *ladder_wait = ladder_interval(state);
+            if rustudio_physics::physics::hum_debug() && ladder_hit.is_some() {
+                eprintln!("HUMLADDER root={:.3},{:.3},{:.3} facing={:?} height={:.3} reach={:.3} -> {:?}", root_xf.pos.x, root_xf.pos.y, root_xf.pos.z, facing, shape.hip + shape.root_size.y * 0.5, (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * head_y, *ladder_hit);
+            }
+        }
+        let ladder = senses_ladder(state) && ladder_hit.is_some() && !states_off.contains("Climbing");
+        let (in_water, submerged) = if states_off.contains("Swimming") {
+            (false, false)
+        } else {
+            physics.humanoid_water_state(root_xf.pos, root_xf.rot, shape.root_size)
+        };
+        drop(sensors);
+        inp.floor = floor.map(|f| f.0);
+        inp.ladder = ladder;
+        inp.in_water = in_water;
+        inp.submerged = submerged;
+        inp.no_neck = no_neck;
+        let controller = rustudio_core::bench::scope("hum_controller");
+        // A forced state (ChangeState) replaces this frame's transition.
+        // Dead too: Roblox queues any state for the state machine, whose
+        // next step enters it, and entering Dead is where the owner resets
+        // the character [verified: matches Roblox]. A game's reset button
+        // calls ChangeState(Dead).
+        let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
+        let change = match forced {
+            Some(State::Dead) => Some((self.hum.state, State::Dead)),
+            Some(st) => {
+                // ChangeState swaps the state when it is called; the frame's
+                // step then runs on the new state (its update, Studio).
+                let forced = self.hum.force_state(st, &inp);
+                let o = self.hum.frame_enabled(&inp, |s| !states_off.contains(s.enum_name()));
+                match (forced, o.changed) {
+                    (Some((from, _)), Some((_, to))) => Some((from, to)),
+                    (f, c) => f.or(c),
+                }
+            }
+            None => self.hum.frame_enabled(&inp, |s| !states_off.contains(s.enum_name())).changed,
+        };
+        drop(controller);
+        // The timestep arbiter answers for the state this
+        // frame ends up in and for this frame's targets (H..0x3c0,
+        // written by Studio before the state step). Measured in Studio:
+        // the frame PlatformStand begins falls 10·g·h² in 4 ticks (a level-2
+        // pair: 12·g·h²), a take-off frame's ticks are single ones, and a
+        // 180° turn (target 8π > 17 rad/s) is at level 1 from its first tick
+        // (probe T3_turn180_cap10: yaw −1.5283 after 16 ticks; level 2 for
+        // that frame gives −1.5675).
+        let level = match physics.humanoid_body(model) {
+            Some(b) => self.hum.level(
+                &b,
+                physics.floor_static(self.floor_part),
+                physics.humanoid_touching_moving(model),
+                inp.camera_relative.is_some() && inp.auto_rotate,
+            ),
+            None => 1,
+        };
+        let ceiling = self.hum.state == State::Jumping && {
+            let head = doc.find_named(model, "Head").and_then(|h| rustudio_render::scene::vec3_of(doc.prop(h, "Size"))).map(|v| v.y);
+            physics.jump_ceiling(root_xf.pos, rot, shape.root_size, head, own)
+        };
+        let step = StepIn {
+            floor: floor.map(|f| f.0),
+            full_hip: inp.full_hip,
+            cos_max_slope: inp.cos_max_slope,
+            ladder,
+            jump_velocity: inp.jump_velocity,
+            accel_scale: 1.0,
+            ceiling,
+        };
+        let state_after = self.hum.state;
+        let ctl = HumCtl { hum: self.hum.clone(), step, floor_part: self.floor_part, hrp: root, last: Default::default(), level };
+        physics.set_humanoid_ctl(model, Some(ctl));
+        // Freefall's contact friction rule: Head and RootPart.
+        let air_parts: Vec<Ref> = [doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
+        physics.humanoid_air_friction(model, &air_parts, state_after == State::Freefall);
+        change
+    }
+}
+
 impl Game {
     /// The Lua side of the frame before the world steps (Studio's order):
     /// PreAnimation, then (after stepHumanoid, `hum_pre`) the Animator,
@@ -297,10 +435,12 @@ impl Game {
         // values). Callers clear movers once per frame
         // (`clear_client_movers`) when stepping multiple clients.
         if let (Some(cd), Some(mc)) = (s.other_doc.as_ref(), model_c) {
-            let mut owned = rustudio_engine::runtime::domains::world::part::player_owned_roots_of(self.doc.id, s.player);
+            let grouped = s.server.as_mut().and_then(|x| x.world.as_mut())
+                .map(|w| w.network_owners.mover_roots(s.player, cd, &s.map)).unwrap_or_default();
+            let mut owned = Vec::new();
             owned.extend(s.character.as_ref().and_then(|c| c.seat));
             owned.extend(s.physics.owned().iter().copied());
-            s.physics.add_owned_movers(cd, &s.map.s2c, &s.map.c2s, &owned);
+            s.physics.add_grouped_movers(cd, &s.map.s2c, &s.map.c2s, &grouped, &owned);
             s.physics.owned_joint_edits(&self.doc, cd, &s.map.s2c, &s.map.c2s);
             s.physics.set_client_movers(cd, &s.map.c2s, mc);
         }
@@ -736,7 +876,7 @@ impl Game {
         };
         let max_slope = self.owned_humanoid_f32(humanoid, "MaxSlopeAngle", mech::MAX_SLOPE_DEG);
         let (move_dir, auto_rotate) = self.client_move_request(humanoid);
-        let (target, jump_req, at) = self
+        let (target, mut jump_req, at) = self
             .play
             .as_mut()
             .map(|s| {
@@ -747,6 +887,18 @@ impl Game {
                 )
             })
             .unwrap_or((None, false, Vec3::ZERO));
+        // Under Server Authority, `Humanoid.Jump` is a boolean property driven
+        // on the server (Studio 0.750: `RBX::Humanoid::setJumpInternal` at
+        //; PlayerModule's `ControlModule:ProcessInputs` runs in
+        // `BindToAnimation` before `stepHumanoid` and writes
+        // `humanoid.Jump = jumpTrigger or false`). If `Humanoid.Jump` on the
+        // authoritative server Document was overwritten to `false` before
+        // `hum_pre`, clear the latched jump request.
+        if self.play.as_ref().is_some_and(|s| s.authority.server)
+            && matches!(self.doc.prop(humanoid, "Jump"), Some(Variant::Bool(false)))
+        {
+            jump_req = false;
+        }
         // The client's Humanoid Jump goes to the server (JumpReplicate) with
         // each set: this step's request stands for it (`replicate_owner_props`).
         if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
@@ -966,55 +1118,6 @@ impl Game {
         if let Some(c) = s.physics.humanoid_ctl(model) {
             hd.hum = c.hum.clone();
         }
-        let found_neck = if requires_neck {
-            rustudio_engine::runtime::domains::anim::find_neck_joint(doc, model, !ch.shape.r6, hd.neck_joint)
-        } else {
-            None
-        };
-        let has_neck = found_neck.is_some();
-        let no_neck = requires_neck && hd.had_neck && !has_neck;
-        hd.had_neck = has_neck;
-        hd.neck_joint = found_neck;
-        // Sensors (Studio, per frame): the floor rays, the ladder.
-        let state = hd.hum.state;
-        let sensors = rustudio_core::bench::scope("hum_sensors");
-        let floor: Option<(Floor, Option<Ref>)> = if senses_floor(state) {
-            s.physics.humanoid_floor(doc, model, root_xf.pos, rot, &shape, hd.had_floor, &own)
-        } else {
-            None
-        };
-        hd.had_floor = floor.is_some();
-        hd.floor_part = floor.and_then(|f| f.1);
-        if rustudio_physics::physics::hum_debug() {
-            eprintln!("HUMFRAME root={:.4},{:.4},{:.4} floor={:?}", root_xf.pos.x, root_xf.pos.y, root_xf.pos.z, floor.map(|f| (f.0.y, f.0.normal, f.0.point)));
-        }
-        let facing = -root_xf.rot.z_axis;
-        let facing = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
-        if !senses_ladder(state) {
-            ch.ladder_wait = 0;
-        } else if ch.ladder_wait > 0 {
-            ch.ladder_wait -= 1;
-        } else {
-            ch.ladder = s.physics.ladder_normal_scaled(
-                doc,
-                root_xf.pos,
-                facing,
-                shape.hip + shape.root_size.y * 0.5,
-                (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * head_y,
-                &own,
-            );
-            ch.ladder_wait = ladder_interval(state);
-            if rustudio_physics::physics::hum_debug() && ch.ladder.is_some() {
-                eprintln!("HUMLADDER root={:.3},{:.3},{:.3} facing={:?} height={:.3} reach={:.3} -> {:?}", root_xf.pos.x, root_xf.pos.y, root_xf.pos.z, facing, shape.hip + shape.root_size.y * 0.5, (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * head_y, ch.ladder);
-            }
-        }
-        let ladder = senses_ladder(state) && ch.ladder.is_some() && !states_off.contains("Climbing");
-        let (in_water, submerged) = if states_off.contains("Swimming") {
-            (false, false)
-        } else {
-            s.physics.humanoid_water_state(root_xf.pos, root_xf.rot, shape.root_size)
-        };
-        drop(sensors);
         // The full hip: ½ root.Size.Y, R6's longer leg, HipHeight.
         let full_hip = shape.root_size.y * 0.5 + legs + hip_height;
         let inp = FrameIn {
@@ -1031,64 +1134,29 @@ impl Game {
             platform_stand: platform,
             dead: health <= 0.0,
             anchored,
-            floor: floor.map(|f| f.0),
+            floor: None,
             full_hip,
             cos_max_slope: max_slope.to_radians().cos(),
-            ladder,
-            in_water,
-            submerged,
+            ladder: false,
+            in_water: false,
+            submerged: false,
             scale: head_y,
             root_rot: root_xf.rot,
             root_pos: root_xf.pos,
             root_v,
             root_w,
             torso_up: Some(root_xf.rot.y_axis),
-            no_neck,
+            no_neck: false,
         };
         out.active_input = !anchored && health > 0.0 && (mag > 0.0 || jump_req);
-        let controller = rustudio_core::bench::scope("hum_controller");
-        // A forced state (ChangeState) replaces this frame's transition.
-        // Dead too: Roblox queues any state for the state machine, whose
-        // next step enters it, and entering Dead is where the owner resets
-        // the character [verified: matches Roblox]. A game's reset button
-        // calls ChangeState(Dead).
-        let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
-        let change = match forced {
-            Some(State::Dead) => Some((hd.hum.state, State::Dead)),
-            Some(st) => {
-                // ChangeState swaps the state when it is called; the frame's
-                // step then runs on the new state (its update, Studio).
-                let forced = hd.hum.force_state(st, &inp);
-                let o = hd.hum.frame_enabled(&inp, |s| !states_off.contains(s.enum_name()));
-                match (forced, o.changed) {
-                    (Some((from, _)), Some((_, to))) => Some((from, to)),
-                    (f, c) => f.or(c),
-                }
-            }
-            None => hd.hum.frame_enabled(&inp, |s| !states_off.contains(s.enum_name())).changed,
-        };
-        drop(controller);
+        let change = hd.drive(
+            &mut s.physics, doc, model, root, shape, &own, &states_off, forced_req,
+            requires_neck, &mut ch.ladder, &mut ch.ladder_wait, inp,
+        );
         out.state_change = change;
         if change.is_some() {
             out.limbs_off = true;
         }
-        // The timestep arbiter answers for the state this
-        // frame ends up in and for this frame's targets (H..0x3c0,
-        // written by Studio before the state step). Measured in Studio:
-        // the frame PlatformStand begins falls 10·g·h² in 4 ticks (a level-2
-        // pair: 12·g·h²), a take-off frame's ticks are single ones, and a
-        // 180° turn (target 8π > 17 rad/s) is at level 1 from its first tick
-        // (probe T3_turn180_cap10: yaw −1.5283 after 16 ticks; level 2 for
-        // that frame gives −1.5675).
-        let level = match s.physics.humanoid_body(model) {
-            Some(b) => hd.hum.level(
-                &b,
-                s.physics.floor_static(hd.floor_part),
-                s.physics.humanoid_touching_moving(model),
-                camera_relative.is_some() && auto_rotate,
-            ),
-            None => 1,
-        };
         if let Some((_, to)) = change {
             ch.state = to;
             ch.ladder_wait = 0;
@@ -1125,25 +1193,7 @@ impl Game {
                 }
             }
         }
-        let ceiling = hd.hum.state == State::Jumping && {
-            let head = doc.find_named(model, "Head").and_then(|h| rustudio_render::scene::vec3_of(doc.prop(h, "Size"))).map(|v| v.y);
-            s.physics.jump_ceiling(root_xf.pos, rot, shape.root_size, head, &own)
-        };
-        let step = StepIn {
-            floor: floor.map(|f| f.0),
-            full_hip,
-            cos_max_slope: inp.cos_max_slope,
-            ladder,
-            jump_velocity,
-            accel_scale: 1.0,
-            ceiling,
-        };
         let state_after = hd.hum.state;
-        let ctl = HumCtl { hum: hd.hum.clone(), step, floor_part: hd.floor_part, hrp: root, last: Default::default(), level };
-        s.physics.set_humanoid_ctl(model, Some(ctl));
-        // Freefall's contact friction rule: Head and RootPart.
-        let air_parts: Vec<Ref> = [doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
-        s.physics.humanoid_air_friction(model, &air_parts, state_after == State::Freefall);
         // Sitting is a weld into the seat's assembly; so is a weld to a loose
         // part whose assembly the character joins (`weld_hold`).
         s.physics.seat_humanoid(model, hold);
@@ -2835,6 +2885,25 @@ mod script_moves_player_character_tests {
             None
         );
         tick(&mut game, &ctx, 120);
+        // Both sides display the owner's pose, but the idle animation can
+        // be at different times in their Animators. Hold just the shoulder
+        // at the same angle after animation so this tests the joint edit.
+        for side in [Side::Client, Side::Server] {
+            assert_eq!(
+                game.run_luau(side, r#"
+                    local players = game:GetService("Players")
+                    local ch = (players.LocalPlayer or players:GetPlayers()[1]).Character
+                    local j = ch:FindFirstChild("RightShoulder", true)
+                    assert(j, "no RightShoulder")
+                    local frame = j:IsA("Motor6D") and j.C0 or j.Attachment0.CFrame
+                    j:SetAttribute("BeforeShift", frame.Position)
+                    game:GetService("RunService").PreSimulation:Connect(function()
+                        j.Transform = CFrame.Angles(0.25, 0, 0)
+                    end)
+                "#),
+                None
+            );
+        }
         assert_eq!(
             game.run_luau(Side::Server, r#"
                 local ch = game:GetService("Players"):GetPlayers()[1].Character
@@ -2858,6 +2927,8 @@ mod script_moves_player_character_tests {
             else
                 p0, p1, f0, f1 = j.Attachment0.Parent, j.Attachment1.Parent, j.Attachment0.CFrame, j.Attachment1.CFrame
             end
+            local shift = f0.Position - j:GetAttribute("BeforeShift")
+            assert((shift - Vector3.yAxis).Magnitude < 0.001, "shoulder did not move one stud up")
             local want = p0.CFrame * f0 * j.Transform * f1:Inverse()
             local off = (want.Position - p1.Position).Magnitude
             assert(off < 0.15, string.format("RightUpperArm %.3f studs off its moved shoulder", off))

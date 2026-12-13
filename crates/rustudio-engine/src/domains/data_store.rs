@@ -87,7 +87,7 @@ pub(super) fn store_metadata(lua: &Lua, r: rbx_dom_weak::types::Ref, props: &Tab
         };
         let value = match (ty, v) {
             (_, Value::Nil) => continue,
-            (Ty::Int64, Value::Integer(n)) => Variant::Int64(n),
+            (Ty::Int64, Value::Integer(n)) => Variant::Int64(i64::from(n)),
             (Ty::Int64, Value::Number(n)) => Variant::Int64(n as i64),
             (Ty::Str, v @ (Value::String(_) | Value::Integer(_) | Value::Number(_))) => match lua.coerce_string(v)? {
                 Some(s) => Variant::String(s.to_str()?.to_string()),

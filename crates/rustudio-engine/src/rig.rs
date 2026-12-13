@@ -405,51 +405,6 @@ const R6_PARTS: &[PartSpec] = &[
     },
 ];
 
-const R6_JOINTS: &[JointSpec] = &[
-    JointSpec {
-        name: "RootJoint",
-        part0: "HumanoidRootPart",
-        part1: "Torso",
-        at: [0.0, 0.0, 0.0],
-        rig_attachment: None,
-    },
-    JointSpec {
-        name: "Neck",
-        part0: "Torso",
-        part1: "Head",
-        at: [0.0, 1.0, 0.0],
-        rig_attachment: None,
-    },
-    JointSpec {
-        name: "Left Shoulder",
-        part0: "Torso",
-        part1: "Left Arm",
-        at: [-1.5, 0.5, 0.0],
-        rig_attachment: None,
-    },
-    JointSpec {
-        name: "Right Shoulder",
-        part0: "Torso",
-        part1: "Right Arm",
-        at: [1.5, 0.5, 0.0],
-        rig_attachment: None,
-    },
-    JointSpec {
-        name: "Left Hip",
-        part0: "Torso",
-        part1: "Left Leg",
-        at: [-0.5, -1.0, 0.0],
-        rig_attachment: None,
-    },
-    JointSpec {
-        name: "Right Hip",
-        part0: "Torso",
-        part1: "Right Leg",
-        at: [0.5, -1.0, 0.0],
-        rig_attachment: None,
-    },
-];
-
 /// Accessory attachments (documented names) on the default body: (part, name, offset from the part centre).
 const ACCESSORY_ATTACHMENTS: &[(&str, &str, [f32; 3])] = &[
     ("Head", "HatAttachment", [0.0, 0.6, 0.0]),
@@ -519,7 +474,7 @@ pub fn build_default(
     humanoid: InstanceBuilder,
 ) -> InstanceBuilder {
     let (parts, joints) = match rig {
-        RigType::R6 => (R6_PARTS, R6_JOINTS),
+        RigType::R6 => (R6_PARTS, &[] as &[JointSpec]),
         RigType::R15 => (R15_PARTS, R15_JOINTS),
     };
     let s = if rig == RigType::R15 {
@@ -621,14 +576,17 @@ pub fn build_default(
             .with_property("Part1", Variant::Ref(refs[j.part1]))
             .with_property("C0", cf_at(c0))
             .with_property("C1", cf_at(c1));
-        // R15 motors live in Part1; R6 motors in the Torso (RootJoint in the root part).
-        let host = match rig {
-            RigType::R15 => j.part1,
-            RigType::R6 if j.name == "RootJoint" => "HumanoidRootPart",
-            RigType::R6 => "Torso",
-        };
-        if let Some(b) = builders.get_mut(host) {
+        if let Some(b) = builders.get_mut(j.part1) {
             b.add_child(motor);
+        }
+    }
+    // R6 clips store translations and rotations in the classic joint basis.
+    // Use exactly the same pivots as the character.rbxm path, even offline.
+    if rig == RigType::R6 {
+        for &(name, p0, p1, c0, c1) in R6_CLASSIC_JOINTS {
+            if let Some(parent) = builders.get_mut(p0) {
+                parent.add_child(classic_motor(name, refs[p0], refs[p1], c0, c1));
+            }
         }
     }
     let hip_height = match rig {
@@ -713,6 +671,16 @@ const R6_CLASSIC_JOINTS: &[(&str, &str, &str, [f32; 12], [f32; 12])] = &[
         [-0.5, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
     ),
 ];
+
+fn classic_motor(name: &str, a: Ref, b: Ref, c0: [f32; 12], c1: [f32; 12]) -> InstanceBuilder {
+    InstanceBuilder::new("Motor6D")
+        .with_name(name)
+        .with_property("Part0", Variant::Ref(a))
+        .with_property("Part1", Variant::Ref(b))
+        .with_property("C0", cframe12(c0))
+        .with_property("C1", cframe12(c1))
+        .with_property("MaxVelocity", 0.1f32)
+}
 
 fn cframe12(c: [f32; 12]) -> CFrame {
     use rbx_dom_weak::types::Matrix3;
@@ -969,21 +937,7 @@ fn studio_character(
                 let (Some(a), Some(b)) = (dom_child(dom, m, p0), dom_child(dom, m, p1)) else {
                     continue;
                 };
-                let host = if *jn == "RootJoint" {
-                    a
-                } else {
-                    dom_child(dom, m, "Torso").unwrap_or(a)
-                };
-                dom.insert(
-                    host,
-                    InstanceBuilder::new("Motor6D")
-                        .with_name(*jn)
-                        .with_property("Part0", Variant::Ref(a))
-                        .with_property("Part1", Variant::Ref(b))
-                        .with_property("C0", cframe12(*c0))
-                        .with_property("C1", cframe12(*c1))
-                        .with_property("MaxVelocity", 0.1f32),
-                );
+                dom.insert(a, classic_motor(jn, a, b, *c0, *c1));
             }
         }
     }
@@ -2122,6 +2076,21 @@ mod tests {
     }
 
     #[test]
+    fn classic_r6_root_translation_and_yaw_use_the_joint_basis() {
+        let (d, m) = spawn(RigType::R6);
+        let rig = Rig::read(&d, m);
+        let root = rig.joints.iter().find(|j| j.name == "RootJoint").unwrap();
+        let pose = rig.solve(
+            Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            &HashMap::from([(root.motor, Xform { pos: Vec3::Y, rot: Mat3::from_rotation_z(0.8) })]),
+        );
+        let torso = pose.iter().find(|(r, _)| *r == root.part1).unwrap().1;
+        assert!(torso.pos.abs_diff_eq(Vec3::Z, 1e-5));
+        assert!(torso.rot.y_axis.abs_diff_eq(Vec3::Y, 1e-5));
+        assert!(torso.rot.abs_diff_eq(Mat3::from_rotation_y(0.8), 1e-5));
+    }
+
+    #[test]
     fn r6_rig_and_motor_transform() {
         let (d, m) = spawn(RigType::R6);
         let rig = Rig::read(&d, m);
@@ -2523,16 +2492,17 @@ fn humanoid_child(d: &Document, model: Ref) -> Option<Ref> {
     })
 }
 
+pub fn touch_humanoid(d: &Document, limb: Ref) -> Option<Ref> {
+    let model = d.dom.get_by_ref(limb)?.parent();
+    if model.is_none() || d.dom.get_by_ref(model)?.class != "Model" {
+        return None;
+    }
+    humanoid_child(d, model)
+}
+
 pub fn fire_humanoid_touched(rt: &crate::runtime::Runtime, a: Ref, b: Ref) {
     for (limb, other) in [(a, b), (b, a)] {
-        let h = rt.world_mut().and_then(|w| {
-            let d = w.d();
-            let model = d.dom.get_by_ref(limb)?.parent();
-            if model.is_none() || d.dom.get_by_ref(model)?.class != "Model" {
-                return None;
-            }
-            humanoid_child(d, model)
-        });
+        let h = rt.world_mut().and_then(|w| touch_humanoid(w.d(), limb));
         if let Some(h) = h {
             rt.fire(h, "Touched", vec![rt.inst(other), rt.inst(limb)]);
         }

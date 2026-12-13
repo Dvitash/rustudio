@@ -32,6 +32,8 @@ rsync -a \
   --exclude='.trunk-lock' \
   "$DIST_DIR/" "$PKG/dist/"
 
+cp -r "$ROOT/tools/web/services" "$PKG/services"
+cp "$ROOT/scripts/serve-mcp.mjs" "$PKG/scripts/"
 cp "$ROOT/scripts/serve-web.mjs" "$PKG/scripts/"
 cp "$ROOT/scripts/tc-udp-relay.mjs" "$PKG/scripts/"
 cp "$ROOT/scripts/mcp-relay.mjs" "$PKG/scripts/"
@@ -79,6 +81,7 @@ On first launch, `./start.sh` downloads Roblox Studio's built-in content directl
 | :--- | :--- | :--- |
 | `HOSTS` | `127.0.0.1` | Comma-separated bind addresses (`0.0.0.0` for LAN) |
 | `PORT` | `8088` | HTTP / WebSocket listen port |
+| `MCP_EMBEDDED` | `1` | Set to `0` only behind a router sending MCP to a separate `scripts/serve-mcp.mjs` process. See `services/` and the project web guide for the VPS layout. |
 | `STUDIO_PACKS_DIR` | `./studio-packs` | Directory containing `studio-*.pack.gz`, `DataModelPatch.rbxm`, `rbx-assets/` |
 | `TC_RELAY_ALLOWED_ORIGINS` | *(empty)* | Comma-separated allowed `Origin` headers for `/__tc_udp` in production |
 | `TC_RELAY_MAX_PER_IP` | `0` | Max concurrent Team Create sockets per IP (`0` = unlimited) |
@@ -86,6 +89,7 @@ On first launch, `./start.sh` downloads Roblox Studio's built-in content directl
 EOF
 
 # Verify archive contents & scripts before creating the tarball
+node --check "$PKG/scripts/serve-mcp.mjs"
 node --check "$PKG/scripts/serve-web.mjs"
 node --check "$PKG/scripts/tc-udp-relay.mjs"
 node --check "$PKG/scripts/mcp-relay.mjs"

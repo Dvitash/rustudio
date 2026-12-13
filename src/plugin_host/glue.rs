@@ -280,6 +280,16 @@ impl Editor {
         let suffix = if trimmed.lines().count() > 1 { " …" } else { "" };
         self.push_log(Level::System, format!("> {preview}{suffix}"));
 
+        // Studio's Command Bar Run checks byte zero *after* echoing the
+        // original text. Keep the exact wrapper, including Luau comments.
+        let expanded;
+        let code = if let Some(expr) = code.strip_prefix('=') {
+            expanded = format!("print({expr})");
+            expanded.as_str()
+        } else {
+            code
+        };
+
         self.command_eval_seq = self.command_eval_seq.wrapping_add(1);
         let id = (1u64 << 62) | self.command_eval_seq;
 

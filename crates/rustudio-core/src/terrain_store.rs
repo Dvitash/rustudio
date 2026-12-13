@@ -42,6 +42,28 @@ struct Log {
     entries: VecDeque<(u64, [i32; 3])>,
 }
 
+impl Log {
+    fn keys_since(&self, since: u64) -> Option<Vec<[i32; 3]>> {
+        if since < self.floor || since > self.rev {
+            return None;
+        }
+        let first = self.entries.partition_point(|(rev, _)| *rev <= since);
+        let mut keys: Vec<_> = self.entries.range(first..).map(|(_, k)| *k).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        Some(keys)
+    }
+}
+
+/// A consistent SmoothGrid snapshot or a patch against a known revision.
+pub struct Encoded {
+    pub revision: u64,
+    /// None replaces the whole grid. A key with no corresponding chunk
+    /// in the blob removes that chunk from the receiver.
+    pub keys: Option<Vec<[i32; 3]>>,
+    pub bytes: Vec<u8>,
+}
+
 /// One shared grid. Dropping the last handle forgets it: a stand-in naming
 /// it decodes as an error from then on.
 pub struct Shared {
@@ -92,6 +114,22 @@ impl Shared {
         let mut voxels = self.voxels.write().unwrap();
         let keys = voxels.write_raw_boxes(boxes);
         self.log(keys)
+    }
+
+    /// Publish a completed batch of script edits. The caller owns a whole
+    /// grid, but readers only need chunks whose final cell values differ.
+    /// Include removed chunks even when the new grid is entirely empty.
+    pub fn replace(&self, next: Voxels) -> bool {
+        let mut old = self.voxels.write().unwrap();
+        let changed = old.chunk_keys()
+            .filter(|&k| !old.chunk_same_raw(&next, k))
+            .chain(next.chunk_keys().filter(|&k| !old.contains_chunk(k)))
+            .collect::<Vec<_>>();
+        if changed.is_empty() {
+            return false;
+        }
+        *old = next;
+        self.log(changed)
     }
 
     /// Makes chunks `keys` what they are in `src` where `keep` accepts them
@@ -153,18 +191,31 @@ impl Shared {
         if *synced == log.rev {
             return Update::Same;
         }
-        if *synced < log.floor || *synced > log.rev {
-            *copy = voxels.clone();
-            *synced = log.rev;
-            return Update::Whole;
-        }
-        let since = *synced;
-        let first = log.entries.partition_point(|(rev, _)| *rev <= since);
-        let mut keys: Vec<[i32; 3]> = log.entries.range(first..).map(|(_, k)| *k).collect();
-        keys.sort_unstable();
-        keys.dedup();
+        let keys = log.keys_since(*synced);
         *synced = log.rev;
-        Update::Chunks(copy.copy_chunks(&voxels, &keys))
+        drop(log);
+        if let Some(keys) = keys {
+            Update::Chunks(copy.copy_chunks(&voxels, &keys))
+        } else {
+            *copy = voxels.clone();
+            Update::Whole
+        }
+    }
+
+    /// Encode just the changed chunks when the caller still has the base
+    /// revision. Hold the read lock across both the log and the encoder so
+    /// a concurrent write cannot get ahead of the returned revision.
+    pub fn encode_since(&self, synced: Option<u64>) -> Encoded {
+        let voxels = self.voxels.read().unwrap();
+        let log = self.log.lock().unwrap();
+        let revision = log.rev;
+        let keys = synced.and_then(|since| log.keys_since(since));
+        drop(log);
+        let bytes = match &keys {
+            Some(keys) => voxels.encode_chunks(keys),
+            None => voxels.encode(),
+        };
+        Encoded { revision, keys, bytes }
     }
 
     pub fn id(&self) -> u64 {
@@ -344,7 +395,11 @@ mod tests {
         for i in 0..writes {
             shared.write([([i % 32, i / 1024, i / 32 % 32], (rock(), 255, 0))]);
         }
+        let encoded = shared.encode_since(Some(synced));
+        assert!(encoded.keys.is_none());
         assert_eq!(shared.update(&mut copy, &mut synced), Update::Whole);
+        assert_eq!(encoded.revision, synced);
+        assert_eq!(encoded.bytes, copy.encode());
         assert_eq!(copy.count(), writes as usize);
         assert_eq!(synced, shared.snapshot().1);
     }

@@ -1,17 +1,17 @@
 //! Top-level `EditorController` panel assembly (`ui_main.rs`) for Rustudio's
 //! native 1:1 port of Roblox Studio's `AnimationClipEditor`.
 
-use egui::{CursorIcon, Key, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
+use egui::{CursorIcon, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
 
 use crate::anim_editor::constants::{
     SCALE_CONTROLS_PADDING, SCALE_HANDLE_BAR_WIDTH, SCALE_HANDLE_HIT_WIDTH, SCROLL_BAR_SIZE,
     SUMMARY_TRACK_HEIGHT, TICK_FREQUENCY, TIMELINE_HEIGHT, TIMELINE_MIN_WIDTH, TRACK_HEIGHT,
     TRACK_LIST_MIN_WIDTH,
 };
-use crate::anim_editor::model::{clamp_tick, nearest_frame, Tick};
+use crate::anim_editor::model::{clamp_tick, Tick};
 use crate::anim_editor::state::{
     has_multiple_selected_ticks, selection_bounds, ActiveDialog, EditorMode, EditorState,
-    PlayState, ToolMode,
+    PlayState,
 };
 use crate::anim_editor::theme::AceTheme;
 use crate::anim_editor::ui_curve_editor::{fit_curve_view, show_curve_editor};
@@ -73,19 +73,7 @@ pub fn show_animation_editor_panel(
         ui.ctx().request_repaint();
     }
 
-    // Handle keyboard shortcuts when panel is hovered/focused and no text box or modal is active.
-    let panel_hovered = ui
-        .ctx()
-        .pointer_hover_pos()
-        .is_some_and(|p| panel_rect.contains(p));
-    if panel_hovered
-        && !ui.ctx().egui_wants_keyboard_input()
-        && matches!(state.active_dialog, ActiveDialog::None)
-    {
-        if handle_shortcuts(ui.ctx(), state) {
-            result.needs_rig_step = true;
-        }
-    }
+    result.needs_rig_step |= super::shortcuts::panel(ui, panel_rect, state);
 
     let total_w = panel_rect.width().max(1.0);
     let total_h = panel_rect.height().max(1.0);
@@ -251,7 +239,7 @@ pub fn show_animation_editor_panel(
     let wide_top_bar = center_rect.width() >= 250.0;
     let ruler_h = timeline_ruler_height();
 
-    let mut apply_tracklist_action =
+    let apply_tracklist_action =
         |act: crate::anim_editor::ui_tracklist::TrackListAction,
          state: &mut EditorState,
          result: &mut PanelFrameResult| match act {
@@ -478,6 +466,8 @@ pub fn show_animation_editor_panel(
         .show(|ui| {
             let max_menu_h = (ui.ctx().content_rect().height() - 104.0).max(140.0);
             egui::ScrollArea::vertical().max_height(max_menu_h).show(ui, |ui| {
+                result.needs_rig_step |= super::shortcuts::menu(ui, state);
+                ui.separator();
                 show_settings_menu(ui, state);
             });
         });
@@ -593,189 +583,6 @@ fn advance_playback(state: &mut EditorState, dt: f32) -> bool {
         p.advance(from, state.playback.playhead, end_tick, play_state == PlayState::Reverse, wraps);
     }
     true
-}
-
-// ============================================================================
-// Keyboard Shortcuts
-// ============================================================================
-
-fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) -> bool {
-    let mut needs_step = false;
-
-    ctx.input_mut(|i| {
-        let ctrl = i.modifiers.ctrl || i.modifiers.command;
-        let shift = i.modifiers.shift;
-
-        // Space: TogglePlay
-        if i.key_pressed(Key::Space) && !ctrl {
-            if state.playback.play_state == PlayState::Pause {
-                let end_tick = state
-                    .animation_data
-                    .as_ref()
-                    .map(|a| a.metadata.end_tick)
-                    .unwrap_or(0);
-                if end_tick > 0 {
-                    if state.playback.playhead >= end_tick {
-                        state.playback.playhead = 0;
-                    }
-                    state.playback.set_play_state(PlayState::Play);
-                }
-            } else {
-                state.playback.set_play_state(PlayState::Pause);
-            }
-        }
-
-        // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y: Undo / Redo (consume so viewport_dragger
-        // never fires a second undo/redo on the same frame).
-        let redo_shift_z = shift
-            && (i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z)
-                || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Z));
-        let undo_z = !redo_shift_z
-            && (i.consume_key(egui::Modifiers::COMMAND, Key::Z)
-                || i.consume_key(egui::Modifiers::CTRL, Key::Z));
-        let redo_y = !redo_shift_z
-            && !undo_z
-            && (i.consume_key(egui::Modifiers::COMMAND, Key::Y)
-                || i.consume_key(egui::Modifiers::CTRL, Key::Y));
-        if redo_shift_z || redo_y {
-            if crate::anim_editor::history::redo(state) {
-                needs_step = true;
-            }
-        } else if undo_z {
-            if crate::anim_editor::history::undo(state) {
-                needs_step = true;
-            }
-        }
-
-        // Ctrl+C / Ctrl+V / Ctrl+X
-        if ctrl && i.key_pressed(Key::C) {
-            if !state.selected_events.is_empty() {
-                crate::anim_editor::events::copy_selected_events(state);
-            } else {
-                crate::anim_editor::ops::copy_selected_keyframes(state);
-            }
-        }
-        if ctrl && i.key_pressed(Key::X) {
-            if !state.selected_events.is_empty() {
-                crate::anim_editor::events::copy_selected_events(state);
-                crate::anim_editor::events::delete_selected_events(state);
-            } else {
-                crate::anim_editor::ops::copy_selected_keyframes(state);
-                crate::anim_editor::ops::delete_selected_keyframes(state);
-            }
-            needs_step = true;
-        }
-        if ctrl && i.key_pressed(Key::V) {
-            let t = state.playback.playhead;
-            if matches!(
-                state.clipboard,
-                crate::anim_editor::state::Clipboard::Events(_)
-            ) {
-                crate::anim_editor::events::paste_events(state, t);
-            } else {
-                crate::anim_editor::ops::paste_keyframes(state, t);
-            }
-            needs_step = true;
-        }
-
-        // Delete / Backspace
-        if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
-            if !state.selected_events.is_empty() {
-                crate::anim_editor::events::delete_selected_events(state);
-            } else {
-                crate::anim_editor::ops::delete_selected_keyframes(state);
-            }
-            needs_step = true;
-        }
-
-        // Ctrl+A: Select all keyframes
-        if ctrl && i.key_pressed(Key::A) {
-            crate::anim_editor::selection::select_all_keyframes(state);
-        }
-
-        // R: Toggle Rotate / Move tool
-        if i.key_pressed(Key::R) && !ctrl {
-            state.viewport_dragger.tool = match state.viewport_dragger.tool {
-                ToolMode::Rotate => ToolMode::Move,
-                ToolMode::Move => ToolMode::Rotate,
-            };
-        }
-
-        // Ctrl+L: Toggle Local / World space
-        if ctrl && i.key_pressed(Key::L) {
-            state.viewport_dragger.world_space = !state.viewport_dragger.world_space;
-        }
-
-        // K: Add keyframe at playhead for selected tracks
-        if i.key_pressed(Key::K) && !ctrl {
-            let paths = state.selected_tracks.clone();
-            for path in paths {
-                crate::anim_editor::ops::add_keyframe_at_playhead(state, "Root", &path);
-            }
-            needs_step = true;
-        }
-
-        // Left / Right / Shift+Left / Shift+Right
-        let frame_step = (TICK_FREQUENCY / state.frame_rate.max(1) as i32).max(1);
-        if i.key_pressed(Key::ArrowLeft) {
-            if shift {
-                if let Some(prev) = find_adjacent_summary_tick(state, false) {
-                    state.playback.playhead = prev;
-                    needs_step = true;
-                }
-            } else {
-                state.playback.playhead = clamp_tick(nearest_frame(
-                    state.playback.playhead - frame_step,
-                    state.frame_rate,
-                ));
-                needs_step = true;
-            }
-        }
-        if i.key_pressed(Key::ArrowRight) {
-            if shift {
-                if let Some(next) = find_adjacent_summary_tick(state, true) {
-                    state.playback.playhead = next;
-                    needs_step = true;
-                }
-            } else {
-                state.playback.playhead = clamp_tick(nearest_frame(
-                    state.playback.playhead + frame_step,
-                    state.frame_rate,
-                ));
-                needs_step = true;
-            }
-        }
-
-        // Home / End
-        if i.key_pressed(Key::Home) {
-            state.playback.playhead = 0;
-            needs_step = true;
-        }
-        if i.key_pressed(Key::End) {
-            if let Some(anim) = &state.animation_data {
-                state.playback.playhead = anim.metadata.end_tick;
-                needs_step = true;
-            }
-        }
-
-        // F: Fit Curve Editor view
-        if i.key_pressed(Key::F) && !ctrl && state.editor_mode == EditorMode::Curves {
-            fit_curve_view(state);
-        }
-    });
-
-    needs_step
-}
-
-fn find_adjacent_summary_tick(state: &EditorState, forward: bool) -> Option<Tick> {
-    let anim = state.animation_data.as_ref()?;
-    let ticks = anim.get_summary_ticks();
-    let cur = state.playback.playhead;
-    if forward {
-        ticks.into_iter().find(|&t| t > cur)
-    } else {
-        ticks.into_iter().rev().find(|&t| t < cur)
-    }
 }
 
 // ============================================================================

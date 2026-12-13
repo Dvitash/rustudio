@@ -1,6 +1,40 @@
 {
  "version": 1,
  "values": [
+  {"group":"networking","name":"Player transport ping sample interval","value":0.5,"unit":"s","source":"Studio 0.750"},
+  {"group":"streaming","name":"Workspace streaming radius bounds","value":[64,2097088],"unit":"studs","source":"Studio 0.750, target at least minimum"},
+  {"group":"streaming","name":"Absolute limit for occupied focus coordinates","value":1000000,"unit":"studs","source":"Studio 0.750 replication focus tracking"},
+  {"group":"geometry","name":"EditableImage maximum side in experience and Edit","value":[1024,2048],"unit":"pixels","source":"Studio 0.750"},
+  {"group":"geometry","name":"EditableMesh fixed triangle cost with EditableMeshFixedSizeTriangleCost off and on","value":[1024,524],"unit":"bytes","source":"Studio 0.750"},
+  {"group":"geometry","name":"Resizable mesh cost with EditableMeshFixedSizeTriangleCost on","value":10480000,"unit":"bytes","source":"Studio 0.750"},
+  {"group":"geometry","name":"WrapTextureTransfer UV match squared distance","value":9.5367431640625e-7,"source":"Studio 0.750"},
+  {"group":"geometry","name":"WrapTextureTransfer UV tile rounding epsilon","value":1e-6,"source":"Studio 0.750"},
+  {"group":"geometry","name":"WrapTarget raster area epsilon","value":1e-5,"source":"Studio 0.750"},
+  {"group":"physics","name":"Initial simulation radius","value":10,"unit":"studs","source":"Studio 0.750 Player default"},
+  {"group":"physics","name":"Minimum simulation radius adjustment interval","value":1,"unit":"second","source":"Studio 0.750"},
+  {"group":"physics","name":"Stable simulation radius growth factor","value":1.05,"source":"Studio 0.750"},
+  {"group":"physics","name":"Minimum simulation area growth","value":500,"unit":"studs²","source":"Studio 0.750 PhysicsRadiusMinAreaGrowth"},
+  {"group":"physics","name":"Maximum simulation radius","value":1000,"unit":"studs","source":"Studio 0.750 Play measurement"},
+  {"group":"physics","name":"Automatic ownership change buffer","value":0.1,"unit":"seconds","source":"Studio 0.750"},
+  {"group":"animation","name":"Graph parameter send rate","value":15,"unit":"Hz","source":"Studio 0.750 AnimationGraphParamSendRateHz"},
+  {"group":"animation","name":"Graph parameter transport limit","value":16,"unit":"keys","source":"Rustudio bound based on Studio 0.750 AnimGraphMaxParameterCount"},
+  {"group":"animation","name":"Graph update rate threshold","value":300,"unit":"updates","source":"Studio 0.750 AnimationGraphParamRateLimiterAssertAmount"},
+  {"group":"animation","name":"Graph update rate maximum","value":360,"unit":"updates","source":"Studio 0.750 AnimationGraphParamRateLimiterMaxAmount, 1 second decay"},
+  {"group":"animation","name":"R6 IK virtual arm lengths","value":[0.8,0.8],"unit":"studs","source":"Blender R6 upper and lower arm bones"},
+  {"group":"animation","name":"R6 IK hand Y","value":-0.9473,"unit":"studs","source":"Blender R6 arm IK relative to arm centre"},
+  {"group":"animation","name":"R6 IK virtual leg lengths","value":[0.707054,1.198487],"unit":"studs","source":"Blender R6 upper and lower leg bones"},
+  {"group":"animation","name":"R6 IK hip inset","value":0.002006,"unit":"studs","source":"Blender R6 upper leg head"},
+  {"group":"animation","name":"R6 IK foot height","value":0.092733,"unit":"studs","source":"Blender R6 Leg-IKTarget"},
+  {"group":"animation","name":"R6 IK torso pivot","value":-0.822560,"unit":"studs","source":"Blender R6 Torso relative to R6 torso center"},
+  {"group":"animation","name":"R6 IK leg pole YZ offset","value":[-0.029121,-1.518288],"unit":"studs","source":"Blender R6 pole relative to Leg-IKTarget"},
+  {"group":"animation","name":"Clip IK angular factor","value":0.1,"source":"Studio 0.750 clip IK probe"},
+  {"group":"render","name":"Water normal loop travel","value":20,"unit":"studs","source":"Studio 0.750 water normals, 24 intervals over two seconds at speed 10"},
+  {"group":"render","name":"Water wavelength per square root of wave size","value":85,"unit":"studs","source":"Studio 0.750 water waves"},
+  {"group":"render","name":"Water minimum wavelength","value":0.001,"unit":"studs","source":"Studio 0.750 water waves"},
+  {"group":"render","name":"Cloud composite depth","value":1e-7,"source":"Studio 0.750 Vulkan CloudsComp*FS FragDepth, all eight variants"},
+  {"group":"render","name":"Legacy fog maximum end","value":100000,"unit":"studs","source":"Studio 0.750 lighting uniforms"},
+  {"group":"render","name":"Legacy fog minimum span","value":0.1,"unit":"studs","source":"Studio 0.750 lighting uniforms"},
+  {"group":"render","name":"Effect sort bias","value":-0.1,"unit":"studs","source":"Studio 0.750 emitter, BeamNode and TrailNode transparent queue entries"},
   {"group":"gui","name":"UIBlur maximum count","value":10,"source":"Studio 0.750 UIBackdropEffectMax"},
   {"group":"gui","name":"UIBlur area budget","value":1.5,"unit":"screens","source":"Studio 0.750 UIBackdropEffectAreaBudgetScreensX10"},
   {"group":"gui","name":"UIBlur sigma","value":[5,10,20],"unit":"px","source":"Studio 0.750 Gaussian preset"},
@@ -194,7 +228,28 @@
    "group": "tools",
    "value": 0.001,
    "unit": "studs",
-   "estimated": true
+   "source": "Studio Size setter minimum"
+  },
+  {
+   "name": "maximum part size",
+   "group": "tools",
+   "value": 2048,
+   "unit": "studs per axis",
+   "source": "Studio Size setter maximum"
+  },
+  {
+   "name": "truss width and single-truss Scale tool minimum",
+   "group": "tools",
+   "value": 2,
+   "unit": "studs",
+   "source": "Studio truss setter and Scale tool limits"
+  },
+  {
+   "name": "maximum truss length",
+   "group": "tools",
+   "value": 512,
+   "unit": "studs",
+   "source": "Studio truss setter and Scale tool limits"
   },
   {
    "name": "move arrow length",
@@ -1891,6 +1946,13 @@
    "source": "BloomEffect.Threshold default (API dump)"
   },
   {
+   "name": "NavMaxSlopeDeg",
+   "group": "physics",
+   "value": 45.0,
+   "unit": "degrees",
+   "source": "Estimated from a one-stud climb across one stud of horizontal travel"
+  },
+  {
    "name": "ShapecastMaxSize",
    "group": "physics",
    "value": 512.0,
@@ -2566,6 +2628,13 @@
    "value": 1024,
    "unit": "bytes",
    "source": "Studio binary RE: sum of name byte length + 6 + value bytes (bool 1, Vector2int16 2, Color3uint8 3, Int32/Float32/BrickColor/EnumItem 4, Vector3int16 6, Float64/Int64/Vector2/UDim/NumberRange 8, Vector3/Color3 12, UDim2/Rect 16, Font 21, CFrame 49, string 4 + len, ColorSequence 4 + 20n, NumberSequence 4 + 12n)"
+  },
+  {
+   "name": "Aurora server input buffer capacity per player",
+   "group": "server authority",
+   "value": 8,
+   "unit": "frames",
+   "source": "Studio 0.750 multiplies AuroraServerInputBufferSize (4) by AuroraServerInputBufferMaxSizeMultiplier (2) and rejects incoming samples on overflow."
   },
   {
    "name": "Aurora physics misprediction position tolerance",

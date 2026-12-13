@@ -686,6 +686,21 @@ impl Physics {
             refs.retain(|r| self.acts_on_simulated(doc, *r, &mut reads));
             self.joint_reads = reads;
             seen = refs.iter().copied().collect();
+        } else if self.fresh.is_some() && !self.skip.is_empty() {
+            // ClientSim keeps only nearby replicated parts in its world.
+            // A replicated rig still writes Transform and limb CFrames every
+            // frame. With neither end simulated, those marks only rebuild
+            // disabled connectors. Keep the candidates in joint_cons and
+            // recheck both ends on every pass, including ownership changes
+            // with no edit to the joint itself.
+            refs.retain(|&r| {
+                if self.client_omits_connector(doc, r) {
+                    seen.remove(&r);
+                    false
+                } else {
+                    true
+                }
+            });
         }
         // Drop constraints/movers outside Workspace up front (O(depth * |seen|))
         // so off-Workspace items never trigger a Workspace walk or order rebuild.
@@ -953,6 +968,32 @@ impl Physics {
         Some((c0.min(c1), c0.max(c1)))
     }
 
+    fn client_omits_connector(&self, doc: &Document, r: Ref) -> bool {
+        let Some(inst) = doc.dom.get_by_ref(r) else { return false };
+        // apply_joints already registered these pairs for contact filtering.
+        // They never produce a solver connector (studio_desc_kept).
+        if inst.class == "NoCollisionConstraint" {
+            return true;
+        }
+        if !matches!(inst.class.as_str(), "AnimationConstraint" | "BallSocketConstraint") {
+            return false;
+        }
+        if self.hums.owned_movers.contains(&r) {
+            return false;
+        }
+        let mut both_colliders = true;
+        for key in [rustudio_core::ukey!("Attachment0"), rustudio_core::ukey!("Attachment1")] {
+            let Some(Variant::Ref(a)) = inst.properties.get(&key) else { return false };
+            let Some(p) = attachment_part(doc, *a) else { return false };
+            if self.hums.desc_remap.contains_key(&p) || self.body_of(p).is_some() || self.humanoid_body_of(p).is_some() {
+                return false;
+            }
+            both_colliders &= self.parts.contains_key(&p);
+        }
+        // Two fixed neighbours still need the ball socket's contact mask.
+        !both_colliders || inst.class == "AnimationConstraint"
+    }
+
     /// Whether a constraint or mover can act on something this world simulates:
     /// a part it names (its attachments' parts, a legacy mover's parent part) has
     /// a body here, is a character's, or is one this function cannot place (kept,
@@ -1055,6 +1096,25 @@ impl Physics {
             }
         });
         let (mut enabled, a0, a1, one) = (k.enabled, k.a0, k.a1, k.one);
+        // A predicted Humanoid's rigid limbs share one solver body. These
+        // two-ended rig constraints would always be disabled by the body
+        // equality check below. Keep their dependencies and collision masks,
+        // but skip reconstructing two world frames on every replay step.
+        // Recheck membership even if neither attachment itself was edited.
+        if self.is_prediction() && matches!(class.as_str(), "AnimationConstraint" | "BallSocketConstraint") {
+            let rig_body = |att| {
+                let part = attachment_part(doc, att)?;
+                if self.parts.contains_key(&part) || self.hums.desc_remap.contains_key(&part) {
+                    return None;
+                }
+                self.humanoid_body_of(part)
+            };
+            if let Some(body) = a0.and_then(rig_body) {
+                if a1.and_then(rig_body) == Some(body) {
+                    return None;
+                }
+            }
+        }
         let end = |me: &Self, a: Option<Ref>| a.and_then(|a| me.joint_end(doc, a)).map(|x| {
             let mut s = studio_end(&x);
             s.mass = a.map_or(0.0, |a| me.studio_mass(doc, a));
@@ -1860,6 +1920,148 @@ mod tests {
         let b = pos(&doc, bob);
         assert!(b.x.abs() < 0.05 && b.z.abs() < 0.05, "stays on the axis: {b:?}");
         assert!((b.y - 296.0).abs() < 0.2, "rests on the 4-stud limit: {b:?}");
+    }
+
+    #[test]
+    fn prediction_keeps_contact_masks_and_reactivates_rebound_rig_joints() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = doc.dom.insert(model, part("HumanoidRootPart", Vec3::Y * 20.0, false));
+        let head = doc.dom.insert(model, part("Head", Vec3::Y * 22.0, false));
+        let other = doc.dom.insert(ws, part("Other", Vec3::Y * 25.0, true));
+        let a = doc.dom.insert(root, InstanceBuilder::new("Attachment"));
+        let b = doc.dom.insert(head, InstanceBuilder::new("Attachment"));
+        let ext = doc.dom.insert(other, InstanceBuilder::new("Attachment"));
+        let joints = ["BallSocketConstraint", "AnimationConstraint"].map(|class| {
+            doc.dom.insert(root, InstanceBuilder::new(class).with_property("Attachment0", a)
+                .with_property("Attachment1", b).with_property("IsKinematic", false))
+        });
+        let groups = rustudio_core::collision_groups::shared_from_place(&doc);
+        let mut p = Physics::new_prediction(&mut doc, ws, groups, HashSet::default());
+        p.skip.extend([root, head]);
+        p.refresh(vec![root, head]);
+        p.sync(&mut doc);
+        let parts = [root, head].map(|r| (r, xform_of(&doc, r).unwrap()));
+        p.add_humanoid(&doc, model, root, &parts);
+        let mut check = |doc: &mut Document, active: bool| {
+            let marks = p.journal.take_joints(doc);
+            p.joint_reads.forget(&marks);
+            p.apply_joints(doc);
+            p.studio_constraints(doc, marks);
+            let cache = p.sj_cache.as_ref().unwrap();
+            for r in joints {
+                let i = cache.refs.iter().position(|&v| v == r).unwrap();
+                assert_eq!(cache.descs[i].as_ref().is_some_and(|d| d.in_world), active);
+                if !active {
+                    assert!(cache.descs[i].is_none());
+                }
+                if r == joints[0] {
+                    assert!(cache.no_collide_pairs[i].is_some());
+                }
+            }
+        };
+        check(&mut doc, false);
+        for endpoint in [ext, b] {
+            for joint in joints {
+                doc.set_prop_live(joint, "Attachment1".into(), Variant::Ref(endpoint));
+            }
+            check(&mut doc, endpoint == ext);
+        }
+    }
+
+    #[test]
+    fn client_rig_constraints_follow_membership_and_live_edits() {
+        fn refresh(p: &mut Physics, doc: &mut Document) {
+            p.sync(doc);
+            let marks = p.journal.take_joints(doc);
+            p.joint_reads.forget(&marks);
+            p.apply_joints(doc);
+            p.studio_constraints(doc, marks);
+        }
+        fn desc(p: &Physics, r: Ref) -> &solver_joints::Desc {
+            let cache = p.sj_cache.as_ref().unwrap();
+            let index = cache.refs.iter().position(|&x| x == r).unwrap();
+            cache.descs[index].as_ref().unwrap()
+        }
+        let cf = |x| CFrame::new(Vector3::new(x, 0.0, 0.0), CFrame::identity().orientation);
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let top = doc.dom.insert(ws, part("Top", Vec3::ZERO, true));
+        let bob = doc.dom.insert(ws, part("Bob", Vec3::ZERO, false));
+        let a = doc.dom.insert(top, InstanceBuilder::new("Attachment"));
+        let b = doc.dom.insert(bob, InstanceBuilder::new("Attachment"));
+        let joint = |class| InstanceBuilder::new(class)
+            .with_property("Attachment0", a)
+            .with_property("Attachment1", b);
+        let ac = doc.dom.insert(top, joint("AnimationConstraint").with_property("IsKinematic", false));
+        let ball = doc.dom.insert(top, joint("BallSocketConstraint"));
+        let filter = doc.dom.insert(top, InstanceBuilder::new("NoCollisionConstraint")
+            .with_property("Part0", top)
+            .with_property("Part1", bob));
+        let far = doc.dom.insert(ws, part("Far", Vec3::X * 1000.0, true));
+        let mut p = Physics::new_skipping(&mut doc, [top, bob, far].into_iter().collect());
+        p.fresh = Some(Vec::new()); // ClientSim's neighbourhood world.
+        refresh(&mut p, &mut doc);
+        assert!(p.joint_cons.contains(&ac) && p.joint_cons.contains(&ball));
+        assert!(p.sj_cache.as_ref().unwrap().refs.is_empty());
+        doc.set_prop_live(ac, "Transform".into(), cf(1.0).into());
+        doc.set_prop_live(top, "CFrame".into(), cf(2.0).into());
+        refresh(&mut p, &mut doc);
+        assert!(p.sj_cache.as_ref().unwrap().refs.is_empty());
+
+        // Nearby replicas enter as fixed colliders before any grant.
+        p.skip.remove(&bob);
+        p.external.insert(bob);
+        p.queued.insert(bob);
+        refresh(&mut p, &mut doc);
+        assert!(p.sj_cache.as_ref().unwrap().refs.is_empty());
+        p.skip.remove(&top);
+        p.queued.insert(top);
+        refresh(&mut p, &mut doc);
+        assert_eq!(p.sj_cache.as_ref().unwrap().refs, vec![ball]);
+        assert!(p.sj_cache.as_ref().unwrap().no_collide_pairs[0].is_some());
+
+        // A grant brings in just one end. The other, now outside the
+        // neighbourhood, is still a live world-space support.
+        p.skip.insert(top);
+        p.queued.insert(top);
+        p.external.remove(&bob);
+        p.queued.insert(bob);
+        refresh(&mut p, &mut doc);
+        assert!(desc(&p, ball).in_world && desc(&p, ac).in_world);
+        assert_eq!(desc(&p, ball).a.pos.x, 2.0);
+        let offset = |p: &Physics| match &desc(p, ac).class {
+            SClass::AnimationConstraint { transform_pos, .. } => transform_pos.x,
+            _ => unreachable!(),
+        };
+        assert_eq!(offset(&p), 1.0);
+        doc.set_prop_live(ac, "Transform".into(), cf(3.0).into());
+        doc.set_prop_live(a, "CFrame".into(), cf(4.0).into());
+        refresh(&mut p, &mut doc);
+        assert_eq!(offset(&p), 3.0);
+        assert_eq!(desc(&p, ball).a.pos.x, 6.0);
+        doc.set_prop_live(top, "CFrame".into(), cf(5.0).into());
+        refresh(&mut p, &mut doc);
+        assert_eq!(desc(&p, ball).a.pos.x, 9.0);
+        doc.set_prop_live(ball, "Attachment1".into(), a.into());
+        refresh(&mut p, &mut doc);
+        assert_eq!(p.sj_cache.as_ref().unwrap().refs, vec![ac]);
+        doc.set_prop_live(ball, "Attachment1".into(), b.into());
+        refresh(&mut p, &mut doc);
+        assert!(desc(&p, ball).in_world);
+
+        // NoCollisionConstraint bypasses connector descriptions but still
+        // controls contact filtering when both colliders are present.
+        doc.set_prop_live(ball, "Enabled".into(), false.into());
+        p.skip.remove(&top);
+        p.queued.insert(top);
+        refresh(&mut p, &mut doc);
+        assert_eq!(p.studio.as_ref().unwrap().contacts.no_collide.len(), 1);
+        doc.set_prop_live(filter, "Enabled".into(), false.into());
+        refresh(&mut p, &mut doc);
+        assert!(p.studio.as_ref().unwrap().contacts.no_collide.is_empty());
     }
 
     #[test]

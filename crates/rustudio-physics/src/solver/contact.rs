@@ -450,6 +450,19 @@ pub fn mix_with_terrain(
 }
 
 impl ContactStore {
+    /// Drop cached manifolds, warm-start impulses and row-reuse buffers on
+    /// rollback so stale post-rollback impulses cannot contaminate replayed
+    /// contacts. Retains static collision filters and terrain material tables.
+    pub fn clear_for_rollback(&mut self) {
+        self.map.clear();
+        self.slots.clear();
+        self.free.clear();
+        self.list.clear();
+        self.previous.clear();
+        self.pending.clear();
+        self.events.clear();
+    }
+
     /// Reads every pair touching an awake body into `list`, running the connector
     /// lifetime above; sweeps the pairs that went away.
     pub fn update(&mut self, bodies: &BodySet, rb: &rp::RigidBodySet, colliders: &rp::ColliderSet, np: &rp::NarrowPhase, prim_id: &FxHashMap<rp::ColliderHandle, u64>) {

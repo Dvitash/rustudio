@@ -3955,23 +3955,23 @@ impl Walk<'_, '_> {
         let text_col = color(d, r, "TextColor3", [0.0, 0.0, 0.0]);
         let mut col = text_col;
         let tt = num(d, r, "TextTransparency", 0.0);
-        let focused = self.gui.focus == Some(r);
+        let edit = self.gui.cache_with.focus.as_ref().filter(|f| f.r == r);
+        let focused = edit.is_some();
+        let (tb_cur, tb_sel) = edit.map_or((-1, -1), |f| (f.cursor, f.selection));
+        let blink_on = edit.is_some_and(|f| f.caret_visible);
+        let preedit = edit.map_or("", |f| f.preedit.as_str());
         let is_textbox = class == "TextBox";
-        let has_preedit = focused && !self.gui.ime_preedit.is_empty();
+        let has_preedit = !preedit.is_empty();
         let is_placeholder = is_textbox && raw_text.is_empty() && !has_preedit;
         // Roblox shows PlaceholderText whenever Text is empty, even while focused.
         let mut text = if is_placeholder {
             col = color(d, r, "PlaceholderColor3", [0.5, 0.5, 0.5]);
             text_prop(d, r, "PlaceholderText")
         } else if has_preedit {
-            let cur_b = {
-                let sh = super::share();
-                let c = sh.tb_cursor.get(&r).copied().unwrap_or(self.gui.tb_cursor);
-                if c < 1 { raw_text.len() } else { textbox::clamp_byte_pos(&raw_text, (c - 1) as usize) }
-            };
-            let mut composed = String::with_capacity(raw_text.len() + self.gui.ime_preedit.len());
+            let cur_b = if tb_cur < 1 { raw_text.len() } else { textbox::clamp_byte_pos(&raw_text, (tb_cur - 1) as usize) };
+            let mut composed = String::with_capacity(raw_text.len() + preedit.len());
             composed.push_str(&raw_text[..cur_b]);
-            composed.push_str(&self.gui.ime_preedit);
+            composed.push_str(preedit);
             composed.push_str(&raw_text[cur_b..]);
             composed
         } else {
@@ -4201,14 +4201,6 @@ impl Walk<'_, '_> {
             0 => rect.top(),
             2 => rect.bottom() - vis_h,
             _ => rect.center().y - vis_h * 0.5,
-        };
-        let (tb_cur, tb_sel) = if focused {
-            let sh = super::share();
-            let c = sh.tb_cursor.get(&r).copied().unwrap_or(self.gui.tb_cursor);
-            let s = sh.tb_sel.get(&r).copied().unwrap_or(self.gui.tb_sel);
-            (c, s)
-        } else {
-            (-1, -1)
         };
         let char_idx_for_byte = |b: i32| -> usize {
             if b < 1 || is_placeholder {
@@ -4461,28 +4453,21 @@ impl Walk<'_, '_> {
             None => galley.clone(),
         };
         self.push(Shape::Text(TextShape::new(pos, fill, rgba(col, (1.0 - tt) * me.alpha))), &text_down);
-        // Blinking caret in the focused TextBox (1 physical pixel wide, TextColor3,
-        // solid for 0.53s after any input so it stays visible while moving/typing).
-        if focused {
-            self.gui.no_cache = Some("focused textbox");
-            let now_s = ui_time(self.ctx);
-            let elapsed = (now_s - self.gui.tb_blink).max(0.0);
-            let blink_on = ((elapsed / 0.53) as u64) % 2 == 0;
-            if blink_on {
-                let ppp = self.ctx.pixels_per_point().max(1.0);
-                let caret_w = 1.0 / ppp;
-                let cx = ((pos.x + caret_local_rect.min.x) * ppp).round() / ppp;
-                let (cy0, cy1) = if caret_local_rect.height() > 1.0 {
-                    (pos.y + caret_local_rect.min.y, pos.y + caret_local_rect.max.y)
-                } else {
-                    (pos.y, pos.y + size * line_height)
-                };
-                let caret_rect = Rect::from_min_max(Pos2::new(cx, cy0), Pos2::new(cx + caret_w, cy1));
-                self.push(
-                    Shape::rect_filled(caret_rect, 0.0, rgba(text_col, (1.0 - tt) * me.alpha)),
-                    &text_down,
-                );
-            }
+        // One physical pixel wide, in the TextBox's text colour.
+        if blink_on {
+            let ppp = self.ctx.pixels_per_point().max(1.0);
+            let caret_w = 1.0 / ppp;
+            let cx = ((pos.x + caret_local_rect.min.x) * ppp).round() / ppp;
+            let (cy0, cy1) = if caret_local_rect.height() > 1.0 {
+                (pos.y + caret_local_rect.min.y, pos.y + caret_local_rect.max.y)
+            } else {
+                (pos.y, pos.y + size * line_height)
+            };
+            let caret_rect = Rect::from_min_max(Pos2::new(cx, cy0), Pos2::new(cx + caret_w, cy1));
+            self.push(
+                Shape::rect_filled(caret_rect, 0.0, rgba(text_col, (1.0 - tt) * me.alpha)),
+                &text_down,
+            );
         }
         let full_w = galley.rect.width().ceil();
         let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());

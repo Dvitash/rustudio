@@ -217,12 +217,24 @@ pub(super) struct BillboardArchive {
     use_tick: u64,
 }
 
+/// Text changes arrive through the document journal. Capture the rest of
+/// the editor state once so cache invalidation and painting agree even if
+/// the script worker changes the selection during a draw.
+#[derive(PartialEq, Eq)]
+pub(super) struct FocusedText {
+    pub(super) r: Ref,
+    pub(super) cursor: i32,
+    pub(super) selection: i32,
+    pub(super) caret_visible: bool,
+    pub(super) preedit: String,
+}
+
 /// The state outside the document that cached GUIs were drawn with.
 #[derive(Default)]
 pub(super) struct CacheWith {
     hovered: HashSet<Ref>,
     pressed: Option<Ref>,
-    focus: Option<Ref>,
+    pub(super) focus: Option<FocusedText>,
     selected: Option<Ref>,
     selected_core: Option<Ref>,
     selection_visible: bool,
@@ -1310,11 +1322,23 @@ impl Gui {
             Some(Variant::Ref(r)) if d.exists(r) => Some(r),
             _ => None,
         });
-        let selection_visible = super::share().selection_visible;
+        let (selection_visible, focus) = {
+            let timed_focus = self.focus.map(|r| (r, (ui_time(ctx) - self.tb_blink).max(0.0)));
+            let sh = super::share();
+            let focus = timed_focus.map(|(r, elapsed)| FocusedText {
+                r,
+                cursor: sh.tb_cursor.get(&r).copied().unwrap_or(self.tb_cursor),
+                selection: sh.tb_sel.get(&r).copied().unwrap_or(self.tb_sel),
+                // The caret stays solid for the first half-cycle after input.
+                caret_visible: ((elapsed / 0.53) as u64) % 2 == 0,
+                preedit: self.ime_preedit.clone(),
+            });
+            (sh.selection_visible, focus)
+        };
         let now = CacheWith {
             hovered: self.hovered.clone(),
             pressed: self.pressed.map(|p| p.0),
-            focus: self.focus,
+            focus,
             selected,
             selected_core,
             selection_visible,
@@ -1416,12 +1440,18 @@ impl Gui {
         }
         let now = &self.cache_with;
         let vis_changed = now.selection_visible != was.selection_visible;
+        // A blink or cursor move only dirties the focused object's path.
+        // In particular, keep a whole dock widget cached between keystrokes.
+        let focus_changed = now.focus != was.focus;
+        let old_focus = was.focus.as_ref().map(|f| f.r);
+        let new_focus = now.focus.as_ref().map(|f| f.r);
         let touched: Vec<Ref> = now
             .hovered
             .symmetric_difference(&was.hovered)
             .copied()
             .chain([now.pressed, was.pressed].into_iter().flatten().filter(|_| now.pressed != was.pressed))
-            .chain([now.focus, was.focus].into_iter().flatten().filter(|_| now.focus != was.focus))
+            .chain(old_focus.filter(|_| old_focus != new_focus))
+            .chain(new_focus.filter(|_| focus_changed))
             .chain([now.selected, was.selected].into_iter().flatten().filter(|_| vis_changed || now.selected != was.selected))
             .chain([now.selected_core, was.selected_core].into_iter().flatten().filter(|_| vis_changed || now.selected_core != was.selected_core))
             .collect();
@@ -6774,6 +6804,72 @@ mod edit_screen_gui_tests {
     use super::*;
     use rbx_dom_weak::types::{UDim, UDim2};
     use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn focused_plugin_textbox_reuses_widget_mesh_until_the_edit_changes() {
+        let _channel = share_channel(1);
+        let mut d = Document::new_place();
+        let widget = d.insert(d.dom.root_ref(), InstanceBuilder::new("DockWidgetPluginGui"));
+        let tb = d.insert(
+            widget,
+            InstanceBuilder::new("TextBox")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 40)))
+                .with_property("Text", Variant::String("abc".into())),
+        );
+        let ctx = egui::Context::default();
+        let cam = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 200.0));
+        let mut store = AssetStore::default();
+        let mut gui = Gui::default();
+        gui.sync_widget(&d, &doc::Marks::All);
+        let mut draw = |gui: &mut Gui, d: &Document, time| {
+            let raw = egui::RawInput { time: Some(time), screen_rect: Some(rect), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                gui.draw(ui.ctx(), ui.painter(), DrawIn {
+                    render_state: None, doc: d, cam: &cam, rect, store: &mut store,
+                    doc_dir: None, playing: false, fixed_step: true, roots: Roots::Widget(widget),
+                });
+            });
+            output.textures_delta.clear();
+        };
+        let mesh = |gui: &Gui| {
+            let Shape::Mesh(m) = &gui.cache[&widget].shapes[0] else { panic!("expected widget mesh") };
+            m.clone()
+        };
+        // Warm up the font atlas before checking the retained widget.
+        draw(&mut gui, &d, 0.0);
+        draw(&mut gui, &d, 0.01);
+        gui.focus = Some(tb);
+        gui.tb_cursor = 4;
+        gui.tb_sel = -1;
+        gui.tb_blink = 0.1;
+        draw(&mut gui, &d, 0.1);
+        let caret = mesh(&gui);
+        draw(&mut gui, &d, 0.2);
+        assert!(Arc::ptr_eq(&caret, &mesh(&gui)), "unchanged focused widget was rebuilt");
+        draw(&mut gui, &d, 0.7);
+        assert!(mesh(&gui).vertices.len() < caret.vertices.len(), "caret must blink off");
+        gui.tb_blink = 0.8;
+        gui.tb_cursor = 2;
+        draw(&mut gui, &d, 0.8);
+        assert_ne!(mesh(&gui).vertices, caret.vertices, "caret must move");
+        gui.tb_sel = 1;
+        draw(&mut gui, &d, 0.9);
+        assert!(mesh(&gui).vertices.len() > caret.vertices.len(), "selection must be painted");
+        gui.ime_preedit = "X".into();
+        draw(&mut gui, &d, 1.0);
+        assert_eq!(gui.tb_layouts[&tb].galley.text(), "aXbc");
+        gui.ime_preedit.clear();
+        draw(&mut gui, &d, 1.1);
+        assert_eq!(gui.tb_layouts[&tb].galley.text(), "abc");
+        d.set_prop_live(tb, rbx_dom_weak::ustr("Text"), Variant::String("xyz".into()));
+        gui.sync_widget(&d, &doc::Marks::Some(vec![doc::Mark::Prop(tb, rbx_dom_weak::ustr("Text"))]));
+        draw(&mut gui, &d, 1.2);
+        assert_eq!(gui.tb_layouts[&tb].galley.text(), "xyz");
+        gui.focus = None;
+        draw(&mut gui, &d, 1.25);
+        assert!(mesh(&gui).vertices.len() < caret.vertices.len(), "blur must clear selection and caret");
+    }
 
     /// Editing, a StarterGui ScreenGui (IgnoreGuiInset false, ScreenInsets
     /// CoreUISafeInsets) covers the whole view: no 58 px top bar in the edit

@@ -11,7 +11,6 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attachUdpRelay } from "./tc-udp-relay.mjs";
-import { createMcpRelay } from "./mcp-relay.mjs";
 import { createRbxWsRelay } from "./rbx-ws-relay.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -29,8 +28,6 @@ const DIAG_LOG_PATH = process.env.DISABLE_DIAG_LOG === "1" ? null : path.join(os
 const DIAG_MAX_LOG_BYTES = 4 * 1024 * 1024;
 const DIAG_RATE_WINDOW_MS = 60_000;
 const DIAG_RATE_LIMIT = 120;
-const DEBUG_LOG_MAX_BYTES = 64 * 1024;
-const DEBUG_LOG_MAX_LINES = 200;
 const DIAG_MAX_BYTES = 16 * 1024;
 const DIAG_MAX_LINES = 60;
 const diagRate = new Map();
@@ -706,10 +703,11 @@ async function sendMobilePage(req, res) {
   res.end(req.method === "HEAD" ? undefined : payload);
 }
 
-const mcpRelay = createMcpRelay({
-  publicOrigin: process.env.MCP_PUBLIC_ORIGIN || undefined,
-  stateFile: process.env.MCP_STATE_FILE || undefined,
-});
+// Self-hosted installs keep the single-process default. On the VPS only
+// rustudio-mcp owns the WebSockets and the persistent OAuth state.
+const mcpRelay = process.env.MCP_EMBEDDED === "0"
+  ? null
+  : (await import("./mcp-relay.mjs")).createMcpRelay({ publicOrigin: process.env.MCP_PUBLIC_ORIGIN });
 const rbxWsRelay = createRbxWsRelay();
 
 function handle(req, res) {
@@ -724,24 +722,8 @@ function handle(req, res) {
     urlPath === "/.well-known/openid-configuration" ||
     urlPath.startsWith("/.well-known/openid-configuration/")
   ) {
-    mcpRelay
-      .handleHttp(req, res)
-      .then((handled) => {
-        if (!handled && !res.headersSent) {
-          res.writeHead(404, {
-            "Content-Type": "text/plain; charset=utf-8",
-            "Cache-Control": "no-store",
-            "Access-Control-Allow-Origin": req.headers.origin || "*",
-          });
-          res.end(req.method === "HEAD" ? undefined : "Not found");
-        }
-      })
-      .catch((err) => {
-        if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-          res.end(`MCP relay error: ${err?.message || err}`);
-        }
-      });
+    if (mcpRelay) mcpRelay.serveHttp(req, res);
+    else res.writeHead(404).end();
     return;
   }
   if (urlPath === "/__health" || urlPath === "/__rbx_health") {
@@ -774,6 +756,13 @@ function handle(req, res) {
     return;
   }
   if (req.method === "POST" && (urlPath === "/__diag" || urlPath === "/__debug_log")) {
+    // Acknowledge older clients without buffering or logging their debug batches.
+    if (urlPath === "/__debug_log" || !DIAG_LOG_PATH) {
+      req.resume();
+      res.writeHead(204);
+      res.end();
+      return;
+    }
     const clientIp =
       String(req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "")
         .split(",")[0]
@@ -783,9 +772,8 @@ function handle(req, res) {
       res.end();
       return;
     }
-    const isDebugLog = urlPath === "/__debug_log";
-    const maxBytes = isDebugLog ? DEBUG_LOG_MAX_BYTES : DIAG_MAX_BYTES;
-    const maxLines = isDebugLog ? DEBUG_LOG_MAX_LINES : DIAG_MAX_LINES;
+    const maxBytes = DIAG_MAX_BYTES;
+    const maxLines = DIAG_MAX_LINES;
     const chunks = [];
     let totalBytes = 0;
     req.on("data", (chunk) => {
@@ -800,15 +788,13 @@ function handle(req, res) {
       const body = Buffer.concat(chunks).toString("utf8");
       const clean = scrubSecrets(body.trim());
       if (clean) {
-        const tag = isDebugLog ? "debug" : "diag";
         const ts = new Date().toISOString();
         const out = clean
           .split(/\r?\n/)
           .filter(Boolean)
           .slice(0, maxLines)
-          .map((l) => `[${tag} ${ts}] ${l.slice(0, 1500)}\n`)
+          .map((l) => `[diag ${ts}] ${l.slice(0, 1500)}\n`)
           .join("");
-        process.stdout.write(out);
         appendDiagLog(out);
       }
       res.writeHead(204);
@@ -990,10 +976,12 @@ for (const host of HOSTS) {
   });
   srv.on("upgrade", (req, socket, head) => {
     if (rbxWsRelay.handleUpgrade(req, socket, head)) return;
-    mcpRelay.handleUpgrade(req, socket, head);
+    if (mcpRelay?.handleUpgrade(req, socket, head)) return;
+    // The Team Create listener handles its own upgrades.
+    if ((req.url || "").split("?")[0] !== "/__tc_udp") socket.destroy();
   });
   srv.listen(PORT, host, () => {
-    console.log(`[rustudio-web] serving ${DIST} on http://${host}:${PORT} (br/gzip + immutable cache + /__tc_udp + /__mcp + /__rbx_ws relay)`);
+    console.log(`[rustudio-web] serving ${DIST} on http://${host}:${PORT} (br/gzip + immutable cache + /__tc_udp${mcpRelay ? " + /__mcp" : ""} + /__rbx_ws relay)`);
   });
   servers.push(srv);
 }
@@ -1004,7 +992,7 @@ function shutdown(signal) {
   shuttingDown = true;
   console.log(`[rustudio-web] received ${signal}, shutting down...`);
   try {
-    mcpRelay.close();
+    mcpRelay?.close();
   } catch (err) {
     console.error("[rustudio-web] mcpRelay.close failed:", err);
   }

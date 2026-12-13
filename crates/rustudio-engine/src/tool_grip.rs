@@ -418,6 +418,31 @@ print("LIVE_GRIP_OK")
     }
 
     #[test]
+    fn part_size_limits_in_luau() {
+        let out = run(
+            r#"
+local p = Instance.new("Part")
+p.Size = Vector3.new(-1, 0.01, 9000)
+assert(p.Size == Vector3.new(0.001, 0.01, 2048))
+p.Size = Vector3.new(1, math.huge, 1)
+assert(p.Size == Vector3.new(0.001, 0.01, 2048))
+p:Resize(Enum.NormalId.Right, 5000)
+assert(p.Size.X == 2048)
+local t = Instance.new("TrussPart")
+t.Size = Vector3.new(2, 0.25, 2)
+assert(t.Size == Vector3.new(2, 0.25, 2))
+t.Size = Vector3.new(600, 700, 8)
+assert(t.Size == Vector3.new(512, 2, 2))
+t.Size = Vector3.new(1, 8, 12)
+assert(t.Size == Vector3.new(2, 2, 12))
+print("PART_LIMITS_OK")
+"#,
+            RunMode::Play,
+        );
+        assert!(out.join("\n").contains("PART_LIMITS_OK"), "{out:?}");
+    }
+
+    #[test]
     fn part_resize_and_guibase3d_color_sync() {
         let out = run(
             r#"

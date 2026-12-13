@@ -113,7 +113,9 @@ fn sample(px: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
 }
 
 /// (positions, uvs) per triangle of the mesh.
-fn mesh_tris(m: &Mesh) -> Vec<([Vec3; 3], [Vec2; 3])> {
+pub(super) type Triangle = ([Vec3; 3], [Vec2; 3]);
+
+pub(super) fn mesh_tris(m: &Mesh) -> Vec<Triangle> {
     m.tris()
         .into_iter()
         .filter_map(|(_, f, k)| {
@@ -124,23 +126,34 @@ fn mesh_tris(m: &Mesh) -> Vec<([Vec3; 3], [Vec2; 3])> {
         .collect()
 }
 
-fn mesh_of(v: &Value, who: &str) -> mlua::Result<Mesh> {
-    let r = opt_inst(v).ok_or_else(|| rt_err(format!("{who}: EditableMesh is nil")))?;
-    with(|s| s.meshes.get(&r).map(|m| lock(m).clone()))
-        .ok_or_else(|| rt_err(format!("EditableImage:{who}: projectionSource must be an EditableMesh or WrapTextureTransfer")))
+fn triangles(lua: &Lua, v: &Value, who: &str) -> mlua::Result<Arc<Vec<Triangle>>> {
+    let r = opt_inst(v).ok_or_else(|| rt_err(if who == "SampleImageProjected" {
+        "SampleImageProjected: sourceMesh is nil"
+    } else {
+        "DrawImageProjected: EditableMesh is nil"
+    }))?;
+    if let Some(mesh) = with(|s| s.meshes.get(&r).cloned()) {
+        return Ok(Arc::new(mesh_tris(&lock(&mesh))));
+    }
+    let mut w = world(lua)?;
+    if w.d().class_any(r).is_some_and(|c| c == "WrapTextureTransfer") {
+        return transfer::cached(&mut w, r).ok_or_else(|| rt_err(format!(
+            "{who}: WrapTextureTransfer projection data is not prepared; call PrepareProjectionMeshDataAsync first"
+        )));
+    }
+    Err(rt_err(format!("{who}: projectionSource must be an EditableMesh or WrapTextureTransfer")))
 }
 
 pub fn draw_projected(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     let who = "DrawImageProjected";
     let bx = projection(&arg(args, 2), who)?;
     let (b, decal) = brush(&arg(args, 3), who, true)?;
-    let m = mesh_of(&arg(args, 1), who)?;
+    let tris = triangles(lua, &arg(args, 1), who)?;
     let decal = decal.expect("decal");
     let (dw, dh, dpx) = with(|s| s.images.get(&decal).map(|i| (i.w, i.h, i.px.clone()))).ok_or_else(|| rt_err(format!("{who}: Decal is nil")))?;
-    let tris = mesh_tris(&m);
     edit_pixels(this, |w, h, px| {
         let scale = Vec2::new(w as f32, h as f32);
-        for (p, uv) in &tris {
+        for (p, uv) in tris.iter() {
             let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
             if n.dot(-bx.dir) < b.cos_fade - 1e-6 {
                 continue;
@@ -183,13 +196,12 @@ pub fn sample_projected(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result
     let who = "SampleImageProjected";
     let bx = projection(&arg(args, 3), who)?;
     let (b, _) = brush(&arg(args, 4), who, false)?;
-    let m = mesh_of(&arg(args, 1), who).map_err(|_| rt_err("SampleImageProjected: sourceMesh is nil"))?;
+    let tris = triangles(lua, &arg(args, 1), who)?;
     let src = opt_inst(&arg(args, 2)).ok_or_else(|| rt_err("SampleImageProjected: sourceTexture is nil"))?;
     let (sw, sh, spx) = with(|s| s.images.get(&src).map(|i| (i.w, i.h, i.px.clone()))).ok_or_else(|| rt_err("SampleImageProjected: sourceTexture is nil"))?;
     if sw == 0 || sh == 0 {
         return Err(rt_err("SampleImageProjected: sourceTexture has zero dimensions"));
     }
-    let tris = mesh_tris(&m);
     edit_pixels(this, |w, h, px| {
         for y in 0..h as i64 {
             for x in 0..w as i64 {
@@ -197,7 +209,7 @@ pub fn sample_projected(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result
                 let v = 0.5 - (y as f32 + 0.5) / h as f32;
                 let o = bx.pos + bx.right * u * bx.size.x + bx.up * v * bx.size.y - bx.dir * bx.size.z * 0.5;
                 let mut best: Option<(f32, Vec2)> = None;
-                for (p, uv) in &tris {
+                for (p, uv) in tris.iter() {
                     let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
                     if n.dot(-bx.dir) < b.cos_fade - 1e-6 {
                         continue;

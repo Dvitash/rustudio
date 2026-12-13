@@ -296,6 +296,25 @@ impl Pieces {
         }
         (any && lo.is_finite() && hi.is_finite()).then_some((lo, hi))
     }
+
+    /// Tight `(lo, hi)` bounds of the solid convex hulls used for dynamic
+    /// colliders (excluding flat/degenerate pieces), scaled by `scale`.
+    pub fn solid_hull_bounds(&self, scale: Vec3) -> Option<(Vec3, Vec3)> {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut any = false;
+        for h in &self.hulls {
+            if !h.flat && h.points.len() >= 4 {
+                for &p in &h.points {
+                    let q = p * scale;
+                    lo = lo.min(q);
+                    hi = hi.max(q);
+                }
+                any = true;
+            }
+        }
+        (any && lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+    }
 }
 
 /// What a PhysicalConfigData blob says.
@@ -923,9 +942,11 @@ impl PhysicalConfig {
     }
 }
 
+pub(crate) const BOX_BLOB: &[u8] = b"CSGPHS\0\0\0\0BLOCK";
+
 /// Encodes a Box-fidelity `PhysicalConfigData` (`CSGPHS\0\0\0\0BLOCK`).
 pub fn encode_block() -> Vec<u8> {
-    b"CSGPHS\0\0\0\0BLOCK".to_vec()
+    BOX_BLOB.to_vec()
 }
 
 /// Builds a `PhysicalConfig` for `CollisionFidelity.Box` at `initial_size`.

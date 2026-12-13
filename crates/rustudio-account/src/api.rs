@@ -155,26 +155,28 @@ fn public_asset_location_v2(a: &ureq::Agent, asset_id: u64) -> std::result::Resu
             "asset {asset_id}: public asset delivery returned HTTP {status}"
         ))
     })?;
-    let location = v
-        .get("locations")
-        .and_then(|l| l.get(0))
-        .and_then(|l| l.get("location"))
-        .and_then(|l| l.as_str());
-    let Some(location) = location else {
-        let why = v.pointer("/errors/0/message").and_then(|m| m.as_str());
-        // v2 answers 200 with the refusal in the body: naming that status
-        // only reads as a contradiction.
-        let http = if status == 200 { String::new() } else { format!(" (HTTP {status})") };
-        let error = Error(format!(
-            "asset {asset_id}: public asset delivery: {}{http}",
-            why.unwrap_or("no download location")
-        ));
-        return Err(match why {
-            Some(_) => AssetDownloadError::Refused(error),
-            None => AssetDownloadError::Other(error),
+    descriptor_location(&v, status, asset_id, None, "public asset delivery")
+}
+
+/// A descriptor can carry a refusal in a successful HTTP response. Do not
+/// cache temporary errors as permission denials or reuse a rejected location.
+pub(crate) fn descriptor_location(
+    entry: &serde_json::Value, status: u16, id: u64, version: Option<u64>, label: &str,
+) -> std::result::Result<String, AssetDownloadError> {
+    use crate::delivery::{DeliveryReason, DeliveryRefusal};
+    if let Some(reason) = DeliveryRefusal::from_response(status, entry) {
+        let error = Error(reason.diagnostic(id, version, label));
+        if let Some(code @ (429 | 500 | 502 | 503 | 504)) = reason.code {
+            return Err(AssetDownloadError::Transient { status: code as u16, retry_after: None, error });
+        }
+        return Err(match reason.reason {
+            DeliveryReason::Pending | DeliveryReason::Unknown => AssetDownloadError::Other(error),
+            _ => AssetDownloadError::Refused(error),
         });
-    };
-    Ok(location.to_string())
+    }
+    entry.pointer("/locations/0/location").and_then(|s| s.as_str())
+        .filter(|loc| !loc.is_empty()).map(str::to_owned)
+        .ok_or_else(|| AssetDownloadError::Other(Error(format!("asset {id}: {label}: missing download location"))))
 }
 
 /// Serializes a batch request payload for `POST /v2/assets/batch`.
@@ -200,7 +202,7 @@ pub(crate) fn encode_batch_body(items: &[(u64, Option<u64>)]) -> String {
 }
 
 /// Parses a `POST /v2/assets/batch` JSON array response back into per-item results
-/// aligned with `items` (matched by `requestId`, falling back to positional order).
+/// aligned with `items` by the explicit request IDs.
 pub(crate) fn parse_batch_locations(
     items: &[(u64, Option<u64>)],
     status: u16,
@@ -210,63 +212,13 @@ pub(crate) fn parse_batch_locations(
     let v: serde_json::Value = serde_json::from_str(text).map_err(|_| {
         Error(format!("{label} returned HTTP {status}"))
     })?;
-    let Some(arr) = v.as_array() else {
-        let why = v.pointer("/errors/0/message").and_then(|m| m.as_str());
-        let http = if status == 200 { String::new() } else { format!(" (HTTP {status})") };
-        let error = Error(format!(
-            "{label}: {}{http}",
-            why.unwrap_or("unexpected batch response")
-        ));
-        return Err(match why {
-            Some(_) => AssetDownloadError::Refused(error),
-            None => AssetDownloadError::Other(error),
-        });
-    };
-    let mut results: Vec<Option<std::result::Result<String, AssetDownloadError>>> =
-        (0..items.len()).map(|_| None).collect();
-    for (pos, entry) in arr.iter().enumerate() {
-        let idx = entry
-            .get("requestId")
-            .and_then(|r| r.as_str())
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&i| i < items.len())
-            .unwrap_or(pos);
-        if idx >= items.len() {
-            continue;
-        }
-        let asset_id = items[idx].0;
-        let res = if let Some(loc) = entry
-            .pointer("/locations/0/location")
-            .and_then(|l| l.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            Ok(loc.to_string())
-        } else {
-            let why = entry.pointer("/errors/0/message").and_then(|m| m.as_str());
-            let http = if status == 200 { String::new() } else { format!(" (HTTP {status})") };
-            let error = Error(format!(
-                "asset {asset_id}: {label}: {}{http}",
-                why.unwrap_or("no download location")
-            ));
-            Err(match why {
-                Some(_) => AssetDownloadError::Refused(error),
-                None => AssetDownloadError::Other(error),
-            })
-        };
-        results[idx] = Some(res);
-    }
-    Ok(results
-        .into_iter()
-        .enumerate()
-        .map(|(i, r)| {
-            r.unwrap_or_else(|| {
-                Err(AssetDownloadError::Other(Error(format!(
-                    "asset {}: {label}: missing from batch response",
-                    items[i].0
-                ))))
-            })
-        })
-        .collect())
+    let entries = v.as_array().filter(|_| (200..300).contains(&status))
+        .and_then(|arr| crate::delivery::ordered_entries(items.len(), arr))
+        .ok_or_else(|| Error(format!("{label}: invalid batch response (HTTP {status})")))?;
+    Ok(items.iter().zip(entries).map(|(&(id, version), entry)| {
+        let entry = entry.ok_or_else(|| Error(format!("asset {id}: {label}: missing from batch response")))?;
+        descriptor_location(entry, status, id, version, label)
+    }).collect())
 }
 
 /// Resolves a batch of public asset CDN locations in one POST.
@@ -347,6 +299,20 @@ mod asset_tests {
         assert_eq!(refusal(r#"{"errors":[{"code":0,"message":""}]}"#), None);
         assert_eq!(refusal("<html>"), None);
         assert_eq!(refusal(r#"{"locations":[]}"#), None);
+    }
+
+    #[test]
+    fn delivery_batch_rejects_ambiguous_ids_and_distinguishes_temporary_refusals() {
+        let parse = |s| parse_batch_locations(&[(77, Some(3)), (99, None)], 200, s, "test");
+        for body in [r#"[{"requestId":"0"},{"requestId":"0"}]"#, r#"[{}]"#, r#"[{"requestId":"2"}]"#] {
+            assert!(parse(body).is_err());
+        }
+        let out = parse(r#"[
+            {"requestId":"1","errors":[{"code":429,"message":"rate limit"}]},
+            {"requestId":"0","locations":[{"location":"wrong"}],"errors":[{"message":"archived"}]}
+        ]"#).unwrap();
+        assert!(matches!(&out[0], Err(AssetDownloadError::Refused(e)) if e.0.contains("77 version 3") && e.0.contains("archived")));
+        assert!(matches!(out[1], Err(AssetDownloadError::Transient { status: 429, .. })));
     }
 
     #[test]

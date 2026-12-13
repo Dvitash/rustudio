@@ -255,21 +255,29 @@ impl TemplatePrefs {
 /// first): the middle cut to the card's shape, 528x336, saved beside its
 /// place file. None when it shows next to nothing (sky, fog, a void).
 pub fn save_preview(id: &str, w: u32, h: u32, rgba: Vec<u8>) -> Result<Option<PathBuf>, String> {
+    let Some(small) = preview_image(w, h, rgba)? else { return Ok(None) };
+    let dir = store_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let stamp = rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let out = dir.join(format!("{id}-preview-{stamp:x}.png"));
+    small.save(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(Some(out))
+}
+
+/// Shared by custom templates and recent places. Ignore an empty viewport
+/// so a blank frame never replaces a useful preview.
+pub(super) fn preview_image(w: u32, h: u32, rgba: Vec<u8>) -> Result<Option<image::RgbImage>, String> {
     let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("the frame has the wrong size")?;
     let (tw, th) = (528u32, 336u32);
     // The largest centred crop with the card's aspect.
     let (cw, ch) = if w * th > h * tw { (h * tw / th, h) } else { (w, w * th / tw) };
     let crop = image::imageops::crop_imm(&img, (w - cw) / 2, (h - ch) / 2, cw, ch).to_image();
     let small = image::imageops::resize(&crop, tw, th, image::imageops::FilterType::Triangle);
-    if blank(&image::DynamicImage::ImageRgba8(small.clone()).to_luma8()) {
+    let small = image::DynamicImage::ImageRgba8(small);
+    if blank(&small.to_luma8()) {
         return Ok(None);
     }
-    let dir = store_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let stamp = rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let out = dir.join(format!("{id}-preview-{stamp:x}.png"));
-    image::DynamicImage::ImageRgba8(small).to_rgb8().save(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    Ok(Some(out))
+    Ok(Some(small.to_rgb8()))
 }
 
 /// Next to no detail: sky, fog or an empty void.

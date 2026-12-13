@@ -647,6 +647,30 @@ impl IkDragger {
         &self.orig_cframes
     }
 
+    /// One AnimationClipEditor IKMoveTo update. No collision substeps. Use
+    /// the level-one orientation limits, independent of the freeform dragger.
+    pub fn move_clip_to(
+        &mut self,
+        target_delta: Xform,
+        translate_stiffness: f32,
+        rotate_stiffness: f32,
+    ) -> Vec<(Ref, Xform)> {
+        if self.is_anchored() {
+            return Vec::new();
+        }
+        let mut cfg = ik_level_cfg();
+        cfg.ang_factor = rustudio_core::mech::CLIP_IK_ANGULAR_FACTOR;
+        let base = JointCfg::for_level(1);
+        let mut joints = ik_joint_cfg(f32::INFINITY, base.max_ang);
+        joints.orient_max = base.orient_max;
+        joints.orient_frac = base.orient_frac;
+        self.solve_iterations(
+            xf_mul(&target_delta, &self.orig_handle), translate_stiffness,
+            rotate_stiffness, false, IK_STEP_ITERS, cfg, joints,
+        );
+        self.collect_moved_parts()
+    }
+
     /// Solve IK toward `target_delta` applied to `orig_handle`, returning
     /// `(achieved_delta, moved_parts)` where `moved_parts` lists every part whose
     /// assembly has moved from its initial pose.
@@ -693,7 +717,7 @@ impl IkDragger {
                         pos: cur_handle.pos.lerp(final_target.pos, t),
                         rot: Mat3::from_quat(q0.slerp(q1, t)),
                     };
-                    self.solve_iterations(step_cf, translate_stiffness, rotate_stiffness, true, 2, step_cap * 1.5, 15.0);
+                    self.solve_iterations(step_cf, translate_stiffness, rotate_stiffness, true, 2, ik_level_cfg(), ik_joint_cfg(step_cap * 1.5, 15.0));
                     let now_cf = xf_mul(&self.assemblies[self.dragged_asm].pose, &self.handle_rel);
                     let now_rot = Quat::from_mat3(&now_cf.rot).normalize();
                     if (now_cf.pos - prev_pos).length() < 1e-3
@@ -712,10 +736,10 @@ impl IkDragger {
                 }
             }
             // Final settling iterations at full `final_target` (Studio's 16 outer iterations).
-            self.solve_iterations(final_target, translate_stiffness, rotate_stiffness, true, IK_STEP_ITERS, step_cap * 1.5, 15.0);
+            self.solve_iterations(final_target, translate_stiffness, rotate_stiffness, true, IK_STEP_ITERS, ik_level_cfg(), ik_joint_cfg(step_cap * 1.5, 15.0));
         } else {
             // No collisions: Studio's exact 16 outer iterations with unbounded linear step.
-            self.solve_iterations(final_target, translate_stiffness, rotate_stiffness, false, IK_STEP_ITERS, f32::INFINITY, 15.0);
+            self.solve_iterations(final_target, translate_stiffness, rotate_stiffness, false, IK_STEP_ITERS, ik_level_cfg(), ik_joint_cfg(f32::INFINITY, 15.0));
         }
 
         let achieved_handle = xf_mul(&self.assemblies[self.dragged_asm].pose, &self.handle_rel);
@@ -732,11 +756,9 @@ impl IkDragger {
         rotate_stiffness: f32,
         collisions: bool,
         iters: usize,
-        max_lin: f32,
-        orient_max_deg: f32,
+        cfg: LevelCfg,
+        jcfg: JointCfg,
     ) {
-        let cfg = ik_level_cfg();
-        let jcfg = ik_joint_cfg(max_lin, orient_max_deg);
         let pos_active = translate_stiffness.is_finite() && translate_stiffness > 0.0;
         let rot_active = rotate_stiffness.is_finite() && rotate_stiffness > 0.0;
         let c_pos = if pos_active { 1.0 / translate_stiffness.clamp(1e-4, 1.0) - 1.0 } else { 0.0 };

@@ -95,6 +95,16 @@ impl Datatype {
         #[cfg(not(target_arch = "wasm32"))]
         owned!(DomainUser);
         let lua = u.weak_lua().upgrade();
+        // Bindables and remotes hold a private copy-on-delivery wrapper for
+        // tables and buffers. Transfer its contents and restore that wrapper
+        // in the destination VM so each handler still gets its own copy.
+        let value = Value::UserData(u.clone());
+        if table_copy::is_sent_arg(&value) {
+            let payload = pack(&table_copy::materialize_value(&lua, &value)?)?;
+            return Ok(Some(Self(Arc::new(move |lua| {
+                table_copy::capture_value(lua, &payload.unpack(lua)?, 0)
+            }))));
+        }
         if let Ok(c) = u.borrow::<LConn>() {
             let LConn { key, id } = *c;
             let live = actor_vm::export_connection(&lua, key, id);

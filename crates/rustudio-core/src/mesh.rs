@@ -105,12 +105,58 @@ pub struct MeshLods {
 /// Parse the concatenated triangle lists, with the same bounds as LOD0.
 /// Meshes without a valid LOD table return the normal geometry and empty offsets.
 pub fn parse_with_lods(bytes: &[u8]) -> Result<(MeshData, MeshLods), String> {
-    let mut lods = MeshLods::default();
-    let mesh = parse_impl(bytes, Some(&mut lods))?;
-    Ok((mesh, lods))
+    let mut request = LodRequest::default();
+    let mesh = parse_impl(bytes, Some(&mut request))?;
+    Ok((mesh, request.lods))
 }
 
-fn parse_impl(bytes: &[u8], lods: Option<&mut MeshLods>) -> Result<MeshData, String> {
+#[derive(Default)]
+struct LodRequest {
+    lods: MeshLods,
+    // Rendering can fall back to LOD0 or static geometry. Publishing that
+    // fallback would permanently lose the rest of the source.
+    upload: bool,
+}
+
+pub(crate) fn parse_for_upload(bytes: &[u8]) -> Result<(MeshData, MeshLods), String> {
+    let mut request = LodRequest { upload: true, ..Default::default() };
+    let mesh = parse_impl(bytes, Some(&mut request))?;
+    if let Some(skin) = &mesh.skin {
+        // Check chains iteratively, including skeletons stored child first.
+        let mut state = vec![0; skin.bones.len()];
+        for i in 0..skin.bones.len() {
+            let mut next = Some(i);
+            while let Some(j) = next {
+                match state[j] {
+                    1 => return Err("Mesh contains a cyclic bone hierarchy.".into()),
+                    2 => break,
+                    _ => {}
+                }
+                let b = &skin.bones[j];
+                let det = b.rot.determinant();
+                if b.name.is_empty() || !b.pos.is_finite() || !det.is_finite() || det == 0.0 {
+                    return Err("Mesh contains an invalid bone or bind frame.".into());
+                }
+                state[j] = 1;
+                next = b.parent;
+            }
+            let mut next = Some(i);
+            while let Some(j) = next {
+                if state[j] != 1 { break; }
+                state[j] = 2;
+                next = skin.bones[j].parent;
+            }
+        }
+        for (ids, weights) in skin.vertex_bones.iter().zip(&skin.vertex_weights) {
+            if ids.iter().zip(weights).any(|(&id, &w)| w != 0 && id as usize >= skin.bones.len()) {
+                return Err("Mesh has a weight referencing a missing bone.".into());
+            }
+        }
+    }
+    Ok((mesh, request.lods))
+}
+
+fn parse_impl(bytes: &[u8], lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
         use std::io::Read;
         let mut decoded = Vec::new();
@@ -134,6 +180,19 @@ fn parse_impl(bytes: &[u8], lods: Option<&mut MeshLods>) -> Result<MeshData, Str
                     _ => None,
                 };
                 if let Some(blob) = raw {
+                    // A PartOperationAsset wrapper is not itself FileMeshData.
+                    // Do not lose a nested native mesh's rig or LODs by
+                    // converting a preview of the wrapper to static GLB.
+                    if lods.as_ref().is_some_and(|r| r.upload) && blob.starts_with(b"version ") {
+                        let (nested, levels) = parse_for_upload(blob)?;
+                        if nested.skin.is_some() || !levels.face_offsets.is_empty() {
+                            return Err("Import the original .mesh file for this geometry.".into());
+                        }
+                        if !nested.positions.is_empty() {
+                            return Ok(nested);
+                        }
+                        continue;
+                    }
                     match parse_impl(blob, None) {
                         Ok(m) if !m.positions.is_empty() => return Ok(m),
                         Ok(_) => last_err = Some("PartOperationAsset: empty mesh".into()),
@@ -295,7 +354,7 @@ pub fn stored(bytes: &[u8]) -> Option<Stored> {
 }
 
 /// Splits off the `version X.YY` line and dispatches on the version string.
-fn parse_roblox(bytes: &[u8], lods: Option<&mut MeshLods>) -> Result<MeshData, String> {
+fn parse_roblox(bytes: &[u8], lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
     let nl = bytes
         .iter()
         .position(|&b| b == b'\n')
@@ -393,7 +452,7 @@ fn parse_v2(body: &[u8]) -> Result<MeshData, String> {
 /// Version 3.00/3.01: u16 header size, u8 vertex size, u8 face size, u16 LOD
 /// entry size, u16 LOD count, u32 vertex count, u32 face count; then vertices,
 /// faces, LOD offsets.
-fn parse_v3(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<MeshData, String> {
+fn parse_v3(body: &[u8], render_lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
     let mut r = Reader::new(body);
     let header_size = r.u16()? as usize;
     let vertex_size = r.u8()? as usize;
@@ -416,7 +475,7 @@ fn parse_v3(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<MeshData,
 /// subset count, u8 HQ LOD count, u8 padding, [u32 FACS format, u32 FACS size].
 /// Body: 40-byte vertices, skinning (8 bytes/vertex, only if bones > 0), faces,
 /// LOD offsets, then bones/names/subsets/FACS (ignored).
-fn parse_v4(body: &[u8], min_header: usize, render_lods: Option<&mut MeshLods>) -> Result<MeshData, String> {
+fn parse_v4(body: &[u8], min_header: usize, render_lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
     let mut r = Reader::new(body);
     let header_size = r.u16()? as usize;
     let lod_type = r.u16()?;
@@ -434,6 +493,10 @@ fn parse_v4(body: &[u8], min_header: usize, render_lods: Option<&mut MeshLods>) 
     }
     let (faces, off) = read_faces(body, off, num_faces, 12)?;
     let lods = read_lods(body, off, num_lods, 4)?;
+    let upload = render_lods.as_ref().is_some_and(|r| r.upload);
+    if upload && header_size >= 32 && u32_at(body, 28) != 0 {
+        return Err("Facial animation requires a separate import.".into());
+    }
     let (mut m, render_faces) = build_lods(&verts, &faces, lods, render_lods, lod_type, body[22])?;
     if num_bones > 0 && header_size >= 24 {
         // Header (v4+): …, u16 bones at 14, u32 bone-name bytes at 16, u16
@@ -441,7 +504,10 @@ fn parse_v4(body: &[u8], min_header: usize, render_lods: Option<&mut MeshLods>) 
         let names_len = u32_at(body, 16) as usize;
         let subsets = u16::from_le_bytes([body[20], body[21]]) as usize;
         let bones_at = off + num_lods * 4;
-        m.skin = read_skin(body, envelopes, num_verts, bones_at, num_bones, names_len, subsets, render_faces);
+        m.skin = read_skin(body, envelopes, num_verts, bones_at, num_bones, names_len, subsets, render_faces, upload);
+        if upload && m.skin.is_none() {
+            return Err("Mesh contains invalid skinning data.".into());
+        }
     }
     Ok(m)
 }
@@ -462,6 +528,7 @@ fn read_skin(
     names_len: usize,
     num_subsets: usize,
     faces: &[[u32; 3]],
+    upload: bool,
 ) -> Option<Skin> {
     let names_at = bones_at.checked_add(num_bones.checked_mul(60)?)?;
     let subsets_at = names_at.checked_add(names_len)?;
@@ -479,6 +546,9 @@ fn read_skin(
             .map(|s| String::from_utf8_lossy(s.split(|c| *c == 0).next().unwrap_or(&[])).into_owned())
             .unwrap_or_default();
         let parent = u16::from_le_bytes([rec[4], rec[5]]);
+        if upload && parent != 0xFFFF && parent as usize >= num_bones {
+            return None;
+        }
         let r = |i: usize| f32_at(rec, 12 + i * 4);
         // Row-major R00 R01 R02 R10 … → columns.
         let rot = glam::Mat3::from_cols(
@@ -568,13 +638,15 @@ fn read_skin(
 /// (v1: u32 vertex count, 40-byte vertices, u32 face count, u32x3 faces; v2 is
 /// Draco-compressed and unsupported). `LODS` v1 holds u16 LOD type, u8 HQ LOD
 /// count, u32 LOD count, u32 face offsets. Other chunk types are skipped.
-fn parse_chunked(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<MeshData, String> {
+fn parse_chunked(body: &[u8], render_lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
     let mut r = Reader::new(body);
     let mut core: Option<(Vec<Vertex>, Vec<[u32; 3]>)> = None;
     let mut lods: Vec<u32> = Vec::new();
     let mut lod_type = 0;
     let mut high_quality_count = 0;
     let mut skinning: Option<&[u8]> = None;
+    let upload = render_lods.as_ref().is_some_and(|r| r.upload);
+    let mut saw_lods = false;
     while r.pos < body.len() {
         let header = r.take(16).map_err(|_| "mesh: truncated chunk header")?;
         let kind = &header[..8];
@@ -586,6 +658,15 @@ fn parse_chunked(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<Mesh
             .take(size)
             .map_err(|_| format!("mesh: truncated {name} chunk ({size} bytes declared)"))?;
         match kind {
+            b"SKINNING" if upload && (version != 1 || skinning.is_some()) => {
+                return Err("Mesh has unsupported or duplicate skinning data.".into());
+            }
+            b"LODS\0\0\0\0" if upload && (version != 1 || saw_lods) => {
+                return Err("Mesh has unsupported or duplicate LOD data.".into());
+            }
+            _ if upload && kind.starts_with(b"FACS") => {
+                return Err("Facial animation requires a separate import.".into());
+            }
             b"COREMESH" => match version {
                 1 => {
                     if core.is_some() {
@@ -610,6 +691,7 @@ fn parse_chunked(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<Mesh
             },
             b"LODS\0\0\0\0" if version == 1 => {
                 let mut c = Reader::new(data);
+                saw_lods = true;
                 lod_type = c.u16()?;
                 high_quality_count = c.u8()?;
                 let num_lods = c.u32()? as usize;
@@ -625,16 +707,16 @@ fn parse_chunked(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<Mesh
     // SKINNING v1: u32 envelope count, envelopes, u32 bone count, bones,
     // u32 name bytes, names, u32 subset count, subsets.
     if let Some(d) = skinning {
-        let n_env = u32_at(d, 0) as usize;
-        let bones_count_at = 4 + n_env.saturating_mul(8);
-        if n_env == verts.len() && bones_count_at + 4 <= d.len() {
+        let n_env = Reader::new(d).u32()? as usize;
+        let bones_count_at = 4usize.saturating_add(n_env.saturating_mul(8));
+        if n_env == verts.len() && bones_count_at.saturating_add(4) <= d.len() {
             let num_bones = u32_at(d, bones_count_at) as usize;
             let bones_at = bones_count_at + 4;
             let names_count_at = bones_at.saturating_add(num_bones.saturating_mul(60));
-            if names_count_at + 4 <= d.len() {
+            if names_count_at.saturating_add(4) <= d.len() {
                 let names_len = u32_at(d, names_count_at) as usize;
                 let subsets_count_at = (names_count_at + 4).saturating_add(names_len);
-                if subsets_count_at + 4 <= d.len() && num_bones > 0 {
+                if subsets_count_at.saturating_add(4) <= d.len() && num_bones > 0 {
                     let subsets = u32_at(d, subsets_count_at) as usize;
                     // read_skin wants names then subsets contiguous after the
                     // bones; here each is preceded by its count, so copy.
@@ -645,9 +727,12 @@ fn parse_chunked(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<Mesh
                     flat.extend_from_slice(d.get(bones_at..names_count_at).unwrap_or(&[]));
                     flat.extend_from_slice(d.get(names_count_at + 4..subsets_count_at).unwrap_or(&[]));
                     flat.extend_from_slice(d.get(subsets_count_at + 4..(subsets_count_at + 4).saturating_add(subsets.saturating_mul(72)).min(d.len())).unwrap_or(&[]));
-                    m.skin = read_skin(&flat, env, n_env, b_at, num_bones, names_len, subsets, render_faces);
+                    m.skin = read_skin(&flat, env, n_env, b_at, num_bones, names_len, subsets, render_faces, upload);
                 }
             }
+        }
+        if upload && m.skin.is_none() {
+            return Err("Mesh contains invalid skinning data.".into());
         }
     }
     Ok(m)
@@ -850,7 +935,7 @@ fn build_lods<'a>(
     verts: &[Vertex],
     faces: &'a [[u32; 3]],
     offsets: Vec<u32>,
-    render_lods: Option<&mut MeshLods>,
+    render_lods: Option<&mut LodRequest>,
     lod_type: u16,
     high_quality_count: u8,
 ) -> Result<(MeshData, &'a [[u32; 3]]), String> {
@@ -862,12 +947,18 @@ fn build_lods<'a>(
         {
             let mut mesh = build_indexed(verts, faces)?;
             (mesh.min, mesh.max) = bounds(&mesh.positions[..offsets[1] as usize * 3]);
-            *render_lods = MeshLods {
+            render_lods.lods = MeshLods {
                 face_offsets: offsets,
                 lod_type,
                 high_quality_count,
             };
             return Ok((mesh, faces));
+        }
+        // Native single-level files also use [0, 0] for an unused table.
+        if render_lods.upload && !matches!(offsets.as_slice(), [] | [0] | [0, 0])
+            && offsets.as_slice() != [0, faces.len() as u32]
+        {
+            return Err("Mesh has incomplete or invalid LOD ranges.".into());
         }
     }
     let lod0 = lod0_faces(faces, &offsets);
@@ -1887,6 +1978,31 @@ mod tests {
         chunk(&mut b, b"SKINNING", 1, &[0; 12]);
         chunk(&mut b, b"COREMESH", 1, &coremesh_v1());
         b.0
+    }
+
+    #[test]
+    fn upload_requires_complete_lod_and_skin_records_even_when_lod0_renders() {
+        // v3 omits the final offset, v4 is short one name byte, v6
+        // declares a skin but omits its envelopes.
+        let mut truncated = v4_bytes();
+        truncated.pop();
+        for raw in [v3_bytes(), truncated, v6_bytes()] {
+            assert!(parse(&raw).is_ok());
+            assert!(parse_for_upload(&raw).is_err());
+        }
+
+        let mut source = Buf::new("version 6.00\n");
+        chunk(&mut source, b"COREMESH", 1, &coremesh_v1());
+        let mut lods = Buf::default();
+        lods.u16(2).u8(1).u32(3).u32(0).u32(2).u32(3);
+        chunk(&mut source, b"LODS\0\0\0\0", 1, &lods.0);
+        let (m, levels) = parse_for_upload(&source.0).unwrap();
+        assert_eq!((m.positions.len(), levels.face_offsets), (9, vec![0, 2, 3]));
+        for (kind, version) in [(b"LODS\0\0\0\0", 1), (b"SKINNING", 2), (b"SKINNING", 1), (b"FACS\0\0\0\0", 1)] {
+            let mut invalid = Buf(source.0.clone());
+            chunk(&mut invalid, kind, version, &[]);
+            assert!(parse_for_upload(&invalid.0).is_err());
+        }
     }
 
     #[test]

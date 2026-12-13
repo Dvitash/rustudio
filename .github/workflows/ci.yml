@@ -26,10 +26,10 @@ env:
 
 jobs:
   # Checks and tests run for branches and pull requests. A v* tag points at a
-  # commit main already tested, so its run only builds and publishes.
+  # commit main already tested and built, so its run only publishes those artifacts.
   check:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    timeout-minutes: 35
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
@@ -54,7 +54,7 @@ jobs:
   # macOS Apple Silicon (fast): runs on every PR and push to main.
   macos:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -74,10 +74,9 @@ jobs:
       - run: cargo test --workspace --locked
 
   # rustudio.app for Apple Silicon and Intel in one (ad-hoc signed, not
-  # notarized), as a build artifact; attached to the release for a v* tag.
-  # Built on main pushes and v* tags (not every PR commit).
+  # notarized), built once on main pushes and reused by the v* tag release job.
   macos-app:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
     timeout-minutes: 35
     runs-on: macos-latest
     permissions:
@@ -102,9 +101,9 @@ jobs:
 
   # Linux x86_64 and ARM64 (built on 22.04 so they run on older glibc) and
   # Windows x64: the binary, api-dump.json beside it, and the licences.
-  # Built on main pushes and v* tags (not every PR commit).
+  # Built once on main pushes and reused by the v* tag release job.
   linux-release:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
     timeout-minutes: 25
     runs-on: ubuntu-22.04
     steps:
@@ -124,7 +123,7 @@ jobs:
           path: dist/*.tar.gz
 
   linux-arm64-release:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
     timeout-minutes: 35
     runs-on: ubuntu-22.04-arm
     steps:
@@ -143,10 +142,10 @@ jobs:
           name: rustudio-linux-aarch64
           path: dist/*.tar.gz
 
-  # Unsigned sideloadable iOS .ipa (aarch64-apple-ios); built on main pushes
-  # so iOS regressions are caught before tagging, and attached to v* releases.
+  # Unsigned sideloadable iOS .ipa (aarch64-apple-ios); built once on main
+  # pushes so iOS regressions are caught before tagging, and reused by v* tags.
   ios-release:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
     timeout-minutes: 45
     runs-on: macos-latest
     steps:
@@ -177,7 +176,7 @@ jobs:
           path: target/ios/rustudio-*-ios.ipa
 
   windows-release:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
     timeout-minutes: 30
     runs-on: windows-latest
     steps:
@@ -202,10 +201,12 @@ jobs:
           name: rustudio-windows-x64
           path: dist/*.zip
 
-  # WebAssembly browser build + self-host scripts (tagged v* releases only;
-  # ships zero Roblox assets — start.sh fetches Studio content on first run).
+  # WebAssembly browser build + self-host scripts (built once on main pushes
+  # and reused by v* tags; ships zero Roblox assets — start.sh fetches Studio
+  # content on first run).
   web-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -239,21 +240,35 @@ jobs:
           name: rustudio-web
           path: dist/rustudio-web.tar.gz
 
-  # A v* tag: attaches the downloads and their SHA-256 sums to the
-  # release the maintainer drafted for this tag, then publishes it. This job
-  # never creates a release: one made here would be credited to
+  # A v* tag: reuses the verified build artifacts from the green main CI run
+  # for this exact commit (no duplicate rebuilds), computes SHA-256 sums,
+  # attaches them to the maintainer's drafted release, and publishes it.
+  # This job never creates a release: one made here would be credited to
   # github-actions instead of its author.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos-app, linux-release, linux-arm64-release, windows-release, web-release, ios-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
+      - name: Download verified main CI artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          RUN_ID=$(gh run list --workflow ci.yml --branch main --commit "$GITHUB_SHA" --status success --limit 1 --json databaseId -q '.[0].databaseId // empty')
+          if [ -z "$RUN_ID" ]; then
+            echo "::error::No green CI run on main found for $GITHUB_SHA. Wait for CI on main to pass before tagging."
+            exit 1
+          fi
+          echo "Reusing verified release artifacts from main CI run $RUN_ID ($GITHUB_SHA)"
+          mkdir -p stage dist
+          for art in rustudio-macos-universal rustudio-linux-x86_64 rustudio-linux-aarch64 rustudio-windows-x64 rustudio-web rustudio-ios-ipa; do
+            gh run download "$RUN_ID" -n "$art" -D "stage/$art"
+          done
+          find stage -mindepth 2 -type f -exec mv -t dist/ {} +
+          ls -la dist/
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - name: Publish

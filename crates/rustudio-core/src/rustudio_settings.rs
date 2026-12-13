@@ -1981,8 +1981,50 @@ pub fn set_default_mobile_ui(enabled: bool) {
     MOBILE_UI_DEFAULT.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
 }
 
+std::thread_local! {
+    static THREAD_MOBILE_UI: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static THREAD_TOUCH_DEVICE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Restores thread-local `mobile_ui` / `touch_device` test overrides on drop.
+pub struct UiModeThreadGuard {
+    prev_mobile: u8,
+    prev_touch: u8,
+}
+
+impl Drop for UiModeThreadGuard {
+    fn drop(&mut self) {
+        THREAD_MOBILE_UI.with(|c| c.set(self.prev_mobile));
+        THREAD_TOUCH_DEVICE.with(|c| c.set(self.prev_touch));
+    }
+}
+
+/// Overrides `mobile_ui()` and/or `touch_device()` for the current thread only,
+/// preventing parallel tests from leaking global input-mode state to each other.
+pub fn override_ui_mode_for_thread(
+    mobile: Option<bool>,
+    touch: Option<bool>,
+) -> UiModeThreadGuard {
+    let encode = |v: Option<bool>| match v {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    let prev_mobile = THREAD_MOBILE_UI.with(|c| c.replace(encode(mobile)));
+    let prev_touch = THREAD_TOUCH_DEVICE.with(|c| c.replace(encode(touch)));
+    UiModeThreadGuard {
+        prev_mobile,
+        prev_touch,
+    }
+}
+
 /// Opt-in touch-first Mobile Studio UI (persisted in `settings.json`).
 pub fn mobile_ui() -> bool {
+    match THREAD_MOBILE_UI.with(|c| c.get()) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     match MOBILE_UI_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
@@ -2014,6 +2056,11 @@ static TOUCH_DEVICE_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::A
 /// (Android/iOS native or mobile/tablet web browser), independent of whether
 /// the user chose Mobile UI or Desktop UI.
 pub fn touch_device() -> bool {
+    match THREAD_TOUCH_DEVICE.with(|c| c.get()) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     match TOUCH_DEVICE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,

@@ -18,6 +18,7 @@ pub mod rig;
 pub mod rig_viz;
 pub mod selection;
 pub mod serialization;
+pub(crate) mod shortcuts;
 pub mod state;
 pub mod theme;
 pub(crate) mod surfaces;

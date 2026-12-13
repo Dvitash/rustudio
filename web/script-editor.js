@@ -42,7 +42,6 @@
     "thread", "unknown", "userdata",
   ]);
 
-  const BLOCK_OPEN_RE = /\b(then|do|else|repeat)\s*$|\bfunction\b[^)]*\)\s*$|[\{\(]\s*$/;
   const STYLE_ID = "rsw-script-overlay-style";
 
   // The canvas is below the editor. Cut a hole for its dialog without
@@ -328,7 +327,25 @@
   padding: 3px;
 }
 .rsw-se-ac.rsw-open { display: flex; }
+.rsw-se-message {
+  position: absolute;
+  z-index: 6;
+  left: 8px;
+  max-width: calc(100% - 16px);
+  max-height: 45%;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 7px 10px;
+  font: 13px/1.4 system-ui, sans-serif;
+  background: var(--rsw-popup-bg, #25272e);
+  color: var(--rsw-text, #e6edf3);
+  border: 1px solid var(--rsw-border, #555);
+  border-radius: 5px;
+  pointer-events: none;
+}
 .rsw-se-ac-item {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -685,6 +702,11 @@
     stage.appendChild(ta);
     stage.appendChild(findBar);
     stage.appendChild(acPopup);
+    const message = document.createElement("div");
+    message.className = "rsw-se-message";
+    message.setAttribute("role", "tooltip");
+    message.hidden = true;
+    stage.appendChild(message);
 
     zoomWrap.appendChild(gutter);
     zoomWrap.appendChild(stage);
@@ -717,6 +739,29 @@
     let lineHeightPx = 20;
     let tabSize = 4;
     let diagMap = new Map();
+    const messages = new Map();
+    let explicitSelection = false;
+    let applyingEdit = false;
+    const showMessage = (event) => {
+      const box = ta.getBoundingClientRect();
+      const scale = box.height / ta.offsetHeight || 1;
+      const line = Math.floor(((event.clientY - box.top) / scale + ta.scrollTop - 6) / lineHeightPx);
+      const text = messages.get(line + 1);
+      message.hidden = !text || acOpen || findBar.classList.contains("rsw-open");
+      if (message.hidden) return;
+      message.textContent = text.join("\n");
+      const top = 6 + line * lineHeightPx - ta.scrollTop;
+      const below = top + lineHeightPx + 3;
+      message.style.top = Math.max(0, below + message.offsetHeight <= stage.clientHeight
+        ? below : top - message.offsetHeight - 3) + "px";
+    };
+    root.addEventListener("pointermove", e => {
+      if (!e.buttons && e.pointerType !== "touch") showMessage(e);
+    });
+    root.addEventListener("pointerleave", () => { message.hidden = true; });
+    ta.addEventListener("pointerup", e => {
+      if (e.pointerType === "touch") showMessage(e);
+    });
     let acItems = [];
     let acSelected = 0;
     let acOpen = false;
@@ -786,6 +831,7 @@
     };
 
     const syncScroll = () => {
+      message.hidden = true;
       backdrop.scrollTop = ta.scrollTop;
       backdrop.scrollLeft = ta.scrollLeft;
       gutterInner.style.transform = `translateY(${-ta.scrollTop}px)`;
@@ -861,6 +907,14 @@
     };
 
     const onUserInput = () => {
+      if (applyingEdit) return;
+      explicitSelection = false;
+      // Do not let a stale list consume a key before the next Rust frame.
+      if (acOpen) {
+        acOpen = false;
+        lastAcSig = null;
+        renderAutocomplete();
+      }
       renderHighlight(false);
       if (findBar.classList.contains("rsw-open")) refreshFindMatches(false);
       if (!scriptId) return;
@@ -901,7 +955,8 @@
       const sw = stage.clientWidth || 300;
       const sh = stage.clientHeight || 200;
       const pw = Math.min(340, Math.max(200, acPopup.offsetWidth || 240));
-      const ph = Math.min(210, acPopup.offsetHeight || Math.min(acItems.length, 8) * 24 + 8);
+      acPopup.style.maxHeight = Math.max(24, Math.min(210, sh - 8)) + "px";
+      const ph = Math.min(sh - 8, 210, acPopup.offsetHeight || Math.min(acItems.length, 8) * 24 + 8);
       const left = Math.max(4, Math.min(sw - pw - 4, x));
       let top = y + lineHeightPx + 2;
       if (top + ph > sh - 4 && y - ph - 2 >= 4) {
@@ -917,6 +972,7 @@
         acPopup.classList.remove("rsw-open");
         return;
       }
+      message.hidden = true;
       const frag = document.createDocumentFragment();
       for (let idx = 0; idx < acItems.length; idx++) {
         const it = acItems[idx];
@@ -1246,7 +1302,87 @@
       }
     });
 
+    // Compute Luau edits with the same parser and settings as the native editor.
+    // Replace only the changed range so browser undo, IME and scrolling stay native.
+    const smartKey = (e, key) => {
+      const edit = window.__rswScriptDom?.smartEdit;
+      if (!edit || applyingEdit || e.isComposing || !e.cancelable || ta.readOnly) return;
+      const prev = ta.value;
+      const start = ta.selectionStart, end = ta.selectionEnd;
+      const result = edit(prev, utf16ToChar(prev, start), utf16ToChar(prev, end), key);
+      if (!result) return;
+      e.preventDefault();
+      const [next, left, right] = result;
+      if (prev !== next) {
+        let from = 0, oldEnd = prev.length, newEnd = next.length;
+        while (from < start && from < newEnd && prev[from] === next[from]) from++;
+        while (oldEnd > end && newEnd > from && prev[oldEnd-1] === next[newEnd-1]) {
+          oldEnd--;
+          newEnd--;
+        }
+        applyingEdit = true;
+        try {
+          insertTextPreservingUndo(next.slice(from, newEnd), from, oldEnd);
+        } finally {
+          applyingEdit = false;
+        }
+      }
+      ta.setSelectionRange(left, right);
+      if (prev !== next) onUserInput();
+      else emitCursor();
+    };
+    const smartChar = key => key && key.length === 1 && "(){}[]\"'".includes(key);
+    const formatCloser = key => /^[A-Za-z_]$/.test(key) &&
+      /(?:^|\s)(?:end|else|elseif|until)[A-Za-z_]?$/.test(
+        ta.value.slice(Math.max(0, ta.selectionStart - 12), ta.selectionStart) + key
+      );
+    const shouldAcceptAcOnEnter = () => {
+      if (!acOpen || acItems.length === 0) return false;
+      if (explicitSelection) return true;
+      const item = acItems[acSelected];
+      const label = item && item.label;
+      if (!label) return false;
+      // Snippets expand a template rather than repeating the typed prefix.
+      if (item.kind === "s") return true;
+      // If the user already typed the exact word (e.g. `if ok then` + Enter or `end` + Enter)
+      // without explicitly choosing from the popup, let Enter insert a newline instead of
+      // performing a no-op completion — unless `.Method` rewrites dot to colon.
+      const pos = ta.selectionStart || 0;
+      if (pos === (ta.selectionEnd || 0)) {
+        let start = pos;
+        while (start > 0 && isIdentCont(ta.value.charCodeAt(start - 1))) start--;
+        const typed = ta.value.slice(start, pos);
+        if (typed === label) {
+          const isDotMethod = item.kind === "M" && start > 0 && ta.value.charCodeAt(start - 1) === 46;
+          if (!isDotMethod) return false;
+        }
+      }
+      return true;
+    };
+    const acceptAc = (e) => {
+      e.preventDefault();
+      acOpen = false;
+      explicitSelection = false;
+      renderAutocomplete();
+      pushEvent({ kind: "accept_ac", scriptId, index: acSelected });
+    };
+    // Virtual keyboards may skip keydown or send only "Unidentified".
+    ta.addEventListener("beforeinput", e => {
+      if (applyingEdit || e.isComposing) return;
+      if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") {
+        if (e.cancelable && shouldAcceptAcOnEnter()) {
+          acceptAc(e);
+          return;
+        }
+        smartKey(e, "Enter");
+      }
+      else if (e.inputType === "deleteContentBackward") smartKey(e, "Backspace");
+      else if (e.inputType === "insertText" && (smartChar(e.data) || formatCloser(e.data))) smartKey(e, e.data);
+    });
+
     ta.addEventListener("keydown", (e) => {
+      message.hidden = true;
+      if (e.isComposing || e.keyCode === 229) { e.stopPropagation(); return; }
       const hasCtrl = !!(e.ctrlKey || e.metaKey);
       const k = (e.key || "").toLowerCase();
 
@@ -1306,6 +1442,7 @@
       if (e.ctrlKey && !e.altKey && e.code === "Space") {
         e.preventDefault();
         const pos = utf16ToChar(ta.value, ta.selectionStart || 0);
+        explicitSelection = true;
         pushEvent({ kind: "trigger_ac", scriptId, cursorChar: pos });
         return;
       }
@@ -1335,6 +1472,7 @@
       if (acOpen && acItems.length > 0) {
         if (e.key === "ArrowDown") {
           e.preventDefault();
+          explicitSelection = true;
           acSelected = (acSelected + 1) % acItems.length;
           renderAutocomplete();
           pushEvent({ kind: "select_ac", scriptId, index: acSelected });
@@ -1342,6 +1480,7 @@
         }
         if (e.key === "ArrowUp") {
           e.preventDefault();
+          explicitSelection = true;
           acSelected = (acSelected - 1 + acItems.length) % acItems.length;
           renderAutocomplete();
           pushEvent({ kind: "select_ac", scriptId, index: acSelected });
@@ -1354,9 +1493,9 @@
           pushEvent({ kind: "dismiss_ac", scriptId });
           return;
         }
-        if ((e.key === "Tab" || e.key === "Enter") && !hasCtrl && !e.altKey) {
-          e.preventDefault();
-          pushEvent({ kind: "accept_ac", scriptId, index: acSelected });
+        if ((e.key === "Tab" || (e.key === "Enter" && shouldAcceptAcOnEnter())) &&
+            !hasCtrl && !e.altKey && !e.shiftKey) {
+          acceptAc(e);
           return;
         }
       }
@@ -1368,52 +1507,10 @@
         return;
       }
 
-      // Tab / Shift+Tab indentation
-      if (e.key === "Tab" && !hasCtrl && !e.altKey) {
-        e.preventDefault();
-        const indent = " ".repeat(tabSize);
-        const val = ta.value;
-        const s = ta.selectionStart || 0;
-        const end = ta.selectionEnd || 0;
-        if (s === end && !e.shiftKey) {
-          insertTextPreservingUndo(indent);
-        } else {
-          const lineStart = val.lastIndexOf("\n", Math.max(0, s - 1)) + 1;
-          let lineEnd = val.indexOf("\n", end);
-          if (lineEnd === -1) lineEnd = val.length;
-          const block = val.slice(lineStart, lineEnd);
-          const lines = block.split("\n");
-          const outLines = lines.map((l) => {
-            if (e.shiftKey) {
-              if (l.startsWith("\t")) return l.slice(1);
-              let rm = 0;
-              while (rm < tabSize && rm < l.length && l[rm] === " ") rm++;
-              return l.slice(rm);
-            }
-            return indent + l;
-          });
-          const replaced = outLines.join("\n");
-          insertTextPreservingUndo(replaced, lineStart, lineEnd);
-          ta.selectionStart = lineStart;
-          ta.selectionEnd = lineStart + replaced.length;
-        }
-        return;
-      }
-
-      // Smart Enter auto-indent
-      if (e.key === "Enter" && !hasCtrl && !e.altKey && !e.shiftKey) {
-        e.preventDefault();
-        const val = ta.value;
-        const s = ta.selectionStart || 0;
-        const lineStart = val.lastIndexOf("\n", Math.max(0, s - 1)) + 1;
-        const beforeCursor = val.slice(lineStart, s);
-        const m = beforeCursor.match(/^([ \t]*)/);
-        let indent = m ? m[1] : "";
-        if (BLOCK_OPEN_RE.test(beforeCursor.trimEnd())) {
-          indent += " ".repeat(tabSize);
-        }
-        insertTextPreservingUndo("\n" + indent);
-        return;
+      if (hasCtrl || e.altKey || ta.readOnly) return;
+      if (e.key === "Enter" || e.key === "Tab" || e.key === "Backspace" ||
+          smartChar(e.key) || formatCloser(e.key)) {
+        smartKey(e, e.key === "Tab" && e.shiftKey ? "ShiftTab" : e.key);
       }
     });
 
@@ -1498,7 +1595,7 @@
         const renderScale = (isTouchDevice && desiredFont < 16) ? (desiredFont / 16) : 1;
         const nextFont = isTouchDevice && desiredFont < 16 ? 16 : desiredFont;
         const nextLine = Math.max(12, Math.round(nextFont * 1.42));
-        const nextTab = Math.max(1, Math.min(8, cfg.tabSize || 4));
+        const nextTab = Math.max(1, Math.min(16, cfg.tabSize || 4));
 
         const rectSig = `${Math.round(left)},${Math.round(top)},${Math.round(width)},${Math.round(height)},${renderScale.toFixed(4)}`;
         if (rectSig !== lastRectSig) {
@@ -1551,9 +1648,15 @@
         if (nextDiagSig !== lastDiagSig) {
           lastDiagSig = nextDiagSig;
           diagMap = new Map();
+          messages.clear();
+          message.hidden = true;
           if (Array.isArray(cfg.diags)) {
             for (const d of cfg.diags) {
               const ln = d.line | 0;
+              if (d.message) {
+                if (!messages.has(ln)) messages.set(ln, []);
+                messages.get(ln).push((d.severity === "error" ? "Error: " : "Warning: ") + d.message);
+              }
               const prev = diagMap.get(ln);
               if (!prev || d.severity === "error") {
                 diagMap.set(ln, d.severity);
@@ -1631,6 +1734,7 @@
         if (nextAcSig !== lastAcSig) {
           lastAcSig = nextAcSig;
           acOpen = !!cfg.acOpen;
+          if (!acOpen || switched) explicitSelection = false;
           acSelected = cfg.acSelected | 0;
           acItems = Array.isArray(cfg.acItems) ? cfg.acItems : [];
           renderAutocomplete();

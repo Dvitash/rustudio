@@ -1,5 +1,5 @@
 //! ParticleEmitters, Beams and Trails (round 25): simulated on the CPU every
-//! frame and drawn as extra triangles in the world GUI pass (world_gui.rs),
+//! frame and drawn with translucent geometry in the 3D scene (world_gui.rs),
 //! so the scene's depth hides them and LightInfluence / Brightness, the
 //! scene's tone curve and its fog apply as in Studio's ParticleCustomFS and
 //! TrailFSLight (docs/MECHANICS.md "Round 25").
@@ -860,7 +860,7 @@ fn emitter_cfg(d: &Document, r: Ref) -> EmitterCfg {
         flip_mode: enum_u32(d.prop(r, "FlipbookMode")).unwrap_or(0),
         flip_fps: range(d.prop(r, "FlipbookFramerate"), 1.0),
         flip_random_start: flag(d, r, "FlipbookStartRandom", false),
-        flip_blend: flag(d, r, "FlipbookBlendFrames", false),
+        flip_blend: flag(d, r, "FlipbookBlendFrames", true),
         orientation: enum_u32(d.prop(r, "Orientation")).unwrap_or(0),
         zoffset: num(d, r, "ZOffset", 0.0),
         look: look(d, r),
@@ -1668,6 +1668,50 @@ struct TrailPoint {
 #[derive(Default)]
 struct TrailState {
     points: VecDeque<TrailPoint>,
+    stationary: Option<Box<(TrailKey, Vec<FxVertex>, Vec<u32>)>>,
+}
+
+// Only constant, untextured trails can ignore point ages. Lighting is
+// evaluated on the GPU, but FaceCamera builds the strip on the CPU.
+#[derive(PartialEq)]
+struct TrailKey {
+    head: (Vec3, Vec3),
+    camera: Option<(Vec3, Vec3, Vec3)>,
+    width: f32,
+    color: Vec3,
+    alpha: f32,
+    look: FxLook,
+}
+
+impl TrailKey {
+    fn new(c: &TrailCfg, head: (Vec3, Vec3), view: &View) -> Option<Self> {
+        if !c.enabled || c.texture.is_some() || view.check || !view.glass.is_empty() {
+            return None;
+        }
+        let width = c.width_scale.0.first()?.1;
+        let color = c.color.0.first()?.1;
+        let transparency = c.transparency.0.first()?.1;
+        if c.width_scale.0.iter().any(|k| k.1 != width)
+            || c.color.0.iter().any(|k| k.1 != color)
+            || c.transparency.0.iter().any(|k| k.1 != transparency)
+        {
+            return None;
+        }
+        // Even equal RGB endpoints can round differently at a half-byte
+        // boundary after interpolation. Keep evaluating those as usual.
+        let bytes = color.clamp(Vec3::ZERO, Vec3::ONE) * 255.0;
+        if (bytes.fract() - Vec3::splat(0.5)).abs().min_element() < 0.0001 {
+            return None;
+        }
+        Some(Self {
+            head,
+            camera: c.face_camera.then_some((view.pos, view.right, view.up)),
+            width,
+            color,
+            alpha: (1.0 - transparency).clamp(0.0, 1.0) * c.look.alpha,
+            look: c.look.gpu(false),
+        })
+    }
 }
 
 /// A NormalId as a unit vector: Right, Top, Back, Left, Bottom, Front.
@@ -1987,6 +2031,12 @@ impl<'a> View<'a> {
             glass_idx: std::cell::RefCell::new(glass_idx),
         }
     }
+    // Studio 0.750: every transparent effect submits a
+    // camera-forward dot product and its own additive bias.
+    fn effect_depth(&self, origin: Vec3, zoffset: f32) -> f32 {
+        (origin - self.pos).dot(self.forward) + (mech::FX_SORT_BIAS - zoffset)
+    }
+
     /// The see-through parts in front of an effect (centre `c`, radius
     /// `r`, `glass_between`), listed for the GPU: (first, count) in
     /// FxFrame::glass_idx. The vertex shader dims the effect by each one
@@ -2069,6 +2119,7 @@ enum Geom {
     CurveModulate(Vec<FxParticle>),
     /// A beam's kept strip (`Effects::kept`).
     Kept(Ref),
+    StationaryTrail(Ref),
 }
 
 /// A beam's strip kept from frame to frame: with the light and the glass on
@@ -2098,23 +2149,18 @@ impl Kept {
         Kept { tex, vertices, indices, centre: (lo + hi) * 0.5, radius: (hi - lo).length() * 0.5 }
     }
 
-    /// This frame's glass list and texture scroll, and how far it is
-    /// (`strip`'s `far`).
+    /// Update cached beam vertices and use the same endpoint midpoint
+    /// as a newly built beam. FaceCamera offsets leave row centres intact.
     fn frame(&mut self, view: &View, scroll: f32) -> f32 {
         let glass = view.glass_ids(self.centre, self.radius, None);
         let scroll = if self.tex.1 { scroll } else { 0.0 };
-        let mut far = 0.0f32;
         for v in self.vertices.iter_mut() {
             v.glass = glass;
             v.scroll = scroll;
         }
-        // (a row's two vertices share its centre)
-        for v in self.vertices.iter().step_by(2) {
-            let p = Vec3::from(v.at);
-            let shifted = if v.zoff != 0.0 { p + (view.pos - p).normalize_or_zero() * v.zoff } else { p };
-            far = far.max((shifted - view.pos).dot(view.forward));
-        }
-        far
+        let first = &self.vertices[0];
+        let last = &self.vertices[self.vertices.len() - 1];
+        view.effect_depth((Vec3::from(first.at) + Vec3::from(last.at)) * 0.5, first.zoff)
     }
 }
 
@@ -2542,7 +2588,7 @@ fn particles_build(
                 // [0, 62/63], deterministic hashed frame per tick, with optional
                 // FlipbookBlendFrames interpolation to tick + 1.
                 3 => {
-                    let phase = (xorshift32(p.seed.wrapping_add(0x5555_5555)) % 63) as f32 / 63.0;
+                    let phase = (xorshift32(p.seed.wrapping_add(0x5555_5555)) % 63) as f32 * (1.0 / 63.0);
                     let x = (base + phase).max(0.0);
                     let step = x.floor() as u32;
                     let key = (p.seed << 16).wrapping_add(step);
@@ -2598,12 +2644,9 @@ fn particles_build(
         ParticleShader::CurveModulate => Geom::CurveModulate(out),
         ParticleShader::Custom => Geom::Particles(out),
     };
-    // Studio `ParticleEmitter::enqueueRenderOperation` ( ->
-    // `RenderView::getViewDepth`): emitter sort depth is the emitter's world
-    // origin depth biased by `(-0.1 - ZOffset)`, NOT `max(particle depth)`.
-    // Using the emitter origin + ZOffset keeps layered VFX emitters strictly
-    // ordered without per-particle drift causing frame-to-frame flickering.
-    let emitter_dist = (xf.pos - view.pos).dot(view.forward) - 0.1 - c.zoffset;
+    // Studio 0.750: sort the emitter by its world origin,
+    // so individual particle motion cannot reorder co-located emitters.
+    let emitter_dist = view.effect_depth(xf.pos, c.zoffset);
     Some(Draw { dist: emitter_dist, order: 0, texture: tex.0, wrap: false, source: Ref::none(), geom })
 }
 
@@ -2628,6 +2671,7 @@ fn particles_draw(
 /// is taken off every u on the GPU (Beam.TextureSpeed).
 #[allow(clippy::too_many_arguments)]
 fn strip(
+    dist: f32,
     rows: &[(Vec3, Vec3, f32, f32)],
     color: &CSeq,
     transparency: &Seq,
@@ -2663,7 +2707,6 @@ fn strip(
     let gpu = look.gpu(beam_shadow);
     let mut vertices = Vec::with_capacity(rows.len() * 2);
     let mut indices = Vec::with_capacity((rows.len() - 1) * 6);
-    let mut far = 0.0f32;
     for (i, &(p, side, t, u)) in rows.iter().enumerate() {
         // Beams: ZOffset moves the whole beam toward the camera (TrailVS;
         // the GPU moves the row, as here).
@@ -2697,7 +2740,6 @@ fn strip(
                 scroll,
             });
         }
-        far = far.max((shifted - view.pos).dot(view.forward));
         if i > 0 {
             let b = (i as u32 - 1) * 2;
             indices.extend_from_slice(&[b, b + 1, b + 3, b, b + 3, b + 2]);
@@ -2705,7 +2747,7 @@ fn strip(
     }
     // (clamped when untextured: repeat would filter egui's white texel at
     // the atlas corner with the far edges' empty ones)
-    Some(Draw { dist: far, order: 0, texture: tex.0, wrap: tex.1, source: Ref::none(), geom: Geom::Strip(vertices, indices) })
+    Some(Draw { dist, order: 0, texture: tex.0, wrap: tex.1, source: Ref::none(), geom: Geom::Strip(vertices, indices) })
 }
 
 fn bezier(p: [Vec3; 4], t: f32) -> (Vec3, Vec3) {
@@ -2791,7 +2833,9 @@ fn beam_draw(c: &BeamCfg, ends: (Option<Xform>, Option<Xform>), view: &View, tim
             (p, side * (w * 0.5), t, u)
         })
         .collect();
-    strip(&rows, &c.color, &c.transparency, 0.0, &c.look, c.zoffset, true, &face, scroll, view, tex)
+    // Studio 0.750 BeamNode queues the whole curve once.
+    let midpoint = (x0.pos + x1.pos) * 0.5;
+    strip(view.effect_depth(midpoint, c.zoffset), &rows, &c.color, &c.transparency, 0.0, &c.look, c.zoffset, true, &face, scroll, view, tex)
 }
 
 /// Where a trail point of this age reads its Color (and WidthScale and a
@@ -2804,6 +2848,7 @@ fn age_t(c: &TrailCfg, age: f32) -> f32 {
 
 impl TrailState {
     fn step(&mut self, c: &TrailCfg, a: Vec3, b: Vec3, now: f64) {
+        let count = self.points.len();
         let mid = (a + b) * 0.5;
         if c.enabled {
             match self.points.back() {
@@ -2817,6 +2862,8 @@ impl TrailState {
                 None => self.points.push_back(TrailPoint { a, b, born: now, s: 0.0 }),
             }
         }
+        // Check additions separately. An expiration can restore the old count.
+        let added = self.points.len() != count;
         // (expired FX_TRAIL_AGE_LEAD early, as Studio's trails end short)
         let life = (c.life - mech::FX_TRAIL_AGE_LEAD).max(1e-3) as f64;
         while self.points.front().is_some_and(|p| now - p.born > life) {
@@ -2831,6 +2878,35 @@ impl TrailState {
                 self.points.pop_front();
             }
         }
+        if added || self.points.len() != count {
+            self.stationary = None;
+        }
+    }
+
+    fn draw_frame(&mut self, r: Ref, c: &TrailCfg, head: (Vec3, Vec3), view: &View, now: f64, tex: (TextureId, bool)) -> Option<Draw> {
+        // Avoid retaining strips while the head is laying down new points.
+        let key = if self.points.back().is_some_and(|p| p.born < now) {
+            TrailKey::new(c, head, view)
+        } else {
+            None
+        };
+        if let (Some(key), Some(strip)) = (&key, &self.stationary) {
+            if key == &strip.0 {
+                return Some(Draw {
+                    dist: view.effect_depth((head.0 + head.1) * 0.5, 0.0),
+                    order: 0, texture: tex.0, wrap: tex.1, source: r, geom: Geom::StationaryTrail(r),
+                });
+            }
+        }
+        self.stationary = None;
+        let mut draw = self.draw(c, Some(head), view, now, tex)?;
+        if let Some(key) = key {
+            if let Geom::Strip(v, i) = draw.geom {
+                self.stationary = Some(Box::new((key, v, i)));
+                draw.geom = Geom::StationaryTrail(r);
+            }
+        }
+        Some(draw)
     }
 
     fn draw(&self, c: &TrailCfg, head: Option<(Vec3, Vec3)>, view: &View, now: f64, tex: (TextureId, bool)) -> Option<Draw> {
@@ -2842,6 +2918,11 @@ impl TrailState {
             .collect();
         if let (Some((a, b)), true) = (head, c.enabled) {
             let s = self.points.back().map_or(0.0, |l| l.s + ((l.a + l.b) * 0.5 - (a + b) * 0.5).length());
+            // A stationary FaceCamera head already has a sampled row. Duplicating
+            // it gives the last row a zero tangent, twisting the tip by 90°.
+            if c.face_camera && pts.last().is_some_and(|p| p.0 + p.1 == a + b) {
+                pts.pop();
+            }
             pts.push((a, b, age_t(c, 0.0), s));
         }
         if pts.len() < 2 {
@@ -2874,7 +2955,8 @@ impl TrailState {
             .collect();
         // (Transparency leads by FX_TRAIL_FADE_LEAD, not FX_TRAIL_AGE_LEAD)
         let fade_back = (mech::FX_TRAIL_AGE_LEAD - mech::FX_TRAIL_FADE_LEAD) / c.life;
-        strip(&rows, &c.color, &c.transparency, fade_back, &c.look, 0.0, false, &[], 0.0, view, tex)
+        // Studio 0.750 TrailNode uses the final sample.
+        strip(view.effect_depth(rows.last()?.0, 0.0), &rows, &c.color, &c.transparency, fade_back, &c.look, 0.0, false, &[], 0.0, view, tex)
     }
 }
 
@@ -3015,9 +3097,14 @@ impl Effects {
         out
     }
 
-    /// This frame's effects for the world GUI pass (once per `frame`).
+    /// This frame's effects for the transparency pass (once per `frame`).
     pub fn drawn(&mut self) -> Option<&FxFrame> {
         std::mem::take(&mut self.fresh).then_some(&self.out)
+    }
+
+    /// The last submission included a beam that samples local radiance.
+    pub fn has_lit_beams(&self) -> bool {
+        self.out.lit_beams
     }
 
     /// No effects under Workspace (as of the last frame).
@@ -3330,6 +3417,7 @@ impl Effects {
                         // Trail:Clear (domains/world_misc.rs).
                         if let Some(t) = self.trails.get_mut(r) {
                             t.points.clear();
+                            t.stationary = None;
                         }
                         emits.remove(r);
                         fast_forwards.remove(r);
@@ -3559,7 +3647,7 @@ impl Effects {
                     let keep = !view.check;
                     n_beams += 1;
                     if let Some(k) = self.kept.get_mut(&r).filter(|k| keep && k.tex == tex) {
-                        let far = k.frame(&view, beam_scroll(c, now, self.beam_phase.get(&r).copied()));
+                        let depth = k.frame(&view, beam_scroll(c, now, self.beam_phase.get(&r).copied()));
                         n_kept += 1;
                         if pose_check() {
                             // (the kept strip against a fresh one, glass aside)
@@ -3582,8 +3670,8 @@ impl Effects {
                             }
                         }
                         t_strip += rustudio_core::bench::now() - t0;
-                        if far < mech::FX_MAX_DIST {
-                            draws.push(Draw { dist: far, order: index * 4, texture: tex.0, wrap: tex.1, source: r, geom: Geom::Kept(r) });
+                        if depth < mech::FX_MAX_DIST {
+                            draws.push(Draw { dist: depth, order: index * 4, texture: tex.0, wrap: tex.1, source: r, geom: Geom::Kept(r) });
                         }
                         continue;
                     }
@@ -3616,7 +3704,7 @@ impl Effects {
                         live = true;
                     }
                     let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
-                    if let Some(mut dr) = st.draw(c, Some((x0.pos, x1.pos)), &view, now, tex) {
+                    if let Some(mut dr) = st.draw_frame(r, c, (x0.pos, x1.pos), &view, now, tex) {
                         dr.source = r;
                         dr.order = index * 4;
                         if dr.dist < mech::FX_MAX_DIST {
@@ -3874,6 +3962,7 @@ impl Effects {
         let l = f.light;
         out.light = [l.ambient, l.outdoor, l.sun, l.env].map(|v| [v.x, v.y, v.z, 0.0]);
         for dr in draws {
+            out.sort_depth = dr.dist;
             let p0 = out.particles.len();
             let i0 = out.indices.len() as u32;
             match dr.geom {
@@ -3883,6 +3972,11 @@ impl Effects {
                 Geom::CurveAdd(p) => out.push_curve_add(dr.texture, &p),
                 Geom::CurveCrazy(p) => out.push_curve_crazy(dr.texture, &p),
                 Geom::CurveModulate(p) => out.push_curve_modulate(dr.texture, &p),
+                Geom::StationaryTrail(r) => {
+                    if let Some(strip) = &self.trails[&r].stationary {
+                        out.push_strip(dr.texture, dr.wrap, &strip.1, &strip.2);
+                    }
+                }
                 Geom::Kept(r) => {
                     if let Some(k) = self.kept.get(&r) {
                         out.push_strip(dr.texture, dr.wrap, &k.vertices, &k.indices);
@@ -3924,6 +4018,25 @@ mod tests {
         assert!(matches!(got.as_slice(), [(a, Req::Emit(7)), (b, Req::Clear), (c, Req::Offset(0.5))]
             if [*a, *b, *c] == [target; 3]));
         assert!(SnapshotRequests::capture(client, Some((server, &map))).0.is_empty());
+    }
+
+    #[test]
+    fn beam_depth_uses_endpoint_midpoint_and_zoffset_even_when_cached() {
+        let cam = Camera::default();
+        let light = SceneLight::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
+        let end = |depth: f32| Some(Xform { pos: view.pos + view.forward * depth, rot: Mat3::IDENTITY });
+        let mut c = beam_cfg(&Document::empty(), Ref::none());
+        c.zoffset = 2.0;
+        c.curve = (8.0, -6.0);
+        c.face_camera = true;
+        let tex = (TextureId::User(1), true);
+        let draw = beam_draw(&c, (end(5.0), end(25.0)), &view, 0.0, tex, None).unwrap();
+        assert!((draw.dist - 12.9).abs() < 1e-4);
+        let Geom::Strip(v, i) = draw.geom else { panic!("expected beam strip") };
+        let mut cached = Kept::new(tex, v, i);
+        assert!((cached.frame(&view, 0.25) - draw.dist).abs() < 1e-4);
     }
 
     #[test]
@@ -4050,7 +4163,7 @@ mod tests {
 
     #[test]
     fn trail_lays_points_and_expires() {
-        let c = TrailCfg {
+        let mut c = TrailCfg {
             enabled: true,
             a0: None,
             a1: None,
@@ -4075,9 +4188,47 @@ mod tests {
         let s: Vec<f32> = st.points.iter().map(|p| p.s).collect();
         assert!(s.windows(2).all(|w| (w[1] - w[0] - 0.5).abs() < 1e-4), "{s:?}");
         assert!(s.last().unwrap() - s[0] <= 3.0 + 1e-4);
+        // A closer live head sets the entire trail's depth key.
+        let cam = Camera::default();
+        let light = SceneLight::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
+        let head = view.pos + view.forward * 3.0;
+        let draw = st.draw(&c, Some((head + Vec3::Y, head - Vec3::Y)), &view, 1.0, (TextureId::User(1), true)).unwrap();
+        assert!((draw.dist - 2.9).abs() < 1e-4);
+        c.face_camera = true;
+        let end = st.points.back().unwrap();
+        let stopped = st.draw(&c, Some((end.a, end.b)), &view, 1.0, (TextureId::User(1), true)).unwrap();
+        let Geom::Strip(vertices, _) = stopped.geom else { panic!("expected trail strip") };
+        assert_eq!(vertices.len(), st.points.len() * 2);
+        let tip = &vertices[vertices.len() - 2..];
+        assert!((tip[0].pos[0] - tip[1].pos[0]).abs() < 1e-5, "tip must stay perpendicular to travel");
+        // Stationary geometry must agree byte-for-byte with a fresh strip,
+        // even when the head moves less than MinLength or the camera rotates.
+        let tex = (TextureId::default(), false);
+        let r = Ref::new();
+        let head = (end.a, end.b);
+        let moved = (head.0 + Vec3::Z * 0.1, head.1 + Vec3::Z * 0.1);
+        let other = Camera { pos: cam.pos + Vec3::Y * 5.0, yaw: cam.yaw + 0.1, ..cam };
+        let other_view = View::new(&other, rect, &light, &[], false, Vec::new());
+        for (pos, v) in [(head, &view), (head, &view), (moved, &view), (moved, &other_view)] {
+            let cached = st.draw_frame(r, &c, pos, v, 1.01, tex).unwrap();
+            let fresh = st.draw(&c, Some(pos), v, 1.01, tex).unwrap();
+            assert_eq!(cached.dist, fresh.dist);
+            let Geom::Strip(vertices, indices) = fresh.geom else { panic!() };
+            let strip = st.stationary.as_ref().unwrap();
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&vertices), bytemuck::cast_slice::<_, u8>(&strip.1));
+            assert_eq!(indices, strip.2);
+        }
+        c.transparency.0.push((1.0, 1.0, 0.0));
+        assert!(matches!(st.draw_frame(r, &c, head, &view, 1.02, tex).unwrap().geom, Geom::Strip(..)));
+        c.transparency.0.pop();
+        st.draw_frame(r, &c, head, &view, 1.03, tex).unwrap();
+        assert!(st.stationary.is_some());
         // A second later, all gone.
         st.step(&c, Vec3::new(4.75, 1.0, 0.0), Vec3::new(4.75, -1.0, 0.0), 2.5);
         assert_eq!(st.points.len(), 0);
+        assert!(st.stationary.is_none());
     }
 
     #[test]
@@ -4357,6 +4508,23 @@ mod tests {
     }
 
     #[test]
+    fn flipbook_defaults_and_explicit_disable_follow_studio_play() {
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let fresh = d.dom.insert(ws, InstanceBuilder::new("ParticleEmitter"));
+        let c = emitter_cfg(&d, fresh);
+        assert!(c.flip_blend);
+        assert!(!c.flip_random_start);
+        assert_eq!(c.flip_fps, (1.0, 1.0));
+        assert_eq!(c.grid, (1, 1));
+        assert_eq!(c.flip_mode, 0);
+        let step = d.dom.insert(ws, InstanceBuilder::new("ParticleEmitter").with_property("FlipbookBlendFrames", false));
+        assert!(!emitter_cfg(&d, step).flip_blend);
+    }
+
+    #[test]
     fn flipbook_oneshot_pingpong_and_random_match_studio() {
         let cam = Camera { pos: Vec3::new(0.0, 0.0, 10.0), ..Camera::default() };
         let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
@@ -4410,6 +4578,15 @@ mod tests {
         c.flip_blend = false;
         let seq: Vec<u32> = (0..6).map(|k| sample(&c, (k as f32 + 0.5) / 4.0, 0.0).0).collect();
         assert_eq!(seq, vec![0, 1, 2, 3, 2, 1]);
+
+        // Loop wraps even with a randomized start. On the reflected leg
+        // PingPong retains forward UV indices and reverses the blend weight.
+        c.flip_blend = true;
+        c.flip_mode = 0;
+        assert_eq!(sample(&c, 0.1875, 3.0), (3, 0, 0.75));
+        c.flip_mode = 2;
+        assert_eq!(sample(&c, 0.1875, 3.0), (2, 3, 0.25));
+        assert_eq!(sample(&c, 0.75, 3.0), (0, 1, 0.0));
 
         // Random (blend=true): produces non-zero blend fraction between hashed frames.
         c.flip_mode = 3;

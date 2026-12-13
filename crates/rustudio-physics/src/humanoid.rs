@@ -317,7 +317,7 @@ pub struct Force {
 // ---------------------------------------------------------------- state
 
 /// HUMAN::HumanoidState and its subclasses' fields this port needs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Humanoid {
     pub state: State,
     /// S: the state's countdown.

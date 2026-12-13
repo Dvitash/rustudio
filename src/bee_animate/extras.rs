@@ -72,14 +72,14 @@ impl Default for MotionPathConfig {
     }
 }
 
-/// Evaluates `EditorState::animation_data` at `tick` into `(root_delta, transforms)` without mutating `Document`.
+/// Evaluates `EditorState::animation_data` at `tick` into joint transforms and
+/// solves FK world CFrames without mutating `Document`.
 pub fn sample_rig_world_at(
     state: &EditorState,
     doc: &Document,
     tick: Tick,
 ) -> HashMap<String, Xform> {
     let mut transforms = HashMap::new();
-    let mut root_delta = None;
     if let Some(root) = state
         .animation_data
         .as_ref()
@@ -89,16 +89,15 @@ pub fn sample_rig_world_at(
             if tr.track_type == TrackType::Facs {
                 continue;
             }
+            if !state.rig_cache.joints_by_part.contains_key(name) {
+                continue;
+            }
             if let Some(xf) = curves::evaluate_cframe_track(tr, tick) {
-                if state.rig_cache.root_part_name.as_deref() == Some(name.as_str()) {
-                    root_delta = Some(xf);
-                } else {
-                    transforms.insert(name.clone(), xf);
-                }
+                transforms.insert(name.clone(), xf);
             }
         }
     }
-    rig::compute_rig_fk_world(doc, &state.rig_cache, root_delta, &transforms)
+    rig::compute_rig_fk_world(doc, &state.rig_cache, None, &transforms)
 }
 
 pub fn append_onion_and_path_lines(

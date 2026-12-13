@@ -18,6 +18,8 @@ const SLOW_MATCHMAKING: Duration = Duration::from_secs(30);
 
 pub struct JoinProgress {
     pub place: u64,
+    version: Option<u64>,
+    pub(crate) as_copy: bool,
     pub universe: u64,
     pub name: String,
     pub experience: String,
@@ -39,9 +41,15 @@ pub struct JoinProgress {
 
 impl JoinProgress {
     pub fn new(place: u64) -> Self {
+        Self::opening(place, None, false)
+    }
+
+    pub fn opening(place: u64, version: Option<u64>, as_copy: bool) -> Self {
         let now = Instant::now();
         JoinProgress {
             place,
+            version,
+            as_copy: as_copy || version.is_some(),
             universe: 0,
             name: String::new(),
             experience: String::new(),
@@ -196,6 +204,9 @@ impl Editor {
         let icon = self.cloud.icon(j.universe);
         let is_failed = j.error.is_some();
         let retry_place = j.place;
+        let retry_version = j.version;
+        let retry_copy = j.as_copy;
+        let mut open_copy = false;
         let mut cancel = false;
         let mut retry = false;
         egui::Modal::new(egui::Id::new("join_modal"))
@@ -310,6 +321,11 @@ impl Editor {
                 if let Some(e) = &j.error {
                     ui.add_space(10.0);
                     ui.add(egui::Label::new(RichText::new(e).size(12.5).color(theme::error())).wrap());
+                    if j.stage.is_some() && !retry_copy && retry_place != 0 {
+                        ui.add_space(8.0);
+                        ui.label("You can work on the last saved version offline. Live edits will be missing.");
+                        open_copy = ui.button("Open Local Copy").clicked();
+                    }
                 }
 
                 // Footer.
@@ -333,9 +349,9 @@ impl Editor {
         if !is_failed {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if retry {
+        if retry || open_copy {
             self.cloud.join = None;
-            self.perform_open_cloud(retry_place, None, false);
+            self.perform_open_cloud(retry_place, retry_version, retry_copy || open_copy);
         } else if cancel {
             self.cancel_join();
         }
@@ -358,6 +374,15 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_preserves_snapshot_and_copy_requests() {
+        let snapshot = JoinProgress::opening(42, Some(12), false);
+        assert_eq!(snapshot.version, Some(12));
+        assert!(snapshot.as_copy);
+        assert!(JoinProgress::opening(42, None, true).as_copy);
+        assert!(!JoinProgress::new(42).as_copy);
+    }
 
     #[test]
     fn fail_freezes_step_and_total_elapsed_clocks() {

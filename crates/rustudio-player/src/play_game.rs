@@ -125,6 +125,24 @@ fn under_workspace(d: &Document, r: Ref) -> bool {
     false
 }
 
+fn listener_velocity(previous: Option<(Vec3, f64)>, pos: Vec3, now: f64) -> Vec3 {
+    let Some((last, time)) = previous else { return Vec3::ZERO };
+    let dt = now - time;
+    if dt <= 1e-4 || dt >= 0.25 { return Vec3::ZERO; }
+    let v = (pos - last) / dt as f32;
+    // A cut or teleport beyond the existing listener velocity limit is a
+    // discontinuity, not a frame of travel at maximum Doppler velocity.
+    if v.length_squared() <= 500.0 * 500.0 { v } else { Vec3::ZERO }
+}
+
+#[test]
+fn listener_teleport_does_not_shift_pitch() {
+    let last = Some((Vec3::ZERO, 0.0));
+    assert_eq!(listener_velocity(last, Vec3::X, 0.125), Vec3::X * 8.);
+    assert_eq!(listener_velocity(last, Vec3::X * 100., 0.01), Vec3::ZERO);
+    assert_eq!(listener_velocity(last, Vec3::Y, 1.0), Vec3::ZERO);
+}
+
 struct Track {
     server: Option<Ref>,
     client: Option<Ref>,
@@ -152,6 +170,9 @@ pub struct GameState {
     pub input: PlayInput,
     // Viewport-side capture, retained between frames (not sent to the worker).
     world_mouse: WorldMouseButtons,
+    /// Last unprocessed finger position in GUI points, retained between
+    /// samples so the compatibility pointer can't pull it back to a button.
+    pub(crate) world_touch: Option<egui::Pos2>,
     pub(crate) last_pointer: Option<Pointer>,
     hover_detector: Option<(Ref, bool)>,
     /// Whether the cursor is over something clickable (hand cursor).
@@ -1983,7 +2004,7 @@ impl Game {
     }
 
     /// Auto-equip loose Workspace Tools touched by a live character this frame.
-    pub(super) fn process_workspace_tool_pickups(&mut self, touches: &[(Ref, Ref, bool)]) {
+    pub(super) fn process_workspace_tool_pickups(&mut self, touches: &[PlayTouch]) {
         if touches.is_empty() {
             return;
         }
@@ -1992,7 +2013,7 @@ impl Game {
             s.game.dropped_tools.retain(|_, &mut t| now - t < 0.5);
         }
         let prev = self.play.as_ref().map(|s| s.active_client).unwrap_or(0);
-        for &(a, b, began) in touches {
+        for &PlayTouch { a, b, began, .. } in touches {
             if !began {
                 continue;
             }
@@ -2031,7 +2052,7 @@ impl Game {
     /// Updates a player's Team / TeamColor when a live character touches an
     /// enabled non-neutral `SpawnLocation` with `AllowTeamChangeOnTouch = true`
     /// (Classic Obby checkpoints, team pads).
-    pub(super) fn process_spawn_location_touches(&mut self, touches: &[(Ref, Ref, bool)]) {
+    pub(super) fn process_spawn_location_touches(&mut self, touches: &[PlayTouch]) {
         if touches.is_empty() {
             return;
         }
@@ -2055,7 +2076,7 @@ impl Game {
             }
         };
         let prev = self.play.as_ref().map(|s| s.active_client).unwrap_or(0);
-        for &(a, b, began) in touches {
+        for &PlayTouch { a, b, began, .. } in touches {
             if !began {
                 continue;
             }
@@ -3513,17 +3534,15 @@ impl Game {
                         .collect()
                 })
                 .unwrap_or_default();
-            let listener_vel = if let Some(s) = self.play.as_mut() {
-                let prev = s.game.last_listener.replace((cam, now));
-                match prev {
-                    Some((p0, t0)) if now > t0 + 1e-4 && now - t0 < 0.25 => {
-                        ((cam - p0) / (now - t0) as f32).clamp_length_max(500.0)
-                    }
-                    _ => Vec3::ZERO,
-                }
-            } else {
-                Vec3::ZERO
-            };
+            // Attenuation, Doppler and occlusion must all follow SoundService's
+            // chosen listener. Camera motion cannot move a fixed CFrame listener.
+            let listener_doc = self.play.as_ref().and_then(|s| s.other_doc.as_ref()).unwrap_or(&self.doc);
+            let (ear, right) = rustudio_engine::audio_scene::listener_frame(
+                listener_doc, cam, cam_right, self.audio_listener(),
+            );
+            let listener_vel = self.play.as_mut().map_or(Vec3::ZERO, |s| {
+                listener_velocity(s.game.last_listener.replace((ear, now)), ear, now)
+            });
             for (k, server, client, detached) in tracks {
                 let playing = self
                     .play
@@ -3546,15 +3565,15 @@ impl Game {
                 }
                 let settings = self.sound_doc(server, client).map(|(d, r)| {
                     let base_speed = f32_prop(d, r, "PlaybackSpeed", 1.);
-                    let doppler = rustudio_engine::audio_scene::doppler_factor(d, r, cam, listener_vel);
+                    let doppler = rustudio_engine::audio_scene::doppler_factor(d, r, ear, listener_vel);
                     let (groups, s_cfg) =
-                        rustudio_engine::audio_scene::settings(d, r, cam, cam_right, self.audio_listener());
+                        rustudio_engine::audio_scene::settings(d, r, ear, right, None);
                     let occ_raw = if let Some((emit_pos, emit_part)) =
                         rustudio_engine::audio_scene::emitter_pos_and_part(d, r)
                     {
                         self.play
                             .as_ref()
-                            .map(|ps| ps.physics.acoustic_occlusion(d, cam, emit_pos, emit_part))
+                            .map(|ps| ps.physics.acoustic_occlusion(d, ear, emit_pos, emit_part))
                             .unwrap_or(0.0)
                     } else {
                         0.0
@@ -3785,10 +3804,52 @@ impl Game {
             return false;
         };
         let ctx = ui.ctx().clone();
-        // (LockCenter: the game's mouse is the middle of the view, wherever
-        // the held system cursor is.)
+        let touch_mode = self.touch_mode();
+        let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
+        let allow_mouse = !touch_mode || vm_active;
+        let native_touch = touch_mode
+            && (self.multi_touch_active_frame || (self.native_touch_mode() && !vm_active));
+        let vm_buttons = if native_touch && vm_active {
+            rustudio_engine::mouse_lock::virtual_mouse_frame_buttons()
+        } else {
+            Vec::new()
+        };
+        // The compatibility pointer follows only the first finger, which may
+        // belong to Jump. Keep the last world touch through idle frames and
+        // rebuild its ray from the current camera. Real mouse input takes
+        // control back, including LockCenter on a hybrid device.
+        let touch_pos = self.play.as_mut().and_then(|s| {
+            let last = &mut s.game.world_touch;
+            if !touch_mode || s.game.menu_open || !vm_buttons.is_empty() {
+                *last = None;
+            } else if native_touch {
+                use crate::touch::TouchEvent as T;
+                for (event, processed) in self.multi_touch_frame_events.iter().rev() {
+                    if *processed {
+                        continue;
+                    }
+                    if let T::Began { pos, .. } | T::Moved { pos, .. } | T::Ended { pos, .. } = event {
+                        *last = Some(*pos);
+                        break;
+                    }
+                }
+            }
+            if last.is_some() && (vm_active || !native_touch) && ctx.input(|i| {
+                i.raw.events.iter().any(|e| match e {
+                    egui::Event::MouseMoved(_) => true,
+                    egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } => !native_touch,
+                    _ => false,
+                })
+            }) {
+                *last = None;
+            }
+            *last
+        });
         let threaded = self.play_thread.is_some();
-        let pointer = rustudio_engine::mouse_lock::game_pointer(self.lock_center_held(), rect, resp.hover_pos()).map(|p| {
+        let pos = touch_pos.map(|p| self.gui_pos_to_window(p)).or_else(|| {
+            rustudio_engine::mouse_lock::game_pointer(self.lock_center_held(), rect, resp.hover_pos())
+        });
+        let pointer = pos.map(|p| {
             let ray = self.cam.ray(rect, p);
             Pointer {
                 origin: ray.origin,
@@ -3811,11 +3872,6 @@ impl Game {
         let mut touch_pointer_override = false;
         let mut clicks = Vec::new();
         let mut ray_clicks = Vec::new();
-        let touch_mode = self.touch_mode();
-        let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
-        let allow_mouse = !touch_mode || vm_active;
-        let native_touch = touch_mode
-            && (self.multi_touch_active_frame || (self.native_touch_mode() && !vm_active));
         let mut clicked_btns = [false; 3];
         if !native_touch {
             if let Some(p) = pointer.filter(|_| !over_gui) {
@@ -3894,7 +3950,6 @@ impl Game {
             // Simultaneous direct touch (e.g. thumbstick) + unified virtual mouse:
             // route only genuine virtual-mouse button transitions so the finger's
             // synthetic pointer events never double-fire.
-            let vm_buttons = rustudio_engine::mouse_lock::virtual_mouse_frame_buttons();
             let focused = ctx.input(|i| i.focused);
             let mut vm_ray_click_reqs: Vec<(egui::Pos2, u8)> = Vec::new();
             if let Some(capture) = self.play.as_mut().map(|s| &mut s.game.world_mouse) {
@@ -5346,11 +5401,11 @@ mod world_mouse_tests {
         let bp = game.backpack().unwrap();
         let held_server = game.play.as_ref().unwrap().game.equipped.as_ref().unwrap().tool;
 
-        game.process_workspace_tool_pickups(&[(hrp, disabled_handle, true)]);
+        game.process_workspace_tool_pickups(&[PlayTouch { a: hrp, b: disabled_handle, began: true, character: true }]);
         assert_eq!(game.doc.dom.get_by_ref(disabled).unwrap().parent(), ws);
         assert_eq!(game.play.as_ref().unwrap().game.equipped.as_ref().unwrap().tool, held_server);
 
-        game.process_workspace_tool_pickups(&[(hrp, loose_handle, true)]);
+        game.process_workspace_tool_pickups(&[PlayTouch { a: hrp, b: loose_handle, began: true, character: true }]);
         assert_eq!(game.doc.dom.get_by_ref(loose).unwrap().parent(), model);
         assert_eq!(game.doc.dom.get_by_ref(held_server).unwrap().parent(), bp);
         assert_eq!(game.play.as_ref().unwrap().game.equipped.as_ref().unwrap().tool, loose);
@@ -5370,7 +5425,7 @@ mod world_mouse_tests {
         let hum = game.play.as_ref().unwrap().character.as_ref().unwrap().humanoid;
         game.doc.dom.get_by_ref_mut(hum).unwrap().properties
             .insert(rbx_dom_weak::ustr("Health"), Variant::Float32(0.0));
-        game.process_workspace_tool_pickups(&[(hrp, loose2_handle, true)]);
+        game.process_workspace_tool_pickups(&[PlayTouch { a: hrp, b: loose2_handle, began: true, character: true }]);
         assert_eq!(game.doc.dom.get_by_ref(loose2).unwrap().parent(), ws);
     }
 
@@ -5637,7 +5692,7 @@ mod world_mouse_tests {
         let stage2_team = game.doc.find_named(teams, "Stage 2").unwrap();
         let model = game.character_model().unwrap();
         let hrp = game.doc.find_named(model, "HumanoidRootPart").unwrap();
-        game.process_spawn_location_touches(&[(hrp, spawn, true)]);
+        game.process_spawn_location_touches(&[PlayTouch { a: hrp, b: spawn, began: true, character: true }]);
 
         let player = game.play.as_ref().unwrap().player;
         assert_eq!(game.doc.prop(player, "Neutral"), Some(Variant::Bool(false)));
@@ -5744,6 +5799,8 @@ mod world_mouse_tests {
             };
             ctx.run_ui(raw, |ui| {
                 let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let delta = ui.input(|i| i.pointer.delta());
+                game.update_game_mouse(ui.ctx(), &resp, delta, &[]);
                 let painter = ui.painter_at(rect);
                 let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
                 game.finish_view_gui(ui.ctx(), rect, 1.0 / 60.0);
@@ -5947,6 +6004,34 @@ end)
             lmb_begins, 2,
             "expected both solo virtual-mouse LMB and simultaneous-touch virtual-mouse LMB (got {entries:?})"
         );
+
+        // The virtual mouse can stay enabled while a finger moves the camera.
+        // Its compatibility pointer must not emit a second MouseMovement
+        // after Touch or reset PlayerMouse to the centre on the next frame.
+        game.play.as_mut().unwrap().mouse_behavior = 1;
+        let finger = egui::pos2(610.0, 172.0);
+        run_frame(&mut game, vec![
+            egui::Event::PointerMoved(finger),
+            egui::Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(101),
+                phase: egui::TouchPhase::Start,
+                pos: finger,
+                force: None,
+            },
+        ]);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local u = game:GetService("UserInputService")
+            assert(u:GetLastInputType() == Enum.UserInputType.Touch, tostring(u:GetLastInputType()))
+        "#), None);
+        game.play.as_mut().unwrap().mouse_behavior = 1;
+        run_frame(&mut game, vec![]);
+        assert!(game.game_grab.is_some());
+        assert_eq!(game.play.as_ref().unwrap().game.last_pointer.unwrap().xy, [finger.x, finger.y]);
+        assert!(game.gui.pointer_override.is_none());
+        game.play.as_mut().unwrap().mouse_behavior = 1;
+        run_frame(&mut game, vec![egui::Event::MouseMoved(egui::Vec2::X)]);
+        assert_eq!(game.play.as_ref().unwrap().game.last_pointer.unwrap().xy, [400., 250.]);
 
         game.stop_play(&mut ());
     }

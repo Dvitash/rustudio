@@ -21,7 +21,7 @@ use std::sync::LazyLock;
 
 use glam::{Mat3, Quat, Vec3};
 use rbx_dom_weak::types::{Attributes, CFrame, Matrix3, Ref, Variant, Vector3};
-use rbx_dom_weak::{ustr, PropMap, Ustr};
+use rbx_dom_weak::{ustr, Instance, Ustr};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustudio_core::{doc, mech};
 
@@ -86,6 +86,7 @@ pub struct InstanceSnapshot {
 pub struct FrameSnapshot {
     pub frame: u64,
     pub instances: FxHashMap<Ref, InstanceSnapshot>,
+    pub(crate) animation: Vec<crate::runtime::domains::anim::anim_tracks::TrackClock>,
 }
 
 /// Predicted vs Authoritative value for a single property or attribute.
@@ -474,27 +475,24 @@ pub fn predicted_instances(w: &World) -> Vec<Ref> {
     }
     let d = w.d();
     let p = &w.predicted;
-    let mut out: FxHashSet<Ref> = FxHashSet::default();
-    for &r in &p.on {
-        if !p.off.contains(&r) && d.exists(r) {
-            out.insert(r);
-        }
-    }
+    let explicit = p.on.iter().copied().filter(|r| !p.off.contains(r) && d.exists(*r));
     let Some((hrp, spawned)) = p.character else {
-        return out.into_iter().collect();
+        return explicit.collect();
     };
+    // Until the final explicit union, a Model in this set has already
+    // contributed its Humanoids. A model with N loose assembly roots
+    // needs one child scan, even when explicitly predicted itself.
+    let mut out: FxHashSet<Ref> = FxHashSet::default();
     let add_root_and_model = |r: Ref, out: &mut FxHashSet<Ref>| {
         out.insert(r);
-        if let Some(parent) = d.dom.get_by_ref(r).map(|i| i.parent()) {
-            if d.class_of(parent).is_some_and(|c| c == "Model") && !p.off.contains(&parent) {
-                out.insert(parent);
-                if let Some(mi) = d.dom.get_by_ref(parent) {
-                    for &c in mi.children() {
-                        if d.class_of(c).is_some_and(|k| k == "Humanoid") && !p.off.contains(&c) {
-                            out.insert(c);
-                        }
-                    }
-                }
+        let Some(parent) = d.dom.get_by_ref(r).map(|i| i.parent()) else { return };
+        let Some(model) = d.dom.get_by_ref(parent) else { return };
+        if model.class != "Model" || p.off.contains(&parent) || !out.insert(parent) {
+            return;
+        }
+        for &c in model.children() {
+            if d.class_of(c).is_some_and(|k| k == "Humanoid") && !p.off.contains(&c) {
+                out.insert(c);
             }
         }
     };
@@ -512,7 +510,10 @@ pub fn predicted_instances(w: &World) -> Vec<Ref> {
         };
         let rad = radius(w.time - spawned);
         let rad_sq = rad * rad;
-        let has_explicit_on = !p.on.is_empty();
+        // Standalone predicted values cannot belong to an assembly.
+        let has_explicit_on = p.on.iter().any(|&r| {
+            d.class_of(r).is_some_and(|class| doc::is_a(&class, "BasePart"))
+        });
         // Pre-filter candidates by distance BEFORE touching the joint graph
         // (unless `p.on` has explicit overrides that might belong to a distant assembly).
         let candidates: Vec<Ref> = cache
@@ -520,10 +521,13 @@ pub fn predicted_instances(w: &World) -> Vec<Ref> {
             .iter()
             .copied()
             .filter(|&r| {
-                if out.contains(&r) || p.off.contains(&r) || p.client_made.contains(&r) {
+                // Only the local character root already contributed its
+                // Model and Humanoid. An explicit root (including one
+                // propagated from a limb) still needs to contribute both.
+                if r == hrp || p.off.contains(&r) || p.client_made.contains(&r) {
                     return false;
                 }
-                if has_explicit_on || r == hrp {
+                if has_explicit_on {
                     return true;
                 }
                 let Some(hp) = hrp_pos else { return false };
@@ -544,7 +548,9 @@ pub fn predicted_instances(w: &World) -> Vec<Ref> {
                     if root != r || g.grounded(d, r) {
                         continue;
                     }
-                    let within = r == hrp
+                    // Without an explicit part override, the candidate
+                    // already passed the radius test before taking the lock.
+                    let within = !has_explicit_on
                         || hrp_pos.is_some_and(|hp| {
                             match d.dom.get_by_ref(r).and_then(|i| i.properties.get(&cf_key)) {
                                 Some(Variant::CFrame(c)) => {
@@ -553,7 +559,7 @@ pub fn predicted_instances(w: &World) -> Vec<Ref> {
                                 _ => false,
                             }
                         });
-                    if within || (has_explicit_on && g.assembly(root).iter().any(|m| p.on.contains(m))) {
+                    if within || p.on.contains(&r) || (has_explicit_on && g.assembly(root).iter().any(|m| p.on.contains(m))) {
                         found.push(r);
                     }
                 }
@@ -564,7 +570,48 @@ pub fn predicted_instances(w: &World) -> Vec<Ref> {
             }
         }
     }
+    out.extend(explicit);
     out.into_iter().collect()
+}
+
+/// Read the simulation pose, never a render-only interpolation. A part
+/// saved at its constructor transform need not have a CFrame entry.
+pub fn part_cframe(d: &doc::Document, inst: &Instance) -> Option<CFrame> {
+    if !doc::is_a(inst.class.as_str(), "BasePart") {
+        return None;
+    }
+    let key = ustr("CFrame");
+    match inst.properties.get(&key) {
+        Some(Variant::CFrame(cf)) => Some(*cf),
+        Some(_) => None,
+        None => match d.prop_key(inst.referent(), key) {
+            Some(Variant::CFrame(cf)) => Some(cf),
+            None => Some(CFrame::identity()),
+            _ => None,
+        },
+    }
+}
+
+/// Look up only SimulationAccess keys that the client actually materialized
+/// and the server omitted. This preserves serialized aliases and constructor
+/// defaults without walking a class's entire property set every frame.
+/// A missing instance reference reads as nil even without a database default.
+pub fn implicit_properties<'a>(
+    pred: &'a InstanceSnapshot,
+    server: &'a doc::Document,
+    inst: &'a Instance,
+) -> impl Iterator<Item = (Ustr, Variant)> + 'a {
+    pred.props.iter().filter_map(move |(&key, value)| {
+        if matches!(key.as_str(), "CFrame" | "AssemblyLinearVelocity" | "AssemblyAngularVelocity")
+            || inst.properties.contains_key(&key)
+        {
+            return None;
+        }
+        let effective = server.prop_key(inst.referent(), key).or_else(|| {
+            matches!(value, Variant::Ref(_)).then(|| Variant::Ref(Ref::none()))
+        })?;
+        Some((key, effective))
+    })
 }
 
 /// Captures a `FrameSnapshot` of all currently predicted client instances.
@@ -588,24 +635,20 @@ pub fn capture_snapshot(w: &World, frame: u64) -> FrameSnapshot {
                 props.insert(*k, v.clone());
             }
         }
-        let physics = if doc::is_a(inst.class.as_str(), "BasePart") {
-            match inst.properties.get(&ustr("CFrame")) {
-                Some(Variant::CFrame(cf)) => {
-                    let lin = w.velocities.get(&r).copied().unwrap_or(Vec3::ZERO);
-                    let ang = match inst.properties.get(&ustr("AssemblyAngularVelocity")) {
-                        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
-                        _ => Vec3::ZERO,
-                    };
-                    Some(PartPhysicsState::from_cframe_vel(cf, lin, ang))
-                }
-                _ => None,
+        let physics = part_cframe(d, inst).map(|cf| {
+            if !inst.properties.contains_key(&ustr("CFrame")) {
+                props.insert(ustr("CFrame"), Variant::CFrame(cf));
             }
-        } else {
-            None
-        };
+            let lin = w.velocities.get(&r).copied().unwrap_or(Vec3::ZERO);
+            let ang = match inst.properties.get(&ustr("AssemblyAngularVelocity")) {
+                Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+                _ => Vec3::ZERO,
+            };
+            PartPhysicsState::from_cframe_vel(&cf, lin, ang)
+        });
         instances.insert(r, InstanceSnapshot { class: inst.class, props, attrs, physics });
     }
-    FrameSnapshot { frame, instances }
+    FrameSnapshot { frame, instances, animation: Vec::new() }
 }
 
 /// Process-global cached map: `class -> set of SimulationAccess property Ustrs`
@@ -819,7 +862,8 @@ pub fn diff_instance(
 pub fn diff_instance_live(
     inst: Ref,
     pred: &InstanceSnapshot,
-    server_props: &PropMap,
+    server: &doc::Document,
+    server_inst: &Instance,
     s2c: &rustudio_core::RefMap,
     auth_attrs: Option<&Attributes>,
     auth_physics: Option<&PartPhysicsState>,
@@ -877,7 +921,17 @@ pub fn diff_instance_live(
         }
     }
 
-    for (k, sv) in server_props {
+    for (k, sv) in implicit_properties(pred, server, server_inst) {
+        let av = match sv {
+            Variant::Ref(sr) if sr.is_some() => Variant::Ref(s2c.get(&sr).copied().unwrap_or_else(Ref::none)),
+            other => other,
+        };
+        let pv = &pred.props[&k];
+        if !variant_matches(pv, &av) {
+            properties.push((k, FieldDiff { predicted: Some(pv.clone()), authoritative: Some(av) }));
+        }
+    }
+    for (k, sv) in &server_inst.properties {
         if *k == cf_key || *k == lv_key || *k == av_key || *k == attrs_key || *k == tags_key {
             continue;
         }
@@ -969,6 +1023,49 @@ mod tests {
         assert!(!physics_matches(&base, &big_rot));
     }
 
+    #[test]
+    fn prediction_shared_model_keeps_explicit_roots_and_per_humanoid_exclusions() {
+        use crate::runtime::{RunMode, World};
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = doc::Document::new_place();
+        rustudio_core::authority::set_server(&mut d);
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let a = d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let b = d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let score = d.dom.insert(ws, InstanceBuilder::new("NumberValue"));
+        let mut part = |parent, x| d.dom.insert(
+            parent,
+            InstanceBuilder::new("Part")
+                .with_property("Anchored", false)
+                .with_property("CFrame", CFrame::new(Vector3::new(x, 0., 0.), CFrame::identity().orientation)),
+        );
+        let root = part(ws, 0.);
+        let near: Vec<_> = (1..=32).map(|x| part(model, x as f32)).collect();
+        let far = part(model, 1024.);
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.authority.server = true;
+        w.time = 10.;
+        w.predicted.set_mode(model, 1);
+        w.predicted.set_mode(score, 1);
+        w.predicted.set_mode(b, 2);
+        let selected = |w: &World| predicted_instances(w).into_iter().collect::<FxHashSet<_>>();
+        assert_eq!(selected(&w), [model, score].into_iter().collect());
+        w.predicted.character = Some((root, 0.));
+        let mut expect: FxHashSet<_> = near.iter().copied().chain([root, score, model, a]).collect();
+        assert_eq!(selected(&w), expect);
+        w.predicted.set_mode(far, 1);
+        w.predicted.set_mode(b, 0);
+        expect.extend([b, far]);
+        assert_eq!(selected(&w), expect);
+        w.predicted.set_mode(model, 2);
+        for r in [a, b, model] {
+            expect.remove(&r);
+        }
+        assert_eq!(selected(&w), expect);
+    }
+
     /// Performance regression test: on a 20,000-part map (19,980 anchored static
     /// parts + 20 unanchored parts), steady-state `capture_snapshot` +
     /// `diff_instance_live` uses the incremental `UnanchoredCache` and stays
@@ -1027,7 +1124,7 @@ mod tests {
             let snap = capture_snapshot(&w, u64::from(f));
             for (&r, ps) in &snap.instances {
                 let inst = w.d().dom.get_by_ref(r).unwrap();
-                let diff = diff_instance_live(r, ps, &inst.properties, &s2c, None, ps.physics.as_ref());
+                let diff = diff_instance_live(r, ps, w.d(), inst, &s2c, None, ps.physics.as_ref());
                 assert!(diff.is_none());
             }
         }

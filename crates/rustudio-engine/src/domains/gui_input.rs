@@ -1161,9 +1161,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // The viewport GUI's shared state (crates/rustudio-engine/src/gui.rs GuiShare).
     g.set(
         "focus",
-        lua.create_function(|lua, ()| match crate::gui::share().focus {
-            Some(r) => inst_value(lua, r),
-            None => Ok(Value::Nil),
+        lua.create_function(|lua, ()| {
+            let focus = crate::gui::share().focus;
+            let owned = focus.filter(|&r| world(lua).is_ok_and(|w| w.d().dom.get_by_ref(r).is_some()));
+            match owned {
+                Some(r) => inst_value(lua, r),
+                None => Ok(Value::Nil),
+            }
         })?,
     )?;
     g.set(
@@ -2263,7 +2267,22 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "focus_events",
         lua.create_function(|lua, ()| {
-            let evs = std::mem::take(&mut crate::gui::share().focus_events);
+            let evs = {
+                let w = world(lua)?;
+                let mut sh = crate::gui::share();
+                let mut mine = Vec::new();
+                sh.focus_events.retain(|ev| {
+                    let belongs =
+                        w.d().dom.get_by_ref(ev.0).is_some() || (!ev.1 && w.destroyed.contains(&ev.0));
+                    if belongs {
+                        mine.push(*ev);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                mine
+            };
             let out = lua.create_table()?;
             for (r, gained, enter, by) in evs {
                 let t = lua.create_table()?;
@@ -2320,7 +2339,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "drags",
         lua.create_function(|lua, ()| {
-            let evs = std::mem::take(&mut crate::gui::share().drags);
+            let evs = {
+                let w = world(lua)?;
+                let mut sh = crate::gui::share();
+                let mut mine = Vec::new();
+                sh.drags.retain(|ev| {
+                    if w.d().dom.get_by_ref(ev.0).is_some() {
+                        mine.push(*ev);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                mine
+            };
             let out = lua.create_table()?;
             for (r, kind, x, y) in evs {
                 let t = lua.create_table()?;
@@ -2383,7 +2415,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "page_scrolls",
         lua.create_function(|lua, ()| {
-            let evs = std::mem::take(&mut crate::gui::share().page_scrolls);
+            let evs = {
+                let w = world(lua)?;
+                let mut sh = crate::gui::share();
+                let mut mine = Vec::new();
+                sh.page_scrolls.retain(|ev| {
+                    if w.d().dom.get_by_ref(ev.0).is_some() {
+                        mine.push(*ev);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                mine
+            };
             let out = lua.create_table()?;
             for (lay, dir, is_touch) in evs {
                 let t = lua.create_table()?;
@@ -2621,6 +2666,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         .load(include_str!("gui_input.luau"))
         .set_name("=rustudio.gui_input")
         .call(g)?;
+    m.set("prompt_rules", lua.create_function(|lua, ()| {
+        prompt_rules(lua, rustudio_core::client_flags::current().as_deref())
+    })?)?;
     m.set("defaults", lua.create_table()?)?;
     lua.set_named_registry_value("rs_gui_input", m)?;
     // Override Instance:GetStyledPropertyChangedSignal to return dedicated StyledProp signals
@@ -2655,6 +2703,39 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         c.overrides.insert("GetStyledPropertyChangedSignal", wrapped_styled_sig);
     }
     Ok(())
+}
+
+/// Server validation switches in Studio 0.750 (checks/parity/proximity-prompt.md).
+/// Read the rollout from the document since the Workspace property is NotScriptable.
+fn prompt_rules(lua: &Lua, flags: Option<&rustudio_core::client_flags::Flags>) -> mlua::Result<(bool, bool, bool, f32, f32)> {
+    use rustudio_core::{doc::enum_u32, engine_flags::engine_variable};
+    let w = world(lua)?;
+    let d = w.d();
+    let place = match d.prop(d.dom.root_ref(), "PlaceId") {
+        Some(Variant::Int64(id)) => id,
+        _ => 0,
+    };
+    let flag = |name| flags.and_then(|f| f.flag(name, place)).unwrap_or_else(|| engine_variable(name) == Some("true"));
+    let improved = flag("ImprovedProximityPromptCheatDetection");
+    let timed = flag("ValidatePromptHoldDuration");
+    if !improved && !timed {
+        return Ok((false, false, false, 0.0, 0.0));
+    }
+    let rollout = if flag("ValidateEnabledProximityPromptThreePhaseRolloutProperty") {
+        d.workspace().and_then(|ws| enum_u32(d.prop(ws, "ValidateEnabledProximityPrompt")))
+    } else {
+        None
+    };
+    let enabled = match rollout {
+        Some(1) => false, // RolloutState.Disabled
+        Some(2) => true,  // RolloutState.Enabled
+        _ => flag("ValidateEnabledProximityPromptDefaultEnabled"),
+    };
+    let factor = |name| {
+        let value = flags.and_then(|f| f.int(name, place)).or_else(|| engine_variable(name)?.parse().ok());
+        value.unwrap_or_default() as f32
+    };
+    Ok((improved, timed, enabled, factor("PromptUIScalingFactor"), factor("PromptUIGraceFactor") / 1000.0))
 }
 
 /// First argument marking a client → server message as the engine's own
@@ -3245,6 +3326,134 @@ fn style_format_g6(v: f64) -> String {
 #[cfg(test)]
 mod prompt_ui_tests {
     use super::*;
+
+    fn prompt_server(overrides: &[u8]) -> (Runtime, Ref, Ref, Ref) {
+        let rt = Runtime::new().unwrap();
+        let mut doc = rustudio_core::doc::Document::new_place();
+        doc.ensure_services();
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().unwrap();
+        // Use the compiled defaults and these per-test overrides, independent
+        // of any locally cached client settings or concurrent Play sessions.
+        let flags = rustudio_core::client_flags::Flags::parse(overrides).unwrap();
+        let rules = rt.lua.create_function(move |lua, ()| prompt_rules(lua, Some(&flags))).unwrap();
+        module(&rt.lua).unwrap().set("prompt_rules", rules).unwrap();
+        let (p, a, b): (Value, Value, Value) = security::with_main_identity(&rt.lua, security::COMMAND, || {
+            rt.lua.load(r#"
+                local function actor(name)
+                    local player = Instance.new("Player")
+                    player.Name = name
+                    player.Parent = game.Players
+                    local char = Instance.new("Model", workspace)
+                    char.PrimaryPart = Instance.new("Part", char)
+                    char.PrimaryPart.Position = Vector3.zero
+                    player.Character = char
+                    return player
+                end
+                a, b = actor("Alice"), actor("Bob")
+                part = Instance.new("Part", workspace)
+                part.Position = Vector3.new(6, 8, 0)
+                p = Instance.new("ProximityPrompt", part)
+                p.MaxActivationDistance = 5
+                p.HoldDuration = 1
+                log = {}
+                local service = game:GetService("ProximityPromptService")
+                for _, kind in {"Triggered", "TriggerEnded", "PromptButtonHoldBegan", "PromptButtonHoldEnded"} do
+                    p[kind]:Connect(function(player) table.insert(log, kind .. player.Name) end)
+                    local event = if kind:sub(1, 6) == "Prompt" then kind else "Prompt" .. kind
+                    service[event]:Connect(function(prompt, player)
+                        assert(prompt == p)
+                        table.insert(log, "service" .. player.Name)
+                    end)
+                end
+                return p, a, b
+            "#).eval()
+        }).unwrap();
+        (rt, opt_inst(&p).unwrap(), opt_inst(&a).unwrap(), opt_inst(&b).unwrap())
+    }
+
+    fn deliver(rt: &Runtime, prompt: Ref, player: Ref, kind: &str, expected: &str) {
+        let args = [Xfer::Str(ENGINE_MSG.into()), Xfer::Str(kind.as_bytes().into())];
+        engine_message(rt, prompt, player, &args, &Some);
+        let log: String = rt.lua.load("local s = table.concat(log, ',') log = {} return s").eval().unwrap();
+        let w = world(&rt.lua).unwrap();
+        assert!(w.output.iter().all(|(l, _)| *l != rustudio_core::log::Level::Error), "{:?}", w.output);
+        assert_eq!(log, expected, "{kind}");
+    }
+
+    #[test]
+    fn prompt_server_default_only_checks_trigger_distance() {
+        let (rt, p, a, _) = prompt_server(b"{}");
+        let run = |src: &str| rt.lua.load(src).exec().unwrap();
+        run("p.Enabled = false game.ProximityPromptService.Enabled = false p.RequiresLineOfSight = true");
+        deliver(&rt, p, a, "Triggered", "TriggeredAlice,serviceAlice"); // exactly 2 × reach
+        run("part.Position = Vector3.new(6, 8.01, 0)");
+        deliver(&rt, p, a, "Triggered", "");
+        deliver(&rt, p, a, "PromptButtonHoldBegan", "PromptButtonHoldBeganAlice,serviceAlice");
+        deliver(&rt, p, a, "PromptButtonHoldEnded", "PromptButtonHoldEndedAlice,serviceAlice");
+        deliver(&rt, p, a, "TriggerEnded", "TriggerEndedAlice,serviceAlice");
+        run("p.Parent = Instance.new('Attachment', part) p.Parent.Position = Vector3.new(0, -1, 0)");
+        deliver(&rt, p, a, "Triggered", "TriggeredAlice,serviceAlice");
+        run("m = Instance.new('Model', workspace) part.Parent = m p.Parent = m part.Position = Vector3.zero");
+        deliver(&rt, p, a, "Triggered", "");
+        run("m.PrimaryPart = part part.PivotOffset = CFrame.new(30, 0, 0)");
+        deliver(&rt, p, a, "Triggered", "TriggeredAlice,serviceAlice");
+        run("a.Character.PrimaryPart = nil");
+        deliver(&rt, p, a, "Triggered", "TriggeredAlice,serviceAlice");
+        run("a.Character = nil");
+        deliver(&rt, p, a, "Triggered", "");
+    }
+
+    #[test]
+    fn prompt_server_timed_validation_is_per_player_and_keeps_the_deadline_for_triggered() {
+        let (rt, p, a, b) = prompt_server(br#"{
+            "DFFlagImprovedProximityPromptCheatDetection": true,
+            "FFlagValidatePromptHoldDuration": true,
+            "DFFlagValidateEnabledProximityPromptDefaultEnabled": true,
+            "DFIntPromptUIScalingFactor": 1000,
+            "DFIntPromptUIGraceFactor": 250
+        }"#);
+        deliver(&rt, p, a, "PromptButtonHoldBegan", ""); // beyond scaled reach
+        rt.lua.load("part.Position = Vector3.zero p.Enabled = false").exec().unwrap();
+        deliver(&rt, p, a, "PromptButtonHoldBegan", "");
+        rt.lua.load("p.Enabled = true").exec().unwrap();
+        deliver(&rt, p, a, "PromptButtonHoldBegan", "PromptButtonHoldBeganAlice,serviceAlice");
+        deliver(&rt, p, a, "PromptButtonHoldEnded", ""); // exact start
+        rt.advance_time(0.75);
+        deliver(&rt, p, a, "Triggered", ""); // exact lower grace bound
+        rt.advance_time(0.25);
+        deliver(&rt, p, b, "Triggered", "");
+        deliver(&rt, p, b, "PromptButtonHoldEnded", "");
+        deliver(&rt, p, a, "PromptButtonHoldEnded", "PromptButtonHoldEndedAlice,serviceAlice");
+        deliver(&rt, p, a, "Triggered", "TriggeredAlice,serviceAlice");
+        rt.advance_time(0.25);
+        deliver(&rt, p, a, "Triggered", ""); // exact upper grace bound
+        rt.lua.load("p.HoldDuration = 0").exec().unwrap();
+        deliver(&rt, p, b, "Triggered", "TriggeredBob,serviceBob");
+    }
+
+    #[test]
+    fn prompt_server_hold_and_enabled_rollouts_are_independent() {
+        let (rt, p, a, _) = prompt_server(br#"{
+            "FFlagValidatePromptHoldDuration": true,
+            "DFFlagValidateEnabledProximityPromptThreePhaseRolloutProperty": true
+        }"#);
+        let ws = world(&rt.lua).unwrap().d().workspace().unwrap();
+        let rollout = |value| {
+            let v = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(value));
+            store_prop(&rt.lua, ws, "ValidateEnabledProximityPrompt", v).unwrap();
+        };
+        rt.lua.load("p.Enabled = false").exec().unwrap();
+        rollout(2);
+        deliver(&rt, p, a, "PromptButtonHoldBegan", "");
+        deliver(&rt, p, a, "Triggered", "TriggeredAlice,serviceAlice"); // legacy trigger
+        rollout(1);
+        deliver(&rt, p, a, "PromptButtonHoldBegan", "PromptButtonHoldBeganAlice,serviceAlice");
+        rt.advance_time(0.1);
+        rt.lua.load("part.Position = Vector3.new(1000, 0, 0)").exec().unwrap();
+        deliver(&rt, p, a, "PromptButtonHoldEnded", "PromptButtonHoldEndedAlice,serviceAlice");
+        deliver(&rt, p, a, "TriggerEnded", "TriggerEndedAlice,serviceAlice");
+    }
 
     #[test]
     fn prompt_ui_shims_normalize_crlf_and_report_missing() {

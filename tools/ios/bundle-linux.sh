@@ -2,6 +2,10 @@
 # Build an unsigned device IPA with x86sim's installed Darwin SDK.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if (( $# > 1 )) || [[ $# == 1 && $1 != --xtool-mobile ]]; then
+    echo "Usage: $0 [--xtool-mobile]" >&2
+    exit 2
+fi
 dev="${X86SIM_DEV_HOME:-$HOME/.local/share/x86sim-dev}"
 export PATH="$dev/bin:$PATH"
 for tool in cargo python3 clang clang++ llvm-ar llvm-ranlib ld64.lld magick flock; do
@@ -28,4 +32,4 @@ flock 9
 RUSTUDIO_IOS_HEAD=$(git rev-parse --verify HEAD 2>/dev/null || echo archive)
 export RUSTUDIO_IOS_HEAD
 cargo build --release --locked -p rustudio-ios --target aarch64-apple-ios
-python3 tools/ios/package-linux.py "$dev"
+python3 tools/ios/package-linux.py "$dev" "$@"

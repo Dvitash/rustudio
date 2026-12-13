@@ -1713,12 +1713,11 @@ pub fn write_autosave_save_snapshot(
     m_path: &Path,
 ) -> Result<RecoveryMeta, String> {
     meta.instance_count = snapshot.instance_count();
-    let mut bytes = Vec::new();
-    // Consumes and drops `snapshot` (releasing the CoW `WeakDom` Arc) before
-    // any blocking disk write / `sync_data()`.
-    snapshot
-        .encode_binary(&mut bytes)
-        .map_err(|e| format!("encode error: {e}"))?;
+    let bytes = {
+        let (dom, roots) = snapshot.into_materialized();
+        // Release the snapshot before blocking on disk I/O.
+        encode_recovery(&dom, &roots)?
+    };
     write_autosave_bytes(&bytes, meta, data_path, m_path)
 }
 
@@ -1730,10 +1729,16 @@ pub fn write_autosave_snapshot(
     data_path: &Path,
     m_path: &Path,
 ) -> Result<RecoveryMeta, String> {
-    let mut bytes = Vec::new();
-    rustudio_core::doc::binary_to_writer(&mut bytes, dom, roots)
-        .map_err(|e| format!("encode error: {e}"))?;
+    let bytes = encode_recovery(dom, roots)?;
     write_autosave_bytes(&bytes, meta, data_path, m_path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_recovery(dom: &rbx_dom_weak::WeakDom, roots: &[rbx_dom_weak::types::Ref]) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    rustudio_core::doc::local_to_writer(dom, roots, false, &mut bytes)
+        .map_err(|e| format!("encode error: {e}"))?;
+    Ok(bytes)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

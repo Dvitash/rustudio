@@ -597,6 +597,8 @@ struct PartBvhCache {
     /// Mini-BVH over `dynamic` when `dynamic.len() > BVH_DYNAMIC_MINI_THRESHOLD`.
     dynamic_nodes: Vec<BvhNode>,
     dynamic_order: Vec<u32>,
+    /// Surface area cost at the last partition, for detecting a poor refit.
+    dynamic_build_cost: f32,
     /// Count of removals since the last full build (caps stale leaf accumulation).
     removed_since_build: usize,
     /// Number of full static BVH rebuilds performed (for diagnostics/tests).
@@ -787,8 +789,53 @@ impl PartBvhCache {
         Self::build_node(&mut self.nodes, &mut self.order, &self.part_bounds, 0, n);
     }
 
+    /// Moving characters repeatedly touch the same subset of a scene.
+    /// Refit the old partition bottom-up while membership and quality hold.
+    /// A swap removal can change the index set without changing its size.
+    fn refit_dynamic(&mut self) -> bool {
+        if self.dynamic_nodes.is_empty() || self.dynamic_order.len() != self.dynamic.len() {
+            return false;
+        }
+        let nodes = &mut self.dynamic_nodes;
+        let mut cost = 0.0;
+        for i in (0..nodes.len()).rev() {
+            let node = nodes[i];
+            let start = node.first_or_right as usize;
+            let (min, max) = if node.count == 0 {
+                let left = nodes[i + 1];
+                let right = nodes[start];
+                (left.min.min(right.min), left.max.max(right.max))
+            } else {
+                let mut min = Vec3::splat(f32::INFINITY);
+                let mut max = Vec3::splat(f32::NEG_INFINITY);
+                for &slot in &self.dynamic_order[start..start + node.count as usize] {
+                    let slot = slot as usize;
+                    if self.dynamic_pos.get(slot).is_none_or(|&pos| pos == u32::MAX) {
+                        return false;
+                    }
+                    let (lo, hi) = self.part_bounds[slot];
+                    if !aabb_valid(lo, hi) {
+                        return false;
+                    }
+                    min = min.min(lo);
+                    max = max.max(hi);
+                }
+                (min, max)
+            };
+            nodes[i].min = min;
+            nodes[i].max = max;
+            cost += aabb_half_area(min, max);
+        }
+        // Repartition after large relative motion instead of accepting
+        // progressively more overlapping nodes and slower ray queries.
+        cost <= self.dynamic_build_cost * 1.5
+    }
+
     fn refresh_dynamic(&mut self) {
         self.dynamic_dirty = false;
+        if self.dynamic.len() > BVH_DYNAMIC_MINI_THRESHOLD && self.refit_dynamic() {
+            return;
+        }
         self.dynamic_nodes.clear();
         self.dynamic_order.clear();
         self.dynamic_aabb = None;
@@ -822,6 +869,7 @@ impl PartBvhCache {
             if n > 0 {
                 self.dynamic_nodes.reserve(n * 2);
                 Self::build_node(&mut self.dynamic_nodes, &mut self.dynamic_order, &self.part_bounds, 0, n);
+                self.dynamic_build_cost = self.dynamic_nodes.iter().map(|n| aabb_half_area(n.min, n.max)).sum();
             }
         }
     }
@@ -2478,21 +2526,20 @@ fn surfaces_of(inst: &Instance) -> u32 {
     let mut out = 0;
     for (i, key) in keys.iter().enumerate() {
         // Enum.SurfaceType: Smooth 0, Glue 1, Weld 2, Studs 3, Inlet 4, Universal 5.
-        let band = match inst.properties.get(key) {
-            Some(Variant::Enum(e)) => match e.to_u32() {
-                3 => 1,
-                1 | 2 => 2,
-                4 => 3,
-                5 => 4,
-                _ => 0,
-            },
-            Some(Variant::Int32(n)) => match *n {
-                3 => 1,
-                1 | 2 => 2,
-                4 => 3,
-                5 => 4,
-                _ => 0,
-            },
+        // Script-created Parts omit the constructor's Studs and Inlet.
+        // Insert Part writes explicit Smooth faces, which must win here.
+        let surface = enum_u32_ref(inst.properties.get(key)).or_else(|| {
+            if !matches!(i, 1 | 4) {
+                return None;
+            }
+            let default = doc::constructor_default(inst.class.as_str(), key.as_str())?;
+            enum_u32_ref(Some(&default))
+        });
+        let band = match surface {
+            Some(3) => 1,
+            Some(1 | 2) => 2,
+            Some(4) => 3,
+            Some(5) => 4,
             _ => 0,
         };
         out |= band << (3 * i);
@@ -3600,6 +3647,18 @@ mod tests {
     use rbx_dom_weak::InstanceBuilder;
 
     #[test]
+    fn scripted_part_uses_constructor_surfaces_until_overridden() {
+        let mut doc = Document::new_place();
+        let root = doc.default_parent();
+        let part = doc.insert(root, InstanceBuilder::new("Part"));
+        assert_eq!(surfaces_of(doc.dom.get_by_ref(part).unwrap()), (1 << 3) | (3 << 12));
+        let smooth = doc.insert(root, InstanceBuilder::new("Part")
+            .with_property("TopSurface", rbx_dom_weak::types::Enum::from_u32(0))
+            .with_property("BottomSurface", rbx_dom_weak::types::Enum::from_u32(0)));
+        assert_eq!(surfaces_of(doc.dom.get_by_ref(smooth).unwrap()), 0);
+    }
+
+    #[test]
     fn viewport_scene_handles_a_frame_removed_since_gui_draw() {
         let mut doc = Document::new_place();
         let root = doc.default_parent();
@@ -4140,6 +4199,47 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_bvh_refits_only_valid_unchanged_membership() {
+        let mut bvh = PartBvhCache::default();
+        let count = BVH_DYNAMIC_MINI_THRESHOLD as u32 + 10;
+        for i in 0..=count {
+            let lo = Vec3::X * i as f32;
+            bvh.part_bounds.push((lo, lo + Vec3::ONE));
+            bvh.dynamic_pos.push(u32::MAX);
+        }
+        for i in 0..count {
+            bvh.dynamic.push(i);
+            bvh.dynamic_pos[i as usize] = i;
+        }
+        bvh.refresh_dynamic();
+        for (lo, hi) in &mut bvh.part_bounds {
+            *lo += Vec3::Y;
+            *hi += Vec3::Y;
+        }
+        assert!(bvh.refit_dynamic());
+        assert_eq!(bvh.dynamic_nodes[0].min, Vec3::Y);
+        // Replace a member without changing the length. Reusing this
+        // partition would miss the new part and double-visit the old one.
+        bvh.remove_from_dynamic(0);
+        bvh.dynamic_pos[count as usize] = bvh.dynamic.len() as u32;
+        bvh.dynamic.push(count);
+        bvh.refresh_dynamic();
+        assert!(!bvh.dynamic_order.contains(&0));
+        assert!(bvh.dynamic_order.contains(&count));
+        let former = bvh.part_bounds[1];
+        bvh.part_bounds[1] = INVALID_AABB;
+        bvh.refresh_dynamic();
+        assert!(!bvh.dynamic_order.contains(&1));
+        bvh.part_bounds[1] = former;
+        bvh.refresh_dynamic();
+        assert!(bvh.dynamic_order.contains(&1));
+        bvh.part_bounds[1] = (Vec3::splat(2000.0), Vec3::splat(2001.0));
+        assert!(!bvh.refit_dynamic(), "large motion should trigger repartitioning");
+        bvh.refresh_dynamic();
+        assert_eq!(bvh.dynamic_nodes[0].max, Vec3::splat(2001.0));
+    }
+
+    #[test]
     fn incremental_bvh_avoids_rebuild_and_matches_linear_scan_under_moves_inserts_and_removes() {
         use rbx_dom_weak::types::{CFrame, Color3, Matrix3, Vector3};
         use rustudio_core::math::Ray;
@@ -4274,6 +4374,18 @@ mod tests {
         scene.sync(&mut doc);
         verify(&scene, "large_drag_mini_bvh", 200);
         assert_eq!(scene.bvh_rebuild_count(), 1, "moving 60 parts must not rebuild static BVH");
+
+        // A coherent move should refit the existing partition. Compare
+        // traversal against the live parts, including the new bounds.
+        let order = scene.bvh.borrow().dynamic_order.clone();
+        assert!(order.len() > BVH_DYNAMIC_MINI_THRESHOLD);
+        for &r in &refs[..60] {
+            let pos = doc::xform_of(&doc, r).unwrap().pos + Vec3::new(3.0, -5.0, 8.0);
+            doc.set_prop_live(r, rbx_dom_weak::ustr("CFrame"), make_cf(pos, 0.5, 0.2, 0.1));
+        }
+        scene.sync(&mut doc);
+        verify(&scene, "refit_mini_bvh", 201);
+        assert_eq!(scene.bvh.borrow().dynamic_order, order);
 
         // Phase 3: Color-only update (no AABB change), size update, swap-removes (middle + last + dynamic),
         // and inserting brand-new parts into freed tail slots.

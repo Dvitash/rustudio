@@ -48,4 +48,58 @@ The Account popover adapts automatically based on where Rustudio Web is hosted:
 
 - **Cloudflare Worker (`proxy/`):** Mounts `web.rustudio.org/__rbx/*`, `/__rbx_health`, and `/__diag` across Cloudflare's global edge with 24h edge caching for unauthenticated `*.rbxcdn.com` assets. Never logs or stores `.ROBLOSECURITY` cookies.
 - **Origin VPS + Cloudflare Tunnel (`cloudflared`):** Serves `dist/`, `studio-packs/`, and the hardened Team Create WebSocket-to-UDP relay (`wss://web.rustudio.org/__tc_udp` -> Roblox `128.116.0.0/16` UDMUX only, with `Origin` allowlist + per-IP/global socket caps). Zero open inbound HTTP/HTTPS/UDP ports.
-- **Updates:** `tools/web/deploy-vps.sh --release vX.Y.Z` verifies `SHA256SUMS`, atomically swaps `dist/` + `scripts/` while preserving `studio-packs/`, and restarts `rustudio-web.service`.
+- **Web updates** use `tools/web/deploy-vps.sh --local rustudio-web` or `--release vX.Y.Z`. Static files go live from disk. With the split router active, changes to the web server, Team Create or Roblox WebSocket modules restart only `rustudio-web.service`. This can interrupt Team Create. On a combined server the script stages changes without an automatic restart. Use `--restart` to apply staged code explicitly or `--no-restart` to defer it.
+
+## Separate MCP service on the Ubuntu VPS
+
+The default self-hosted server still embeds MCP. The optional split layout keeps the existing Cloudflare Tunnel origin at `127.0.0.1:8088`. A dedicated HAProxy process routes MCP HTTP, WebSockets, health, OAuth and discovery requests to `rustudio-mcp.service` on loopback port 8090. Everything else goes to `rustudio-web.service` on loopback port 8089. Public URLs and client settings stay the same.
+
+### One-time migration
+
+Use the existing `rustudio` account and web unit, Node 22 and the Ubuntu HAProxy package. Run from a fresh checkout as root on the VPS. For an extracted web release use `units=services` instead. The templates assume `web.rustudio.org` and the original state file at `/var/lib/rustudio-web/mcp-state.json`. Transfer any custom MCP origin, allowlist or connection limits to the MCP unit before starting it.
+
+Stage the files without starting either new service. The web directory needs the version of `serve-web.mjs` that supports `MCP_EMBEDDED=0`. These commands leave the current web build and Studio packs in place.
+
+```bash
+set -e
+units=tools/web/services
+haproxy -c -f "$units/router.cfg"
+node --check scripts/serve-mcp.mjs
+node --check scripts/mcp-relay.mjs
+node --check scripts/serve-web.mjs
+install -d /opt/rustudio-mcp /etc/rustudio /etc/systemd/system/rustudio-web.service.d
+install -m 0644 scripts/{serve-mcp,mcp-relay}.mjs /opt/rustudio-mcp/
+install -m 0644 scripts/{serve-web,mcp-relay,tc-udp-relay,rbx-ws-relay}.mjs /opt/rustudio-web/scripts/
+install -m 0644 "$units/router.cfg" /etc/rustudio/
+install -m 0644 "$units"/rustudio-{router,mcp}.service /etc/systemd/system/
+```
+
+Schedule a maintenance window for the following step. Stopping the combined process disconnects active MCP and Team Create sockets once. Stop it before starting MCP so the two processes never write the same state file concurrently.
+
+```bash
+test -s /var/lib/rustudio-web/mcp-state.json
+systemctl stop rustudio-web.service
+cp -a /var/lib/rustudio-web/mcp-state.json /var/lib/rustudio-web/mcp-state.before-split.json
+install -m 0644 "$units/split-web.conf" /etc/systemd/system/rustudio-web.service.d/
+systemctl daemon-reload
+systemctl enable rustudio-mcp.service rustudio-router.service
+systemctl start rustudio-mcp.service rustudio-web.service rustudio-router.service
+curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8088/__health
+curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8088/__mcp_health
+curl -fsS https://web.rustudio.org/.well-known/oauth-authorization-server
+```
+
+For rollback, stop and disable the router and standalone relay before restoring the original web unit. The embedded relay will load the latest state.
+
+```bash
+systemctl disable --now rustudio-router.service rustudio-mcp.service
+rm -f /etc/systemd/system/rustudio-web.service.d/split-web.conf
+systemctl daemon-reload
+systemctl restart rustudio-web.service
+```
+
+### Subsequent updates
+
+Web deploys never replace the files under `/opt/rustudio-mcp` or restart the router. For a deliberate MCP upgrade, install the two MCP modules there from the new release and restart `rustudio-mcp.service` during a maintenance window. That restart disconnects MCP clients. For routing changes, validate the config and use `systemctl reload rustudio-router.service` to let existing connections drain.
+
+Run `node --test scripts/mcp-split.test.mjs` with Node 22+ and HAProxy on PATH to exercise the split locally on temporary loopback ports. The test keeps a streaming tool call open across a web restart and issues a second call on the original WebSocket.

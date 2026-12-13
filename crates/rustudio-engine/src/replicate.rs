@@ -15,7 +15,11 @@ use rustudio_core::doc::Document;
 use crate::runtime::{RemoteMsg, RepOp, Runtime};
 use crate::replicate_streaming::{self, Streaming};
 
-pub use crate::replicate_streaming::{pauses_at_join, StreamRequest};
+#[path = "replicate_peer.rs"]
+mod peer;
+pub use peer::Departure;
+
+pub use crate::replicate_streaming::{pauses_at_join, sample_stream_pressure, StreamRequest};
 
 /// Services whose contents never reach the client.
 pub const SERVER_ONLY: &[&str] = &["ServerStorage", "ServerScriptService"];
@@ -344,6 +348,8 @@ pub struct RepMap {
     /// takes them out of the tree (`RepOp::Destroy` in `apply_op`).
     pub calls_in_flight: Vec<Ref>,
     streaming: Option<Streaming>,
+    host_stream: Option<Box<peer::Host>>,
+    guest_stream: Option<Box<peer::Guest>>,
     /// Server changes not yet applied to the client, oldest first.
     queue: VecDeque<Pending>,
     /// Ops enqueued so far (each op's sequence number).
@@ -442,6 +448,19 @@ impl RepMap {
         }
     }
 
+    pub fn set_streaming_await_character(&mut self, await_character: bool) {
+        if let Some(state) = &mut self.streaming {
+            state.await_character = await_character;
+        }
+    }
+
+    /// A remote player's memory warning applies only to this filtered view.
+    pub fn set_guest_pressure(&mut self, low: bool) {
+        if let Some(state) = &mut self.streaming {
+            state.set_guest_pressure(low);
+        }
+    }
+
     pub fn streaming_collider_revision(&self) -> Option<u64> {
         self.streaming.as_ref().map(|s| s.collider_revision)
     }
@@ -452,7 +471,7 @@ impl RepMap {
     }
 
     pub fn gameplay_paused(&self) -> bool {
-        self.streaming.as_ref().is_some_and(|s| s.paused || s.join_hold)
+        self.streaming.as_ref().is_some_and(|s| s.paused)
     }
 
     pub fn forget_collected_client(&mut self, freed: &[Ref]) {
@@ -465,6 +484,9 @@ impl RepMap {
                 self.hidden.remove(&s);
                 self.detached_events.remove(&s);
             }
+        }
+        if let Some(guest) = &mut self.guest_stream {
+            guest.forget(freed);
         }
         if let Some(state) = &mut self.streaming {
             for c in freed {
@@ -603,6 +625,9 @@ impl RepMap {
 
     fn link(&mut self, s: Ref, c: Ref) {
         self.revision += 1;
+        if let Some(host) = &mut self.host_stream {
+            host.held.remove(&c);
+        }
         self.s2c.insert(s, c);
         self.c2s.insert(c, s);
         if let Some(state) = &mut self.streaming {
@@ -839,10 +864,23 @@ fn replicated_for_opts(server: &Document, r: Ref, for_player: Option<Ref>, initi
     }
 }
 
-fn builder_of(dom: &WeakDom, r: Ref) -> Option<InstanceBuilder> {
+fn builder_of(dom: &WeakDom, r: Ref, streaming: bool) -> Option<InstanceBuilder> {
     let i = dom.get_by_ref(r)?;
     let class = i.class.as_str();
-    let mut props = i.properties.clone();
+    // Replacing SmoothGrid in a cloned PropMap would first copy the
+    // entire server blob on write. Avoid that peak on wasm32 in particular.
+    let mut props = if streaming && class == "Terrain" {
+        let mut props = rbx_dom_weak::PropMap::with_capacity(i.properties.len());
+        for (key, value) in &i.properties {
+            if key.as_str() != "SmoothGrid" {
+                props.insert(*key, value.clone());
+            }
+        }
+        props.insert(ustr("SmoothGrid"), Variant::BinaryString(rustudio_core::terrain::Voxels::empty().encode().into()));
+        props
+    } else {
+        i.properties.clone()
+    };
     let mut strip: Vec<Ustr> = Vec::new();
     let mut wire_updates: Vec<(Ustr, Variant)> = Vec::new();
     for (k, v) in props.iter() {
@@ -914,15 +952,15 @@ fn copy_one(
         let c = s.parked.remove(&r)?;
         s.parked_client.remove(&c);
         Some(c)
-    });
+    }).or_else(|| map.guest_stream.as_mut()?.resume(r));
     let c = if let Some(c) = retained.filter(|c| dst.get_by_ref(*c).is_some()) {
         let children = dst.get_by_ref(c)?.children().to_vec();
         for child in children {
             // Parked server children that are no longer eligible may
             // need their own independent arrival later.
-            if map.streaming.as_ref().is_some_and(|s| s.parked_client.get(&child).is_some_and(|&sr| {
-                !s.allowed(sr) || src.get_by_ref(sr).is_none_or(|i| i.parent() != r)
-            })) {
+            let parked = map.streaming.as_ref().and_then(|s| s.parked_client.get(&child).copied())
+                .or_else(|| map.guest_stream.as_ref()?.wire(child));
+            if parked.is_some_and(|sr| !map.allowed(sr) || src.get_by_ref(sr).is_none_or(|i| i.parent() != r)) {
                 dst.transfer_within(child, Ref::none());
             }
         }
@@ -932,11 +970,7 @@ fn copy_one(
         dst.transfer_within(c, parent);
         c
     } else {
-        let mut builder = builder_of(src, r)?;
-        if i.class == "Terrain" && map.streaming() {
-            builder.add_property("SmoothGrid", Variant::BinaryString(rustudio_core::terrain::Voxels::empty().encode().into()));
-        }
-        dst.insert(parent, builder)
+        dst.insert(parent, builder_of(src, r, map.streaming())?)
     };
     map.link(r, c);
     if i.class == "ViewportFrame" {
@@ -1090,9 +1124,19 @@ pub fn initial_client_for(
     title: String,
     for_player: Option<Ref>,
 ) -> (Document, RepMap) {
+    initial_copy(server, title, for_player, replicate_streaming::enabled(server))
+}
+
+/// This source has already passed the host's per-player streaming filter.
+/// Build the usual ref map without running a second interest calculation.
+pub fn initial_streamed_client(server: &Document, player: Ref) -> (Document, RepMap) {
+    initial_copy(server, server.title.clone(), Some(player), false)
+}
+
+fn initial_copy(server: &Document, title: String, for_player: Option<Ref>, streaming: bool) -> (Document, RepMap) {
     let mut map = RepMap::default();
     map.for_player = for_player;
-    if replicate_streaming::enabled(server) {
+    if streaming {
         map.streaming = Some(Streaming::new(server));
     }
     let sroot = server.dom.root();
@@ -1118,7 +1162,7 @@ pub fn initial_client_for(
             .map(|i| i.class.to_string())
             .unwrap_or_default();
         if SERVER_ONLY.contains(&class.as_str()) || !REPLICATED_SERVICES.contains(&class.as_str()) {
-            if let Some(b) = builder_of(&server.dom, child) {
+            if let Some(b) = builder_of(&server.dom, child, false) {
                 let c = dom.insert(croot, b);
                 map.link(child, c);
             }
@@ -1189,6 +1233,7 @@ pub fn pair_starting_services(server: &Document, client: &mut Document, map: &mu
 /// Updates Workspace interest before the normal ordered replication drain.
 pub fn update_streaming(
     server: &Document, client: &Runtime, map: &mut RepMap, player: Ref,
+    physics: Option<&rustudio_physics::physics::Physics>,
     ops: &mut Vec<RepOp>, mut requests: Vec<StreamRequest>,
 ) {
     let Some(state) = &mut map.streaming else { return };
@@ -1198,7 +1243,6 @@ pub fn update_streaming(
         request
     }));
     let time = world.time;
-    drop(world);
     state.player = player;
     {
         let _sc = rustudio_core::bench::scope("rep_str_chg");
@@ -1206,14 +1250,11 @@ pub fn update_streaming(
     }
     let changed = {
         let _sc = rustudio_core::bench::scope("rep_str_step");
-        state.step(server, time, requests)
+        state.step(server, time, requests, &map.s2c, physics, Some((world.d(), &map.c2s)))
     };
+    drop(world);
+    let paused = state.paused;
     let terrain = state.terrain_stand_in.take();
-    // The client holds the join's GameplayPaused until it is ready; the
-    // server's copy follows it from the client (play.rs
-    // `replicate_owner_props`).
-    state.join_hold = !state.ready && replicate_streaming::pauses_at_join(server);
-    let paused = state.paused || state.join_hold;
     if changed {
         let mut departures = Vec::new();
         if let Some(mut w) = client.world_mut() {
@@ -1227,6 +1268,9 @@ pub fn update_streaming(
             }
         }
         if departures.len() >= 8 && client.stream_out_workspace_parts(&departures) {
+            if let Some(host) = &mut map.host_stream {
+                host.generation = host.generation.wrapping_add(1);
+            }
             for c in departures {
                 park_mapping(map, c);
             }
@@ -1269,6 +1313,9 @@ pub fn update_streaming(
 fn park(client: &Runtime, map: &mut RepMap, root: Ref) {
     let subtree = client.world_mut().map(|mut w| w.dm().subtree(root)).unwrap_or_default();
     client.apply_parent(root, Ref::none());
+    if let Some(host) = &mut map.host_stream {
+        host.generation = host.generation.wrapping_add(1);
+    }
     for c in subtree {
         park_mapping(map, c);
     }
@@ -1278,20 +1325,25 @@ fn park_mapping(map: &mut RepMap, c: Ref) {
     if let Some(&s) = map.c2s.get(&c) {
         map.unlink_client(c);
         let state = map.streaming.as_mut().unwrap();
+        if let Some(host) = &mut map.host_stream {
+            host.held.insert(c, host.generation);
+            host.pending.push(c);
+        }
         state.parked.insert(s, c);
         state.parked_client.insert(c, s);
     }
 }
 
 pub fn finish_streaming(server: &Document, client: &Runtime, map: &mut RepMap) {
-    let empty = map.queue.is_empty();
     let Some(state) = &mut map.streaming else { return };
-    if empty {
-        state.complete_requests();
-    }
-    if empty && !state.ready && state.initial_stream_delivered() && map.s2c.contains_key(&state.player) {
-        state.ready = true;
+    let first_waiting = map.queue.front().map(|p| p.seq);
+    if state.finish_delivery(map.seq, first_waiting, &map.s2c) {
         if let Some(ws) = server.workspace().and_then(|w| map.s2c.get(&w).copied()) {
+            if let Some(mut w) = client.world_mut() {
+                if let Some(peer) = &mut w.play_peer {
+                    peer.persistent_loaded = true;
+                }
+            }
             client.fire(ws, "PersistentLoaded", Vec::new());
         }
     }
@@ -1611,7 +1663,8 @@ fn arrive(
         return true;
     }
     let atomic = map.streaming.as_ref().is_some_and(|state| state.atomic(r));
-    let parked = map.streaming.as_ref().is_some_and(|state| state.parked.contains_key(&r));
+    let parked = map.streaming.as_ref().is_some_and(|state| state.parked.contains_key(&r))
+        || map.guest_stream.as_ref().is_some_and(|g| g.contains(r));
     let big = !whole && !atomic && !parked && server.dom.descendants_of(r).nth(PIECE).is_some();
     let first_created = created.len();
     let (copy, attached) = {
@@ -1639,7 +1692,7 @@ fn arrive(
         let copy = {
             let _sc = rustudio_core::bench::scope("rep_arr_copy");
             if big {
-                builder_of(&server.dom, r).map(|b| {
+                builder_of(&server.dom, r, map.streaming()).map(|b| {
                     let c = w.dm().dom.insert(Ref::none(), b);
                     map.link(r, c);
                     created.push(c);
@@ -1950,6 +2003,9 @@ fn apply_op(
                             );
                             if non_empty {
                                 i.properties.insert(id_key, Variant::String(String::new()));
+                                if w.play_peer.is_some() {
+                                    w.dm().mark_prop(c, id_key);
+                                }
                             }
                             non_empty
                         });
@@ -1960,7 +2016,13 @@ fn apply_op(
                     }
                     if let Some(mut w) = client.world_mut() {
                         if let Some(i) = w.dm().dom.get_by_ref_mut(c) {
-                            i.properties.insert(rbx_dom_weak::ustr(&name), v);
+                            let key = ustr(&name);
+                            i.properties.insert(key, v);
+                            // The host's filtered replica feeds a change journal.
+                            // Hidden slots bypass apply_prop and its usual marks.
+                            if w.play_peer.is_some() {
+                                w.dm().mark_prop(c, key);
+                            }
                         }
                     }
                     map.anim_dirty.push((c, slot));
@@ -2027,7 +2089,7 @@ fn apply_op(
                 crate::runtime::domains::services::perf::net(true, false, 6 + i.name.len() as u64 + 2);
             }
         }
-        RepOp::Persistence(_, _, _) => {}
+        RepOp::Persistence(_, _, _) | RepOp::ReplicationFocus(_, _, _) => {}
         RepOp::Event(r, name) => {
             if !replicated_for_opts(server, r, map.for_player, !map.joined) {
                 return;
@@ -2042,6 +2104,13 @@ fn apply_op(
                 state.persistence.remove(&r);
                 if let Some(c) = state.parked.remove(&r) {
                     let subtree = client.world_mut().map(|mut w| w.dm().subtree(c)).unwrap_or_default();
+                    if let Some(host) = &mut map.host_stream {
+                        host.notices.push(Departure::Destroy(c));
+                        host.held.remove(&c);
+                        for id in &subtree {
+                            host.held.remove(id);
+                        }
+                    }
                     client.apply_destroy(c);
                     state.parked_client.remove(&c);
                     for child in subtree {
@@ -2107,6 +2176,8 @@ fn apply_op(
             if !map.allowed(r) {
                 if let Some(&c) = map.s2c.get(&r) {
                     park(client, map, c);
+                } else {
+                    detach_moved_parked(client, map, r, sp);
                 }
                 return;
             }
@@ -2175,9 +2246,28 @@ fn apply_op(
                         }
                     }
                 }
-                _ => {}
+                (_, None, _) => detach_moved_parked(client, map, r, sp),
             }
         }
+    }
+}
+
+/// A parked model keeps its descendants. If one moves to an unavailable
+/// parent, unlink it from the old copy before a later Destroy can take it
+/// with the old model. Keep the parked pairs for its eventual arrival.
+fn detach_moved_parked(client: &Runtime, map: &mut RepMap, r: Ref, parent: Ref) {
+    let Some(state) = &map.streaming else { return };
+    let Some(&c) = state.parked.get(&r) else { return };
+    let moved = client.world_mut().is_some_and(|w| {
+        w.d().dom.get_by_ref(c)
+            .and_then(|i| state.parked_client.get(&i.parent()))
+            .is_some_and(|&old| old != parent)
+    });
+    if moved {
+        if let Some(host) = &mut map.host_stream {
+            host.notices.push(Departure::Detach(c));
+        }
+        client.apply_parent(c, Ref::none());
     }
 }
 
@@ -2467,7 +2557,7 @@ mod tests {
         c.world_mut().unwrap().time = time;
         let mut ops = ops(s);
         let sw = s.world_mut().unwrap();
-        update_streaming(sw.d(), c, map, player, &mut ops, Vec::new());
+        update_streaming(sw.d(), c, map, player, None, &mut ops, Vec::new());
         apply(sw.d(), c, map, ops);
         finish_streaming(sw.d(), c, map);
         drop(sw);
@@ -2733,6 +2823,197 @@ mod tests {
     }
 
     #[test]
+    fn streaming_server_terrain_is_private_until_delivery_and_handles_clear() {
+        use rustudio_core::{terrain::Voxels, terrain_store};
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        let fill = |material: &str| {
+            s.lua.load(format!(r#"
+                workspace.Terrain:FillBlock(CFrame.new(18,46,2), Vector3.new(4,4,4), Enum.Material.{material})
+            "#)).exec().unwrap();
+            crate::runtime::ext::flush_terrain(&s.lua);
+        };
+        let grid = |rt: &Runtime| {
+            let w = rt.world_mut().unwrap();
+            let raw = Voxels::smooth_grid_bytes(&w.d().dom).unwrap().unwrap();
+            terrain_store::resolve(raw).unwrap().unwrap()
+        };
+        fill("Grass");
+        stream_at(&s, &c, &mut map, player, 0.1);
+        stream_at(&s, &c, &mut map, player, 0.4);
+        let server = grid(&s);
+        let client = grid(&c);
+        assert_ne!(server.id(), client.id());
+        let first = server.stand_in();
+        let grass = server.read(Voxels::encode);
+        assert_eq!(client.read(Voxels::encode), grass);
+        fill("Grass");
+        assert_eq!(grid(&s).stand_in(), first);
+        fill("Rock");
+        assert_eq!(grid(&s).id(), server.id());
+        let rock = server.read(Voxels::encode);
+        assert_ne!(rock, grass);
+        assert_eq!(client.read(Voxels::encode), grass);
+        stream_at(&s, &c, &mut map, player, 0.7);
+        assert_eq!(client.read(Voxels::encode), rock);
+        s.lua.load("workspace.Terrain:Clear()").exec().unwrap();
+        crate::runtime::ext::flush_terrain(&s.lua);
+        assert_eq!(server.read(Voxels::count), 0);
+        assert_eq!(client.read(Voxels::encode), rock);
+        stream_at(&s, &c, &mut map, player, 1.0);
+        assert_eq!(client.read(Voxels::count), 0);
+    }
+
+    #[test]
+    fn streaming_join_only_filters_terrain_once() {
+        use rustudio_core::terrain::Voxels;
+        let (s, _, _, player) = streaming_probe("opportunistic");
+        s.lua.load(r#"
+            workspace.Terrain:FillBlock(CFrame.new(1024,46,0), Vector3.new(8,8,8), Enum.Material.Grass)
+        "#).exec().unwrap();
+        crate::runtime::ext::flush_terrain(&s.lua);
+        let sw = s.world_mut().unwrap();
+        let source = sw.d();
+        let (local, local_map) = initial_client(source, "local".into());
+        let (remote, remote_map) = initial_streamed_client(source, player);
+        assert!(local_map.streaming() && !remote_map.streaming());
+        let count = |d: &Document| Voxels::from_dom(&d.dom).unwrap().unwrap().count();
+        assert!(count(source) > 0);
+        assert_eq!(count(&local), 0);
+        assert_eq!(count(&remote), count(source));
+    }
+
+    #[test]
+    fn streaming_extra_foci_follow_parts_and_leave_the_primary_focus_intact() {
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        s.lua.load(r#"
+            workspace.Character.HumanoidRootPart.Position = Vector3.new(0, 55, 0)
+            workspace.Terrain:FillBlock(CFrame.new(-1480, 46, 0), Vector3.new(8,8,8), Enum.Material.Grass)
+        "#).exec().unwrap();
+        crate::runtime::ext::flush_terrain(&s.lua);
+        stream_at(&s, &c, &mut map, player, 0.1);
+        stream_at(&s, &c, &mut map, player, 0.4);
+        c.lua.load(r#"
+            _G.focusTerrain = function()
+                local _, v = workspace.Terrain:ReadVoxels(Region3.new(
+                    Vector3.new(-1480,44,0), Vector3.new(-1476,48,4)), 4)
+                return v[1][1][1] > 0
+            end
+            assert(workspace.Ring32 and not workspace:FindFirstChild("FocusNeighbor"))
+            assert(not _G.focusTerrain())
+            for _, method in {"AddReplicationFocus", "RemoveReplicationFocus"} do
+                local p = game.Players.Tester
+                local ok, msg = pcall(p[method], p, workspace.Ring32)
+                assert(not ok and string.find(msg, method .. " should not be called on clients", 1, true), msg)
+            end
+        "#).exec().unwrap();
+        s.lua.load(r#"
+            local p = game.Players.Tester
+            local ok, msg = pcall(function() p:AddReplicationFocus(workspace.Always) end)
+            assert(not ok and string.find(msg, "Invalid replication focus", 1, true), msg)
+            ok, msg = pcall(function() p:AddReplicationFocus(Instance.new("Part")) end)
+            assert(not ok and string.find(msg, "Replication focus must be under Workspace", 1, true), msg)
+            p:AddReplicationFocus(workspace.Focus)
+            p:AddReplicationFocus(workspace.Focus)
+            p:AddReplicationFocus(workspace.Ring768)
+            assert(p.ReplicationFocus == nil)
+        "#).exec().unwrap();
+        // Server operations are fanned out to every RepMap.
+        let other = Ref::new();
+        let ws = s.world_mut().unwrap().d().workspace().unwrap();
+        let remote = s.world_mut().unwrap().d().find_named(ws, "Ring1536").unwrap();
+        s.world_mut().unwrap().rep.push(RepOp::ReplicationFocus(other, remote, true));
+        stream_at(&s, &c, &mut map, player, 0.41);
+        assert!(!map.gameplay_paused());
+        c.lua.load(r#"
+            assert(workspace.Ring32 and workspace.FocusNeighbor and workspace.Ring768)
+            assert(_G.focusTerrain() and not workspace:FindFirstChild("Ring1536"))
+        "#).exec().unwrap();
+        s.lua.load(r#"
+            local p = game.Players.Tester
+            p:RemoveReplicationFocus(workspace.Focus)
+            workspace.Ring768.Position = Vector3.new(1536, 55, 0)
+        "#).exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.42);
+        c.lua.load("assert(workspace.Ring1536 and workspace.FocusNeighbor and _G.focusTerrain())").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 6.0);
+        c.lua.load(r#"
+            assert(workspace.Ring32 and workspace.Ring1536)
+            assert(not workspace:FindFirstChild("FocusNeighbor") and not _G.focusTerrain())
+        "#).exec().unwrap();
+        s.lua.load("workspace.Ring768:Destroy()").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 6.1);
+        stream_at(&s, &c, &mut map, player, 12.0);
+        c.lua.load("assert(workspace.Ring32 and not workspace:FindFirstChild('Ring1536'))").exec().unwrap();
+    }
+
+    #[test]
+    fn streaming_removed_replication_focus_unloads_promptly_while_movement_keeps_grace() {
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(0, 55, 0)").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.1);
+        stream_at(&s, &c, &mut map, player, 0.4);
+        s.lua.load("game.Players.Tester:AddReplicationFocus(workspace.Focus)").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.5);
+        c.lua.load("assert(workspace:FindFirstChild('Focus') and workspace:FindFirstChild('FocusNeighbor') and workspace:FindFirstChild('Ring32'))").exec().unwrap();
+        s.lua.load("game.Players.Tester:RemoveReplicationFocus(workspace.Focus)").exec().unwrap();
+        // Present at removal frame (t=0.000), unloaded by the 0.25s follow-up check.
+        stream_at(&s, &c, &mut map, player, 0.51);
+        c.lua.load("assert(workspace:FindFirstChild('Focus') and workspace:FindFirstChild('FocusNeighbor') and workspace:FindFirstChild('Ring32'))").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.76);
+        c.lua.load("assert(not workspace:FindFirstChild('Focus') and not workspace:FindFirstChild('FocusNeighbor') and workspace:FindFirstChild('Ring32'))").exec().unwrap();
+        // Primary focus movement retains the 5s stream-out grace.
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(768, 55, 0)").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 1.0);
+        stream_at(&s, &c, &mut map, player, 3.0);
+        c.lua.load("assert(workspace:FindFirstChild('Ring32') and workspace:FindFirstChild('Ring768'))").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 6.2);
+        c.lua.load("assert(not workspace:FindFirstChild('Ring32') and workspace:FindFirstChild('Ring768'))").exec().unwrap();
+    }
+
+    #[test]
+    fn streaming_pause_tracks_delivery_of_the_focus_region_only() {
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(0,55,0)").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.1);
+        stream_at(&s, &c, &mut map, player, 0.4);
+        assert!(!map.gameplay_paused());
+        map.set_one_way_lag(0.5);
+        let tick = |map: &mut RepMap, time, dt| {
+            map.begin_frame(dt);
+            c.world_mut().unwrap().time = time;
+            let mut changes = ops(&s);
+            let sw = s.world_mut().unwrap();
+            update_streaming(sw.d(), &c, map, player, None, &mut changes, Vec::new());
+            apply_budgeted(sw.d(), &c, map, changes);
+            finish_streaming(sw.d(), &c, map);
+        };
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(768,55,0)").exec().unwrap();
+        tick(&mut map, 1.0, 0.0);
+        tick(&mut map, 1.3, 0.3);
+        assert!(map.gameplay_paused());
+        c.lua.load("assert(game.Players.Tester.GameplayPaused and not workspace:FindFirstChild('Ring768'))").exec().unwrap();
+        s.lua.load("workspace.Always.Value = 'later'").exec().unwrap();
+        tick(&mut map, 1.5, 0.2);
+        tick(&mut map, 1.51, 0.01);
+        assert!(map.backlog() > 0 && !map.gameplay_paused());
+        c.lua.load("assert(workspace.Ring768 and not game.Players.Tester.GameplayPaused)").exec().unwrap();
+        // Returning during grace is already loaded. A new explicit focus
+        // remains unresolved until the client gets that part.
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(0,55,0)").exec().unwrap();
+        tick(&mut map, 1.52, 0.01);
+        assert!(!map.gameplay_paused());
+        s.lua.load("game.Players.Tester.ReplicationFocus = workspace.Focus").exec().unwrap();
+        tick(&mut map, 1.53, 0.01);
+        assert!(!map.gameplay_paused());
+        tick(&mut map, 2.1, 0.57);
+        tick(&mut map, 2.11, 0.01);
+        assert!(!map.gameplay_paused());
+        s.lua.load("workspace.Focus.Position = Vector3.new(1536,55,0)").exec().unwrap();
+        tick(&mut map, 2.12, 0.01);
+        assert!(map.gameplay_paused());
+    }
+
+    #[test]
     fn streaming_default_retains_loaded_parts_and_requests_load_minimum_region() {
         let (s, c, mut map, player) = streaming_probe("default");
         s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(0,55,0)").exec().unwrap();
@@ -2752,7 +3033,7 @@ mod tests {
         let mut sw = s.world_mut().unwrap();
         let requests = std::mem::take(&mut sw.stream_requests);
         assert_eq!(requests.len(), 1);
-        update_streaming(sw.d(), &c, &mut map, player, &mut changes, requests);
+        update_streaming(sw.d(), &c, &mut map, player, None, &mut changes, requests);
         apply(sw.d(), &c, &mut map, changes);
         finish_streaming(sw.d(), &c, &mut map);
         drop(sw);
@@ -2762,6 +3043,189 @@ mod tests {
         s.lua.load("game.Players.Tester.ReplicationFocus = workspace.Focus").exec().unwrap();
         stream_at(&s, &c, &mut map, player, 20.0);
         c.lua.load("assert(workspace.Ring32 and workspace.Ring1024 and workspace.FocusNeighbor)").exec().unwrap();
+    }
+
+    fn lagged_stream_tick<'a>(s: &'a Runtime, c: &'a Runtime, player: Ref) -> impl Fn(&mut RepMap, f64, f64) + 'a {
+        move |map, time, dt| {
+            map.begin_frame(dt);
+            c.world_mut().unwrap().time = time;
+            let mut changes = ops(s);
+            let mut sw = s.world_mut().unwrap();
+            let requests = std::mem::take(&mut sw.stream_requests);
+            update_streaming(sw.d(), c, map, player, None, &mut changes, requests);
+            apply_budgeted(sw.d(), c, map, changes);
+            finish_streaming(sw.d(), c, map);
+            drop(sw);
+            s.step(1.0 / 60.0);
+            c.step(1.0 / 60.0);
+        }
+    }
+
+    #[test]
+    fn streaming_moved_parked_subtree_survives_old_model_deletion() {
+        move_parked_subtree(false);
+        move_parked_subtree(true);
+    }
+
+    fn move_parked_subtree(refocus_immediately: bool) {
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        s.lua.load(r#"
+            workspace.Character.HumanoidRootPart.Position = Vector3.new(0,55,0)
+            local old = workspace.PerPlayerDistant
+            local item = old.PerPlayerRemote
+            local sibling = item:Clone()
+            sibling.Name = "Sibling"
+            sibling.Parent = old
+            Instance.new("Attachment", item)
+            old:AddPersistentPlayer(game.Players.Tester)
+        "#).exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.1);
+        stream_at(&s, &c, &mut map, player, 0.4);
+        c.lua.load(r#"
+            local old = workspace.PerPlayerDistant
+            _G.item = old.PerPlayerRemote
+            _G.attachment = _G.item.Attachment
+            _G.item.Destroying:Connect(function() _G.destroyed = true end)
+            _G.attachment.Destroying:Connect(function() _G.destroyed = true end)
+            assert(old.Sibling and not workspace:FindFirstChild("AtomicDistant"))
+        "#).exec().unwrap();
+        map.set_one_way_lag(0.5);
+        let tick = lagged_stream_tick(&s, &c, player);
+        s.lua.load("workspace.PerPlayerDistant:RemovePersistentPlayer(game.Players.Tester)").exec().unwrap();
+        tick(&mut map, 1.0, 0.0);
+        c.lua.load("assert(_G.item.Parent.Parent == nil)").exec().unwrap();
+        s.lua.load(r#"
+            local old = workspace.PerPlayerDistant
+            old.PerPlayerRemote.Parent = workspace.AtomicDistant
+            old:Destroy()
+        "#).exec().unwrap();
+        let refocus = "game.Players.Tester:AddReplicationFocus(workspace.AtomicDistant.AtomicRemote)";
+        if refocus_immediately {
+            // The destination is allowed but awaits its own arrival.
+            s.lua.load(refocus).exec().unwrap();
+        }
+        tick(&mut map, 1.5, 0.5);
+        c.lua.load("assert(_G.item.Parent and not _G.destroyed)").exec().unwrap();
+        tick(&mut map, 2.0, 0.5);
+        c.lua.load("assert(not _G.destroyed and _G.attachment.Parent == _G.item)").exec().unwrap();
+        if !refocus_immediately {
+            c.lua.load("assert(not workspace:FindFirstChild('AtomicDistant'))").exec().unwrap();
+            s.lua.load(refocus).exec().unwrap();
+            tick(&mut map, 2.5, 0.5);
+            tick(&mut map, 3.0, 0.5);
+        }
+        c.lua.load(r#"
+            local item = workspace.AtomicDistant.PerPlayerRemote
+            assert(item == _G.item and item.Attachment == _G.attachment)
+            assert(not _G.destroyed and not workspace:FindFirstChild("PerPlayerDistant"))
+        "#).exec().unwrap();
+        let state = map.streaming.as_ref().unwrap();
+        assert!(state.parked.is_empty() && state.parked_client.is_empty());
+    }
+
+    #[test]
+    fn streaming_persistent_loaded_fires_once_with_a_busy_queue() {
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(0,55,0)").exec().unwrap();
+        c.lua.load(r#"
+            _G.loaded = 0
+            workspace.PersistentLoaded:Connect(function() _G.loaded += 1 end)
+        "#).exec().unwrap();
+        map.set_one_way_lag(0.5);
+        let tick = lagged_stream_tick(&s, &c, player);
+        tick(&mut map, 0.1, 0.0);
+        tick(&mut map, 0.4, 0.3);
+        s.lua.load("workspace.Always.Value = 'later'").exec().unwrap();
+        tick(&mut map, 0.65, 0.25);
+        c.lua.load("assert(_G.loaded == 0)").exec().unwrap();
+        tick(&mut map, 0.9, 0.25);
+        assert!(map.backlog() > 0);
+        c.lua.load("assert(_G.loaded == 1 and workspace.PersistentDistant and workspace.Always.Value ~= 'later')").exec().unwrap();
+        tick(&mut map, 1.15, 0.25);
+        c.lua.load("assert(_G.loaded == 1 and workspace.Always.Value == 'later')").exec().unwrap();
+    }
+
+    #[test]
+    fn streaming_disconnect_releases_a_waiter_and_rejects_new_requests() {
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        map.set_one_way_lag(1.0);
+        s.lua.load(r#"
+            _G.player = game.Players.Tester
+            task.spawn(function()
+                _G.player:RequestStreamAroundAsync(Vector3.new(1024,55,0))
+                _G.resumed = true
+            end)
+        "#).exec().unwrap();
+        lagged_stream_tick(&s, &c, player)(&mut map, 0.1, 0.);
+        s.lua.load("assert(not _G.resumed)").exec().unwrap();
+        drop(map);
+        s.step(1.0 / 60.0);
+        s.lua.load(r#"
+            assert(_G.resumed)
+            _G.player.Parent = nil
+            local ok, err = pcall(function()
+                _G.player:RequestStreamAroundAsync(Vector3.zero)
+            end)
+            assert(not ok and err:find("Player is disconnecting", 1, true))
+        "#).exec().unwrap();
+        assert!(s.world_mut().unwrap().stream_requests.is_empty());
+    }
+
+    #[test]
+    fn streaming_timeout_does_not_cancel_an_unbounded_call_to_the_same_region() {
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(0,55,0)").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.1);
+        stream_at(&s, &c, &mut map, player, 0.4);
+        map.set_one_way_lag(0.5);
+        let tick = lagged_stream_tick(&s, &c, player);
+        c.lua.load(r#"
+            local pos = Vector3.new(768,55,0)
+            for _, timeout in {0, 0.05} do
+                task.spawn(function()
+                    game.Players.Tester:RequestStreamAroundAsync(pos, timeout)
+                    _G[timeout] = true
+                end)
+            end
+        "#).exec().unwrap();
+        tick(&mut map, 1.0, 0.0);
+        tick(&mut map, 1.25, 0.25);
+        c.lua.load("assert(_G[0.05] and not _G[0] and not workspace:FindFirstChild('Ring768'))").exec().unwrap();
+        tick(&mut map, 1.5, 0.25);
+        c.lua.load("assert(_G[0] and workspace.Ring768)").exec().unwrap();
+    }
+
+    #[test]
+    fn streaming_requests_finish_in_delivery_order_with_a_busy_queue() {
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(0,55,0)").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.1);
+        stream_at(&s, &c, &mut map, player, 0.4);
+        map.set_one_way_lag(0.5);
+        let tick = lagged_stream_tick(&s, &c, player);
+        s.lua.load(r#"
+            task.spawn(function()
+                game.Players.Tester:RequestStreamAroundAsync(Vector3.new(768,55,0), 2)
+                _G.done = true
+            end)
+        "#).exec().unwrap();
+        tick(&mut map, 1.0, 0.0);
+        c.lua.load(r#"
+            task.spawn(function()
+                game.Players.Tester:RequestStreamAroundAsync(Vector3.new(1024,55,0), 2)
+                _G.done = true
+            end)
+        "#).exec().unwrap();
+        tick(&mut map, 1.25, 0.25);
+        s.lua.load("assert(not _G.done)").exec().unwrap();
+        c.lua.load("assert(not _G.done and not workspace:FindFirstChild('Ring768'))").exec().unwrap();
+        s.lua.load("workspace.Always.Value = 'later'").exec().unwrap();
+        tick(&mut map, 1.5, 0.25);
+        c.lua.load("assert(workspace.Ring768 and not _G.done and not workspace:FindFirstChild('Ring1024'))").exec().unwrap();
+        s.lua.load("assert(_G.done)").exec().unwrap();
+        tick(&mut map, 1.75, 0.25);
+        assert!(map.backlog() > 0);
+        c.lua.load("assert(workspace.Ring1024 and _G.done and workspace.Always.Value ~= 'later')").exec().unwrap();
     }
 
     #[test]

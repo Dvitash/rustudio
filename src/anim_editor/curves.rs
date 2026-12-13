@@ -943,6 +943,55 @@ pub fn convert_track_to_quaternion(track: &Track) -> Track {
 // Track Splitting (`Thunks/SplitTrack`)
 // ============================================================================
 
+/// The key on the left owns the segment. Before the first key, extend its
+/// settings backwards. Tangents belong to particular times, so never copy them.
+pub(super) fn keyframe_for_edit(track: &Track, tick: Tick, value: KeyframeValue) -> Keyframe {
+    let source = track
+        .data
+        .range(..tick)
+        .next_back()
+        .or_else(|| track.data.first_key_value());
+    if track.is_curve_track {
+        let mut key = Keyframe::new_curve(value);
+        if let Some((_, neighbor)) = source {
+            key.interpolation_mode = Some(effective_interpolation_mode(neighbor));
+        }
+        key
+    } else {
+        let mut key = Keyframe::new_pose(value);
+        if let Some((_, neighbor)) = source {
+            key.easing_style = neighbor.easing_style.or(key.easing_style);
+            key.easing_direction = neighbor.easing_direction.or(key.easing_direction);
+        }
+        key
+    }
+}
+
+/// Conversion can discard axes that never move. For the first key on one
+/// of those axes, honor a uniform hold/linear mode on the rest of the joint.
+/// A mixed joint has no obvious default, so leave the normal default intact.
+pub(super) fn joint_mode(track: &Track, tick: Tick) -> Option<KeyInterpolationMode> {
+    let mut mode = None;
+    let mut mixed = false;
+    track.traverse_leaves(&mut Vec::new(), &mut |_, leaf| {
+        if let Some((_, key)) = leaf
+            .data
+            .range(..=tick)
+            .next_back()
+            .or_else(|| leaf.data.first_key_value())
+        {
+            let next = effective_interpolation_mode(key);
+            mixed |= mode.is_some_and(|m| m != next);
+            mode = Some(next);
+        }
+    });
+    if mixed {
+        None
+    } else {
+        mode
+    }
+}
+
 /// Inserts an evaluated keyframe at `tick` into `track`, preserving curve shape
 /// across the split and renormalizing Hermite/quaternion slopes on the left and
 /// right subsegments.
@@ -959,43 +1008,18 @@ pub fn split_track(track: &mut Track, tick: Tick) {
         return;
     }
 
-    let Some(p_idx) = prev else {
-        // Empty track or tick before first keyframe: insert default keyframe.
-        let kf = Keyframe::default_for(track.track_type, track.is_curve_track);
-        track.add_keyframe(tick, kf);
-        return;
-    };
-
-    let prev_tick = track.keyframes[p_idx];
-    let Some(prev_kf) = track.data.get(&prev_tick).copied() else {
-        return;
-    };
     let value = evaluate_track_value(track, tick)
         .unwrap_or_else(|| KeyframeValue::default_for(track.track_type));
-
-    if !track.is_curve_track {
-        let kf = Keyframe {
-            value,
-            easing_style: prev_kf.easing_style.or(Some(EasingStyle::Linear)),
-            easing_direction: prev_kf.easing_direction.or(Some(EasingDirection::In)),
-            interpolation_mode: None,
-            left_slope: None,
-            right_slope: None,
-        };
-        track.add_keyframe(tick, kf);
+    let mut key = keyframe_for_edit(track, tick, value);
+    let Some(p_idx) = prev else {
+        track.add_keyframe(tick, key);
         return;
-    }
-
-    let prev_mode = effective_interpolation_mode(&prev_kf);
-    let mut left_slope = None;
-    let mut right_slope = None;
-
-    if prev_mode == KeyInterpolationMode::Cubic {
+    };
+    let prev_tick = track.keyframes[p_idx];
+    if key.interpolation_mode == Some(KeyInterpolationMode::Cubic) {
         if let Some(n_idx) = next {
             let next_tick = track.keyframes[n_idx];
-            let (ls, rs) = get_slopes(track, tick);
-            left_slope = ls;
-            right_slope = rs;
+            (key.left_slope, key.right_slope) = get_slopes(track, tick);
 
             if track.track_type == TrackType::Quaternion {
                 let dt = (next_tick - prev_tick) as f32;
@@ -1018,15 +1042,7 @@ pub fn split_track(track: &mut Track, tick: Tick) {
         }
     }
 
-    let new_kf = Keyframe {
-        value,
-        easing_style: None,
-        easing_direction: None,
-        interpolation_mode: Some(prev_mode),
-        left_slope,
-        right_slope,
-    };
-    track.add_keyframe(tick, new_kf);
+    track.add_keyframe(tick, key);
 }
 
 // ============================================================================

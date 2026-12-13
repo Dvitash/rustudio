@@ -1377,7 +1377,7 @@ impl UserData for LBrickColor {
 
 // ------------------------------------------------------------- UDim, UDim2
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LUDim {
     pub scale: f32,
     pub offset: i32,
@@ -1432,7 +1432,7 @@ impl UserData for LUDim {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LUDim2 {
     pub x: LUDim,
     pub y: LUDim,
@@ -1525,7 +1525,7 @@ impl UserData for LUDim2 {
 
 // -------------------------------------------------------------------- Enum
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LEnumItem {
     pub enum_type: String,
     pub name: String,
@@ -2603,7 +2603,7 @@ fn to_i16(x: f64) -> i16 {
 
 // --------------------------------------------------------------------- Ray
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LRay {
     pub origin: Vec3,
     pub direction: Vec3,
@@ -2665,7 +2665,7 @@ impl UserData for LRay {
 
 // ----------------------------------------------------------------- Region3
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LRegion3 {
     pub min: Vec3,
     pub max: Vec3,
@@ -2721,7 +2721,7 @@ impl UserData for LRegion3 {
 
 macro_rules! int16_vector {
     ($t:ident, $name:literal, $n:literal, [$($field:literal => $i:literal),+]) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
         pub struct $t(pub [i16; $n]);
         from_ud!($t, $name);
 
@@ -2813,7 +2813,7 @@ int16_vector!(LVector2int16, "Vector2int16", 2, ["X" => 0, "Y" => 1, "x" => 0, "
 
 // ------------------------------------------------------------ Region3int16
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LRegion3int16 {
     pub min: LVector3int16,
     pub max: LVector3int16,
@@ -2843,7 +2843,7 @@ impl UserData for LRegion3int16 {
 
 // ------------------------------------------------------------- NumberRange
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LNumberRange {
     pub min: f32,
     pub max: f32,
@@ -2884,7 +2884,7 @@ impl UserData for LNumberRange {
 
 // ---------------------------------------------- NumberSequence / ColorSequence
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LNumberSequenceKeypoint {
     pub time: f32,
     pub value: f32,
@@ -3074,7 +3074,7 @@ impl UserData for LNumberSequence {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LColorSequenceKeypoint {
     pub time: f32,
     pub value: [f32; 3],
@@ -3174,7 +3174,7 @@ fn keypoint_list<T: 'static + Clone>(t: &Table, kind: &str) -> LResult<Vec<T>> {
 
 // ------------------------------------------------------------------- Rect
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LRect {
     pub min: Vec2,
     pub max: Vec2,
@@ -3230,6 +3230,48 @@ impl UserData for LRect {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LPhysicalProperties(pub PhysicalProperties);
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RawPhysicalProperties {
+    density: f32,
+    friction: f32,
+    elasticity: f32,
+    friction_weight: f32,
+    elasticity_weight: f32,
+    acoustic_absorption: f32,
+    default: bool,
+}
+
+impl serde::Serialize for LPhysicalProperties {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let p = &self.0;
+        RawPhysicalProperties {
+            density: p.density,
+            friction: p.friction,
+            elasticity: p.elasticity,
+            friction_weight: p.friction_weight,
+            elasticity_weight: p.elasticity_weight,
+            acoustic_absorption: p.acoustic_absorption,
+            default: p.default,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LPhysicalProperties {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let r = RawPhysicalProperties::deserialize(deserializer)?;
+        Ok(Self(PhysicalProperties {
+            density: r.density,
+            friction: r.friction,
+            elasticity: r.elasticity,
+            friction_weight: r.friction_weight,
+            elasticity_weight: r.elasticity_weight,
+            acoustic_absorption: r.acoustic_absorption,
+            default: r.default,
+        }))
+    }
+}
+
 impl std::ops::Deref for LPhysicalProperties {
     type Target = PhysicalProperties;
     fn deref(&self) -> &PhysicalProperties {
@@ -3284,7 +3326,7 @@ impl UserData for LPhysicalProperties {
 
 // --------------------------------------------------------------- TweenInfo
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LTweenInfo {
     pub time: f64,
     pub easing_style: LEnumItem,
@@ -3334,10 +3376,28 @@ impl UserData for LTweenInfo {
 // ------------------------------------------------------------------ Random
 
 /// PCG32 (XSH-RR). Deterministic for a given seed; not Roblox's exact stream.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct LRandom {
     state: u64,
     inc: u64,
+}
+
+impl<'de> serde::Deserialize<'de> for LRandom {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct RawRandom {
+            state: u64,
+            inc: u64,
+        }
+        let raw = RawRandom::deserialize(deserializer)?;
+        if raw.inc & 1 == 0 {
+            return Err(serde::de::Error::custom("Random PCG increment must be odd"));
+        }
+        Ok(Self {
+            state: raw.state,
+            inc: raw.inc,
+        })
+    }
 }
 from_ud!(LRandom, "Random");
 

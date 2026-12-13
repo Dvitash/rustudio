@@ -177,7 +177,9 @@ pub(super) fn draw(d: &Document, r: Ref, view: &View) -> Option<Draw> {
         Some(Variant::BrickColor(c)) => Vec3::from_array(crate::scene::brick_rgb(c).map(|x| x as f32 / 255.0)),
         _ => Vec3::splat(0.64),
     };
-    strip(&rows, &CSeq(vec![(0.0, rgb)]), &Seq::read(None, 0.0), 0.0,
+    // Constraint strips retain their farthest-point order.
+    let depth = points.iter().map(|p| (*p - view.pos).dot(view.forward)).fold(0.0, f32::max);
+    strip(depth, &rows, &CSeq(vec![(0.0, rgb)]), &Seq::read(None, 0.0), 0.0,
         &Look { influence: 1.0, brightness: 1.0, emission: 0.0, alpha: 1.0 },
         0.0, false, &[], 0.0, view, (TextureId::Managed(0), false))
 }

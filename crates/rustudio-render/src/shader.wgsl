@@ -288,8 +288,15 @@ fn glass_scene_at(rel: vec3<f32>, normal: vec3<f32>, alpha: f32) -> vec4<f32> {
     let edge = refracted - vec2<f32>(0.5);
     let offset = (refracted - uv) * clamp(vec2<f32>(1.0) - 4.0 * edge * edge, vec2<f32>(0.0), vec2<f32>(1.0));
     let size = vec2<f32>(textureDimensions(glass_scene));
-    let bias = offset / max(length(offset), 1e-8) / size;
-    var behind = 1e9;
+    // Studio 0.750 sets RefractionBias
+    // to the sum of the inverse dimensions. Both taps use the same UV
+    // radius, including on a non-square target.
+    let radius = 1.0 / size.x + 1.0 / size.y;
+    let bias = offset * (radius / max(length(offset), 1e-8));
+    // Studio 0.750 GlassTransparentFS reads normalized G-buffer depth
+    // scaled by 500 studs. Beyond that limit the ray stays unshifted,
+    // even against the sky (zero in our reversed-Z depth texture).
+    var behind = 500.0;
     for (var side = -1; side <= 1; side += 2) {
         let test_uv = clamp(refracted + f32(side) * bias, vec2<f32>(0.0), vec2<f32>(1.0));
         let pixel = clamp(vec2<i32>(test_uv * size), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
@@ -350,8 +357,6 @@ const WATER_INSIDE_MIN_UP: f32 = 0.5;
 // 110 / (110 + x^2) times a smoothstep window to 0 at Range.
 const LIGHT_FADE_START: f32 = 0.71; // Studio light record: inner = 0.71 × Range (mech::LIGHT_INNER)
 const LIGHT_FALLOFF_K: f32 = 110.0;
-
-// Glass reflection (fitted to Studio's Glass cubes, day and unlit).
 
 /// ImageProcessFXCompositionLinearFS consumes linear scene values and emits
 /// the rational curve directly. Its coefficients already map to display colour;
@@ -970,8 +975,11 @@ fn part_out(v: PartIn) -> PartOut {
         vcol_a = -v.vcol.a - 1.0;
     }
     let local = v.pos * v.size.xyz;
-    var uv_out = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
-    if (v.uvt.w < 0.0 && v.uvt.w > -2.5) {
+    var uv_out = v.uv * v.uvt.xy + v.uvt.zw;
+    // Only untextured mesh materials use negative projection tags. A
+    // Texture's negative V offset is an ordinary signed translation.
+    let projected_mesh = (u32(v.extra.x + 0.5) & 8u) != 0u && v.extra.w == 0.0 && v.uvt.w < 0.0;
+    if (projected_mesh && v.uvt.w > -2.5) {
         // CSGMDL plane IDs: Studio. Tag zero preserves UVs.
         // MeshParts without TextureID share the normal-selected stud projection below.
         // Loaded positions are centered and divided by decoded extent.
@@ -999,7 +1007,10 @@ fn part_out(v: PartIn) -> PartOut {
                 uv = vec2<f32>(select(p.x, -p.x, v.normal.y > 0.0), -p.z);
             } else if (v.normal.z < 0.0) { uv = vec2<f32>(-p.x, -p.y); }
         }
-        uv_out = uv * v.uvt.xy;
+        uv_out = uv * v.uvt.x + select(v.uvt.yz, vec2<f32>(0.0), v.uvt.w == -2.0);
+    } else if (projected_mesh) {
+        // Authored CSG coordinates use the same scale and phase as resized CSG.
+        uv_out = v.uv * v.uvt.x + v.uvt.yz;
     }
 
     let half = v.size.xyz * 0.5;
@@ -2001,9 +2012,11 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let code = u32(pd.extra.x + 0.5);
     let kind = f32(code & 7u);
     let layer = i32(code >> 4u) - 1;
+    let is_glass = SPEC_SPECIAL_KINDS && kind == 3.0;
     // Modern Realistic lighting uses the HQ material variant even when
     // an old Technology property is absent (env_spec.z is legacy state).
-    let material_lq = layer >= 0 && !spec_pred(32u, g.env_spec.z > 0.5) && spec_pred(16u, g.sun_color.w > 0.5);
+    // GlassTransparentFS keeps the normal and roughness maps in Soft lighting.
+    let material_lq = layer >= 0 && !is_glass && !spec_pred(32u, g.env_spec.z > 0.5) && spec_pred(16u, g.sun_color.w > 0.5);
     // Material map coordinate and its screen gradients (taken here, in
     // uniform control flow): the mesh's UVs, or the box face in studs.
     var muv = face_studs(pd.objn, in_corner, pd.size_y, in_oblique, pd.oblique_uv) * pd.mscale.xy + pd.mscale.zw;
@@ -2130,7 +2143,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         }
     }
     var material_emission = vec3<f32>(0.0);
-    var glass_alpha = alpha;
+    // Treat a pending glass map as an unmarked texel. The stock glass
+    // textures carry near-zero alpha except at surface imperfections.
+    var glass_alpha = clamp(2.0 * alpha - 1.0, 0.0, 1.0);
     var glass_scene_alpha = -1.0;
     if (mode == 0u && layer >= 0) {
         // Studio's part shaders (Studio measurements "Part materials").
@@ -2230,7 +2245,14 @@ fn part_shade(in: PartOut) -> vec4<f32> {
                 let near = textureSampleGrad(mat_albedo, studs_sampler, uv, layer, dx, dy);
                 a = mix(far, near, clamp((fades.x - cutoff) * ms.x, 0.0, 1.0));
             }
-            if ((!lq && shader_type == 8u) || shader_type == 10u || shader_type == 11u) {
+            if (shader_type == 10u || shader_type == 11u) {
+                // GlassTransparentFS samples the normal at the original UV.
+                // Only the specular map switches to the far repeat.
+                if (mf.z != 1.0) {
+                    let far = textureSampleGrad(mat_surface, studs_sampler, duv * mf.z, layer, mdx * dk * mf.z, mdy * dk * mf.z);
+                    su.b = mix(far.b, su.b, clamp((fades.y - mc.z) * ms.z, 0.0, 1.0));
+                }
+            } else if (!lq && shader_type == 8u) {
                 let sn = textureSampleGrad(mat_surface, studs_sampler, duv * mf.y, layer, mdx * dk * mf.y, mdy * dk * mf.y);
                 let ss = textureSampleGrad(mat_surface, studs_sampler, duv * mf.z, layer, mdx * dk * mf.z, mdy * dk * mf.z);
                 su = vec4<f32>(mix(sn.rg, su.rg, clamp((fades.y - mc.y) * ms.y, 0.0, 1.0)), mix(ss.ba, su.ba, clamp((fades.y - mc.z) * ms.z, 0.0, 1.0)));
@@ -2273,7 +2295,14 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             let b = (wdy * mdx.x - wdx * mdy.x) / det;
             let tt = normalize(t - n * dot(n, t));
             let bb = normalize(b - n * dot(n, b));
-            n = normalize(tt * xy.x - bb * xy.y + n * z);
+            if (is_glass) {
+                // Studio flips both N and T on back faces, then constructs
+                // the bitangent from those axes, even for mirrored UVs.
+                let tangent = select(tt, -tt, dot(in_normal, -pd.rel) < 0.0);
+                n = normalize(tangent * xy.x + cross(n, tangent) * xy.y + n * z);
+            } else {
+                n = normalize(tt * xy.x - bb * xy.y + n * z);
+            }
         }
         }
     }
@@ -2386,9 +2415,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let ndl = max(dot(n, l), 0.0);
         let lg = light_grid_channels(in_world, geo_n);
         let sv = lg.x;
-        let shadow = select(1.0, sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover(), ndl > 0.0);
+        let shadow = sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover();
         let med_env = select(vec3<f32>(0.0), env_cube(n, sv), spec_pred(32u, g.env_spec.z > 0.5));
-        let med_sun = g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover();
+        let med_sun = g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover()
+            + g.lamp1.rgb * clamp(-dot(n, l) * shadow, 0.0, 1.0);
         let med_out = g.outdoor.rgb * sv * sky_gain();
         var med_loc = vec3<f32>(0.0);
         c = base * (g.ambient.rgb + med_out + med_env + med_sun);
@@ -2415,16 +2445,16 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // parts and terrain alike. Fetch skylight (.x) and coarse sun (.y) once.
         let lg = light_grid_channels(in_world, geo_n);
         let sv = lg.x;
-        let shadow = select(1.0, sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover(), ndl > 0.0);
-        let is_glass = SPEC_SPECIAL_KINDS && kind > 2.5 && kind < 3.5;
+        let shadow = sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover();
         // Studio's HQ part FS (DefaultUnifiedFlatOpaqueFS / TiledFS /
         // PlasticReflectionFS variant 3, Studio measurements "Environment light
-        // and AO"). s = EnvironmentSpecularScale, fading out with distance;
-        // ShadowMap / Future only (env_spec.z).
+        // and AO"). Tiled, Plastic, FlatOpaque and Glass use clip W
+        // for specular fade, including off axis (VARYING4.w or VARYING3.w).
         let v = normalize(g.cam_pos.xyz - in_world);
         let nv = max(dot(n, v), 1e-4);
-        let fade = clamp(1.0 - length(g.cam_pos.xyz - in_world) * ENV_SPEC_FADE, 0.0, 1.0);
-        let sS = select(0.0, g.sky_grad[1].w * fade, spec_pred(32u, g.env_spec.z > 0.5));
+        let spec_depth = 1.0 / in.clip.w;
+        let fade = clamp(1.0 - spec_depth * ENV_SPEC_FADE, 0.0, 1.0);
+        let sS = select(0.0, g.sky_grad[1].w * fade, is_glass || spec_pred(32u, g.env_spec.z > 0.5));
         // DefaultUnifiedFlatOpaqueVS decodes the flat material's gloss
         // byte to perceptual roughness. SmoothPlastic's highlight matches
         // byte 36 in the controlled panel captures.
@@ -2445,7 +2475,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         var fs = vec3<f32>(0.0);
         // Q21's SmoothPlastic panels use GGX in Soft lighting even
         // when the selected shadow technique is the voxel grid.
-        if (spec_pred(32u, g.env_spec.z > 0.5) || kind == 2.0) {
+        if (spec_pred(32u, g.env_spec.z > 0.5) || kind == 2.0 || is_glass) {
             let h = normalize(v + l);
             let nh = max(dot(n, h), 0.001);
             let lh = dot(l, h);
@@ -2461,21 +2491,19 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             sun_spec = fs * dterm * ndl * shadow * g.sun_color.rgb * g.sun_dir.w * spec_cover;
         }
         let sun_light = g.sun_color.rgb * g.sun_dir.w * ndl * shadow;
-        // Lamp1 lights what faces away from Lamp0, through the same shadow
-        // term (HQ part FS: CB0[17] × (1 − metal) × clamp(−N·L × shadow)):
-        // with the sun's shadow map on, a face turned from the light is in
-        // its own object's shadow, so only without it does Lamp1 show.
-        let nl = dot(n, l);
-        // Voxel / Soft-LQ (DefaultUnifiedFlatOpaqueVS 0: VARYING5 = Lamp0 ×
-        // sat(N·L) + Lamp1 × sat(−N·L), all × the grid's sun channel).
-        let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
-        var back = select(0.0, -nl, nl < 0.0 && g.bloom.z < 0.5);
-        if (voxel_sun && nl < 0.0) {
-            back = -nl * select(1.0, lg.y, g.bloom.z >= 0.5) * sun_cover();
-        }
+        // Studio 0.750 DefaultUnifiedPlasticFS.3 applies visibility to
+        // the signed dot product before splitting Lamp0 and Lamp1. A
+        // back face can receive light when its Part does not cast shadows.
+        // GlassTransparentFS.8 has only a positive sun lobe in Realistic
+        // lighting. The Soft shader also uses Lamp1 on the reverse side.
+        let back = select(clamp(-dot(n, l) * shadow, 0.0, 1.0), 0.0, is_glass && !spec_pred(16u, g.sun_color.w > 0.5));
         // LQ TiledFS.0 uses AmbientColorNoIBL / SkyAmbientNoIBL and
         // geometric (vertex) normals, with no environment BRDF contribution.
-        var light = select((kd - fe * sS * kd) * env_cube(n, sv), vec3<f32>(0.0), material_lq)
+        // Studio 0.750 GlassTransparentFS.8 scales diffuse irradiance
+        // by coverage before adding ambient and direct lighting.
+        let env_diffuse = select((kd - fe * sS * kd) * env_cube(n, sv), vec3<f32>(0.0), material_lq)
+            * select(1.0, glass_alpha, is_glass);
+        var light = env_diffuse
             + g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
             + (kd - fs * sS * kd) * sun_light
             + g.lamp1.rgb * kd * back;
@@ -2507,6 +2535,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             c += env_spec_term + sun_spec;
         }
 //#if PIXEL_PROBE
+        let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
         pp_flags |= 1u
             | select(0u, 2u, material_lq)
             | select(0u, 4u, voxel_sun)
@@ -2520,7 +2549,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         pp_sv = sv;
         pp_outdoor = g.outdoor.rgb * sv * sky_gain();
         pp_lgy = lg.y;
-        pp_env_diff = select((kd - fe * sS * kd) * env_cube(n, sv), vec3<f32>(0.0), material_lq);
+        pp_env_diff = env_diffuse;
         pp_shadow = shadow;
         pp_env_spec = env_spec_term;
         pp_sun_diff = (kd - fs * sS * kd) * sun_light + g.lamp1.rgb * kd * back;
@@ -2529,12 +2558,13 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         pp_local_spec = local.specular;
 //#endif
         if (is_glass) {
-            // GlassFS.3: premultiplied base plus tinted outdoor reflection
-            // at grazing angles. Environment BRDF and sun are additive;
-            // Reflectance mixes the base with that same tinted reflection.
+            // GlassTransparentFS.8 uses local diffuse and outdoor sky for
+            // grazing reflection, but the indoor and outdoor cubes for
+            // the additive BRDF term. Only the latter takes cover squared.
             let a = glass_alpha;
-            let reflection = env_reflect(reflect(-v, n), rough, sv, false)
+            let reflection = mix(local.diffuse, env_reflect(reflect(-v, n), rough, 1.0, false), sv)
                 * mix(vec3<f32>(1.0), base, 0.5);
+            let env_glass = env_reflect(reflect(-v, n), rough, sv, false) * fe * sS * a * sun_cover() * sun_cover();
             let grazing = 0.8 * (1.0 - nv) * (1.0 - nv) * clamp(2.0 * alpha, 0.0, 1.0);
 //#if STANDARD_BINDINGS
             var scene = vec4<f32>(0.0);
@@ -2543,8 +2573,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             // GlassTransparentFS.8 _1111 includes alpha once here and
             // once in the scene composite below (the shader's intentional a²).
             let lit = mix(light * base * a, reflection, refl);
-            c = mix(mix(tinted, lit, a), reflection, grazing)
-                + env_reflect(reflect(-v, n), rough, sv, false) * fe * sS * a + sun_spec;
+            c = mix(mix(tinted, lit, a), reflection, grazing) + env_glass + sun_spec;
             // GlassTransparentFS.8 _1094/_1128: preserve scene alpha by
             // the ratio of tinted to untinted scene energy (linear HDR here).
             let energy = dot(tinted, vec3<f32>(1.0)) / (dot(scene.rgb, vec3<f32>(1.0)) + 0.01);
@@ -2553,7 +2582,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             alpha = 1.0;
 //#else
             let lit = mix(light * base, reflection, refl);
-            let spec = env_reflect(reflect(-v, n), rough, sv, false) * fe * sS + sun_spec;
+            let spec = env_glass + sun_spec;
             c = mix(lit, reflection, grazing) + spec;
             alpha = clamp(a + grazing * (1.0 - a), 0.0, 1.0);
 //#endif
@@ -2630,48 +2659,50 @@ struct WaterParams {
 @group(2) @binding(3) var scene_color: texture_2d<f32>;
 @group(2) @binding(4) var scene_depth: texture_depth_multisampled_2d;
 
+// SmoothWaterVSUnified uses the same projection axes as SmoothCluster.
+// Apply each corner's offset before interpolation, without packing large
+// integers into the interpolated barycentric coordinates.
+fn water_projection(p: vec3<f32>, packed: f32) -> vec3<f32> {
+    let axis = min(u32(packed) & 31u, 17u);
+    let r = floor(packed / 32.0);
+    let uv = vec2<f32>(dot(p, TERRAIN_U[axis]), dot(p, TERRAIN_V[axis])) * 0.05
+        + vec2<f32>(r, floor(r * 2.6651442)) * 0.1;
+    return vec3<f32>(uv, select(0.0, 1.0, axis >= 8u));
+}
+
 @vertex
 fn vs_water(v: PartIn) -> PartOut {
     var o = part_out(v);
     let rel = o.p0.xyz;
     let p = rel + g.cam_pos.xyz;
     // Two crossing sine waves (SmoothWater VS), fading with view depth.
-    let fade = clamp(1.0 - length(rel) * wp.view.z, 0.0, 1.0);
+    let fade = clamp(1.0 - o.clip.w * wp.view.z, 0.0, 1.0);
     let k = wp.wave.x;
     let dy = (sin((p.z - p.x) * k - wp.wave.y) + sin((p.z + p.x) * k + wp.wave.y)) * wp.wave.z * fade;
     let rel_w = vec3<f32>(rel.x, rel.y + dy, rel.z);
     o.p0 = vec4<f32>(rel_w, o.p0.w);
     o.clip = g.view_proj * vec4<f32>(rel_w, 1.0);
+    let axes = select(vec3<f32>(8.0), v.projection.xyz, v.projection.w > 0.0);
+    let world = rel_w + g.cam_pos.xyz;
+    o.p2 = vec4<f32>(water_projection(world, axes.x), v.uv.x);
+    o.p3 = vec4<f32>(water_projection(world, axes.y), v.uv.y);
+    o.p4 = vec4<f32>(water_projection(world, axes.z), 1.0 - v.uv.x - v.uv.y);
     return o;
 }
 
-/// A view ray's direction through NDC `ndc` (inv_view_proj is the
-/// ordinary projection's inverse, camera-relative).
-fn ray_dir(ndc: vec2<f32>) -> vec3<f32> {
-    let a = g.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);
-    let b = g.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
-    return normalize(b.xyz / b.w - a.xyz / a.w);
-}
-
-/// The opaque scene's camera-relative position behind pixel `px`: the infinite
-/// reverse-Z depth is NEAR / view depth (wp.view.w = NEAR).
-fn scene_rel(px: vec2<f32>) -> vec3<f32> {
+// Every water depth test compares clip W. With infinite reverse Z this
+// is NEAR / depth, including for off-axis reflection rays. Avoid two
+// inverse projections and a forward projection per ray-march step.
+fn water_scene_depth(px: vec2<f32>) -> f32 {
     let size = vec2<i32>(textureDimensions(scene_depth));
     let c = clamp(vec2<i32>(px), vec2<i32>(0), size - vec2<i32>(1));
-    let d = textureLoad(scene_depth, c, 0);
-    let uv = (vec2<f32>(c) + 0.5) / vec2<f32>(size);
-    let dir = ray_dir(vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0));
-    if (d <= 1e-7) {
-        return dir * 1e6;
-    }
-    let fwd = ray_dir(vec2<f32>(0.0, 0.0));
-    return dir * ((wp.view.w / d) / max(dot(dir, fwd), 1e-3));
+    return wp.view.w / max(textureLoad(scene_depth, c, 0), 1e-7);
 }
 
-fn scene_rgb(px: vec2<f32>) -> vec3<f32> {
+fn water_scene_encoded(px: vec2<f32>) -> vec3<f32> {
     let size = vec2<i32>(textureDimensions(scene_color));
     let c = clamp(vec2<i32>(px), vec2<i32>(0), size - vec2<i32>(1));
-    return scene_dec(textureLoad(scene_color, c, 0).rgb);
+    return textureLoad(scene_color, c, 0).rgb;
 }
 
 // SmoothWaterFSUnified.7: eight bounded screen-space reflection steps.
@@ -2679,84 +2710,58 @@ fn scene_rgb(px: vec2<f32>) -> vec3<f32> {
 fn water_reflection(rel: vec3<f32>, ray: vec3<f32>, env: vec3<f32>) -> vec3<f32> {
     let origin = g.view_proj * vec4<f32>(rel, 1.0);
     let direction = g.view_proj * vec4<f32>(ray, 0.0);
+    // The final blend gives these rays zero screen-space weight. Avoid
+    // marching them, but preserve the projection math for all actual hits.
+    if (direction.w <= 0.0 || origin.w * 0.008 >= 3.9) { return env; }
     let bound = origin.w * 0.2;
     var travel = 1.0;
     for (var i = 0u; i < 8u; i++) {
         let probe = origin + direction * travel;
         let uv = probe.xy / probe.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-        let hit = scene_rel(uv * wp.view.xy);
-        let depth = min((g.view_proj * vec4<f32>(hit, 1.0)).w, 500.0);
+        let depth = min(water_scene_depth(uv * wp.view.xy), 500.0);
         travel += clamp(depth - probe.w, -bound, bound);
     }
     let probe = origin + direction * travel;
-    let uv = probe.xy / probe.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-    let depth = min((g.view_proj * vec4<f32>(scene_rel(uv * wp.view.xy), 1.0)).w, 500.0);
+    // SmoothWaterFSUnified tests the clamped G-buffer coordinate after
+    // the half-texel offset. A bottom-edge ray can still reflect the last
+    // row of geometry even if its unbounded UV is off screen.
+    let projected = probe.xy / probe.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    let half_texel = vec2<f32>(0.5) / wp.view.xy;
+    let uv = clamp(projected + half_texel, vec2<f32>(0.0), vec2<f32>(1.0)) - half_texel;
+    let depth = min(water_scene_depth(uv * wp.view.xy), 500.0);
     let valid = abs(uv.x - 0.5) < 0.55 && abs(uv.y - 0.5) < 0.5
-        && abs(depth - probe.w) < 10.0 && direction.w > 0.0;
+        && abs(depth - probe.w) < 10.0;
     let weight = select(0.0, clamp(3.9 - max(origin.w, probe.w) * 0.008, 0.0, 1.0), valid);
-    return mix(env, scene_rgb(uv * wp.view.xy), weight);
+    return mix(env, scene_dec(water_scene_encoded(uv * wp.view.xy)), weight);
 }
 
 @fragment
 fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
     let pd = unpack_part(in);
     let in_world = pd.world;
-    let in_normal = pd.normal;
-    let in_uv = pd.uv;
     let px = in.clip.xy;
     let water_d = length(pd.rel);
-    // Its own depth test against the opaque scene (no depth attachment).
-    let behind = scene_rel(px);
-    let scene_d0 = (g.view_proj * vec4<f32>(behind, 1.0)).w;
+    // Test the opaque scene snapshot before writing the water depth.
+    let scene_d0 = water_scene_depth(px);
     let view_d = (g.view_proj * vec4<f32>(pd.rel, 1.0)).w;
     if (scene_d0 < view_d - 0.05) {
         discard;
     }
     // Native captured water uses cull-none and shades every interface.
     // Keep exit walls/bottoms; reverse-Z and scene depth resolve coverage.
-    let up = normalize(in_normal);
+    let up = in.p1.xyz;
     let v = normalize(-pd.rel);
-    // Ripples: the normal maps projected along the face's main axis every
-    // 20 studs (× 0.05), two frames blended; normal X / Y in .w / .y.
-    let a = abs(up);
-    var uv = in_world.xz;
-    var s = 1.0;
-    if (a.x > a.y && a.x >= a.z) {
-        uv = in_world.zy;
-        s = 0.0;
-    } else if (a.z > a.y && a.z > a.x) {
-        uv = in_world.xy;
-        s = 0.0;
-    }
-    uv = uv * 0.05;
-    // SmoothWaterVS / FS: each triangle corner shifts the map by its cell's
-    // random byte r, (r, floor(r × 2.6651442)) × 0.1, and the three corner
-    // samples are blended by barycentric weight, so the 20-stud tile never
-    // repeats visibly. The bytes and weights come packed in the UVs (water
-    // mesh, viewport.rs).
-    let packed_x = floor(in_uv.x * 0.25 + 1e-3);
-    let packed_y = floor(in_uv.y * 0.25 + 1e-3);
-    let r0 = packed_x - floor(packed_x / 256.0) * 256.0;
-    let r1 = floor(packed_x / 256.0);
-    let r2 = packed_y;
-    let b0 = clamp(in_uv.x - packed_x * 4.0, 0.0, 1.0);
-    let b1 = clamp(in_uv.y - packed_y * 4.0, 0.0, 1.0);
-    let bw = vec3<f32>(b0, b1, max(1.0 - b0 - b1, 0.0)) / max(b0 + b1 + max(1.0 - b0 - b1, 0.0), 1e-4);
-    let o0 = vec2<f32>(r0, floor(r0 * 2.6651442)) * 0.1;
-    let o1 = vec2<f32>(r1, floor(r1 * 2.6651442)) * 0.1;
-    let o2 = vec2<f32>(r2, floor(r2 * 2.6651442)) * 0.1;
-    // One derivative set for all three (the offsets are constant per triangle).
-    let ddx_uv = dpdx(uv);
-    let ddy_uv = dpdy(uv);
+    let weights = vec3<f32>(in.p2.w, in.p3.w, in.p4.w);
+    let s = dot(weights, vec3<f32>(in.p2.z, in.p3.z, in.p4.z));
     let fa = i32(wp.frames.x);
     let fb = i32(wp.frames.y);
     let t = mix(
-        textureSampleGrad(water_normals, water_sampler, uv + o0, fa, ddx_uv, ddy_uv) * bw.x
-            + textureSampleGrad(water_normals, water_sampler, uv + o1, fa, ddx_uv, ddy_uv) * bw.y
-            + textureSampleGrad(water_normals, water_sampler, uv + o2, fa, ddx_uv, ddy_uv) * bw.z,
-        textureSampleGrad(water_normals, water_sampler, uv + o0, fb, ddx_uv, ddy_uv) * bw.x
-            + textureSampleGrad(water_normals, water_sampler, uv + o1, fb, ddx_uv, ddy_uv) * bw.y
-            + textureSampleGrad(water_normals, water_sampler, uv + o2, fb, ddx_uv, ddy_uv) * bw.z,
+        textureSample(water_normals, water_sampler, in.p2.xy, fa) * weights.x
+            + textureSample(water_normals, water_sampler, in.p3.xy, fa) * weights.y
+            + textureSample(water_normals, water_sampler, in.p4.xy, fa) * weights.z,
+        textureSample(water_normals, water_sampler, in.p2.xy, fb) * weights.x
+            + textureSample(water_normals, water_sampler, in.p3.xy, fb) * weights.y
+            + textureSample(water_normals, water_sampler, in.p4.xy, fb) * weights.z,
         wp.wave.w);
     let xy = t.wy * 2.0 - vec2<f32>(1.0);
     let tz = sqrt(clamp(1.0 - dot(xy, xy), 0.0, 1.0));
@@ -2777,11 +2782,13 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
     // view), unless what's there is in front of the water.
     let size = wp.view.xy;
     let px1 = px + nm.xz * 0.05 * size;
-    let scene_d1 = (g.view_proj * vec4<f32>(scene_rel(px1), 1.0)).w;
+    let scene_d1 = min(water_scene_depth(px1), 500.0);
     let k1 = clamp(scene_d1 - view_d, 0.0, 1.0);
-    let refr = mix(scene_rgb(px), scene_rgb(px1), k1);
+    // SmoothWaterFSUnified blends the encoded samples at a bank before
+    // squaring the result. A linear blend makes high-contrast edges too bright.
+    let refr = scene_dec(mix(water_scene_encoded(px), water_scene_encoded(px1), k1));
     // Studio's GBufferDepth holds view depth to 500 studs (× 500).
-    let depth = min(mix(scene_d0, scene_d1, k1), 500.0) - view_d;
+    let depth = mix(min(scene_d0, 500.0), scene_d1, k1) - view_d;
     // How much water colour covers it: by the depth of water looked
     // through, and all of it far away (view depth × 0.004 − 1).
     let cover = clamp(clamp(depth * wp.frames.z + wp.frames.w, 0.0, 1.0)
@@ -2796,11 +2803,17 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
         let tint = mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(reflected.y * 1.5882353, 0.0, 1.0));
         let env = sky_color(reflected) * tint * water_sky;
         let fres = clamp((clamp(0.78 - 2.5 * abs(dot(nr, v)), 0.0, 1.0) + 0.3) * pd.emissive.x, 0.0, 1.0);
-        c = mix(under, water_reflection(pd.rel, reflected, env), fres);
-        // Sun glint: GGX, roughness 0.089 + 0.911 × the map's .x, F0 0.02.
+        // SmoothWaterFSUnified.8 adds 10% of local diffuse radiance on
+        // the reflected side and a separate GGX glint from each light.
+        let r = 0.089 + 0.911 * t.x;
+        var local: LocalPbr;
+        if (g.params.x > 0.0 || g.lightgrid.w > 0.0) {
+            local = local_pbr(in_world, select(nm, up, g.sun_color.w > 0.5), v, r, vec3<f32>(0.02), 1.0, 0.0);
+        }
+        c = mix(under, water_reflection(pd.rel, reflected, env) + local.diffuse * 0.1, fres);
+        // Sun glint uses the same roughness and F0 as the local lights.
         let l = normalize(g.sun_dir.xyz);
         let hv = normalize(v + l);
-        let r = 0.089 + 0.911 * t.x;
         let a2 = (r * r) * (r * r);
         let ndh = max(0.001, dot(nm, hv));
         let ldh = dot(l, hv);
@@ -2809,7 +2822,9 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
         let den = (ndh * a2 - ndh) * ndh + 1.0;
         let dterm = (a2 + a2 * a2) / ((den * den) * (ldh * 3.0 + 0.5) * (ndh * 0.75 + 0.25));
         let spec_fade = clamp(1.0 - view_d * wp.view.z, 0.0, 1.0);
-        c += fr * dterm * clamp(dot(nm, l) * shadow, 0.0, 1.0) * g.sun_color.rgb * g.sun_dir.w * spec_fade * sun_cover();
+        let sun_spec = fr * dterm * clamp(dot(nm, l) * shadow, 0.0, 1.0)
+            * g.sun_color.rgb * g.sun_dir.w * sun_cover() * sun_cover();
+        c += (sun_spec + local.specular) * spec_fade;
     }
     var pp_w_fog = 0.0;
     if (g.fog.z > 0.5) {
@@ -4198,10 +4213,14 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
     let dx = select(right, left, abs(left.z) < abs(right.z));
     let dy = select(down, up, abs(up.z) < abs(down.z));
     let normal = normalize(cross(dy, dx));
+    // Studio 0.750 HbaoNormalBiasFS offsets only the hemisphere origin.
+    // Two AO texels in view space at this depth (g.ssao.y = cot(fov/2)/2).
+    // Keep the original depth for the bilateral blur and edge tests.
+    let origin = p + normal * (2.0 * -p.z / (dims.y * g.ssao.y));
     let pixel = vec2<u32>(in.pos.xy);
     let jitter = fract(f32((pixel.y - pixel.x) & 3u) * 0.25)
         + fract(fract(dot(in.uv * 0.5, vec2<f32>(0.06711056, 0.00583715))) * 52.9829189) * 0.5;
-    let radial = max(4.0 / max(dot(p,p), 1e-8), 21.0) * 0.125;
+    let radial = max(4.0 / max(dot(origin, origin), 1e-8), 21.0) * 0.125;
     var occlusion = 0.0;
     for (var direction = 0u; direction < 4u; direction += 1u) {
         let angle = (jitter - 0.25 + f32(direction)) * 1.57079632679;
@@ -4209,7 +4228,7 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
         for (var step = 0u; step < 7u; step += 1u) {
             let radius = max((jitter - 0.25 + f32(step)) * radial, f32(min(step + 1u, 2u)));
             let uv = clamp(in.uv + axis * radius, texel * 0.5, vec2<f32>(1.0) - texel * 0.5);
-            let delta = ssao_point(uv) - p;
+            let delta = ssao_point(uv) - origin;
             let len2 = dot(delta, delta);
             let cosine = dot(normal, delta) * inverseSqrt(max(len2, 1e-8));
             occlusion += max(1.0 - len2 * 0.0625, 0.0) * select(0.0, clamp(cosine, 0.0, 1.0), cosine > 0.18);

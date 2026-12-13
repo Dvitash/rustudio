@@ -338,6 +338,17 @@ pub fn set_soft_virtual_mouse(active: bool) {
     push_op(VirtualMouseOp::SoftVirtualMouse(active));
 }
 
+/// A hide command can outlive the viewport which issued it. The editor
+/// calls this only when neither Play nor a look grab owns visibility.
+pub(crate) fn restore_soft_cursor() {
+    let mut vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    if vm.soft_active && !vm.is_captured && vm.buttons & BUTTON_SECONDARY == 0 {
+        vm.cursor_hidden = false;
+        vm.locked_look = false;
+        vm.right_press_pos = None;
+    }
+}
+
 /// Injects a soft virtual touchpad packet into the unified `MouseCapture`
 /// pipeline without tripping physical hardware mouse state.
 pub fn on_soft_mouse_capture(
@@ -589,7 +600,10 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 let was_soft = vm.soft_active;
                 vm.soft_active = active;
                 if active && !was_soft {
-                    if !vm.initialized && screen_rect.is_positive() {
+                    // At the bottom/right edge the entire arrow falls outside
+                    // the screen. Restore it inside after rotation or resize.
+                    if screen_rect.is_positive() && (!vm.initialized
+                        || (!vm.is_captured && !screen_rect.shrink(1.0).contains(vm.pos))) {
                         vm.pos = screen_rect.center();
                         vm.drag_pos = vm.pos;
                         vm.initialized = true;
@@ -2407,6 +2421,9 @@ mod tests {
         assert!(!vm.collapsed);
         before_frame(&ctx, &mut raw_up);
         assert!(is_virtual_mouse_active());
+        set_cursor_hidden(true);
+        restore_soft_cursor();
+        assert!(!is_cursor_hidden());
 
         // Render expanded pad, tap Hide ("—") to collapse back to pill.
         run_show(&ctx, &mut vm, screen);

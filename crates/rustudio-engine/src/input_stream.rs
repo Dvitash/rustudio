@@ -12,9 +12,8 @@
 //! - The client's camera, for `Player:GetCameraState()` on the server.
 //!
 //! Play copies it at the start of each simulation frame, before the
-//! callbacks (play_fixed_sim.rs). There is no network delay yet, so the
-//! server reads what the client last wrote: the client's state as of its
-//! last frame (the client half of a rendered frame runs after the server's).
+//! callbacks (play_fixed_sim.rs). With simulated latency, those frames
+//! are queued for the server and retained for client replay.
 
 use glam::{Vec2, Vec3};
 use mlua::{Function, Lua, Table, Value};
@@ -25,7 +24,7 @@ use crate::ltypes::{LVector2, LVector3};
 use crate::runtime::domains::world::controls::{self as world_controls, Val as ControlValue};
 use crate::runtime::{inst_value, opt_inst, opt_ud, world};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ActionValue {
     Bool(bool),
     Num(f64),
@@ -58,7 +57,7 @@ impl ActionValue {
 }
 
 /// `Player:GetCameraState()`'s three values.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CameraState {
     pub cframe: Xform,
     pub fov: f32,
@@ -77,7 +76,7 @@ impl Default for CameraState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct InputFrame {
     pub frame: u64,
     /// (client InputAction, its state).
@@ -164,24 +163,35 @@ pub fn apply_server(lua: &Lua, input: &InputFrame, c2s: &rustudio_core::RefMap, 
     Ok(())
 }
 
-/// On the client during Aurora forward resimulation: replays
-/// the client's recorded `InputAction` and `ControlState` values for a
-/// historical simulation frame before re-running callbacks for that frame.
-pub fn apply_client_replay(lua: &Lua, input: &InputFrame) -> mlua::Result<()> {
-    if !input.actions.is_empty() {
-        if let Ok(f) = lua.globals().get::<Function>("__rs_ias_set_remote_state") {
-            for (a, v) in &input.actions {
-                if !world(lua)?.d().exists(*a) {
-                    continue;
-                }
-                f.call::<()>((inst_value(lua, *a)?, v.to_lua(lua)?))?;
+/// View of one historical input frame. Leave the live input devices,
+/// staged control changes and their event queues alone during resimulation.
+pub struct ReplayInput {
+    actions: Option<Function>,
+    _controls: world_controls::ReplayControls,
+}
+
+impl Drop for ReplayInput {
+    fn drop(&mut self) {
+        if let Some(f) = &self.actions {
+            let _ = f.call::<()>(Value::Nil);
+        }
+    }
+}
+
+pub fn apply_client_replay(lua: &Lua, input: &InputFrame, previous: Option<&InputFrame>) -> mlua::Result<ReplayInput> {
+    let id = world(lua)?.d().id;
+    let actions = lua.globals().get::<Function>("__rs_ias_replay").ok();
+    if let Some(f) = &actions {
+        let states = lua.create_table_with_capacity(0, input.actions.len())?;
+        for (a, value) in &input.actions {
+            if world(lua)?.d().exists(*a) {
+                states.raw_set(inst_value(lua, *a)?, value.to_lua(lua)?)?;
             }
         }
+        f.call::<()>(states)?;
     }
-    for (cs, fields) in &input.control {
-        if world(lua)?.d().exists(*cs) {
-            world_controls::set_remote_fields(lua, *cs, fields);
-        }
-    }
-    Ok(())
+    Ok(ReplayInput {
+        actions,
+        _controls: world_controls::replay_fields(id, input, previous),
+    })
 }

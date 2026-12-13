@@ -286,6 +286,90 @@ test("OAuth 2.1 full flow: discovery, DCR, PKCE S256, in-tab approval, refresh, 
   }
 });
 
+test("Manual OAuth approval accepts Copy URL, retries errors and respects the requested session", async () => {
+  const srv = await startServer();
+  try {
+    const session = "abc123def4567890";
+    const token = crypto.randomBytes(16).toString("hex");
+    const tab = await connectTab(srv.wsUrl, { session, token });
+    const endpoint = tab.registered.mcp_url;
+    const authorize = `${srv.base}/__mcp_oauth/authorize`;
+    const redirectUri = "https://client.example/callback";
+    const verifier = base64url(crypto.randomBytes(32));
+    async function consent(resource) {
+      const url = new URL(authorize);
+      url.search = new URLSearchParams({
+        client_id: "Mobile client",
+        response_type: "code",
+        redirect_uri: redirectUri,
+        code_challenge: base64url(crypto.createHash("sha256").update(verifier).digest()),
+        code_challenge_method: "S256",
+        state: "mobile",
+      });
+      if (resource) url.searchParams.set("resource", resource);
+      const html = await (await fetch(url)).text();
+      const authId = /name="auth_id" value="([^"]+)"/.exec(html)[1];
+      return {
+        html,
+        submit: (sessionId, secret = token) => fetch(authorize, {
+          method: "POST",
+          redirect: "manual",
+          body: new URLSearchParams({ auth_id: authId, action: "allow", session_id: sessionId, token: secret }),
+        }),
+      };
+    }
+
+    // Some clients omit the resource. The panel copies a full URL, not a bare ID.
+    const manual = await consent();
+    const response = await manual.submit(`  ${endpoint}  `);
+    assert.equal(response.status, 302);
+    const callback = new URL(response.headers.get("location"));
+    assert.equal(callback.searchParams.get("state"), "mobile");
+    const exchange = await fetch(`${srv.base}/__mcp_oauth/token`, {
+      method: "POST",
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: callback.searchParams.get("code"),
+        code_verifier: verifier,
+        redirect_uri: redirectUri,
+      }),
+    });
+    assert.equal(exchange.status, 200);
+    const { access_token } = await exchange.json();
+    const probe = await fetch(endpoint, { method: "HEAD", headers: { Authorization: `Bearer ${access_token}` } });
+    assert.equal(probe.status, 200);
+
+    const retry = await consent();
+    assert.match(retry.html, /Copy URL/);
+    for (const [input, secret, status] of [
+      [token, token, 404],
+      [`https://other.example/__mcp/${session}`, token, 404],
+      [endpoint, "invalid-secret", 403],
+    ]) {
+      const failure = await retry.submit(input, secret);
+      assert.equal(failure.status, status);
+      const html = await failure.text();
+      assert.match(html, /role="alert"/);
+      assert.match(html, /name="auth_id"/);
+      assert.ok(!html.includes(secret));
+      if (status === 403) assert.ok(html.includes(`value="${session}"`));
+    }
+    assert.equal((await retry.submit(`${endpoint}/mcp/`)).status, 302);
+    assert.equal((await (await consent()).submit(session)).status, 302);
+
+    // A stale client URL cannot be silently switched to a different session.
+    const stale = await consent(`${srv.base}/__mcp/stalesession/mcp?from=mobile`);
+    const missing = await stale.submit(endpoint);
+    assert.equal(missing.status, 404);
+    assert.match(await missing.text(), /Copy URL/);
+    const bound = await consent(`${endpoint}/mcp?from=mobile`);
+    assert.equal((await bound.submit("")).status, 302);
+    tab.ws.close();
+  } finally {
+    await srv.close();
+  }
+});
+
 test("SSE keepalive upgrade on slow tools/call", async () => {
   const srv = await startServer();
   try {

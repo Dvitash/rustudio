@@ -35,8 +35,14 @@ pub enum PromptKind {
     Export { selection: bool },
     /// Plugin:SaveSelectedToRoblox: Studio's Asset Configuration window
     /// (Title = the first selected instance's name, Description, Save /
-    /// Cancel). Save uploads the selection as a Model (`model_upload`).
-    SaveToRoblox { name: String },
+    /// Cancel). Snapshots the selected instances' kind and encoded `.rbxm`
+    /// bytes at call time so plugins that clear Selection or Destroy temporary
+    /// clips immediately afterward still upload the selected asset.
+    SaveToRoblox {
+        name: String,
+        kind: crate::save_to_roblox::SaveAssetKind,
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -316,7 +322,7 @@ pub fn ui(ctx: &egui::Context, doc: &rustudio_core::doc::Document) {
                     };
                     let xml = filename.ends_with(".rbxmx");
                     let sel = doc.top_level(&doc.selection);
-                    match doc.encode(&sel, xml) {
+                    match doc.encode_local(&sel, xml) {
                         Ok(bytes) => {
                             crate::file_dialog::download_bytes(&filename, &bytes);
                             answer(id, Answer::Paths(vec![PathBuf::from(filename)]));
@@ -348,10 +354,7 @@ pub fn ui(ctx: &egui::Context, doc: &rustudio_core::doc::Document) {
                 spawn(ctx, id, d, Pick::Save, Some(job));
             }
             PromptKind::ExistingAssetId { asset_type } => PICKERS.with(|p| p.borrow_mut().push((id, asset_type, String::new()))),
-            PromptKind::SaveToRoblox { name } => CONFIGS.with(|c| {
-                let sel = doc.selection.clone();
-                let kind = crate::save_to_roblox::infer_kind(doc, &sel);
-                let bytes = doc.encode(&sel, false).unwrap_or_default();
+            PromptKind::SaveToRoblox { name, kind, bytes } => CONFIGS.with(|c| {
                 let dlg = crate::save_to_roblox::SaveToRobloxDialog::open(kind, name, bytes);
                 c.borrow_mut().push(AssetConfig { id, answered: false, dlg });
             }),

@@ -50,6 +50,10 @@ pub enum PublishMsg {
         error: Option<String>,
     },
     UploadFinished(Result<UploadedAsset, String>),
+    ImportFinished {
+        asset_id: u64,
+        result: Result<Vec<u8>, String>,
+    },
 }
 
 /// Parses a numeric Animation asset ID from plain digits, `rbxassetid://<id>`,
@@ -527,6 +531,65 @@ pub fn spawn_upload(req: PublishRequest, tx: Sender<PublishMsg>) {
             upload_animation_with(&api, &req)
         });
         let _ = tx.send(PublishMsg::UploadFinished(res));
+    });
+}
+
+/// Downloads raw animation asset bytes from Roblox (or local cache) on native.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn download_animation_bytes(asset_id: u64) -> Result<Vec<u8>, String> {
+    if asset_id == 0 {
+        return Err("Enter a valid Roblox Animation ID.".into());
+    }
+    rustudio_core::assets::forget_refusals();
+    rustudio_core::assets::public_cached(asset_id)
+        .map(|b| (*b).clone())
+        .map_err(|e| format_import_error(asset_id, e))
+}
+
+/// Downloads raw animation asset bytes from Roblox (or VFS cache) on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub async fn download_animation_bytes_async(asset_id: u64) -> Result<Vec<u8>, String> {
+    if asset_id == 0 {
+        return Err("Enter a valid Roblox Animation ID.".into());
+    }
+    if let Some(b) = rustudio_core::studio_vfs::read_rbx_asset(asset_id) {
+        return Ok((*b).clone());
+    }
+    let res = match open_session() {
+        Ok(session) => session
+            .download_asset_or_public_async(asset_id, None)
+            .await
+            .map_err(|e| e.0),
+        Err(e) => Err(e),
+    };
+    res.map_err(|e| format_import_error(asset_id, e))
+}
+
+fn format_import_error(asset_id: u64, raw: String) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("403") || lower.contains("not authorized") || lower.contains("forbidden") {
+        format!(
+            "Roblox denied access to animation {asset_id} (HTTP 403). \
+             Only public animations or animations owned by your signed-in account/group can be imported."
+        )
+    } else if lower.contains("404") || lower.contains("not found") {
+        format!("Animation {asset_id} was not found on Roblox.")
+    } else {
+        format!("Could not import animation {asset_id}: {raw}")
+    }
+}
+
+/// Downloads an animation asset from Roblox on a background worker.
+pub fn spawn_import_from_roblox(asset_id: u64, tx: Sender<PublishMsg>) {
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = download_animation_bytes_async(asset_id).await;
+        let _ = tx.send(PublishMsg::ImportFinished { asset_id, result });
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(move || {
+        let result = download_animation_bytes(asset_id);
+        let _ = tx.send(PublishMsg::ImportFinished { asset_id, result });
     });
 }
 

@@ -1,19 +1,57 @@
-//! Keep plugin work, a running playtest and Team Create going on the main
-//! thread when the window stops receiving redraws (another workspace, minimized).
-//! On macOS, App Nap can still delay event-loop wakeups while the app is hidden.
+//! Keep plugin work, a running playtest, Team Create and MCP calls going on the
+//! main thread when the window stops receiving redraws (another workspace,
+//! minimized, covered). On macOS, App Nap can still delay event-loop wakeups
+//! while the app is hidden.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::{egui, App, CreationContext, EframeWinitApplication, NativeOptions, UserEvent};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::WindowId;
 
 use crate::app::RustudioApp;
+
+// A native driver fault can terminate the process before wgpu returns an
+// error to the normal Vulkan -> GLES fallback. Remember an unfinished launch
+// in the app cache, scoped to this ABI and version. If GLES also fails, give
+// Vulkan another chance. A normal Vulkan startup leaves no marker.
+#[cfg(any(test, target_os = "android"))]
+struct GraphicsStartup {
+    path: std::path::PathBuf,
+    gles: bool,
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl GraphicsStartup {
+    fn begin(path: std::path::PathBuf) -> Self {
+        let previous = std::fs::read_to_string(&path).unwrap_or_default();
+        let gles = matches!(previous.as_str(), "starting-vulkan" | "gles-ok");
+        let state = if gles { "starting-gles" } else { "starting-vulkan" };
+        let _ = std::fs::write(&path, state);
+        log::info!(target: "rustudio::gpu", "Android graphics startup: {state} (previous: {previous})");
+        Self { path, gles }
+    }
+
+    fn resuming(&self) {
+        // Surface recreation can also crash inside a driver. Only arm this
+        // marker when foregrounding, never for an ordinary background kill.
+        let _ = std::fs::write(&self.path, if self.gles { "starting-gles" } else { "starting-vulkan" });
+    }
+
+    fn first_redraw(&self) {
+        if self.gles {
+            let _ = std::fs::write(&self.path, "gles-ok");
+        } else {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 
 // Both eframe and the deadline callback access the app on the event-loop thread.
 struct SharedApp(Rc<RefCell<RustudioApp>>);
@@ -36,6 +74,25 @@ impl App for SharedApp {
     }
 }
 
+/// The running loop's proxy, for [`wake`].
+static LOOP_PROXY: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
+
+/// Asks for a repaint of `ctx`'s window from any thread, and wakes the event
+/// loop even when egui holds the request back. egui forwards a request to the
+/// loop only when it is sooner than the one already pending, and a window that
+/// gets no redraws (hidden on Wayland) runs no pass to clear the pending one:
+/// every request after the first would leave the loop asleep, so work queued
+/// for the main thread (MCP calls) would wait until the window showed again.
+pub fn wake(ctx: &egui::Context) {
+    ctx.request_repaint();
+    let Some(proxy) = LOOP_PROXY.get() else { return };
+    let root = egui::ViewportId::ROOT;
+    let event = UserEvent::RequestRepaint { viewport_id: root, when: Instant::now(), cumulative_pass_nr: ctx.cumulative_pass_nr_for(root) };
+    if let Ok(proxy) = proxy.lock() {
+        let _ = proxy.send_event(event);
+    }
+}
+
 pub fn run(
     name: &str,
     mut options: NativeOptions,
@@ -48,6 +105,7 @@ pub fn run(
         hook(&mut builder);
     }
     let event_loop = builder.build()?;
+    let _ = LOOP_PROXY.set(Mutex::new(event_loop.create_proxy()));
     // Bind our Wayland `wl_data_device` synchronously BEFORE `eframe::create_native`
     // spawns `smithay-clipboard`, so we are always the primary `wl_data_device`
     // (`m_vDevices[0]` on Hyprland) for file drag-and-drop.
@@ -70,13 +128,33 @@ pub fn run(
         && !cfg!(any(target_os = "ios", target_os = "android"))
         && options.wgpu_options.surface.present_mode == eframe::egui_wgpu::wgpu::PresentMode::Mailbox;
     let app_handle = RefCell::new(None);
+    let egui_ctx = RefCell::new(None);
     let initialized = Cell::new(false);
+    #[cfg(target_os = "android")]
+    let graphics_startup = {
+        use eframe::egui_wgpu::{wgpu::Backends, WgpuSetup};
+        match &mut options.wgpu_options.wgpu_setup {
+            WgpuSetup::CreateNew(setup)
+                if setup.instance_descriptor.backends == Backends::VULKAN && Backends::from_env().is_none() =>
+            {
+                let startup = GraphicsStartup::begin(rustudio_core::paths::cache().join(
+                    format!("graphics-{}-{}.state", std::env::consts::ARCH, env!("CARGO_PKG_VERSION")),
+                ));
+                if startup.gles {
+                    setup.instance_descriptor.backends = Backends::GL;
+                }
+                Some(startup)
+            }
+            _ => None,
+        }
+    };
     let eframe = eframe::create_native(
         name,
         options,
         Box::new(|cc| {
             let app = create(cc)?;
             initialized.set(true);
+            *egui_ctx.borrow_mut() = Some(cc.egui_ctx.clone());
             let app = Rc::new(RefCell::new(*app));
             *app_handle.borrow_mut() = Some(Rc::downgrade(&app));
             Ok(Box::new(SharedApp(app)))
@@ -85,7 +163,12 @@ pub fn run(
     );
     event_loop.run_app(&mut NativeLoop {
         eframe,
+        #[cfg(target_os = "android")]
+        graphics_startup,
+        #[cfg(target_os = "android")]
+        awaiting_surface: true,
         app_handle: &app_handle,
+        egui_ctx: &egui_ctx,
         root_window: None,
         wheel_received: None,
         last_wheel: None,
@@ -110,7 +193,13 @@ pub fn run(
 
 struct NativeLoop<'a> {
     eframe: EframeWinitApplication<'a>,
+    #[cfg(target_os = "android")]
+    graphics_startup: Option<GraphicsStartup>,
+    #[cfg(target_os = "android")]
+    awaiting_surface: bool,
     app_handle: &'a RefCell<Option<Weak<RefCell<RustudioApp>>>>,
+    /// The editor's egui context (eframe's pass count: which repaint requests it keeps).
+    egui_ctx: &'a RefCell<Option<egui::Context>>,
     root_window: Option<WindowId>,
     wheel_received: Option<Instant>,
     last_wheel: Option<Instant>,
@@ -129,7 +218,7 @@ struct NativeLoop<'a> {
     pace_next: Option<Instant>,
     /// When the loop last went idle (--bench sleep accounting).
     idle_since: Option<Instant>,
-    /// The earliest root redraw asked for and not yet drawn (hidden-window
+    /// The earliest root redraw asked of winit and not yet drawn (hidden-window
     /// detection: app.rs tick_between_frames).
     redraw_wanted: Option<Instant>,
     /// Current keyboard modifiers, used to detect raw OS paste shortcuts
@@ -172,8 +261,40 @@ fn normalize_ios_key_event(mut event: WindowEvent) -> WindowEvent {
 /// How long an asked-for redraw may stay undrawn before the window counts as hidden.
 const HIDDEN_AFTER: Duration = Duration::from_millis(250);
 
+/// When eframe asks winit for the redraw a repaint request schedules: at
+/// `when`, or at once for a time already past. None when eframe drops the
+/// request as outdated (a later pass has been drawn since `request_pass`).
+/// A request sent as a pass began (egui's outstanding repaint) carries that
+/// pass's start, before its `ui` ran, yet asks for the frame after it: the
+/// time it reaches the loop, after that pass, is when the redraw is asked.
+fn redraw_asked(when: Instant, now: Instant, request_pass: u64, current_pass: Option<u64>) -> Option<Instant> {
+    let current = current_pass.unwrap_or(request_pass);
+    (current == request_pass || current == request_pass + 1).then(|| when.max(now))
+}
+
+/// The earliest redraw asked for and not drawn since (`last_ui_frame`).
+fn earliest_unserved(wanted: Option<Instant>, asked: Instant, last_ui_frame: Option<Instant>) -> Instant {
+    match wanted {
+        Some(w) if last_ui_frame.is_none_or(|l| l < w) => w.min(asked),
+        _ => asked,
+    }
+}
+
+/// A redraw asked for that hasn't come within [`HIDDEN_AFTER`]: the compositor
+/// stopped drawing the window (Wayland sends hidden surfaces no frame callbacks).
+fn stalled(wanted: Option<Instant>, last_ui_frame: Option<Instant>, now: Instant) -> bool {
+    wanted.is_some_and(|w| now >= w + HIDDEN_AFTER && last_ui_frame.is_none_or(|l| l < w))
+}
+
 impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if self.suspended {
+            if let Some(startup) = &self.graphics_startup {
+                startup.resuming();
+                self.awaiting_surface = true;
+            }
+        }
         self.suspended = false;
         self.pace_next = None;
         self.refresh_mhz = None;
@@ -331,6 +452,15 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         }
         let _redraw = rustudio_core::bench::scope(if redraw { "native_redraw" } else { "loop_window_event" });
         self.eframe.window_event(event_loop, id, event);
+        #[cfg(target_os = "android")]
+        if root && redraw && self.awaiting_surface && !event_loop.exiting()
+            && self.app_handle.borrow().as_ref().and_then(Weak::upgrade).is_some()
+        {
+            self.awaiting_surface = false;
+            if let Some(startup) = &self.graphics_startup {
+                startup.first_redraw();
+            }
+        }
         if idle_wheel && !event_loop.exiting() {
             self.eframe.window_event(event_loop, id, WindowEvent::RedrawRequested);
         }
@@ -374,13 +504,12 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             }
         }
         #[allow(irrefutable_let_patterns)]
-        if let UserEvent::RequestRepaint { viewport_id, when, .. } = &event {
+        if let UserEvent::RequestRepaint { viewport_id, when, cumulative_pass_nr } = &event {
             if *viewport_id == egui::ViewportId::ROOT {
-                let served = |w: Instant| self.last_ui_frame().is_some_and(|l| l >= w);
-                self.redraw_wanted = match self.redraw_wanted {
-                    Some(w) if !served(w) => Some(w.min(*when)),
-                    _ => Some(*when),
-                };
+                let current = self.egui_ctx.borrow().as_ref().map(|c| c.cumulative_pass_nr_for(*viewport_id));
+                if let Some(asked) = redraw_asked(*when, Instant::now(), *cumulative_pass_nr, current) {
+                    self.redraw_wanted = Some(earliest_unserved(self.redraw_wanted, asked, self.last_ui_frame()));
+                }
             }
         }
         self.eframe.user_event(event_loop, event);
@@ -426,9 +555,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         let now = Instant::now();
         // A redraw asked for that hasn't come: the compositor stopped
         // drawing the window (Wayland sends hidden surfaces no frame callbacks).
-        let hidden = self.redraw_wanted.is_some_and(|w| {
-            now >= w + HIDDEN_AFTER && app.borrow().last_ui_frame.is_none_or(|l| l < w)
-        });
+        let hidden = stalled(self.redraw_wanted, app.borrow().last_ui_frame, now);
         let deadline = app.borrow_mut().tick_between_frames(now, hidden);
         // (checks again once the stall is long enough to count as hidden)
         let deadline = match self.redraw_wanted.filter(|_| !hidden) {
@@ -536,12 +663,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn android_recovers_from_interrupted_graphics_startup() {
+        let path = std::env::temp_dir().join(format!("rustudio-graphics-{}.state", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let launch = || GraphicsStartup::begin(path.clone());
+        let normal = launch();
+        assert!(!normal.gles);
+        normal.first_redraw();
+        assert!(!path.exists());
+
+        normal.resuming(); // Driver dies before the first frame after resume.
+        let recovered = launch();
+        assert!(recovered.gles);
+        recovered.first_redraw();
+        recovered.resuming();
+        let normal = launch();
+        assert!(!normal.gles);
+        normal.first_redraw();
+        assert!(!launch().gles); // Terminated before the first redraw.
+        let retry = launch();
+        assert!(retry.gles);
+        retry.first_redraw();
+        assert!(launch().gles); // Keep working GLES until it too is interrupted.
+        let retry = launch();
+        assert!(!retry.gles);
+        retry.first_redraw();
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn wayland_skips_software_timer_when_fps_cap_matches_refresh() {
         assert_eq!(effective_cap_mhz(true, 144_000, 143_912), None);
         assert_eq!(effective_cap_mhz(true, 144_000, 144_001), None);
         assert_eq!(effective_cap_mhz(true, 240_000, 143_912), None);
         assert_eq!(effective_cap_mhz(true, 60_000, 143_912), Some(60_000));
         assert_eq!(effective_cap_mhz(false, 144_000, 143_912), Some(144_000));
+    }
+
+    #[test]
+    fn a_repaint_sent_as_the_last_pass_began_still_wants_the_next_frame() {
+        // While egui keeps repainting, its request for the next frame is sent as
+        // pass 7 begins (`when` = that start), before the pass's ui runs; the loop
+        // reads it once the pass is drawn. A window that then gets no redraw must
+        // count as hidden, or Play, Team Create and MCP calls stop with it.
+        let ms = Duration::from_millis;
+        let begin = Instant::now();
+        let ui = begin + ms(1);
+        let read = begin + ms(20);
+        let asked = redraw_asked(begin, read, 7, Some(8)).unwrap();
+        let wanted = Some(earliest_unserved(Some(begin - ms(16)), asked, Some(ui)));
+        assert!(!stalled(wanted, Some(ui), read + ms(100)));
+        assert!(stalled(wanted, Some(ui), read + HIDDEN_AFTER));
+        // a frame drawn after it serves it
+        assert!(!stalled(wanted, Some(read + ms(5)), read + HIDDEN_AFTER));
+    }
+
+    #[test]
+    fn outdated_repaints_ask_for_nothing_and_future_ones_keep_their_time() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(500);
+        // eframe drops a request whose pass has been followed by another drawn one
+        assert_eq!(redraw_asked(now, now, 3, Some(5)), None);
+        assert_eq!(redraw_asked(later, now, 5, Some(5)), Some(later));
+        assert_eq!(redraw_asked(now - Duration::from_millis(5), now, 5, None), Some(now));
+    }
+
+    #[test]
+    fn the_earliest_unserved_redraw_is_kept() {
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        assert_eq!(earliest_unserved(Some(t), t + ms(50), Some(t - ms(1))), t);
+        assert_eq!(earliest_unserved(Some(t), t + ms(50), Some(t + ms(10))), t + ms(50));
+        assert_eq!(earliest_unserved(None, t, None), t);
     }
 
     #[test]

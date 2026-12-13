@@ -349,15 +349,17 @@ fn load_recent() -> Vec<PathBuf> {
 
 /// Remembers an opened file or folder for File > Recent (newest first).
 /// Test runs (RUSTUDIO_NO_RECENT; the harness sets it) don't.
-pub fn remember_recent(ui: &mut UiState, p: &std::path::Path) {
+/// Returns the displaced entry so its cached preview can be discarded.
+pub fn remember_recent(ui: &mut UiState, p: &std::path::Path) -> Option<PathBuf> {
     if std::env::var_os("RUSTUDIO_NO_RECENT").is_some() {
-        return;
+        return None;
     }
     let p = p.to_path_buf();
     ui.recent.retain(|r| *r != p);
     ui.recent.insert(0, p);
-    ui.recent.truncate(10);
+    let evicted = (ui.recent.len() > 10).then(|| ui.recent.remove(10));
     save_recent(ui);
+    evicted
 }
 
 /// Writes File > Recent (the Start Page's Remove from Recent too).
@@ -557,6 +559,8 @@ pub const WINDOW: &[M] = &[
     I("Explorer", "Alt+X", "panel_explorer"),
     I("Output", "", "panel_output"),
     I("Activity History", "", "activity_history"),
+    #[cfg(not(target_arch = "wasm32"))]
+    I("Version History", "", "version_history"),
     I("Asset Manager", "", "asset_manager"),
     I("Insert Object", "", "insert_object"),
     S,

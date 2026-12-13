@@ -170,7 +170,12 @@ impl BeeAnimatePlugin {
         let theme = AceTheme::from_egui(ui.visuals());
         let end = self.end_tick();
         let mut t = self.inner.state.playback.playhead.clamp(0, end);
-        if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Space)) {
+        if self.project.confirm_load.is_none()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+        {
             self.project.playing ^= true;
             if self.project.playing && t == end {
                 t = 0

@@ -772,6 +772,17 @@ impl JointList {
         self.level_req.clear();
     }
 
+    /// Reset kept joint impulses on rollback so post-rollback solver state
+    /// does not leak into replayed ticks.
+    pub fn reset_warmstart(&mut self) {
+        for inst in self.insts.iter_mut().flatten() {
+            for conn in &mut inst.conns {
+                conn.kept = [Kept::default(); MAX_ROWS];
+                conn.floor = [0.0; 2];
+            }
+        }
+    }
+
     /// The census path (rapier): counts rapier's impulse joints (no rows).
     pub fn gather(&mut self, joints: &rp::ImpulseJointSet, bodies: &BodySet, _instances: &FxHashMap<rp::ImpulseJointHandle, Ref>) {
         self.clear_tick();
@@ -806,16 +817,16 @@ impl JointList {
 
     /// Creates or updates the Instance `r` from its description (JOINT I).
     pub fn upsert(&mut self, r: Ref, desc: &Desc, wake_for_edit: bool) -> [Option<rp::RigidBodyHandle>; 2] {
-        let idx = match self.of.get(&r) {
-            Some(&i) if self.insts[i as usize].as_ref().is_some_and(|x| x.class_id() == desc.class_id()) => i,
+        let (idx, created) = match self.of.get(&r) {
+            Some(&i) if self.insts[i as usize].as_ref().is_some_and(|x| x.class_id() == desc.class_id()) => (i, false),
             Some(&i) => {
                 // the Ref now names another class: a new Instance
                 self.insts[i as usize] = None;
                 self.free.push(i);
                 self.of.remove(&r);
-                self.alloc(r, desc)
+                (self.alloc(r, desc), true)
             }
-            None => self.alloc(r, desc),
+            None => (self.alloc(r, desc), true),
         };
         let next_key = &mut self.next_key;
         let inst = self.insts[idx as usize].as_mut().unwrap();
@@ -843,9 +854,11 @@ impl JointList {
         // way in for a client-owned car's movers, read from the client's
         // DataModel every frame with no mark on the server's (a seated
         // driver's BodyForce set by its LocalScript started nothing).
+        // Inst::new already applied the initial values. A client-created
+        // mover has no server property mark to wake a sleeping assembly.
         let mover_edit = desc.in_world
             && (11..=24).contains(&desc.class.id())
-            && inst.props.as_ref().is_some_and(|p| *p != desc.class);
+            && ((created && wake_for_edit) || inst.props.as_ref().is_some_and(|p| *p != desc.class));
         let wake = toggled
             || actuated
             || mover_edit

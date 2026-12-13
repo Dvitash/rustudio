@@ -25,6 +25,9 @@ DEV = Path(sys.argv[1])
 SWIFT = DEV / "swift/usr"
 FRONTEND = DEV / "swift-frontend/usr/bin/swift-frontend"
 TARGET = f"arm64-apple-ios{MIN_OS}"
+RUST_LIBRARY = OUT / "cargo/aarch64-apple-ios/release/librustudio_ios.a"
+FRAMEWORKS = re.findall(r"- sdk: (\w+)\.framework", (IOS / "project.yml").read_text())
+LIBRARIES = ["z", "iconv", "resolv", "sqlite3"]
 
 
 def run(*args):
@@ -83,9 +86,6 @@ def link(app, sdk_version, bridge):
         "-o",
         main,
     )
-    frameworks = re.findall(
-        r"- sdk: (\w+)\.framework", (IOS / "project.yml").read_text()
-    )
     (runtime,) = (TC / "lib/clang").glob("[0-9][0-9]/lib/darwin/libclang_rt.ios.a")
     run(
         "ld64.lld",
@@ -110,15 +110,12 @@ def link(app, sdk_version, bridge):
         app / "Rustudio",
         main,
         bridge,
-        OUT / "cargo/aarch64-apple-ios/release/librustudio_ios.a",
-        *(arg for name in frameworks for arg in ("-framework", name)),
+        RUST_LIBRARY,
+        *(arg for name in FRAMEWORKS for arg in ("-framework", name)),
         "-lSystem",
         "-lobjc",
         "-lc++",
-        "-lz",
-        "-liconv",
-        "-lresolv",
-        "-lsqlite3",
+        *(f"-l{name}" for name in LIBRARIES),
         runtime,
     )
 
@@ -212,6 +209,71 @@ def archive(stage, app, output):
     )
 
 
+def xtool_project(stage, app, info, output):
+    """Export the editable bridge with the exact library and resources just linked."""
+    # XTool Mobile schema 1 requires iOS 16+. Its main branch uses linkFiles
+    # for prebuilt archives and supplies -lSystem, -lobjc and -lc++ itself.
+    sources = ["Sources/IosBridge.swift", "Sources/main.m"]
+    library = f"lib/{RUST_LIBRARY.name}"
+    files = sorted(
+        p.relative_to(app)
+        for p in app.rglob("*")
+        if p.is_file() and p not in (app / "Info.plist", app / "Rustudio")
+    )
+    resources = sorted({p.parts[0] for p in files})
+    manifest = {
+        "schemaVersion": 1,
+        "name": "Rustudio",
+        "bundleIdentifier": info["CFBundleIdentifier"],
+        "deploymentTarget": "16.0",
+        "shortVersion": info["CFBundleShortVersionString"],
+        "buildVersion": info["CFBundleVersion"],
+        "executableTarget": "Rustudio",
+        "targets": [
+            {
+                "name": "Rustudio",
+                "sources": sources,
+                "swiftFlags": ["-swift-version", "5"],
+                "parseAsLibrary": True,
+            }
+        ],
+        "linkFiles": [library],
+        "linkerFlags": ["-dead_strip", "-x"],
+        "frameworks": FRAMEWORKS,
+        "libraries": LIBRARIES,
+        "infoPlist": "Info.plist",
+        "resources": [
+            {"path": f"Resources/{name}", "destination": name} for name in resources
+        ],
+    }
+    # Let XTool supply its SDK, version and executable metadata. Preserve
+    # the compiled icon names, document types, launch screen and permissions.
+    plist = {
+        k: v for k, v in info.items()
+        if not k.startswith("DT") and k not in (
+            "CFBundleExecutable", "CFBundleIdentifier", "MinimumOSVersion",
+            "CFBundleShortVersionString", "CFBundleVersion",
+        )
+    }
+    tmp = stage / output.name
+    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as project:
+        project.writestr("xtool-mobile.json", json.dumps(manifest, indent=2) + "\n")
+        project.writestr("Info.plist", plistlib.dumps(plist))
+        for source in sources:
+            project.write(IOS / source, source)
+        project.write(RUST_LIBRARY, library)
+        for path in files:
+            project.write(app / path, Path("Resources") / path)
+    with zipfile.ZipFile(tmp) as project:
+        if project.testzip():
+            raise ValueError("Corrupt XTool Mobile project")
+        for name in [*sources, library, "Info.plist", "Resources/Assets.car", "Resources/api-dump.json"]:
+            if not project.getinfo(name).file_size:
+                raise ValueError(f"Empty XTool Mobile input: {name}")
+    tmp.replace(output)
+    print(f"XTool Mobile project: {output}")
+
+
 def main():
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"][
         "version"
@@ -269,6 +331,8 @@ def main():
         if (ROOT / "plugins").is_dir():
             shutil.copytree(ROOT / "plugins", app / "plugins", symlinks=True)
         archive(stage, app, OUT / f"Rustudio-{version}-ios-arm64-unsigned.ipa")
+        if "--xtool-mobile" in sys.argv[2:]:
+            xtool_project(stage, app, info, OUT / f"Rustudio-{version}-xtool-mobile.zip")
 
 
 if __name__ == "__main__":

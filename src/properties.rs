@@ -312,7 +312,7 @@ fn has_prop(class: &str, name: &str) -> bool {
         }
     }
     // Fall back to the Studio API dump for newer properties omitted from
-    // rbx_reflection_database (e.g. Folder.IconTint, MaterialService.<Material>Name).
+    // rbx_reflection_database (e.g. MaterialService.<Material>Name).
     if let Some(api) = rustudio_core::api::get() {
         let mut cur = Some(class);
         while let Some(c) = cur {
@@ -4046,14 +4046,6 @@ impl Editor {
                                 (Variant::Float32(f), Some(c)) => rustudio_core::mech::setter_clamp(&c, &name, *f)
                                     .map(Variant::Float32)
                                     .unwrap_or_else(|| v.clone()),
-                                (Variant::Vector3(vec), Some(c)) if name == "Size" && doc::is_a(&c, "BasePart") => {
-                                    let m = rustudio_core::mech::MIN_PART_SIZE;
-                                    Variant::Vector3(rbx_dom_weak::types::Vector3::new(
-                                        vec.x.max(m),
-                                        vec.y.max(m),
-                                        vec.z.max(m),
-                                    ))
-                                }
                                 _ => v.clone(),
                             };
                             (*r, ustr(&name), val)
@@ -4092,15 +4084,7 @@ impl Editor {
                             continue;
                         }
                         if let Some(old) = self.prop_value(r, &c, &name) {
-                            if let Some(mut nv) = sub.apply(&old) {
-                                if name == "Size" && doc::is_a(&c, "BasePart") {
-                                    if let Variant::Vector3(vec) = &mut nv {
-                                        let m = rustudio_core::mech::MIN_PART_SIZE;
-                                        vec.x = vec.x.max(m);
-                                        vec.y = vec.y.max(m);
-                                        vec.z = vec.z.max(m);
-                                    }
-                                }
+                            if let Some(nv) = sub.apply(&old) {
                                 changes.push((r, ustr(&name), nv));
                             }
                         }
@@ -4569,7 +4553,7 @@ fn is_non_default(class: &str, name: &str, value: &Variant, ro: bool) -> bool {
 }
 
 /// A property with no stored value and no default in the reflection
-/// database (IgnoreGuiInset, AbsoluteSize, Folder.IconTint…): the empty value of its type.
+/// database (IgnoreGuiInset, AbsoluteSize…): the empty value of its type.
 fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
     use rbx_dom_weak::types::VariantType as T;
     let db = doc::db();
@@ -4611,7 +4595,6 @@ fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
         }
     }
     // Fall back to the Studio API dump when rbx_reflection_database predates the property
-    // (e.g. Folder.IconTint: Color3).
     let api = rustudio_core::api::get()?;
     let mut cur = Some(class);
     while let Some(c) = cur {
@@ -5742,16 +5725,11 @@ mod tests {
 
     #[test]
     fn folder_icon_tint_resolves_as_editable_color3() {
-        assert!(
-            super::has_prop("Folder", "IconTint"),
-            "Folder.IconTint must be recognized via API dump fallback"
+        assert!(super::has_prop("Folder", "IconTint"));
+        assert_eq!(
+            rustudio_core::doc::class_default("Folder", "IconTint"),
+            Some(rbx_types::Variant::Color3(rbx_types::Color3::new(0., 0., 0.))),
         );
-        match super::typed_empty("Folder", "IconTint") {
-            Some(rbx_types::Variant::Color3(c)) => {
-                assert!((c.r - 1.0).abs() < 1e-5 && (c.g - 1.0).abs() < 1e-5 && (c.b - 1.0).abs() < 1e-5);
-            }
-            other => panic!("expected Color3 default for Folder.IconTint, got {other:?}"),
-        }
     }
 
     #[test]
@@ -5863,21 +5841,18 @@ mod tests {
         assert_eq!(after.pos, Vec3::new(10.0, 5.0, -2.5));
         assert_eq!(after.rot, orig_rot, "position-only edit drifted rotation matrix");
 
-        // Size edit must clamp components to >= MIN_PART_SIZE (0.001).
+        // Whole-vector and component edits use the same limits.
         ed.apply_prop_edits(
             &[r],
             r,
-            vec![super::Edit::Prop("Size".into(), Variant::Vector3(rv3(Vec3::new(0.0, -5.0, 0.0001))))],
+            vec![super::Edit::Prop("Size".into(), Variant::Vector3(rv3(Vec3::new(0.0, 3000.0, 0.0001))))],
         );
         let sz = match ed.game.doc.prop(r, "Size") {
             Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
             other => panic!("missing Size: {other:?}"),
         };
-        assert!(
-            sz.x >= rustudio_core::mech::MIN_PART_SIZE
-                && sz.y >= rustudio_core::mech::MIN_PART_SIZE
-                && sz.z >= rustudio_core::mech::MIN_PART_SIZE,
-            "Size was not clamped to MIN_PART_SIZE: {sz:?}"
-        );
+        assert_eq!(sz, Vec3::new(0.001, 2048.0, 0.001));
+        ed.apply_prop_edits(&[r], r, vec![super::Edit::SubProp("Size".into(), super::SubEdit::Vec3(2, 8192.0))]);
+        assert_eq!(ed.game.doc.prop(r, "Size"), Some(Variant::Vector3(rv3(Vec3::new(0.001, 2048.0, 2048.0)))));
     }
 }

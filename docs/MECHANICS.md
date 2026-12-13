@@ -2,6 +2,14 @@
 
 | Rule | What the code does | Where |
 |---|---|---|
+| Player network ping | Sample transport statistics every 0.5 seconds on the periodic path. | Studio 0.750 |
+| Streaming radii | Clamp the effective minimum to 64 through 2,097,088 studs. Clamp the target between the effective minimum and the same upper bound. | Studio 0.750 Workspace validators |
+| Streaming focus | PauseOutsideLoadedArea uses the rigid assembly's transformed local box center and half diagonal on all three axes. Studio clamps each occupied coordinate to ±1,000,000 studs before converting to 64-stud regions. | Studio 0.750 |
+| Editable assets | Blank image sides can reach 1024 pixels in an experience and 2048 in Edit. Clients reserve four bytes per pixel, 10 MiB per resizable mesh and 1024 bytes per fixed triangle. The revised cost switch uses 10,480,000 bytes and 524 bytes. The compiled budget is 25 MiB through 3072 MiB of RAM and 50 MiB above. | Studio 0.750 AssetService and EditableService |
+| WrapTextureTransfer UV matching | Match cage UVs at squared distance below 2⁻²⁰. | Studio 0.750 |
+| WrapTextureTransfer UV bounds | Snap UV tile edges within 10⁻⁶ of an integer before rescaling. | Studio 0.750 |
+| WrapTarget raster area | Skip triangles when the absolute pixel determinant is at most 10⁻⁵ times one plus its magnitude. | Studio 0.750 |
+| Animation Clip Editor IK | Scale inverse inertia by 0.1 in the position solve. Use the level-one 3° orientation cap and 0.7 correction fraction. | Studio 0.750, verified with the [clip editor probe](../checks/parity/clip-ik.md) |
 | Camera settings |  |; values; getters |
 | Fly step per camera tick | step = 0.5 studs; if Shift is not held and the keys have been held for more than 120 ticks, step = min(ticks / 240, 15). The key direction (W/S, A/D, Q/E, each ±1) is normalised and scaled by the step | |
 | Fly move | the step is multiplied by Camera Speed (1.5), and by Camera Shift Speed (0.2) while Shift is held, turned into camera space and added to the camera and its focus | |
@@ -65,8 +73,8 @@
 | Never sent to the client | ServerStorage, ServerScriptService (and everything inside) | Roblox docs (ServerStorage, ServerScriptService) |
 | Sent to the client | everything else the client sees: Workspace, ReplicatedStorage, ReplicatedFirst, Lighting, Players, StarterGui/StarterPack/StarterPlayer, Teams, SoundService… | Roblox docs |
 | Server → client | new instances, destroys / reparents, Name and every property change stream over once per frame, after the server's scripts and physics; client-side events (Changed, ChildAdded…) fire for them | Roblox docs; "once per frame" estimated |
-| Client → server | client changes stay on the client, except the character it owns: its pose is copied to the server every frame (network ownership) | Roblox docs (network ownership) |
-| Moving parts | unanchored parts simulate on the server; their CFrame streams to the client | estimated (one shared physics world on the server side) |
+| Client → server | The client moves its character. In classic Play, the owning client's CFrame, velocity, impulse and mover writes drive loose assemblies in the shared solver. | Roblox docs (network ownership), [Play checks](../checks/parity/network-ownership.md) |
+| Moving parts | The server ranks players by root distance and checks that the loose assembly fits strictly inside the simulation region. At stable load the radius starts at 10 studs. Every second it increases by 5% or enough to add 500 square studs of area, whichever is larger, up to 1000 studs. Ties favor the current owner. The transfer buffer is 100 ms. | Studio 0.750 |
 | RemoteEvent | FireServer (client only) → OnServerEvent(player, …); FireClient / FireAllClients (server only) → OnClientEvent(…); calling from the wrong side errors | Roblox docs (RemoteEvent) |
 | UnreliableRemoteEvent | same as RemoteEvent, nothing is ever dropped locally | Roblox docs; no packet loss to simulate |
 | RemoteFunction | InvokeServer yields until OnServerInvoke returns (errors are passed back to the caller); InvokeClient not supported | Roblox docs (RemoteFunction) |
@@ -106,6 +114,7 @@ Workspace.AuthorityMode Server (crates/rustudio-core/src/authority.rs). Studio
 | time() under fixed simulation | the simulation frame × 1/60 in single precision, on both sides, inside callbacks and out (between frames: the frames run so far); 0 at the server's first frame. tick(), os.clock() and task.wait keep their clocks | measured in Studio 0.749 (0.7500000596 at frame 45); Roblox docs (time() fixed-step) |
 | Simulation access (inside a BindToSimulation / BindToAnimation callback) | property reads always pass; a property write passes when the property has SimulationAccess in the API dump, or when the instance is not in the DataModel (unconditionally on the server, and on the client only if tracked as a speculative stitched instance), else `Writing to {Class}.{Property} is not allowed for simulation callbacks on Instances in the DataModel`; a method call passes when the method has SimulationAccess or ThreadSafety Safe, else `Function {Class}.{Method} is not allowed for simulation callbacks` ({Class}: the declaring class). A Parent write to an instance in the DataModel is refused, even to the same parent. rustudio's own Lua acting for a script is not checked; a member the dump lacks is allowed | Studio binary RE (, ; see `docs/Studio`) |
 | What runs "inside" a callback | its code until it first yields, and task.spawn threads it starts; not task.defer threads, not the part after a yield, not deferred signal handlers | measured in Studio 0.749; deferred handlers estimated |
+| Server Authority input backlog | The Play host accepts up to eight ordered samples per guest. A full buffer rejects the incoming sample, keeping the earliest accepted press and release. | Studio 0.750 compiled capacity 4 × 2 |
 | Inputs reaching the server | at the start of every simulation frame, before the callbacks: the state of each InputAction under the client's Player becomes the server copy's (its Pressed / Released / StateChanged fire on a change), each ControlState the player owns gives the server copy its fields (the client's staged values over its committed ones, set as the server's state at once, OnStateChanged on a change), and the client's camera becomes the server's `GetCameraState`. With `sa_latency_frames > 0` (`RUSTUDIO_SA_LATENCY_FRAMES`), inputs queue for delayed delivery and are recorded for forward resimulation replay | Roblox docs; Studio binary RE |
 | GetCameraState | `{ CFrame, FieldOfView, ViewportSize }`; on the server identity / 70 / (1, 1) until the client's first camera; a client answers its own camera, for its LocalPlayer only (else `GetCameraState can only be called on the local player from the client`) | Studio binary RE |
 | Prediction status, misprediction, rollback & resimulation | per instance: the server answers Authoritative; a client Predicted for an instance set On, the root part of a predicted assembly, its Model and that Model's Humanoid; None for other parts, anchored parts, folders, Workspace, Terrain and its own parts. `SetPredictionMode` warns on server, non-SA, or non-predictable classes and propagates to the assembly root. Predicted assemblies: the character's, those holding an instance set On, and unanchored ones within a radius growing 5.3 studs/s from spawn (`SA_PREDICTION_RADIUS_GROWTH`) up to 1024 (`SA_PREDICTION_RADIUS_MAX`). Aurora physics tolerances (`SA_MISPREDICT_TOLERANCE = 0.1`, `SA_MISPREDICT_STEP_WINDOW = 4`, `SA_MISPREDICT_ROT_SCALE = 0.5`): position `0.1`, linvel `6.0`, angvel `3.0`, rotation `(\|q\|+1)·0.05`. Divergences reconcile to authoritative state, roll back speculative stitches, fire `RunService.Misprediction(rollbackTime, reports, { ResimulationTime })` and `RunService.Rollback(rollbackTime)`, and forward-resimulate with `RunService:IsResimulating == true` | Studio binary RE (, ; see `docs/Studio`) |
@@ -125,7 +134,7 @@ Workspace.AuthorityMode Server (crates/rustudio-core/src/authority.rs). Studio
 | Rig | R15 by default (toolbar R15 / R6 picker, or the avatar's own type); a Humanoid Model with HumanoidRootPart and Motor6D joints | StarterPlayer default R15; joint names from the Roblox docs |
 | R15 parts | HumanoidRootPart 2×2×1, LowerTorso 2×0.4×1, UpperTorso 2×1.6×1, Head 1.2³, arms 1 wide (upper 1, lower 0.95, hand 0.3 tall), legs 1 wide (upper 1.15, lower 1.15, foot 0.3 tall) | joint layout from the Roblox docs; sizes estimated |
 | R15 joints | Root, Waist, Neck, Left/Right Shoulder, Elbow, Wrist, Hip, Knee, Ankle; each part has its …RigAttachment | Roblox docs |
-| R6 parts / joints | Torso 2×2×1, Head 1.2³, arms and legs 1×2×1; RootJoint, Neck, Left/Right Shoulder, Left/Right Hip | Roblox docs; sizes estimated |
+| R6 parts / joints | Torso 2×2×1, Head 1.2³, arms and legs 1×2×1; RootJoint, Neck, Left/Right Shoulder, Left/Right Hip | The offline rig uses the same C0 and C1 frames as the classic character loader. Body sizes are estimates. |
 | Hip height | R15 2 studs × height scale, R6 0 (R6 uses its legs) | estimated |
 | Body | Humanoid properties from StarterPlayer (CharacterWalkSpeed, CharacterJumpPower/Height, CharacterUseJumpPower, CharacterMaxSlopeAngle) | Roblox docs (StarterPlayer) |
 | Physics shape | one dynamic assembly: the HumanoidRootPart with every part the joints hold; Head, torso parts and the root collide as their own boxes at the animated pose, limbs don't (R15 CanCollide false); mass, centre and inertia from the joints' own pose. See "Round 27" | Studio code and measurements, checks/humanoid-physics |
@@ -177,6 +186,8 @@ script's source length with the files.
 
 | Value | Setting | Source |
 |---|---|---|
+| Classic animation graph parameters | Coalesce changed numeric and boolean overrides at 15 Hz per playing track. Cap the transport snapshot at 16 keys per track. | Studio 0.750 `AnimationGraphParamSendRateHz`. Rustudio uses `AnimGraphMaxParameterCount` as a local packet bound. |
+| Incoming graph updates | Drop changes above 300 accumulated updates per Animator. Debt caps at 360 and drains by 360 per second. | Studio 0.750. Play counts changed track snapshots and uses simulation time. |
 | Animator | spawned characters carry Humanoid.Animator; Humanoid / AnimationController:LoadAnimation go through their Animator (made on first use); AnimationPlayed fires on the Animator and its Humanoid; GetPlayingAnimationTracks reads the Animator | Roblox docs; humanoidClassicAnimate.lua (FindFirstChildOfClass("Animator")) |
 | Assets | an AnimationId (rbxassetid://, …?id=) loads from KeyframeSequenceProvider registrations, the local asset store, the cache, else public asset delivery in the background; the track has Length 0 until it arrives, then plays; KeyframeSequence decoded from the asset's rbxm / rbxmx (Keyframes → Pose trees, Weight 0 poses skipped, KeyframeMarkers) | Roblox docs (Length is 0 until loaded); verified: 507766388 (R15 idle, 227 keyframes), 180435571 (R6 idle) download without a login |
 | Default ids | Roblox's Animate scripts from the Studio install pick them: R15 idle 507766388 / 507766666, walk 913402848, run 913376220, jump 507765000, fall 507767968, climb 507765644, sit 2506281703, swim 913384386; R6 idle 180435571 / 180435792, walk 180426354, jump 125750702, fall 180436148, climb 180436334, sit 178130996 | humanoidAnimateR15_DEPRECATED_20260813.rbxm, humanoidAnimatePlayEmote.rbxm |
@@ -233,6 +244,7 @@ by id.
 | Value | Number | Source |
 |---|---|---|
 | Gravity | Workspace.Gravity, default 196.2 studs/s² | Roblox docs |
+| Redundant welds | Prefer a Weld over a ManualWeld closing the same loop when the Weld's other endpoint is already reachable. | Estimate from the Racing template. The rear wheels have both joints and the suspension script drives Weld.C0. Exact Studio precedence for arbitrary loops remains unverified. |
 | Step | fixed 60 Hz, 4 solver iterations, at most 3 steps per frame (a slow frame slows the simulation instead of piling up), solver runs on all cores | estimated |
 | Assemblies | parts joined by rigid joints (Weld, ManualWeld, WeldConstraint, Snap, Glue, Motor6D, Motor) are one assembly; an assembly with an Anchored part is anchored | Roblox docs (Assemblies) |
 | Bodies | anchored assembly → fixed colliders built once; other assembly → one dynamic body with one collider per part (root = biggest part); CanCollide=false → sensor (still reports touches) | Roblox docs (Anchored, CanCollide, CanTouch); root choice estimated |
@@ -288,6 +300,19 @@ by id.
 | Insert object | Ctrl+I | estimated |
 | New / Open / Save / Save as | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S | estimated |
 | Multi-select | Ctrl or Shift click (viewport), Ctrl toggle / Shift range (Explorer), drag box | request (multi-select) |
+
+## Part size limits
+
+| Write | Size in studs | Behaviour |
+|---|---|---|
+| BasePart.Size | Each axis independently from 0.001 through 2048, inclusive | Both spellings of Size and MeshPart use the same limits. A non-finite component rejects the entire write. |
+| TrussPart.Size | Two axes equal 2, the third at most 512 | A valid cross section allows lengths down to 0.001. Otherwise clamp to 2–512 and keep the longest axis, preferring X then Y then Z on ties. |
+| BasePart:Resize | Same setter limits | Move the center by half the requested change before clamping the size. |
+
+The 0.05 floor applies to physics geometry. Studio's Scale tool uses 2–512
+for one truss and 0.001–2048 otherwise. Uniform scaling uses the smallest
+and largest affected part dimensions to bound a shared factor. A selection
+can span more than 2048 studs. A drag may always keep its starting size.
 
 ## New objects and the starter place
 
@@ -586,6 +611,7 @@ rest was measured in Studio's Play with the simulator.
 | WorldRoot:Spherecast | (position, radius, direction, params) → → checks | position, radius and direction must be finite ("Invalid position/Radius/direction. Must contain finite values."); radius ≥ 0 ("Invalid Radius. Must be greater than or equal to 0, got %f."); `radius + radius ≤ ShapecastMaxSize` else "Attempt to spherecast with radius %f. The maximum radius is %f."; `|direction| ≤ ShapecastMaxDistance` else "Attempt to shapecast with distance %f. The maximum distance is %d." | as Studio (`SHAPECAST_MAX_SIZE`, `SHAPECAST_MAX_DISTANCE`) |
 | WorldRoot:Blockcast | (cframe, size, direction, params) →; check | side length ≤ ShapecastMaxSize else "Attempt to blockcast with side length %f. The maximum side length is %f." | as Studio |
 | WorldRoot:Shapecast | | not Terrain ("Shapecasted part cannot be Terrain."); side ≤ ShapecastMaxSize; distance ≤ ShapecastMaxDistance | as Studio |
+| Pathfinding walkable slope | 45° nominal (`NAV_MAX_SLOPE_DEG`) | Estimated from a one-stud climb across one stud of horizontal travel. Rustudio checks face normals, so the cutoff can differ at voxel boundaries. | `CreatePath` has no slope parameter. |
 | FInt ShapecastMaxSize / ShapecastMaxDistance |; values = 512, = 1024 | | `mech::SHAPECAST_MAX_SIZE`, `SHAPECAST_MAX_DISTANCE` |
 | GetMaxCollisionGroups |: `return 0x20` | 32 | 32 |
 
@@ -1343,13 +1369,13 @@ GBufferDepth; SmoothWaterVS). `water.rs`, `fs_water`.
 
 | What | Studio | rustudio |
 |---|---|---|
-| Ripples | NormalMap1 / NormalMap2 (PlatformContent textures/water/normal_01..25.dds, DXT5, X in .w, Y in .y) blended by CB3[0].w, projected on the cell's axes × 0.05 (20 studs a tile) | the 25 frames as one mipmapped array, the face's main axis; frame rate 0.8 / s per WaterWaveSpeed (estimated) |
+| Ripples | NormalMap1 / NormalMap2 (PlatformContent textures/water/normal_01..25.dds, DXT5, X in .w, Y in .y) blended by CB3[0].w, projected on the cell's axes × 0.05 (20 studs a tile) | 25 mipmapped layers, three projected corner samples, 24 transitions per 20 studs of wave travel (Studio 0.750) |
 | Reflection normal | mix(geometric, mapped, 0.25) | same |
 | Refraction | the opaque scene (GBufferColor) at the pixel offset by mapped N.xz × 0.05 of the view, the unbent one where the bent sample is in front of the water | a copy of the opaque scene's colour after the opaque pass; the water tests the multisampled depth itself |
 | Depth blend | mix(refracted, lit WaterColor, clamp((scene depth − water depth) × CB3[2].x + CB3[2].y) + clamp(view depth × 0.004 − 1)); GBufferDepth holds to 500 studs | the same form; CB3[2].x fitted (`WATER_DEPTH_SCALE`): Studio shows the bottom through 50+ studs at WaterTransparency 0.3 |
 | Fresnel | (clamp(0.78 − 2.5 \|N·V\|) + 0.3) × occupancy × CB3[2].z, toward the env map × sky light | the same with WaterReflectance; the sky colour (no SSR) |
 | Sun glint | GGX, F0 0.02, roughness 0.089 + 0.911 × map .x, × N·L × shadow, fading by CB0[28].y | same; fade estimated |
-| Waves (VS) | y += (sin((z − x)k − φ) + sin((z + x)k + φ)) × amplitude × occupancy × fade | same form; k, φ rate and amplitude estimated (`WATER_WAVE_*`) |
+| Waves (VS) | y += (sin((z − x)k − φ) + sin((z + x)k + φ)) × amplitude × occupancy × fade | wave number and phase from Studio 0.750 (below). Shoreline occupancy and fade remain approximate |
 
 place-b-water (new place, `place_b_water.luau`): render 55.7 with round 23's LQ
 water (murky teal where Studio is clear and bright) → 60.2; terrain 56.1 → 60.8.
@@ -1675,7 +1701,17 @@ ParticleLightingVS's is the lighting FS. Read by contents.
 | Flipbook blend | ParticleCustomFS: mix(t0.rgb × t0.a, t1.rgb × t1.a, f) and mix(t0.a, t1.a, f); ParticleCustomVS: TEXCOORD7 = (frame, next frame, f), both frames' UVs from the same corner | `GuiVertex::uv2` / `blend`: both frames sampled, egui's premultiplied texels mixed. FlipbookBlendFrames on: Loop / PingPong blend toward the next frame, OneShot toward the next until the last; Random doesn't |
 | Soft particles | Only in Studio's D3D11 and Vulkan shaders (the offline Studio's Studio runs D3D11: FFlagDebugGraphicsPreferD3D11). ParticleCustomVS_Soft: VARYING3 = (screen uv, min(w − ZOffset, 500 − fade), 1 / fade), fade = TEXCOORD5.x, the particle's half size. ParticleCustomFS_Soft: only when Orientation is 0 (FacingCamera), alpha × clamp(|depth × 500 − z| / fade); the depth texture holds view depth / 500 | `GuiVertex::soft` (1 / half size, ZOffset) for FacingCamera particles; world_gui.rs reads the scene's depth as view depth (near / reverse-Z depth), capped at 500 |
 | Particle light | ParticleLightingFS: min(LightMap × 120 a + Ambient + SkyAmbient × skylight.x, cap) + Lamp0 × skylight.y, at the centre + 6 studs toward the camera (ParticleLightingVS) | `SceneLight::at` per particle, on the CPU, at the same point |
-| Trail light | TrailFSLight: the same at the pixel, Lamp0 × (1 − shadow) × skylight.y | per strip vertex |
+| Trail light | TrailFSLight samples the grid per pixel | Trails use strip vertices. Beams use the per-pixel path below. |
+
+For lit Beams, Studio 0.750's `TrailFSLightUnified.8` samples local
+radiance and skylight at the original world position. It applies the
+same ambient terms and indirect cap as lit world GUIs, then adds the
+sun with the shadow cascade to voxel handoff. Rustudio now follows
+this path. Realistic parts still use tiled lights. When a frame
+submits a lit beam, the next grid update includes the local lights
+using the existing incremental update path. Unlit beams need no
+volume and lit beams skip the per-vertex loop over lights. See the
+[matched Studio controls](../checks/parity/sky-reflections.md#live-studio-check-on-the-same-revision).
 
 ### What changed
 
@@ -1684,7 +1720,7 @@ ParticleLightingVS's is the lighting FS. Read by contents.
 | Flipbook blend | the shader (above) | blended |
 | Soft particles | the shader (above) | faded where they meet the scene |
 | Light | the shaders (above) | `effects::SceneLight`, kept by the viewport from the frame's lighting (`LightingState::fx`): Ambient, OutdoorAmbient and the sun × the roof map × the terrain light grid, the skybox's diffuse light × the light grid (as parts take it), and the frame's local lights without N·L (shader.wgsl's point / spot / surface and Soft falloffs, ported). No shadow map on the CPU: the roof map stands in for Studio's voxel sun visibility. Only lights within reach of an effect's bounds are tried |
-| Behind glass | Studio sorts blended parts and effects together, far to near, by object | each particle / strip vertex is dimmed by (1 − opacity) of every see-through part (`Effects::glass`) whose box the camera ray crosses before it, if that part is nearer the camera than the effect (Studio's object order) and isn't the effect's host. Over the drawn view that is the glass drawn over the effect, up to ga × (B − G) |
+| Behind glass | Studio sorts blended parts and effects together, far to near, by object | The scene pass interleaves effects with transparent instances. Water and glass refract the opaque snapshot. The nearest refractive surface clips effects and overlapping transparent parts. See the Studio 0.750 depth checks below. |
 | Server `:Emit` | Roblox replicates it | `FrameIn::server`: on the client in Play, the server's requests are mapped to the client's copies (`RepMap::s2c`) |
 | Trail colour | colour lane: Studio's white → green ramp reads to ±2 levels as Color at (age + 0.12 s) / Lifetime; the trail is 0.7 studs short (5.3 of 6). Fade lane: Transparency fits ±2 levels over the first two thirds at (age + 0.06 s) | `FX_TRAIL_AGE_LEAD` 0.12 (Color, WidthScale, Stretch, and points expire that much early), `FX_TRAIL_FADE_LEAD` 0.06 (Transparency). Colour lane now matches to ±2 levels head to tail (was 10–15 bright mid-trail) |
 | Beam Static | Static draws exactly as Wrap: one copy every TextureLength studs from Attachment0, the cut copy at Attachment1, the same at Width 2 and 4 | Static = Wrap (was anchored at Attachment1) |
@@ -1845,6 +1881,110 @@ recorded in score.json):
 | place_d | 45.0 | 100 | 100 | 99.9 | 75 | PASS (pixel gate off: the vote board's map cards are random; worst MAE 55.0 at the lobby) |
 | place-b-newer | 57.3 | 100 | — | 99.9 | 50 | PASS at max_mae 48 (worst 45.5, N5) |
 
+## Studio 0.750 scene depth checks
+
+These checks use Studio 0.750.0.7502041 Play.
+
+- The cloud compositor selects the regular, single-tap,
+  late-cull or combined shader. All eight Vulkan variants store **1e-7**
+  to `FragDepth`. Rustudio sets `CLOUD_COMPOSITE_DEPTH` on the fullscreen
+  triangle and tests it against the existing reversed-Z buffer without
+  overwriting scene depth. With a 0.1-stud near plane, the cutoff is
+  1,000,000 studs along the view axis. The atmospheric shell controls the
+  cloud appearance and does not set that cutoff.
+- Transparent objects sort by descending depth along the camera's
+  view direction. Emitters, beams and trails
+  use the emitter origin, endpoint midpoint and latest trail sample respectively.
+  All add `FX_SORT_BIAS` of −0.1 studs. Emitters and beams also subtract ZOffset.
+- Studio submits water and glass before the
+  transparent queue. Studio **0.750.0.7502041 Play** confirms that glass
+  and water refract the opaque floor, hide the effects behind them and
+  clip a crossing beam at the surface. Plastic instead tints the effects and
+  sorts the whole beam. Rustudio publishes water depth and extends it with
+  glass for the effect pass. Overlapping layers test against the nearest
+  refractor while sharing one opaque colour snapshot.
+- In Studio Play at quality 21, with clouds disabled, thin plates at 99,970
+  and 100,030 studs straddle the 100,000-stud distance limit. Increasing
+  their thickness from 5 to 200 studs moved the cutoff by about 100 studs.
+  Manual quality now uses the maximum profile's limit. At the boundary both
+  static and moving geometry use distance to the nearest point on the box.
+- Studio retains FogStart=1,500,000 and FogEnd=2,000,000 in the properties.
+  Its renderer clamps the end at `FOG_END_MAX` (100,000) and reserves
+  `FOG_MIN_SPAN` (0.1) between start and end. FogParams
+  uses the reciprocal span. A cloud tint and density sweep
+  confirmed the effect on the sky. Plastic and SmoothPlastic undersides
+  with CastShadow=false also receive back lighting with GlobalShadows on,
+  confirmed by varying Brightness from 2 to 0 and by DefaultUnifiedPlasticFS.3.
+- Studio accumulates wave travel as speed times frame
+  duration. Wavelength is `WATER_WAVELENGTH_SCALE` (85) × √WaterWaveSize,
+  floored at `WATER_MIN_WAVELENGTH` (0.001 studs). Phase is
+  travel times 2π divided by wavelength, modulo 2π. In Studio
+  the normal animation blends 24 intervals over `WATER_NORMAL_PERIOD`
+  (20 studs). SmoothWaterVSUnified.8 projects the three cell offsets
+  separately, using the same axis tables as terrain. SmoothWaterFSUnified.8
+  interpolates the three samples with the triangle weights. Its final
+  screen-space reflection test uses the clamped G-buffer coordinate with
+  the half-texel correction. This lets the bottom row reflect the floor
+  where the raw ray would leave the frame.
+- With wave speed zero before Play, a large flat lake reproduced the
+  central highlight positions of the 48 × 12 × 24 pool, isolating the
+  remaining shading changes to the banks. Rustudio now smooths water with
+  area-weighted face normals where a complete fan of triangles is present.
+  Open fans retain the field normal shared across streamed chunk seams.
+  This is an inference from the captures. The two images still differ
+  slightly near seams and in the sharpness of specular highlights.
+
+Run `python3 checks/scene-depth/check.py target/release/rustudio /tmp/scene-depth`
+to check both sides of a translucent panel, still and moving water, glass,
+the sky with clouds enabled and disabled, and the 100,000-stud draw limit. The GPU test
+`clouds_depth_test_matches_studio_composite` bypasses distance culling to
+probe the shader cutoff directly. The normal Play camera cannot see that far.
+
+### Studio 0.750 contact shadows and overlapping surfaces
+
+Studio Play used Soft lighting, quality 21 and a 1736 × 852 viewport.
+
+- **Ambient occlusion.** Studio can dispatch SSAO or HBAO. The latter
+  selects a normal-bias variant. With a perspective camera, Studio
+  scales the inverse vertical projection by four over the
+  AO height. The hemisphere origin therefore moves two AO texels along
+  the normal in view space. The depth used by the blur stays unchanged.
+  Six measured contact bands in `ao.luau` are within two luma levels of
+  Studio. Rustudio still reconstructs normals from depth, and does not
+  reproduce Studio's full temporal history or upsampling.
+- **Transparency.** The queues handle water, glass tint, glass and
+  ordinary transparency. The crossing plates in `layers.luau` demonstrate
+  per-sample visibility, including reversed creation order. When another
+  transparent surface may overlap a refractor, seed a separate depth
+  attachment from opaque depth. Keep opaque depth intact for AO and
+  world GUI. GL with active effects also needs an independent attachment
+  to avoid sampling its framebuffer. Refraction of the opaque background
+  still uses a single colour copy.
+- **Glass and water.** Glass probes use the sum of inverse target
+  dimensions for their UV radius and
+  cap the background depth at 500 studs. The tilted panels in
+  `glass-angle.luau` exercise this over stripes. Water preserves the
+  authored DDS mip chain and includes local light in its reflected colour.
+  The stationary pool still shows small highlight and shoreline differences.
+- **Materials.** Studio hashes the allocation address of each instance.
+  Rustudio substitutes
+  stable DOM identity, so individual grain positions differ. Union UVs
+  receive offsets after scaling. For `materials.luau` in
+  Studio Play, run the part and union creation on the server and the
+  camera and lighting setup on the client.
+- **Lighting and effects.** The positive-side grid sweep starts one
+  cell later inside a light's source chunk. `lighting.luau` pairs unobstructed spotlights with
+  blocked ones at midnight. Soft beam and trail vertices sample the
+  filtered light grid where available. Studio Play defaults for particle
+  flipbooks include blending enabled and a 1–1 fps range.
+  The centre red values in `vfx-light.luau` differ by one level on each
+  strip. Green and blue are still slightly low.
+
+From the app root, run `python3 checks/scene-depth/check_ao.py target/release/rustudio /tmp/ao`
+and `python3 checks/scene-depth/check_layers.py target/release/rustudio /tmp/layers`.
+The VFX check accepts an existing 1736 × 852 capture of `vfx-light.luau`
+as `python3 checks/scene-depth/check_vfx_light.py IMAGE.png`.
+
 ## Round 26: sky and lighting
 
 Place D (night, Atmosphere) and Place B Newer (noon, ShadowMap,
@@ -1928,12 +2068,25 @@ opaque part, with roughness r = 0.089 + 0.911 × a per-material value:
   EnvironmentSpecularScale; the diffuse sun and sky light lose that Fresnel
   share times the scale.
 
-rustudio draws both with r = 0.5 for every material
-(`mech::ENV_SPEC_ROUGHNESS`, estimated; the per-material table isn't read
-yet), the env BRDF from the analytic fit (Karis), and the reflection from
-the skybox's own mip chain (mip coarsest − 5 × (1 − r)). Place B Newer's N1
-road (Color (0, 21, 31)) was navy (16, 41, 64) where Studio shows (49, 68,
-86); now (45, 66, 89).
+Rustudio samples the material roughness map where available and uses
+the BRDF lookup table on the full binding path. The part shaders fade
+specular light by view depth (clip W). Studio 0.750's
+`DefaultUnifiedTiledVS.3` passes clip W in VARYING4.w and
+`DefaultUnifiedTiledFS.3` applies the fade before the reflection blend.
+
+The reflection base in Rustudio's shared sky texture is the first of the
+last eight levels, or level zero for a shorter chain. A 900 px face starts
+at level two (225 px). The ordinary sky uses squared texels and preserves
+the source levels through the base. The first two filtered levels use
+`FastConvolutionPS` weights and levels three through five sample the
+previous filtered level as in `SpecularConvFS`. The Atmosphere path
+stores four times the range in the same eight-bit texture. See the
+[filter measurements](../checks/sky-exposure/RESULTS.md#shader-and-binary-evidence).
+
+The ambient cube integrates the whole face using up to 64 equal intervals
+per side and weights each cell by its solid angle. The six faces share
+these weights. A partial final interval used to count beyond the edge on
+sizes such as 900 px. The uniform white test checks every axis within 0.001.
 
 ### Sky visibility under meshes, CastShadow
 
@@ -3135,3 +3288,13 @@ friction (T10).
 ### UIBlur
 
 Studio 0.750 backdrop presets (BETA-FEATURES-RE §3.3) use 10 effects and 1.5 screens per frame. High uses 17 Gaussian samples per axis (σ 5/10/20 px). Medium and low use Dual Kawase with down offset 0.25 and up offsets 0.20 and 0.15/0.10/0.10 respectively. Rustudio maps viewport detail to these tiers and refreshes each frame.
+
+
+## R6 Clip Editor IK
+
+The [Blender R6 controls](../checks/parity/r6-ik.md) are a Rustudio extension.
+For a two-stud leg the hidden segments measure 0.707054 and 1.198487 studs.
+The hip sits 0.002006 studs below the top and the target sits 0.092733 studs
+above the sole. The optional R6 hand target sits 0.9473 studs below the arm
+centre with two 0.8-stud segments. The leg pole offset is (0, -0.029121, -1.518288). The torso
+control is 0.822560 studs below center. Dimensions scale with part height.

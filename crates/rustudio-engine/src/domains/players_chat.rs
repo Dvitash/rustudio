@@ -422,28 +422,41 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
 fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     match name {
         "AddReplicationFocus" | "RemoveReplicationFocus" => {
-            let part = opt_inst(&arg(args, 1));
-            let is_part = part.is_some_and(|p| {
-                world(lua)
-                    .ok()
-                    .and_then(|w| w.d().class_of(p).map(|c| rustudio_core::doc::is_a(&c, "BasePart")))
-                    .unwrap_or(false)
-            });
-            let streaming = {
-                let w = world(lua)?;
-                let d = w.d();
-                d.workspace().and_then(|ws| d.prop(ws, "StreamingEnabled"))
-            };
-            if world(lua)?.side == Side::Client && !is_part {
-                return Err(rt_err("Invalid replication focus"));
-            }
-            if !matches!(streaming, Some(Variant::Bool(true))) {
+            // Studio 0.750 checks ancestry on add only. A part may have
+            // left Workspace before the server removes its focus.
+            let mut w = world(lua)?;
+            let part = opt_inst(&arg(args, 1))
+                .filter(|&p| w.d().class_of(p).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")))
+                .ok_or_else(|| rt_err("Invalid replication focus"))?;
+            if !crate::replicate_streaming::enabled(w.d()) {
                 return Err(rt_err(format!("Workspace.StreamingEnabled is false, cannot {name}")));
             }
-            if !is_part {
-                return Err(rt_err("Invalid replication focus"));
+            let add = name == "AddReplicationFocus";
+            if add && !w.d().workspace().is_some_and(|ws| w.d().is_ancestor(ws, part)) {
+                return Err(rt_err("Replication focus must be under Workspace"));
             }
-            // One machine: every part is already streamed in.
+            if w.side == Side::Client {
+                return Err(rt_err(format!("{name} should not be called on clients")));
+            }
+            if !w.has_peer {
+                return Err(rt_err("Streaming not enabled or initialized"));
+            }
+            let changed = if add {
+                w.replication_foci.insert((this, part))
+            } else {
+                w.replication_foci.remove(&(this, part))
+            };
+            if changed {
+                w.record(RepOp::ReplicationFocus(this, part, add));
+            } else {
+                use rustudio_core::log::Level;
+                let path = w.full_name(part);
+                w.output.push(if add {
+                    (Level::Warn, format!("Replication Focus for part {path} already exists; No additional focus added"))
+                } else {
+                    (Level::Error, format!("RemoveReplicationFocus: Focus not found for {path}"))
+                });
+            }
             none()
         }
         "ClearCachedAvatarAppearance" | "PromptAgeCheck" => none(),
@@ -1597,7 +1610,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             });
         }
         drop(w);
-        lua.create_function(move |_, ()| Ok(complete.load(Ordering::Relaxed)))
+        lua.create_function(move |_, expired: bool| {
+            if expired {
+                complete.store(true, Ordering::Relaxed);
+            }
+            // The player can disconnect with a request in flight. After
+            // the map retires the waiter is the only remaining owner.
+            Ok(complete.load(Ordering::Relaxed) || Arc::strong_count(&complete) == 1)
+        })
     })?)?;
     r.set(
         "fire",
@@ -1608,6 +1628,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 Some(Value::String(s)) => s.to_str()?.to_string(),
                 _ => return Err(rt_err("fire: event name expected")),
             };
+            if name == "CharacterAppearanceLoaded" && world(lua)?.side == Side::Server {
+                // The avatar loader checks the character after its last
+                // yield. Publish completion before dispatching the server
+                // callback, including for clients joining after this frame.
+                store_prop(lua, inst, "InternalCharacterAppearanceLoaded", Variant::Bool(true))?;
+            }
             world(lua)?.fire(inst, &name, it.collect());
             flush_immediate(lua);
             Ok(())

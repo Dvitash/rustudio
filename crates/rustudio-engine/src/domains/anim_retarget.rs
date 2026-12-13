@@ -1,16 +1,13 @@
-//! Animation retargeting (Workspace.Retargeting) as Studio 0.744 does it:
-//! the legacy R15ToR15Retargeter's FK correction plus its hip-translation
-//! scale, between the clip's authoring rig (its AnimationRigData) and the
-//! rig Studio builds from the animated character. Spec with every native
-//! address and the measurements: checks/retargeting/SPEC.md.
+//! Animation retargeting (Workspace.Retargeting). For ordinary R15 the
+//! legacy FK correction and hip translation scale follow Studio 0.744
+//! (checks/retargeting/SPEC.md). Described rigs use the label-based FK
+//! pass from Studio 0.750 (checks/retargeting/robust.md).
 //!
-//! In short (addresses in Studio of Studio's Studio 0.744):
+//! Ordinary R15:
 //! - The gate (Workspace Studio): Enabled, or Default while
 //!   DFFlagWorkspaceAnimatorRetargetingEnabledDefault (on); Disabled is off.
 //! - A clip retargets when it carries an R15 AnimationRigData and the
-//!   character is an R15 Humanoid rig (factory Studio; the
-//!   RobustRetargeter only runs when a rig holds a HumanoidRigDescription,
-//!   Studio).
+//!   character is an R15 Humanoid rig.
 //! - The character rig (Studio, the same
 //!   path AnimationRigData:LoadFromModel takes): a node per part, joint frame
 //!   = Part0's rest frame ∘ C0, pre = parent frame⁻¹ ∘ frame, post =
@@ -28,6 +25,10 @@ use rbx_dom_weak::types::{Ref, Variant};
 
 use rustudio_core::doc::Document;
 use rustudio_core::math::Xform;
+
+#[path = "anim_retarget_robust.rs"]
+mod robust;
+pub(super) use robust::Channel;
 
 /// FInt AnimatorRetargetInterpolateFKCorrectionMin/MaxAngleDeg (values at
 /// Studio; GetFastInt in Studio: 10 and 35).
@@ -210,6 +211,7 @@ pub struct Node {
 #[derive(Clone, Debug, Default)]
 pub struct Rig {
     pub nodes: Vec<Node>,
+    meta: robust::Metadata,
 }
 
 impl Rig {
@@ -315,7 +317,8 @@ pub fn parse_rig_data(doc: &Document, r: Ref) -> Option<Rig> {
             t,
         })
         .collect();
-    Some(Rig { nodes })
+    let meta = robust::Metadata::decode(bytes("Generic").as_deref().unwrap_or_default());
+    Some(Rig { nodes, meta })
 }
 
 /// A clip's source rig as Studio loads it: the AnimationRigData parsed,
@@ -361,14 +364,25 @@ pub fn label_of_part(name: &str) -> u32 {
 /// enter (measured: LoadFromModel with a posed LeftShoulder gives the same
 /// pre).
 pub fn build_character_rig(doc: &Document, model: Ref, root_part: Ref) -> Rig {
-    let mut joints: Vec<(Ref, Ref, Xform, Xform)> = Vec::new();
+    let mut joints = Vec::new();
+    let mut desc = None;
+    let mut humanoid = None;
     for i in doc.dom.descendants_of(model) {
+        if i.class == "HumanoidRigDescription" {
+            desc.get_or_insert(i.referent());
+        } else if i.class == "Humanoid" {
+            humanoid.get_or_insert(i.referent());
+        }
         if !crate::rig::is_animated_joint(&i.class) {
             continue;
         }
         if let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames(doc, i.referent()) {
-            joints.push((p0, p1, c0, c1));
+            joints.push((p0, p1, c0, c1, i.referent()));
         }
+    }
+    let mut meta = robust::Metadata::model(doc, model, humanoid);
+    if let Some(desc) = desc {
+        return robust::build(doc, model, root_part, desc, meta);
     }
     let name = |r: Ref| doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
     let mut nodes = vec![Node { name: name(root_part), label: label_of_part(&name(root_part)), parent: None, pre: TQ_ID, post: TQ_ID, t: TQ_ID }];
@@ -378,7 +392,7 @@ pub fn build_character_rig(doc: &Document, model: Ref, root_part: Ref) -> Rig {
     while k < placed.len() {
         let (part, idx, rest, frame) = placed[k];
         k += 1;
-        for &(p0, p1, c0, c1) in &joints {
+        for &(p0, p1, c0, c1, joint) in &joints {
             if p0 != part || placed.iter().any(|e| e.0 == p1) {
                 continue;
             }
@@ -392,10 +406,11 @@ pub fn build_character_rig(doc: &Document, model: Ref, root_part: Ref) -> Rig {
                 post: TQ_ID,
                 t: TQ_ID,
             });
+            meta.targets.push(joint);
             placed.push((p1, nodes.len() - 1, p1_rest, jf));
         }
     }
-    let mut rig = Rig { nodes };
+    let mut rig = Rig { nodes, meta };
     tposer(&mut rig);
     rig
 }
@@ -406,6 +421,9 @@ pub fn build_character_rig(doc: &Document, model: Ref, root_part: Ref) -> Rig {
 /// elbow and wrist must exist or nothing is posed; then, left arm first,
 /// both T's reset to identity and the solver gives shoulder and elbow T.
 pub fn tposer(rig: &mut Rig) {
+    if rig.meta.described {
+        return;
+    }
     let arm = |r: &Rig, a: u32, b: u32, c: u32| Some((r.by_label(a)?, r.by_label(b)?, r.by_label(c)?));
     if arm(rig, 12, 13, 14).is_none() || arm(rig, 16, 17, 18).is_none() {
         return;
@@ -489,11 +507,15 @@ pub struct Retargeter {
     pub corrections: HashMap<u32, Correction>,
     /// The root translation scale (this), 1 when unset.
     pub root_scale: f32,
+    robust: Option<robust::Channels>,
 }
 
 /// initialize: a correction per label 1..21
 /// found in both rigs, and the hip scale.
 pub fn initialize(src: &Rig, tgt: &Rig) -> Retargeter {
+    if src.meta.described || tgt.meta.described {
+        return robust::bind(src, tgt);
+    }
     let mut d: HashMap<u32, Quat> = HashMap::new();
     let mut corrections = HashMap::new();
     let lo = FK_MIN_DEG * std::f32::consts::PI / 180.0;
@@ -521,7 +543,7 @@ pub fn initialize(src: &Rig, tgt: &Rig) -> Retargeter {
         }
         corrections.insert(label, Correction { a, b, on: lo < aa.max(ab) });
     }
-    Retargeter { corrections, root_scale: hip_scale(src, tgt) }
+    Retargeter { corrections, root_scale: hip_scale(src, tgt), robust: None }
 }
 
 /// Hip translation scale (Studio with RemovePrebuiltR15AnimationRig):
@@ -552,6 +574,14 @@ fn hip_scale(src: &Rig, tgt: &Rig) -> f32 {
 }
 
 impl Retargeter {
+    pub(super) fn channel(&self, instance: Ref) -> Option<&Channel> {
+        self.robust.as_ref()?.get(&instance)
+    }
+
+    pub(super) fn described(&self) -> bool {
+        self.robust.is_some()
+    }
+
     /// RetargetFK for one joint of a track's pose, then the
     /// hip step on the root (label 2).
     pub fn apply(&self, label: u32, xf: Xform) -> Xform {
@@ -641,6 +671,7 @@ mod tests {
                 .iter()
                 .map(|&(label, parent, pre, post, tf)| Node { name: String::new(), label, parent, pre: t(pre), post: t(post), t: t(tf) })
                 .collect(),
+            ..Rig::default()
         }
     }
 

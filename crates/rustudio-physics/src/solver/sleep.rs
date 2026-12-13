@@ -239,7 +239,7 @@ impl Sleep {
 
     /// Studio(a, depth) body part (§7.1): eligibility off, ā = the unfiltered
     /// step, the 120-tick clock restarts (samples kept).
-    fn wake_reset(&mut self, v: Vec3, w: Vec3) {
+    pub(crate) fn wake_reset(&mut self, v: Vec3, w: Vec3) {
         self.eligible = false;
         self.abar_v = v - self.v_prev;
         self.abar_w = w - self.w_prev;

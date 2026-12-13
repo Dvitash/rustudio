@@ -331,6 +331,9 @@ impl NativePlugin for BeeAnimatePlugin {
             return;
         }
         self.inner.state.viewport_dragger.pivot_mode.get_or_insert_default();
+        if self.project.confirm_load.is_some() {
+            crate::anim_editor::shortcuts::block(ui.ctx());
+        }
         let editing = matches!(self.inner.state.active_dialog, ActiveDialog::EditEvents(_));
         self.inner
             .state
@@ -389,7 +392,8 @@ impl NativePlugin for BeeAnimatePlugin {
                     show_mini_bar(ui, &mut self.inner.state, &mut self.extras)
                 })
                 .inner;
-            if act.needs_rig_step {
+            let key_step = crate::anim_editor::shortcuts::panel(ui, panel_rect, &mut self.inner.state);
+            if act.needs_rig_step || key_step {
                 self.step_all(ctx.doc, Some(ctx.cam));
             }
             self.dispatch_previews(ctx);
@@ -589,6 +593,9 @@ impl NativePlugin for BeeAnimatePlugin {
             &self.extras.camera_fx,
             self.monitor,
         );
+        if self.project.overview || self.project.confirm_load.is_some() {
+            crate::anim_editor::shortcuts::block(vctx.ctx);
+        }
         // Delegate 100% of gizmos, picking, rotation, local/world move & snap directly to stock Clip Editor!
         let consumed = self.inner.render_viewport(vctx, widget_open);
         step_animated_props(vctx.doc, &self.inner.state, &self.extras.props);

@@ -11994,7 +11994,13 @@ impl Editor {
 
         // Always dock the unified quick-action & Luau keycap toolbar at the bottom
         // edge right above the soft keyboard across all orientations and devices.
-        let avail = ui.available_rect_before_wrap();
+        let mut avail = ui.available_rect_before_wrap();
+        // A held finger can lock the drawer to its pre-keyboard bounds.
+        // Follow the IME edge even while the drawer is locked.
+        if ime_open {
+            let keyboard_top = ui.ctx().content_rect().bottom() - android_bridge::ime_height_for(ui.ctx());
+            avail.max.y = avail.max.y.min(keyboard_top - 2.0).max(avail.min.y);
+        }
         let (editor_rect, toolbar_rect) = crate::script_editor::script_bottom_toolbar_split(avail);
 
         // Render the bottom toolbar BEFORE `script_tab_ui` so snippet/Tab/Undo/

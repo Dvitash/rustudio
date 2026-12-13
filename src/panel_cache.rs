@@ -33,6 +33,7 @@ struct Panel {
 enum State {
     Explorer {
         doc: u64,
+        icons: u64,
         tree: u64,
         selection: Vec<Ref>,
         expanded: u64,
@@ -212,6 +213,7 @@ impl Editor {
         match state {
             State::Explorer {
                 doc: id,
+                icons,
                 tree,
                 selection,
                 expanded,
@@ -219,6 +221,7 @@ impl Editor {
                 play_view,
             } => {
                 *id == doc.id
+                    && *icons == doc.icon_revision
                     && *tree == doc.tree_revision
                     && *selection == doc.selection
                     && *filter == self.explorer.filter
@@ -292,6 +295,7 @@ impl Editor {
         match tab {
             Tab::Explorer => State::Explorer {
                 doc: doc.id,
+                icons: doc.icon_revision,
                 tree: doc.tree_revision,
                 selection: doc.selection.clone(),
                 expanded: crate::explorer::expanded_key(&self.explorer),

@@ -19,6 +19,7 @@ pub enum MenuCommand {
     Save,
     SaveAs(String),
     CreateNew(String),
+    ImportFromRoblox,
     ImportFbx,
     ImportRbxm,
     PublishToRoblox,
@@ -132,6 +133,10 @@ pub fn show_animation_clip_menu(ui: &mut Ui, state: &mut EditorState) -> Option<
 
     // 4. Import submenu
     ui.menu_button("Import", |ui| {
+        if ui.button("From Roblox...").clicked() {
+            cmd = Some(MenuCommand::ImportFromRoblox);
+            ui.close();
+        }
         if ui.button("From FBX Animation...").clicked() {
             cmd = Some(MenuCommand::ImportFbx);
             ui.close();

@@ -2365,13 +2365,28 @@ impl Physics {
     /// clients' movers (used in multi-client Play after `clear_client_movers`).
     /// `owned_joint_edits` then reposes this client's assemblies.
     pub fn add_owned_movers(&mut self, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap, owned: &[Ref]) {
+        self.add_grouped_movers(cd, s2c, c2s, &[], owned);
+    }
+
+    /// The server has already expanded `grouped` through its own active
+    /// spanning edges. Never let a client-side constraint connect a second
+    /// owner's assemblies. Only seat and external simulation overrides
+    /// (`owned`) still require local expansion.
+    pub fn add_grouped_movers(
+        &mut self,
+        cd: &Document,
+        s2c: &rustudio_core::RefMap,
+        c2s: &rustudio_core::RefMap,
+        grouped: &[Ref],
+        owned: &[Ref],
+    ) {
         self.hums.owned_asms.clear();
-        if owned.is_empty() {
+        if owned.is_empty() && grouped.is_empty() {
             return;
         }
         let Some(cws) = cd.workspace() else { return };
         let mut asms: HashSet<_> = owned.iter().filter_map(|r| self.parts.get(r).and_then(|p| p.asm)).collect();
-        if asms.is_empty() {
+        if asms.is_empty() && grouped.is_empty() {
             return;
         }
         // The joint constraints, with their attachments' parts (client, server).
@@ -2391,10 +2406,6 @@ impl Physics {
                 (r, cr, parts)
             })
             .collect();
-        // Ownership goes by mechanism, the assemblies constraints join (a
-        // car's wheels on their hinges, the knuckles its servos turn): Roblox
-        // gives a whole network ownership unit one owner [verified: matches
-        // Roblox; the mechanism as the unit is an inference].
         // Only moving assemblies: a hinge to an anchored part ends the unit.
         let asm_of = |sp: &Ref| {
             self.parts
@@ -2402,7 +2413,7 @@ impl Physics {
                 .and_then(|p| p.asm)
                 .filter(|a| self.asms.get(a).and_then(|x| self.world.bodies.get(x.body)).is_some_and(|b| b.is_dynamic()))
         };
-        loop {
+        while !asms.is_empty() {
             let before = asms.len();
             for (_, _, parts) in &cons {
                 if parts.iter().any(|(_, sp)| asm_of(sp).is_some_and(|a| asms.contains(&a))) {
@@ -2412,6 +2423,10 @@ impl Physics {
             if asms.len() == before {
                 break;
             }
+        }
+        asms.extend(grouped.iter().filter_map(asm_of));
+        if asms.is_empty() {
+            return;
         }
         let list: Vec<Ref> = self
             .movers
@@ -2471,7 +2486,9 @@ impl Physics {
         // its mechanism from its own DataModel, as with the movers above).
         if self.studio.is_some() {
             for (r, cr, parts) in cons {
-                if !parts.iter().any(|(_, sp)| self.parts.get(sp).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a))) {
+                if !parts.iter().any(|(_, sp)| self.parts.get(sp).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a)))
+                    || parts.iter().any(|(_, sp)| self.parts.get(sp).and_then(|p| p.asm).is_some_and(|a| !asms.contains(&a)))
+                {
                     continue;
                 }
                 self.hums.desc_remap.clear();
@@ -2494,6 +2511,9 @@ impl Physics {
             .collect();
         for sp in asm_parts {
             let Some(&cp) = s2c.get(&sp) else { continue };
+            if cd.dom.get_by_ref(cp).is_none_or(|i| i.children().is_empty()) {
+                continue;
+            }
             let local_movers: Vec<Ref> = cd
                 .dom
                 .descendants_of(cp)
@@ -2557,7 +2577,7 @@ impl Physics {
     pub fn owned_joint_edits(&mut self, server: &Document, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap) {
         let asms = self.hums.owned_asms.clone();
         for asm in asms {
-            let Some(parts) = self.asms.get(&asm).map(|a| a.parts.clone()) else { continue };
+            let Some(parts) = self.asms.get(&asm).filter(|a| a.parts.len() > 1).map(|a| a.parts.clone()) else { continue };
             let mut edges: HashMap<Ref, rp::Pose> = HashMap::default();
             for p in &parts {
                 let Some(js) = self.adj.get(p) else { continue };
@@ -2569,6 +2589,12 @@ impl Physics {
                     let local = |r: Ref| self.parts.get(&r).filter(|x| x.asm == Some(asm)).map(|x| x.local);
                     let (Some(l0), Some(l1)) = (local(p0), local(p1)) else { continue };
                     let Some(&cj) = s2c.get(&j) else { continue };
+                    // A WeldConstraint keeps its captured offset. It has no
+                    // C0/C1 pair, so treating the missing frames as identity
+                    // collapses the two parts on ownership transfer.
+                    if cd.class_of(cj).is_some_and(|k| k == "WeldConstraint") {
+                        continue;
+                    }
                     let Some((cp0, cp1, c0, c1)) = joint_frames(cd, cj) else { continue };
                     if c2s.get(&cp0) != Some(&p0) || c2s.get(&cp1) != Some(&p1) {
                         continue;

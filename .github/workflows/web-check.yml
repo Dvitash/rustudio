@@ -15,6 +15,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  mcp-isolation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: sudo apt-get update && sudo apt-get install -y haproxy
+      - run: node --test scripts/mcp-split.test.mjs
+
   wasm-check:
     timeout-minutes: 15
     runs-on: ubuntu-latest

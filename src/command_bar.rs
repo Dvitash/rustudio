@@ -1018,6 +1018,25 @@ mod tests {
         assert!(ed.trigger_capability(CAPABILITY));
         assert_eq!(ed.capability_state(CAPABILITY), (true, Some(true)));
 
+        let mut bar = CommandBarPlugin::default();
+        let Some(NativePluginRequest::RunLuau { code }) = bar.submit("=111+22".into()) else {
+            panic!("expected a Command Bar request");
+        };
+        ed.run_command_bar_luau(&code);
+        assert_eq!(bar.history, ["=111+22"]);
+        assert!(ed.game.log.iter().any(|l| l.text == "> =111+22"));
+        // The VM appends a source location to printed values in Output.
+        assert!(ed.game.log.iter().any(|l| {
+            l.level == crate::app::Level::Info && l.text.split("  —  ").next() == Some("133")
+        }));
+        // Both produce syntax errors in Studio 0.750. The prefix must be
+        // first, and a line comment consumes the closing parenthesis.
+        for input in ["  =222+33", "=333+44 -- tail"] {
+            let before = ed.game.log.len();
+            ed.run_command_bar_luau(input);
+            assert!(ed.game.log.iter().skip(before).any(|l| l.level == crate::app::Level::Error));
+        }
+
         // Run a Luau command that creates a Part and prints.
         ed.run_command_bar_luau(
             "local p = Instance.new('Part'); p.Name = 'CmdBarPart'; p.Parent = workspace; print('CMD_BAR_RAN')",

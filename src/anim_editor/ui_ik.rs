@@ -37,8 +37,19 @@ pub fn show_ik_window(ctx: &egui::Context, state: &mut EditorState, theme: &AceT
     state.ik.show_tree = open;
 }
 
+fn clear_pins_button(ui: &mut egui::Ui, state: &mut EditorState) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let count = state.ik.pinned_parts.len();
+        let button = egui::Button::new(egui::RichText::new(format!("Clear Pins ({count})")).small());
+        if ui.add_enabled(state.ik.mode == IkMode::FullBody && count > 0, button).clicked() {
+            state.ik.pinned_parts.clear();
+        }
+    });
+}
+
 fn show_ik_window_contents(ui: &mut egui::Ui, state: &mut EditorState, theme: &AceTheme) {
-    let (ik_supported, is_r15) = can_use_ik(&state.rig_cache);
+    let (ik_supported, body_part_available) = can_use_ik(&state.rig_cache);
+    let r6 = super::ik::r6::supported(&state.rig_cache);
 
     // Reserve the bottom Enable/Disable IK bar first via `Panel::bottom`
     // so the window height never enters a feedback growth loop.
@@ -77,7 +88,9 @@ fn show_ik_window_contents(ui: &mut egui::Ui, state: &mut EditorState, theme: &A
                     state.ik.enabled = !state.ik.enabled;
                     if state.ik.enabled {
                         state.ik.opened_timestamp = Some(ui.ctx().input(|i| i.time));
-                        if !is_r15 {
+                        if r6 && state.ik.pinned_parts.is_empty() {
+                            state.ik.mode = IkMode::BodyPart;
+                        } else if !body_part_available {
                             state.ik.mode = IkMode::FullBody;
                         }
                     } else {
@@ -90,47 +103,51 @@ fn show_ik_window_contents(ui: &mut egui::Ui, state: &mut EditorState, theme: &A
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show_inside(ui, |ui| {
-            // Header: rig type badge + quick Clear Pins button.
-            ui.horizontal(|ui| {
-                let rig_label = match state.rig_cache.rig_type {
-                    RigTypeKind::R15 => "R15 Rig",
-                    RigTypeKind::R6 => "R6 Rig",
-                    RigTypeKind::Custom => "Custom Rig",
-                };
-                let badge_color = if is_r15 {
-                    theme.accent
-                } else {
-                    theme.dimmed_text
-                };
-                ui.label(
-                    egui::RichText::new(rig_label)
-                        .small()
-                        .strong()
-                        .color(badge_color),
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let has_pins = !state.ik.pinned_parts.is_empty();
-                    let clear_btn = ui.add_enabled(
-                        has_pins,
-                        egui::Button::new(
-                            egui::RichText::new(format!(
-                                "Clear Pins ({})",
-                                state.ik.pinned_parts.len()
-                            ))
-                            .small(),
-                        ),
+            if !r6 {
+                ui.horizontal(|ui| {
+                    let rig_label = match state.rig_cache.rig_type {
+                        RigTypeKind::R15 => "R15 Rig",
+                        RigTypeKind::R6 => "R6 Rig",
+                        RigTypeKind::Custom => "Custom Rig",
+                    };
+                    let badge_color = if state.rig_cache.rig_type == RigTypeKind::R15 {
+                        theme.accent
+                    } else {
+                        theme.dimmed_text
+                    };
+                    ui.label(
+                        egui::RichText::new(rig_label)
+                            .small()
+                            .strong()
+                            .color(badge_color),
                     );
-                    if clear_btn.clicked() {
-                        state.ik.pinned_parts.clear();
-                    }
+                    clear_pins_button(ui, state);
                 });
-            });
-
-            ui.separator();
+                ui.separator();
+            }
 
             // Mode selector buttons (`IKModeButtons`): Body Part vs Full Body.
-            if state.ik.enabled {
+            if r6 {
+                ui.label(egui::RichText::new(
+                    "Drag the hip and foot circles to pose the rig. Select a control to use Move or Rotate.",
+                ).small().color(theme.dimmed_text));
+                if state.ik.enabled {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(&mut state.ik.mode, IkMode::BodyPart, "Plant feet")
+                            .on_hover_text("Keep both feet in place when moving the hips, within reach.");
+                        ui.radio_value(&mut state.ik.mode, IkMode::FullBody, "Manual pins")
+                            .on_hover_text("Choose which parts stay in place when moving the hips.");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut state.ik.r6_hand_targets, "Hand targets")
+                            .on_hover_text("Add draggable hand controls. Pin an arm to hold its hand in place.");
+                        if state.ik.mode == IkMode::FullBody {
+                            clear_pins_button(ui, state);
+                        }
+                    });
+                    ui.separator();
+                }
+            } else if state.ik.enabled {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("IK Mode:")
@@ -139,7 +156,7 @@ fn show_ik_window_contents(ui: &mut egui::Ui, state: &mut EditorState, theme: &A
                     );
 
                     let body_part_resp = ui.add_enabled(
-                        is_r15,
+                        body_part_available,
                         egui::RadioButton::new(state.ik.mode == IkMode::BodyPart, "Body Part"),
                     );
                     if body_part_resp.clicked() {
@@ -158,7 +175,7 @@ fn show_ik_window_contents(ui: &mut egui::Ui, state: &mut EditorState, theme: &A
                         state.ik.mode = IkMode::FullBody;
                     }
                     full_body_resp.on_hover_text(
-                        "Solves across the entire rig hierarchy up to the root or any manually pinned parts.",
+                        "Moves the connected body while holding pinned parts in place.",
                     );
                 });
                 ui.separator();
@@ -169,8 +186,8 @@ fn show_ik_window_contents(ui: &mut egui::Ui, state: &mut EditorState, theme: &A
                 ui.centered_and_justified(|ui| {
                     ui.label(
                         egui::RichText::new(
-                            "Inverse Kinematics requires an active rig with Motor6D, \
-                             AnimationConstraint, or Bone joints.",
+                            "IK needs a standard R6 rig, a complete R15 rig with matching attachments, \
+                             or a rig with hinge or ball socket constraints.",
                         )
                         .color(theme.dimmed_text),
                     );
@@ -186,8 +203,12 @@ fn show_ik_window_contents(ui: &mut egui::Ui, state: &mut EditorState, theme: &A
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
-                            "Enable IK below to pose limbs naturally using Inverse Kinematics \
-                             and pin parts in the rig hierarchy.",
+                            if r6 {
+                                "Enable IK to show the controls in the viewport."
+                            } else {
+                                "Enable IK below to pose limbs naturally using Inverse Kinematics \
+                                 and pin parts in the rig hierarchy."
+                            },
                         )
                         .small()
                         .color(theme.dimmed_text),
@@ -213,10 +234,17 @@ struct TreeRow {
 fn show_ik_tree_view(ui: &mut egui::Ui, state: &mut EditorState, theme: &AceTheme) {
     let selected_part = state
         .selected_tracks
-        .first()
+        .last()
         .and_then(|p| p.first())
         .map(String::as_str);
 
+    let pins = if state.ik.mode == IkMode::BodyPart {
+        selected_part
+            .map(|part| super::ik::effective_pinned_parts(&state.rig_cache, &state.ik, part))
+            .unwrap_or_default()
+    } else {
+        state.ik.pinned_parts.clone()
+    };
     let active_chain = get_active_chain_set(&state.rig_cache, &state.ik, selected_part);
 
     let root_name = state
@@ -262,7 +290,7 @@ fn show_ik_tree_view(ui: &mut egui::Ui, state: &mut EditorState, theme: &AceThem
             for row in &rows {
                 let is_selected = selected_name.as_deref() == Some(row.part_name.as_str());
                 let is_in_chain = active_chain.contains(&row.part_name);
-                let is_pinned = state.ik.pinned_parts.contains(&row.part_name);
+                let is_pinned = pins.contains(&row.part_name);
                 let pinnable = is_part_pinnable(&state.rig_cache, &row.part_name);
 
                 let (rect, resp) = ui.allocate_exact_size(
@@ -370,7 +398,7 @@ fn show_ik_tree_view(ui: &mut egui::Ui, state: &mut EditorState, theme: &AceThem
                         pin_resp.on_hover_text(if is_pinned {
                             "Unpin part"
                         } else {
-                            "Pin part in place during Full Body IK"
+                            "Pin part in place during IK"
                         });
                     } else if is_pinned {
                         ui.painter().text(

@@ -62,3 +62,20 @@ A successful package check does not establish that the app runs on a phone.
 
 For the macOS workflow run `./tools/ios/bundle.sh` for an IPA or
 `./tools/ios/bundle.sh --sim` for a simulator app.
+
+## Optional XTool Mobile project
+
+Run `./tools/ios/bundle-linux.sh --xtool-mobile` to also write
+`target/ios-linux/Rustudio-<version>-xtool-mobile.zip`. Extract the ZIP
+and open the folder containing `xtool-mobile.json` in
+[XTool Mobile](https://github.com/hazerbvisor/xtool-ipadOS-port/blob/a75d464e0d5e80d47c9086bc243d527d5e0c2b9c/docs/mobile-project-builds.md).
+The folder includes the Swift and Objective-C sources, a prebuilt Rust
+library, icon catalog output, document types, API data and plugins.
+The project uses `linkFiles` so the library travels with the sources.
+Recreate the ZIP after Rust changes. XTool recompiles the bridge only.
+
+XTool Mobile's [manifest validator](https://github.com/hazerbvisor/xtool-ipadOS-port/blob/a75d464e0d5e80d47c9086bc243d527d5e0c2b9c/Sources/XToolMobileCore/MobileAppProject.swift#L165-L172)
+requires iOS 16 or later. The normal Linux IPA still supports iOS 15.
+The ZIP check verifies integrity and required build inputs. Building
+inside XTool still requires its compiler and device SDK, and its exported
+IPA needs signing before installation.

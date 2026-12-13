@@ -476,7 +476,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("PreloadAsync", "ContentProvider"),
     ("RegisterKeyframeSequence", "KeyframeSequenceProvider"),
     ("RegisterActiveKeyframeSequence", "KeyframeSequenceProvider"),
-    ("GetKeyframeSequenceAsync", "KeyframeSequenceProvider"),
     ("LoadAsset", "InsertService"),
     ("CreateMeshPartAsync", "AssetService"),
     ("CreateMeshPartAsync", "InsertService"),
@@ -1268,7 +1267,27 @@ pub fn flush_terrain(lua: &Lua) {
     if w.d().dom.get_by_ref(r).is_none() {
         return;
     }
-    let blob = v.encode();
+    // In streamed Play the server and each client already have separate
+    // grids. Publish the server's completed batch without a SmoothGrid
+    // encode/decode round trip. Never mutate a store originating in the
+    // editor, or share mutable terrain across a delayed replication link.
+    let blob = if w.mode == RunMode::Play && w.side == Side::Server && w.has_peer
+        && crate::replicate_streaming::enabled(w.d())
+    {
+        use rustudio_core::terrain_store::{Shared, stand_in_of};
+        let current = GridVoxels::smooth_grid_bytes(&w.d().dom).and_then(Result::ok).and_then(stand_in_of);
+        if let Some(grid) = w.terrain_publication.as_ref().filter(|g| current.is_some_and(|(id, _)| id == g.id())) {
+            if !grid.replace(v) {
+                return;
+            }
+            grid.stand_in()
+        } else {
+            w.terrain_publication.insert(Shared::from_voxels(v)).stand_in()
+        }
+    } else {
+        w.terrain_publication = None;
+        v.encode()
+    };
     if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
         i.properties
             .insert(ustr("SmoothGrid"), Variant::BinaryString(blob.into()));
@@ -8624,7 +8643,7 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         }
         (_, "CollisionGroupId") if doc::is_a(class, "BasePart") => {
             let id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
-            Ok(Some(Value::Integer(id as i64)))
+            Ok(Some(Value::Integer(id as mlua::Integer)))
         }
         (_, "Mass" | "AssemblyMass") if doc::is_a(class, "BasePart") => {
             // Plastic density × volume; a character's assembly is its whole
@@ -9034,10 +9053,21 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     if class == "DataModel" {
         let v = match key {
-            // A Studio test session: no job id, no private server.
-            "JobId" | "PrivateServerId" | "VIPServerId" => {
-                Some(Value::String(lua.create_string("")?))
+            // The reflected property points at the service, whose Name is
+            // "Run Service". A same-named child must not shadow the property.
+            "RunService" => return get_service(lua, key, true)?
+                .map(|service| inst_value(lua, service)).transpose(),
+            // Studio 0.750 exposes the null UUID only on the Play client.
+            "JobId" => {
+                let w = world(lua)?;
+                let job = if w.mode == RunMode::Play && w.side == Side::Client {
+                    "00000000-0000-0000-0000-000000000000"
+                } else {
+                    ""
+                };
+                Some(Value::String(lua.create_string(job)?))
             }
+            "PrivateServerId" | "VIPServerId" => Some(Value::String(lua.create_string("")?)),
             "PrivateServerOwnerId" | "VIPServerOwnerId" => Some(Value::Number(0.0)),
             "CreatorType" => {
                 return stored_or(lua, r, key, |l| enum_item(l, "CreatorType", "User"))
@@ -9049,6 +9079,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         if v.is_some() {
             return Ok(v);
         }
+    }
+    if class == "StarterPlayer" && key == "LoadCharacterAppearance" {
+        return stored_or(lua, r, key, |_| Ok(Value::Boolean(true)));
     }
     if class == "Humanoid" && matches!(key, "Sit" | "PlatformStand") {
         return stored_or(lua, r, key, |_| Ok(Value::Boolean(false)));
@@ -10378,7 +10411,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 Value::Integer(n) => n as f32,
                 other => return Err(rt_err(format!("Unable to cast {} to float", other.type_name()))),
             };
-            let (class, is_ball, size, xf) = {
+            let (is_ball, size, xf) = {
                 let w = world(lua)?;
                 let d = w.d();
                 let cls = d.class_of(this).unwrap_or_default();
@@ -10386,42 +10419,23 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     && rustudio_render::scene::enum_u32(d.prop(this, "Shape")).unwrap_or(1) == 0;
                 let sz = rustudio_render::scene::vec3_of(d.prop(this, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
                 let cf = rustudio_render::scene::xform_of(d, this).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
-                (cls, ball, sz, cf)
-            };
-            let min_dim = if class == "TrussPart" { 2.0 } else { 0.001 };
-            // Enum.NormalId: Right=0 (+X), Top=1 (+Y), Back=2 (+Z), Left=3 (-X), Bottom=4 (-Y), Front=5 (-Z)
-            let (axis_idx, sign, local_n) = match normal_val {
-                0 => (0, 1.0_f32, Vec3::X),
-                1 => (1, 1.0_f32, Vec3::Y),
-                2 => (2, 1.0_f32, Vec3::Z),
-                3 => (0, -1.0_f32, -Vec3::X),
-                4 => (1, -1.0_f32, -Vec3::Y),
-                5 => (2, -1.0_f32, -Vec3::Z),
-                _ => return one(Value::Boolean(false)),
-            };
-            let mut new_size = size;
-            let cur = match axis_idx {
-                0 => size.x,
-                1 => size.y,
-                _ => size.z,
+                (ball, sz, cf)
             };
             if !delta.is_finite() {
                 return one(Value::Boolean(false));
             }
-            let target = (cur + delta).max(min_dim);
-            let actual_delta = target - cur;
+            // Studio moves by half the requested change before
+            // calling the Size setter, which applies the part limits.
+            let axis = (normal_val % 3) as usize;
+            let sign = if normal_val < 3 { 1.0 } else { -1.0 };
+            let mut new_size = size;
             if is_ball {
-                new_size = Vec3::splat(target);
+                new_size += Vec3::splat(delta);
             } else {
-                match axis_idx {
-                    0 => new_size.x = target,
-                    1 => new_size.y = target,
-                    _ => new_size.z = target,
-                }
+                new_size[axis] += delta;
             }
-            let _ = sign;
             let new_xf = Xform {
-                pos: xf.pos + xf.rot * (local_n * (actual_delta * 0.5)),
+                pos: xf.pos + xf.rot * ((new_size - size) * (sign * 0.5)),
                 rot: xf.rot,
             };
             store_prop(lua, this, "Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(new_size.x, new_size.y, new_size.z)))?;
@@ -11287,7 +11301,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             world(lua)?.requests.sits.push((this, h));
             none()
         }
-        "HasAppearanceLoaded" | "IsLoaded" => one(Value::Boolean(true)),
+        // The Player getter reads InternalCharacterAppearanceLoaded,
+        // not the deprecated AppearanceDidLoad property.
+        "HasAppearanceLoaded" => one(Value::Boolean(matches!(
+            world(lua)?.d().prop(this, "InternalCharacterAppearanceLoaded"),
+            Some(Variant::Bool(true))
+        ))),
+        "IsLoaded" => one(Value::Boolean(world(lua)?.loading_scripts.is_none())),
         "SetCoreGuiEnabled" | "GetCoreGuiEnabled" => {
             // Adapted from roblox-engine-emulator (services/mod.rs install_starter_debris):
             // SetCoreGuiEnabled casts enabled (arg 2) first, then CoreGuiType (arg 1).
@@ -11695,7 +11715,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             };
             one(inst_value(lua, m)?)
         }
-        "GetNetworkPing" => one(Value::Number(world(lua)?.network_ping)),
+        "GetNetworkPing" => {
+            let w = world(lua)?;
+            let rtt = if w.side == Side::Client {
+                // Only the local player has a transport sample in this VM.
+                let d = w.d();
+                let local = d.find_child(d.dom.root_ref(), "Players").and_then(|ps| d.prop(ps, "LocalPlayer"));
+                if matches!(local, Some(Variant::Ref(r)) if r == this) { w.network_ping } else { 0.0 }
+            } else {
+                w.player_pings.get(&this).copied().map(f64::from).unwrap_or(w.network_ping)
+            };
+            one(Value::Number(rtt))
+        }
         "DistanceFromCharacter" => {
             let p = vec3_arg(args, 1, "DistanceFromCharacter")?;
             let at = character_root(world(lua)?.d(), this);
@@ -11777,24 +11808,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 .ok_or_else(|| rt_err(format!("{name}: KeyframeSequence expected")))?;
             let id = format!("rbxtemp://{}", sound_key_of(seq));
             one(Value::String(lua.create_string(id)?))
-        }
-        "GetKeyframeSequenceAsync" => {
-            let v = arg(args, 1);
-            let id_str = match &v {
-                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
-                Value::String(s) => s.to_str()?.to_string(),
-                other => {
-                    return Err(rt_err(format!(
-                        "Unable to cast {} to ContentId",
-                        cast_type_name(other)
-                    )));
-                }
-            };
-            if let Ok(validator) = lua.globals().get::<mlua::Function>("__rs_validate_anim_id") {
-                validator.call::<Value>((id_str.as_str(), false))?;
-            }
-            let r = create_any(lua, "KeyframeSequence")?;
-            one(inst_value(lua, r)?)
         }
         "CreateMeshPartAsync" => {
             // A MeshPart showing the mesh, sized to the mesh's own bounds.
@@ -11940,6 +11953,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 }
             }
             if let Some(c) = &editable_src {
+                super::set_prop_ref(&mut *world(lua)?, r, ustr("MeshContent"), c.as_object());
                 super::editable::link(c, r, &content);
             }
             one(inst_value(lua, r)?)
@@ -12236,6 +12250,26 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_job_id_depends_on_the_play_side() {
+        for (mode, side, job) in [
+            (RunMode::Edit, Side::Client, ""),
+            (RunMode::Run, Side::Server, ""),
+            (RunMode::Play, Side::Server, ""),
+            (RunMode::Play, Side::Client, "00000000-0000-0000-0000-000000000000"),
+        ] {
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(Document::new_place(), mode);
+            w.side = side;
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            let ids: (String, String, String) = rt.lua
+                .load("return game.JobId, game.PrivateServerId, game.VIPServerId")
+                .eval().unwrap();
+            assert_eq!(ids, (job.into(), String::new(), String::new()), "{mode:?} {side:?}");
+        }
+    }
 
     /// The shared-walk helpers answer exactly as the per-ref walks they
     /// replace (`layout_ancestor_dirty`, `Document::is_ancestor`), in any

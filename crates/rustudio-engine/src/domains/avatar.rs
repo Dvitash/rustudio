@@ -298,23 +298,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             },
         })
     })?;
-    // WrapDeformer's cage field (cage_rbf.rs): (reference cage, deformer
-    // cage, mesh vertices, points) as flat x, y, z lists, all in cage space;
-    // the points moved, or nil when the cages don't pair up.
-    let wrap_rbf = lua.create_function(|lua, (rest, goal, mesh, pts): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)| {
-        let v = |f: &[f32]| -> Vec<glam::Vec3> { f.chunks_exact(3).map(|c| glam::Vec3::new(c[0], c[1], c[2])).collect() };
-        match rustudio_core::cage_rbf::fit_points_near(&v(&rest), &v(&goal), &v(&mesh), &v(&pts)) {
-            Some(out) => Ok(Value::Table(lua.create_sequence_from(out.iter().flat_map(|p| [p.x, p.y, p.z]))?)),
-            None => Ok(Value::Nil),
-        }
-    })?;
-    // Draw a part with an EditableMesh's snapshot (a WrapDeformer's result),
-    // or with its own mesh again (nil): (part, mesh or nil, centre).
-    let wrap_show = lua.create_function(|lua, (part, em, centre): (Value, Value, Value)| {
-        let Some(part) = opt_inst(&part) else { return Ok(()) };
-        let c = opt_ud::<crate::runtime::LVector3>(&centre).map(|v| v.0).unwrap_or(glam::Vec3::ZERO);
-        crate::runtime::editable::show_mesh(lua, part, opt_inst(&em), c)
-    })?;
+    let wrap_deform = lua.create_function(crate::runtime::editable::deform)?;
+    let wrap_cage = lua.create_function(crate::runtime::editable::wrap_cage)?;
+    let wrap_target = lua.create_function(crate::runtime::editable::wrap_target)?;
+    let wrap_prepare = lua.create_function(crate::runtime::editable::prepare)?;
     let wrap_bind = lua.create_function(|lua, (deformer, cage): (Value, Value)| {
         if let Some(d) = opt_inst(&deformer) {
             if let Ok(w) = world(lua) {
@@ -358,13 +345,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             fire,
             load_start,
             load_poll,
-            wrap_rbf,
-            wrap_show,
+            wrap_deform,
             wrap_bind,
             spawn_effect_played,
             spawn_effects_enabled,
             rustudio_core::mech::SPAWN_EFFECT_LIFETIME_S,
             rustudio_core::mech::SPAWN_EFFECT_DESTROY_DELAY_S,
+            wrap_prepare,
+            wrap_cage,
+            wrap_target,
         ))?;
     lua.set_named_registry_value("rs_wrap_deformer_refresh", refresh)?;
     Ok(())

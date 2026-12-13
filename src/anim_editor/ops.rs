@@ -12,7 +12,7 @@ use crate::anim_editor::constants::{
 use crate::anim_editor::events::refresh_available_events;
 use crate::anim_editor::history::{add_waypoint, clear_history};
 use crate::anim_editor::model::{
-    clamp_tick, nearest_frame, unwrap_euler, AnimationData, KeyInterpolationMode, Keyframe,
+    clamp_tick, nearest_frame, unwrap_euler, AnimationData, KeyInterpolationMode,
     KeyframePatch, KeyframeValue, RotationOrder, Tick, Track, TrackType,
 };
 use crate::anim_editor::selection::{
@@ -34,7 +34,7 @@ use crate::anim_editor::state::{
 ///   tick `0` whenever creating a first keyframe at `tick != 0`).
 /// - In Channel/Curve mode, decomposes composite `CFrame`, `Position`, and `EulerAngles`
 ///   values into their leaf channels (`Position.{X,Y,Z}`, `Rotation.{X,Y,Z}` or `Quaternion`).
-/// - Applies `Linear`/`In` for CFrame pose mode and `Cubic` for Curve/Channel mode.
+/// - Inherits each channel’s outgoing interpolation or pose easing on insertion.
 /// - Updates `end_tick` and `editing_length` if `tick > end_tick`.
 pub fn value_changed(
     state: &mut EditorState,
@@ -257,40 +257,69 @@ pub fn clear_track(state: &mut EditorState, instance: &str, path: &[String]) {
 /// Inserts keyframes at `state.playback.playhead` on every leaf track under `(instance, path)`
 /// that does not already have a keyframe at that tick.
 pub fn add_keyframe_at_playhead(state: &mut EditorState, instance: &str, path: &[String]) {
-    if state.read_only || path.is_empty() || state.animation_data.is_none() {
-        return;
-    }
-    let tick = clamp_tick(state.playback.playhead);
+    split_track_at_tick(state, instance, path, state.playback.playhead);
+}
 
-    let has_track = state
-        .animation_data
-        .as_ref()
-        .is_some_and(|anim| anim.get_track(instance, path).is_some());
-    if !has_track {
-        return;
-    }
-
-    add_waypoint(state);
-    if let Some(anim) = state.animation_data.as_mut() {
-        if let Some(track) = anim.get_track_mut(instance, path) {
-            let mut base = path.to_vec();
-            track.traverse_leaves_mut(&mut base, &mut |_leaf_path, leaf| {
+/// Insert all requested tracks as a single undoable edit, including when
+/// both a parent and one of its channels are selected.
+pub(super) fn insert_keys(
+    state: &mut EditorState,
+    instance: &str,
+    paths: &[Vec<String>],
+    tick: Tick,
+) -> bool {
+    let Some(anim) = state.animation_data.as_ref().filter(|_| !state.read_only) else {
+        return false;
+    };
+    let tick = clamp_tick(tick);
+    let mut missing = BTreeSet::new();
+    let mut new_joints = BTreeSet::new();
+    for path in paths {
+        if let Some(track) = anim.get_track(instance, path) {
+            track.traverse_leaves(&mut path.clone(), &mut |path, leaf| {
                 if !leaf.data.contains_key(&tick) {
-                    let val = sample_leaf_linear(leaf, tick);
-                    let kf = if leaf.is_curve_track {
-                        Keyframe::new_curve(val)
-                    } else {
-                        Keyframe::new_pose(val)
-                    };
-                    leaf.add_keyframe(tick, kf);
-                    if tick != 0 && !leaf.data.contains_key(&0) {
-                        leaf.add_default_keyframe(0);
-                    }
+                    missing.insert(path.to_vec());
                 }
             });
+        } else if instance == "Root" && path.len() == 1
+            && (state.rig_cache.joints_by_part.contains_key(&path[0])
+                || state.rig_cache.bone_map.contains_key(&path[0])
+                || state.rig_cache.root_part_name.as_ref() == path.first())
+        {
+            // A joint can be picked in the viewport before it has a track.
+            new_joints.insert(path[0].clone());
+        }
+    }
+    if missing.is_empty() && new_joints.is_empty() {
+        return false;
+    }
+    add_waypoint(state);
+    let anim = state.animation_data.as_mut().unwrap();
+    for name in &new_joints {
+        let track = anim.add_track(
+            instance,
+            name,
+            TrackType::CFrame,
+            state.settings.default_rotation_type,
+            state.settings.default_euler_angles_order,
+        );
+        track.traverse_leaves(&mut vec![name.clone()], &mut |path, _| {
+            missing.insert(path.to_vec());
+        });
+    }
+    for path in missing {
+        let leaf = leaf_for_edit(anim, instance, &path, tick).unwrap();
+        let first = leaf.data.is_empty();
+        crate::anim_editor::curves::split_track(leaf, tick);
+        if first && tick != 0 {
+            leaf.add_default_keyframe(0);
         }
     }
     finalize_animation_data_update(state);
+    if !new_joints.is_empty() {
+        rebuild_track_list(state);
+    }
+    true
 }
 
 // ============================================================================
@@ -600,6 +629,85 @@ pub fn delete_selected_keyframes(state: &mut EditorState) {
     finalize_animation_data_update(state);
     prune_invalid_selection(state);
     rebuild_track_list(state);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Reset {
+    Rotation,
+    Position,
+    Both,
+}
+
+/// Timeline selection is explicit, including individual axes. In the viewport
+/// always operate on the picked joints at the playhead, ignoring old diamonds.
+pub(super) fn reset_transforms(state: &mut EditorState, part: Reset, timeline: bool) -> bool {
+    let Some(anim) = state.animation_data.as_ref().filter(|_| !state.read_only) else {
+        return false;
+    };
+    let mut targets = BTreeSet::new();
+    if timeline && !is_selection_empty(&state.selected_keyframes) {
+        for (instance, path, ticks) in collect_selected_leaf_ticks(&state.selected_keyframes, anim)
+        {
+            for tick in ticks {
+                targets.insert((instance.clone(), path.clone(), tick));
+            }
+        }
+    } else {
+        let tick = clamp_tick(state.playback.playhead);
+        for path in &state.selected_tracks {
+            if let Some(track) = anim.get_track("Root", path) {
+                track.traverse_leaves(&mut path.clone(), &mut |leaf, _| {
+                    targets.insert(("Root".to_owned(), leaf.to_vec(), tick));
+                });
+            }
+        }
+    }
+
+    let mut edits = Vec::new();
+    for (instance, path, tick) in targets {
+        let Some(top) = anim.get_track(&instance, &path[..1]) else {
+            continue;
+        };
+        if top.track_type != TrackType::CFrame {
+            continue;
+        }
+        let leaf = anim.get_track(&instance, &path).unwrap();
+        let value = match path.get(1).map(String::as_str) {
+            None => {
+                let Some(mut pose) = crate::anim_editor::curves::evaluate_cframe_track(leaf, tick)
+                else {
+                    continue;
+                };
+                if part != Reset::Position {
+                    pose.rot = glam::Mat3::IDENTITY;
+                }
+                if part != Reset::Rotation {
+                    pose.pos = Vec3::ZERO;
+                }
+                KeyframeValue::CFrame(pose)
+            }
+            Some(PROP_POSITION) if part != Reset::Rotation => {
+                KeyframeValue::default_for(leaf.track_type)
+            }
+            Some(PROP_ROTATION) if part != Reset::Position => {
+                KeyframeValue::default_for(leaf.track_type)
+            }
+            _ => continue,
+        };
+        if leaf.data.get(&tick).map(|k| k.value) != Some(value) && !leaf.data.is_empty() {
+            edits.push((instance, path, tick, value));
+        }
+    }
+    if edits.is_empty() {
+        return false;
+    }
+    add_waypoint(state);
+    let anim = state.animation_data.as_mut().unwrap();
+    for (instance, path, tick, value) in edits {
+        write_leaf(anim.get_track_mut(&instance, &path).unwrap(), tick, value);
+    }
+    finalize_animation_data_update(state);
+    true
 }
 
 /// Resets the value of every selected keyframe to its track type's default value
@@ -1007,22 +1115,7 @@ pub fn set_track_euler_angles_order(
 /// Inserts a curve-preserving split keyframe at `tick` on `(instance, path)`
 /// (`Thunks/SplitTrack`).
 pub fn split_track_at_tick(state: &mut EditorState, instance: &str, path: &[String], tick: Tick) {
-    let exists = state
-        .animation_data
-        .as_ref()
-        .is_some_and(|anim| anim.get_track(instance, path).is_some());
-    if !exists {
-        return;
-    }
-
-    let tick = clamp_tick(tick);
-    add_waypoint(state);
-    if let Some(anim) = state.animation_data.as_mut() {
-        if let Some(track) = anim.get_track_mut(instance, path) {
-            crate::anim_editor::curves::split_track(track, tick);
-        }
-    }
-    finalize_animation_data_update(state);
+    insert_keys(state, instance, &[path.to_vec()], tick);
 }
 
 /// Sanitizes the active animation: clamps ticks to `[0, MAX_ANIMATION_LENGTH]`,
@@ -1194,25 +1287,47 @@ fn apply_leaf_value(
         }
     }
 
-    let Some(track) = anim.get_track_mut(instance, path) else {
+    let Some(track) = leaf_for_edit(anim, instance, path, tick) else {
         return created_track;
     };
 
+    write_leaf(track, tick, value);
+    created_track
+}
+
+fn leaf_for_edit<'a>(
+    anim: &'a mut AnimationData,
+    instance: &str,
+    path: &[String],
+    tick: Tick,
+) -> Option<&'a mut Track> {
+    let leaf = anim.get_track(instance, path)?;
+    if path.len() > 1 && leaf.is_curve_track && leaf.data.is_empty() {
+        let joint = anim.get_track(instance, &path[..1])?;
+        if joint.track_type == TrackType::CFrame {
+            if let Some(mode) = super::curves::joint_mode(joint, tick) {
+                let leaf = anim.get_track_mut(instance, path)?;
+                let mut anchor = super::model::Keyframe::default_for(leaf.track_type, true);
+                anchor.interpolation_mode = Some(mode);
+                leaf.add_keyframe(0, anchor);
+                return Some(leaf);
+            }
+        }
+    }
+    anim.get_track_mut(instance, path)
+}
+
+fn write_leaf(track: &mut Track, tick: Tick, value: KeyframeValue) {
     if let Some(existing) = track.data.get_mut(&tick) {
         existing.value = value;
     } else {
-        let kf = if track.is_curve_track {
-            Keyframe::new_curve(value)
-        } else {
-            Keyframe::new_pose(value)
-        };
-        track.add_keyframe(tick, kf);
-        if tick != 0 && !track.data.contains_key(&0) {
+        let first = track.data.is_empty();
+        let key = crate::anim_editor::curves::keyframe_for_edit(track, tick, value);
+        track.add_keyframe(tick, key);
+        if first && tick != 0 {
             track.add_default_keyframe(0);
         }
     }
-
-    created_track
 }
 
 fn find_prev_euler_angles(
@@ -1242,49 +1357,6 @@ fn prev_scalar_before(track: &Track, tick: Tick) -> Option<f32> {
     };
     let prev_tick = track.keyframes[idx];
     track.data.get(&prev_tick)?.value.as_f32()
-}
-
-fn sample_leaf_linear(track: &Track, tick: Tick) -> KeyframeValue {
-    if track.keyframes.is_empty() {
-        return KeyframeValue::default_for(track.track_type);
-    }
-    match track.keyframes.binary_search(&tick) {
-        Ok(i) => track
-            .data
-            .get(&track.keyframes[i])
-            .map(|k| k.value)
-            .unwrap_or_else(|| KeyframeValue::default_for(track.track_type)),
-        Err(0) => track
-            .data
-            .get(&track.keyframes[0])
-            .map(|k| k.value)
-            .unwrap_or_else(|| KeyframeValue::default_for(track.track_type)),
-        Err(i) if i >= track.keyframes.len() => track
-            .data
-            .get(&track.keyframes[track.keyframes.len() - 1])
-            .map(|k| k.value)
-            .unwrap_or_else(|| KeyframeValue::default_for(track.track_type)),
-        Err(i) => {
-            let t0 = track.keyframes[i - 1];
-            let t1 = track.keyframes[i];
-            let v0 = track
-                .data
-                .get(&t0)
-                .map(|k| k.value)
-                .unwrap_or_else(|| KeyframeValue::default_for(track.track_type));
-            let v1 = track
-                .data
-                .get(&t1)
-                .map(|k| k.value)
-                .unwrap_or_else(|| KeyframeValue::default_for(track.track_type));
-            let alpha = if t1 > t0 {
-                (tick - t0) as f32 / (t1 - t0) as f32
-            } else {
-                0.0
-            };
-            v0.lerp(v1, alpha)
-        }
-    }
 }
 
 fn finalize_animation_data_update(state: &mut EditorState) {

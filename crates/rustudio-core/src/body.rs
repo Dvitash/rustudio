@@ -86,6 +86,27 @@ pub fn joint_enabled(doc: &Document, j: Ref) -> bool {
     }
 }
 
+/// A saved ManualWeld can close a loop through a scripted Weld (the Racing
+/// car's rear suspension). If the Weld's other side is already reachable,
+/// let it place this part, independent of the order of siblings in the file.
+/// Only consider live edges from the caller's assembly graph.
+pub fn redundant_manual_weld(
+    doc: &Document,
+    joint: Ref,
+    child: Ref,
+    incident: &[Ref],
+    reached: impl Fn(Ref) -> bool,
+) -> bool {
+    incident.len() > 1
+        && doc.class_of(joint).is_some_and(|c| c == "ManualWeld")
+        && incident.iter().any(|&j| {
+            doc.class_of(j).is_some_and(|c| c == "Weld")
+                && joint_parts(doc, j).is_some_and(|(a, b)| {
+                    (a == child && reached(b)) || (b == child && reached(a))
+                })
+        })
+}
+
 /// The part an attachment belongs to (its nearest BasePart ancestor).
 pub fn attachment_part(doc: &Document, a: Ref) -> Option<Ref> {
     let mut cur = doc.dom.get_by_ref(a)?.parent();
@@ -154,7 +175,7 @@ pub fn joint_frames_for(doc: &Document, i: &rbx_dom_weak::Instance) -> Option<(R
 }
 
 /// Humanoid states this simulation produces (Enum.HumanoidStateType names).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum State {
     Running,
     Jumping,

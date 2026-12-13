@@ -396,11 +396,26 @@ fn xform(p: &rp::Pose) -> Xform {
 /// three axes, a cylinder (along x) (x, min(y, z), min(y, z)); other shapes s as is. A
 /// mesh (prim = 6) reads its geometry (Studio(prim), not read): s here.
 fn studio_extent(sig: &Sig) -> glam::Vec3 {
+    let shape = match sig.kind {
+        1 if sig.mesh.is_none() => Shape::Ball,
+        2 if sig.mesh.is_none() => Shape::Cylinder,
+        _ => Shape::Block,
+    };
+    shape_extent(sig.size, shape)
+}
+
+/// A part outside the loose-body solver (characters and static scenery)
+/// still contributes its physics dimensions to a streaming focus.
+pub fn streaming_part_extent(doc: &Document, r: Ref) -> Option<Vec3> {
+    Some(shape_extent(part_size(doc, r)?, shape(doc, r, doc.class_of(r)?.as_str())))
+}
+
+fn shape_extent(size: Vec3, shape: Shape) -> Vec3 {
     let c = |x: f32| if 0.05 < x { x } else { 0.05 };
-    let s = glam::Vec3::new(c(sig.size.x), c(sig.size.y), c(sig.size.z));
-    match sig.kind {
-        1 if sig.mesh.is_none() => glam::Vec3::splat(s.min_element()),
-        2 if sig.mesh.is_none() => {
+    let s = Vec3::new(c(size.x), c(size.y), c(size.z));
+    match shape {
+        Shape::Ball => Vec3::splat(s.min_element()),
+        Shape::Cylinder => {
             let m = s.y.min(s.z);
             glam::Vec3::new(s.x, m, m)
         }
@@ -1469,16 +1484,66 @@ struct PartBody {
     buoy: BuoyPart,
 }
 
+/// Surface motion of an unpredicted (non-dynamic) collider in a prediction world.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UnpredictedSurface {
+    None,
+    /// Directly anchored conveyor: (linear_vel, angular_vel).
+    Anchored(Vec3, Vec3),
+    /// Unpredicted free support: (linear_vel, angular_vel, world_com).
+    Free(Vec3, Vec3, Vec3),
+}
+
+/// Snapshot of a single unpredicted collider's pose and surface velocity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnpredictedColliderState {
+    pub pose: rp::Pose,
+    pub surface: UnpredictedSurface,
+}
+
+/// A recorded change of one unpredicted collider during a single simulation frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnpredictedColliderDelta {
+    pub part: Ref,
+    pub before: UnpredictedColliderState,
+    pub after: UnpredictedColliderState,
+}
+
+/// Each collider outside the prediction subset shares its free assembly's
+/// world center of mass and velocities. Newly placed or moved proxies
+/// join the moving list until their next sample says they have stopped.
+#[derive(Default)]
+struct PredictionSurfaces {
+    eligible: HashSet<Ref>,
+    moving: HashMap<Ref, (Vec3, Vec3, Vec3)>, // linear, angular, world COM
+    /// First observed state of each unpredicted collider modified since the
+    /// last `take_unpredicted_changes` call (empty when nothing moves).
+    dirty_before: rustc_hash::FxHashMap<Ref, UnpredictedColliderState>,
+}
+
 type PublishedPose = ([u32; 3], [u32; 4], Option<[u32; 9]>);
 
 struct Assembly {
     body: rp::RigidBodyHandle,
     root: Ref,
     parts: Vec<Ref>,
+    /// Root-local box center and half diagonal for automatic ownership.
+    /// Recomputed with the solver's box, including when a joint moves.
+    ownership_center: Vec3,
+    ownership_radius: f32,
     /// Bit-exact body pose last published to the Document (invalidated on
     /// rebuild, teleport, or concurrent script edit). Avoids re-writing and
     /// re-comparing thousands of stationary parts held by the throttle.
     last_published: Option<PublishedPose>,
+}
+
+/// The root ranks candidate owners. Both corners of the assembly's
+/// world-space bounds must fit inside the candidate's simulation region.
+pub struct LooseAssembly {
+    pub root: Ref,
+    pub position: Vec3,
+    pub welded: bool,
+    pub bounds: (Vec3, Vec3),
 }
 
 /// The player's capsule (position = capsule centre).
@@ -1666,6 +1731,7 @@ pub struct Physics {
     /// `WorldRoot:StepPhysics(dt, parts)` subset filter: `Some(set)` simulates only
     /// assemblies containing at least one part in `set`, treating all others as anchored.
     step_filter: Option<HashSet<Ref>>,
+    prediction_surfaces: Option<Box<PredictionSurfaces>>,
     parts: rustc_hash::FxHashMap<Ref, PartBody>,
     asms: HashMap<u32, Assembly>,
     next_asm: u32,
@@ -1714,6 +1780,8 @@ pub struct Physics {
     stream_pause: Option<bool>,
     /// Bumped whenever a dynamic body is added or removed.
     dyn_version: u64,
+    /// Movement of loose assemblies only. Humanoid motion is tracked separately.
+    loose_motion: u64,
     /// RUSTUDIO_SOLVER=studio: the connector descriptions of the last frame and what
     /// each was read from (physics_joints.rs `studio_constraints`).
     pub(super) sj_cache: Option<joints::SjCache>,
@@ -1738,9 +1806,11 @@ pub struct Physics {
     /// The Humanoid's body box mover (no steps, no snapping: the floor
     /// rays and the hip spring do that, as in Studio).
     hum_controller: KinematicCharacterController,
-    /// Surface velocities on fixed parts: set by a script or retained when
-    /// a moving assembly was anchored. The pose itself remains stationary.
-    anchored_vel: HashMap<Ref, Vec3>,
+    /// Surface velocities (linear, angular) of fixed parts: a conveyor's
+    /// properties, a script's write, or the linear velocity a moving
+    /// assembly kept when it was anchored. The pose itself stays put; a
+    /// replicated conveyor moves a predicted body without moving its own pose.
+    anchored_vel: HashMap<Ref, (Vec3, Vec3)>,
     /// Velocities scripts gave parts the physics hasn't built yet (made
     /// this frame): applied once their body exists (frames left to wait).
     pending_vel: HashMap<Ref, (Vec3, u8)>,
@@ -1823,10 +1893,6 @@ pub struct Physics {
     /// RUSTUDIO_SOLVER=studio: the player's character and the client's own loose parts
     /// (physics_client_link.rs).
     pub(crate) link: client_link::Link,
-    /// The loose bodies the player's client owns besides its character
-    /// (SetNetworkOwner(player)), set by Play each frame: their client-side
-    /// CFrame writes move them here (`follow_client`).
-    pub client_owned: HashSet<rp::RigidBodyHandle>,
     /// RUSTUDIO_SOLVER=studio: the Studio solver port steps the bodies and
     /// rapier only finds the contacts (src/solver). None = rapier's pipeline.
     pub studio: Option<Box<crate::solver::StudioSolver>>,
@@ -2119,6 +2185,7 @@ impl Physics {
             root: None,
             journal: JournalSource::Readers { main: doc::Reader::Physics, joints: doc::Reader::SolverJoints },
             step_filter: None,
+            prediction_surfaces: None,
             hum_controller,
             anchored_vel: HashMap::default(),
             pending_vel: HashMap::default(),
@@ -2146,6 +2213,7 @@ impl Physics {
             owned_given: HashSet::default(),
             stream_pause: None,
             dyn_version: 0,
+            loose_motion: 0,
             sj_cache: None,
             joint_reads: Default::default(),
             follower_eps: (1e-5, 1e-9),
@@ -2188,7 +2256,6 @@ impl Physics {
             char_group: rustudio_core::collision_groups::DEFAULT.to_string(),
             hums: Default::default(),
             link: Default::default(),
-            client_owned: HashSet::default(),
             studio: (crate::solver::kind() != crate::solver::SolverKind::Rapier).then(|| Box::new(crate::solver::StudioSolver::new(crate::solver::kind()))),
             census: std::env::var_os("RUSTUDIO_SOLVER_STATS").is_some().then(Default::default),
             throttle: Default::default(),
@@ -2411,6 +2478,27 @@ impl Physics {
         groups: rustudio_core::collision_groups::Shared,
         filter: Option<HashSet<Ref>>,
     ) -> Self {
+        Self::filtered_world(doc, root, groups, filter, false)
+    }
+
+    /// A client's fixed-tick prediction world. Keep the Workspace terrain,
+    /// but give it its own cursor so neither Play nor StepPhysics misses edits.
+    pub fn new_prediction(
+        doc: &mut Document,
+        root: Ref,
+        groups: rustudio_core::collision_groups::Shared,
+        filter: HashSet<Ref>,
+    ) -> Self {
+        Self::filtered_world(doc, root, groups, Some(filter), true)
+    }
+
+    fn filtered_world(
+        doc: &mut Document,
+        root: Ref,
+        groups: rustudio_core::collision_groups::Shared,
+        filter: Option<HashSet<Ref>>,
+        prediction: bool,
+    ) -> Self {
         let is_workspace = doc.workspace() == Some(root);
         let gravity = doc
             .workspace()
@@ -2443,7 +2531,7 @@ impl Physics {
         let mut p = Physics {
             world: new_world(gravity),
             root: (!is_workspace).then_some(root),
-            journal: if is_workspace {
+            journal: if is_workspace && !prediction {
                 JournalSource::Readers {
                     main: doc::Reader::StepPhysics,
                     joints: doc::Reader::StepPhysicsJoints,
@@ -2452,6 +2540,7 @@ impl Physics {
                 JournalSource::Cursor { main: None, joints: None }
             },
             step_filter: filter,
+            prediction_surfaces: prediction.then(Box::default),
             hum_controller,
             anchored_vel: HashMap::default(),
             pending_vel: HashMap::default(),
@@ -2479,6 +2568,7 @@ impl Physics {
             stream_pause: None,
             external: HashSet::default(),
             dyn_version: 0,
+            loose_motion: 0,
             sj_cache: None,
             joint_reads: Default::default(),
             follower_eps: (1e-5, 1e-9),
@@ -2521,7 +2611,6 @@ impl Physics {
             char_group: rustudio_core::collision_groups::DEFAULT.to_string(),
             hums: Default::default(),
             link: Default::default(),
-            client_owned: HashSet::default(),
             studio: (crate::solver::kind() != crate::solver::SolverKind::Rapier)
                 .then(|| Box::new(crate::solver::StudioSolver::new(crate::solver::kind()))),
             census: std::env::var_os("RUSTUDIO_SOLVER_STATS").is_some().then(Default::default),
@@ -2649,12 +2738,16 @@ impl Physics {
         self.sj_cache = None;
         self.joint_reads.clear();
         self.link.new_world();
-        self.client_owned.clear();
         self.touch_pending.clear();
         self.union_offsets.clear();
         self.pushed_last.clear();
         self.lv_track.clear();
         self.parts.clear();
+        if let Some(s) = &mut self.prediction_surfaces {
+            s.eligible.clear();
+            s.moving.clear();
+            s.dirty_before.clear();
+        }
         self.asms.clear();
         self.dyn_version += 1;
         self.by_collider.clear();
@@ -2724,7 +2817,13 @@ impl Physics {
             self.world.broad_phase.adaptive_change_detection_margin = true;
             // Workspace.PhysicsSteppingMethod is authored in Studio. Default
             // and Adaptive keep three assembly rates, Fixed uses only 240 Hz.
-            sv.cfg.max_level = if enum_u32(doc.prop(ws, "PhysicsSteppingMethod")) == Some(1) {
+            // Fixed simulation (UseFixedSimulation / AuthorityMode Server) also
+            // forces fixed 240 Hz stepping so bodies never change adaptive level
+            // mid-frame or diverge across rollback/resimulation.
+            let fixed_stepping = self.fixed_step
+                || rustudio_core::authority::effective(doc).fixed_simulation
+                || enum_u32(doc.prop(ws, "PhysicsSteppingMethod")) == Some(1);
+            sv.cfg.max_level = if fixed_stepping {
                 1
             } else {
                 crate::solver::Config::default().max_level
@@ -2821,6 +2920,11 @@ impl Physics {
         let mut asms: Vec<u32> = Vec::new();
         for r in parts {
             let Some(pb) = self.parts.remove(r) else { continue };
+            if let Some(s) = &mut self.prediction_surfaces {
+                s.eligible.remove(r);
+                s.moving.remove(r);
+                s.dirty_before.remove(r);
+            }
             self.by_collider.remove(&pb.collider);
             self.union_offsets.remove(&pb.collider);
             if let Some(sv) = self.studio.as_mut() {
@@ -2839,6 +2943,9 @@ impl Physics {
             if let Some(a) = self.asms.remove(&id) {
                 debug_assert!(a.parts.iter().all(|p| !self.parts.contains_key(p)), "an assembly dropped in part");
                 self.dyn_version += 1;
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.remote.remove(&a.body);
+                }
                 self.world.remove_body(a.body);
             }
         }
@@ -2946,6 +3053,8 @@ impl Physics {
                     }
                     info.insert(*r, v);
                 }
+            } else if !self.anchored_vel.is_empty() {
+                self.anchored_vel.remove(r);
             }
         }
         if !self.anchored_vel.is_empty() {
@@ -3059,22 +3168,22 @@ impl Physics {
             .step_filter
             .as_ref()
             .is_some_and(|allowed| !group.iter().any(|r| allowed.contains(r)));
-        let anchored = filtered_out || held || group.iter().any(|r| info[r].1.anchored);
-        if anchored {
+        let grounded = held || group.iter().any(|r| info[r].1.anchored);
+        if filtered_out || grounded {
             // Anchored assembly: plain fixed colliders, never simulated.
             // Studio retains the last linear velocity on both the new root
             // and its welded parts. Only a real anchor causes this transition,
             // not a step filter, a remote owner or a weld to fixed scenery.
-            if !held && !filtered_out && !prev_vel.is_empty() {
-                let moving_anchor = group.iter().find_map(|r| {
+            // (applied after the members' conveyors are read, which it outranks)
+            let retained = if !held && !filtered_out && !prev_vel.is_empty() {
+                group.iter().find_map(|r| {
                     let &(v, _) = prev_vel.get(r)?;
                     (v != Vec3::ZERO && v.is_finite() && matches!(doc.prop(*r, "Anchored"), Some(Variant::Bool(true))))
                         .then_some(v)
-                });
-                if let Some(v) = moving_anchor {
-                    self.anchored_vel.extend(group.iter().map(|&member| (member, v)));
-                }
-            }
+                })
+            } else {
+                None
+            };
             for r in group {
                 let (xf, sig) = &info[r];
                 let (b, offset, pending) = collider(sig);
@@ -3112,6 +3221,24 @@ impl Physics {
                         buoy: BuoyPart::NONE,
                     },
                 );
+                if sig.anchored {
+                    self.read_conveyor(doc, *r, c, false);
+                } else {
+                    // An unanchored part can stay fixed in a filtered world.
+                    self.anchored_vel.remove(r);
+                    if !grounded {
+                        if let Some(s) = &mut self.prediction_surfaces {
+                            s.eligible.insert(*r);
+                            self.read_conveyor(doc, *r, c, false);
+                        }
+                    }
+                }
+            }
+            if let Some(v) = retained {
+                for &member in group {
+                    let w = self.anchored_vel.get(&member).map_or(Vec3::ZERO, |m| m.1);
+                    self.anchored_vel.insert(member, (v, w));
+                }
             }
             return;
         }
@@ -3155,7 +3282,7 @@ impl Physics {
                     if init_ang == Vec3::ZERO && w.is_finite() {
                         init_ang = *w;
                     }
-                } else if let Some(v) = anch.filter(|v| v.is_finite() && *v != Vec3::ZERO) {
+                } else if let Some(v) = anch.map(|(v, _)| v).filter(|v| v.is_finite() && *v != Vec3::ZERO) {
                     init_lin = v;
                 } else if let Some(v) = vec3_of(doc.prop(r, "AssemblyLinearVelocity"))
                     .or_else(|| vec3_of(doc.prop(r, "Velocity")))
@@ -3284,8 +3411,7 @@ impl Physics {
         if let Some(b) = self.world.bodies.get_mut(body) {
             b.recompute_mass_properties_from_colliders(&self.world.colliders);
         }
-        if let Some(sv) = self.studio.as_mut() {
-            sv.note_mass(body, studio_mass);
+        let (ownership_center, ownership_radius) = {
             // The slot-0 box (STEP §3.4 [S2]: Studio): the
             // union of the parts' boxes ±s/2 (Studio: s = Studio of the clamped
             // Size), each turned into the root part's frame (|R|·e + c), Massless parts
@@ -3306,18 +3432,24 @@ impl Physics {
                 lo = lo.min(t - e);
                 hi = hi.max(t + e);
             }
-            sv.note_box(body, lo, hi);
             // Studio: a one-part assembly r = 0.5·|s| (centre 0), else 0.5·|max − min| of
             // the union (×0.5 = .rdata Studio), stored at Studio.
             let rlen = if group.len() == 1 { 0.5 * studio_extent(&info[&group[0]].1).length() } else { 0.5 * (hi - lo).length() };
-            sv.note_char_len(body, rlen);
-        }
+            if let Some(sv) = self.studio.as_mut() {
+                sv.note_mass(body, studio_mass);
+                sv.note_box(body, lo, hi);
+                sv.note_char_len(body, rlen);
+            }
+            ((lo + hi) * 0.5, rlen)
+        };
         self.asms.insert(
             id,
             Assembly {
                 body,
                 root,
                 parts: group.to_vec(),
+                ownership_center,
+                ownership_radius,
                 last_published: None,
             },
         );
@@ -3343,6 +3475,19 @@ impl Physics {
     /// journal read that comes back All (the client's start-up flood)
     /// compares every part instead of dropping the batch.
     pub fn follow_client(&mut self, server: &Document, client: &mut Document, c2s: &rustudio_core::RefMap) {
+        self.follow_client_input(server, client, c2s, true, |_| false);
+    }
+
+    /// Each client can drive only its own loose assemblies. Local changes
+    /// to static scenery affect queries only in single-client Play.
+    pub fn follow_client_input(
+        &mut self,
+        server: &Document,
+        client: &mut Document,
+        c2s: &rustudio_core::RefMap,
+        local_scenery: bool,
+        owns: impl Fn(Ref) -> bool,
+    ) {
         let _b = rustudio_core::bench::scope("ps_follow_client");
         let cframe = ustr("CFrame");
         let size = ustr("Size");
@@ -3362,13 +3507,13 @@ impl Physics {
         }
         // RUSTUDIO_SOLVER=studio: replicated parts the client took out of its Workspace
         // (physics_client_link.rs).
-        if self.studio.is_some() && !client_link::off() && (all || !trees.is_empty()) {
+        if local_scenery && self.studio.is_some() && !client_link::off() && (all || !trees.is_empty()) {
             let _l = rustudio_core::bench::scope("ps_link_trees");
             self.link_note_trees(server, client, c2s, &trees, all);
         }
         // RUSTUDIO_SOLVER=studio: CanCollide the client changed on a replicated part
         // (physics_client_link.rs `nocollide`).
-        if self.studio.is_some() && !client_link::off() {
+        if local_scenery && self.studio.is_some() && !client_link::off() {
             if all {
                 self.link.nocollide.clear();
             }
@@ -3391,19 +3536,18 @@ impl Physics {
             if self.server_moved.contains(&s) && override_size.is_none() {
                 continue;
             }
-            // A loose assembly this player owns (`client_owned`): the owning client is
+            // A loose assembly this player owns: the owning client is
             // its simulation in Studio, so a client script's CFrame write moves it for
             // everyone (probe T23_kickcf) — here, its body in the one world.
             // Only follow the assembly's root part (whose local pose in the body is
             // identity, and which `carry_assembly` always moves on any part.CFrame
             // write), so client-local joint offset animations like `WheelWeld.C0`
             // on a non-root wheel do not teleport the entire vehicle body.
-            if self.in_bodies(s, &self.client_owned) {
-                let is_root = self.parts.get(&s).is_some_and(|pb| {
-                    pb.local.translation.length_squared() < 1e-8
-                        && pb.local.rotation.w.abs() > 1.0 - 1e-6
-                });
-                if is_root && seen.insert(c) {
+            let Some(part) = self.parts.get(&s) else { continue };
+            if let Some(id) = part.asm {
+                if self.asms.get(&id).is_some_and(|a| a.root == s && a.parts.iter().copied().any(&owns))
+                    && seen.insert(c)
+                {
                     if let (Some((cx, _)), Some((sx, _))) = (part_pose_size(client, c, cframe, size), part_pose_size(server, s, cframe, size)) {
                         let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-3;
                         if !(near(cx.pos, sx.pos) && cx.rot.abs_diff_eq(sx.rot, 1e-4)) {
@@ -3413,7 +3557,7 @@ impl Physics {
                 }
                 continue;
             }
-            if !self.parts.get(&s).is_some_and(|pb| pb.asm.is_none()) {
+            if !local_scenery {
                 continue;
             }
             // (each part's instance looked up once, for the comparison in
@@ -3502,7 +3646,7 @@ impl Physics {
                 // A WorldModel's cursor can fall behind when other readers drain
                 // the journal between frames; preserve dynamic velocities across
                 // the rebuild so repeated StepPhysics calls keep momentum.
-                let saved_vel: Vec<(Ref, Vec3, Vec3)> = if self.root.is_some() {
+                let saved_vel: Vec<(Ref, Vec3, Vec3)> = if matches!(self.journal, JournalSource::Cursor { .. }) {
                     self.asms
                         .values()
                         .filter_map(|a| {
@@ -3605,6 +3749,11 @@ impl Physics {
                             moved.push(r);
                         }
                         continue;
+                    }
+                    if matches!(name.as_str(), "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity") {
+                        if let Some(p) = self.parts.get(&r).filter(|p| p.asm.is_none()) {
+                            self.read_conveyor(doc, r, p.collider, true);
+                        }
                     }
                     if matches!(name.as_str(), "C0" | "C1" | "Transform" | "CurrentAngle")
                         && self.joints.contains_key(&r)
@@ -3785,7 +3934,9 @@ impl Physics {
                 };
                 let forward = u == p0;
                 let v = if forward { p1 } else { p0 };
-                if new_local.contains_key(&v) {
+                if new_local.contains_key(&v) || self.adj.get(&v).is_some_and(|links| {
+                    rustudio_core::body::redundant_manual_weld(doc, j, v, links, |p| new_local.contains_key(&p))
+                }) {
                     continue;
                 }
                 let Some(v_old) = self
@@ -3848,7 +3999,7 @@ impl Physics {
             b.recompute_mass_properties_from_colliders(&self.world.colliders);
             b.wake_up(true);
         }
-        if let Some(sv) = self.studio.as_mut() {
+        {
             let (mut lo, mut hi) = (
                 glam::Vec3::splat(f32::INFINITY),
                 glam::Vec3::splat(f32::NEG_INFINITY),
@@ -3872,14 +4023,21 @@ impl Physics {
                 hi = hi.max(t + e);
             }
             if lo.x.is_finite() {
-                sv.note_box(body, lo, hi);
                 let rlen = if parts.len() == 1 {
                     part_sig(doc, parts[0])
                         .map_or(0.5 * (hi - lo).length(), |(_, s)| 0.5 * studio_extent(&s).length())
                 } else {
                     0.5 * (hi - lo).length()
                 };
-                sv.note_char_len(body, rlen);
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.note_box(body, lo, hi);
+                    sv.note_char_len(body, rlen);
+                }
+                if let Some(a) = self.asms.get_mut(&asm_id) {
+                    a.ownership_center = (lo + hi) * 0.5;
+                    a.ownership_radius = rlen;
+                    self.loose_motion += 1;
+                }
             }
         }
     }
@@ -5322,18 +5480,27 @@ impl Physics {
                 // ~850 far-off NPC limbs by 0.0001–0.03 studs every frame.
                 // Compared against the collider itself, so a slow real move
                 // still lands once it passes the tolerance.
-                let shape_offset = self.shape_offset(pb.collider);
+                let collider = pb.collider;
+                let shape_offset = self.shape_offset(collider);
                 let (ep, er) = self.follower_eps;
-                if let Some(c) = self.world.colliders.get(pb.collider) {
+                if let Some(c) = self.world.colliders.get(collider) {
                     let want = target * shape_offset;
                     let cur = *c.position();
                     let same = cur == want
                         || ((cur.translation - want.translation).length_squared() < ep * ep
                             && cur.rotation.dot(want.rotation).abs() > 1.0 - er);
                     if !same {
-                        self.world.colliders.get_mut(pb.collider).unwrap().set_position(want);
+                        if self.prediction_surfaces.is_some() {
+                            self.note_unpredicted_before(r);
+                        }
+                        self.world.colliders.get_mut(collider).unwrap().set_position(want);
+                        if let Some(s) = &mut self.prediction_surfaces {
+                            if s.eligible.contains(&r) {
+                                s.moving.entry(r).or_default();
+                            }
+                        }
                         if let Some(sv) = self.studio.as_mut() {
-                            sv.support_changed(pb.collider);
+                            sv.support_changed(collider);
                         }
                     }
                 }
@@ -5348,6 +5515,7 @@ impl Physics {
                     if (cur.pos - want.pos).length() > 1e-4 || !cur.rot.abs_diff_eq(want.rot, 1e-4)
                     {
                         self.world.bodies.get_mut(body).unwrap().set_position(body_pose, true);
+                        self.loose_motion += 1;
                         if let Some(a) = asm_id.and_then(|id| self.asms.get_mut(&id)) {
                             a.last_published = None;
                         }
@@ -5382,9 +5550,14 @@ impl Physics {
         self.asms.get(&id).map(|a| a.body)
     }
 
-    /// Harness (--solver-ticks RUSTUDIO_SOLVER_REPLAY): puts a part's body exactly at
-    /// a recorded pose and velocity (no teleport tolerance).
+    /// Harness (--solver-ticks RUSTUDIO_SOLVER_REPLAY).
     pub fn harness_set_state(&mut self, r: Ref, xf: &Xform, v: Vec3, w: Vec3) {
+        self.restore_part_state(r, xf, v, w);
+    }
+
+    /// Restore a loose assembly's recorded pose and motion without the
+    /// normal document sync's teleport tolerance.
+    pub fn restore_part_state(&mut self, r: Ref, xf: &Xform, v: Vec3, w: Vec3) {
         let Some(pb) = self.parts.get(&r) else { return };
         let Some(a) = pb.asm.and_then(|id| self.asms.get(&id)) else { return };
         let body_pose = pose(xf) * pb.local.inverse();
@@ -5392,6 +5565,244 @@ impl Physics {
             b.set_position(body_pose, true);
             b.set_linvel(rv(v), true);
             b.set_angvel(rv(w), true);
+        }
+    }
+
+    /// Reset transient solver contact/joint warm-start and body sleep state
+    /// on rollback so stale post-rollback impulses do not contaminate replayed ticks.
+    pub fn reset_rollback_solver_state(&mut self) {
+        if let Some(sv) = self.studio.as_mut() {
+            sv.reset_rollback_state();
+        }
+    }
+
+    /// Snapshot the current pose and surface motion of an unpredicted collider.
+    pub fn unpredicted_collider_state(&self, r: Ref) -> Option<UnpredictedColliderState> {
+        let pb = self.parts.get(&r).filter(|p| p.asm.is_none())?;
+        let pose = *self.world.colliders.get(pb.collider)?.position();
+        let surface = if let Some(&(v, w)) = self.anchored_vel.get(&r) {
+            UnpredictedSurface::Anchored(v, w)
+        } else if let Some(&(v, w, com)) = self.prediction_surfaces.as_ref().and_then(|s| s.moving.get(&r)) {
+            UnpredictedSurface::Free(v, w, com)
+        } else {
+            UnpredictedSurface::None
+        };
+        Some(UnpredictedColliderState { pose, surface })
+    }
+
+    fn note_unpredicted_before(&mut self, r: Ref) {
+        if self.prediction_surfaces.as_ref().is_none_or(|s| s.dirty_before.contains_key(&r)) {
+            return;
+        }
+        if let Some(state) = self.unpredicted_collider_state(r) {
+            if let Some(s) = &mut self.prediction_surfaces {
+                s.dirty_before.insert(r, state);
+            }
+        }
+    }
+
+    /// Drain all unpredicted collider pose/velocity changes recorded since the
+    /// previous call. Returns an empty `Vec` without allocating when nothing moved.
+    pub fn take_unpredicted_changes(&mut self) -> Vec<UnpredictedColliderDelta> {
+        let Some(s) = &mut self.prediction_surfaces else {
+            return Vec::new();
+        };
+        if s.dirty_before.is_empty() {
+            return Vec::new();
+        }
+        let dirty = std::mem::take(&mut s.dirty_before);
+        let mut out = Vec::with_capacity(dirty.len());
+        for (part, before) in dirty {
+            if let Some(after) = self.unpredicted_collider_state(part) {
+                if before != after {
+                    out.push(UnpredictedColliderDelta { part, before, after });
+                }
+            }
+        }
+        out
+    }
+
+    /// Discard pending unpredicted collider change marks (used after rollback
+    /// replay restores current poses).
+    pub fn clear_unpredicted_changes(&mut self) {
+        if let Some(s) = &mut self.prediction_surfaces {
+            s.dirty_before.clear();
+        }
+    }
+
+    /// Re-seed pending `before` states for post-replicate changes so the next
+    /// live frame records them in the rollback history buffer.
+    pub fn seed_unpredicted_before(&mut self, deltas: &[UnpredictedColliderDelta]) {
+        let Some(s) = &mut self.prediction_surfaces else { return };
+        for d in deltas {
+            s.dirty_before.entry(d.part).or_insert(d.before);
+        }
+    }
+
+    /// Temporarily restore an unpredicted collider's historical (or saved current)
+    /// pose and surface velocity without recording it as a new live change.
+    pub fn apply_unpredicted_collider_state(&mut self, r: Ref, state: UnpredictedColliderState) {
+        let Some(pb) = self.parts.get(&r).filter(|p| p.asm.is_none()) else {
+            return;
+        };
+        let collider = pb.collider;
+        let mut changed = false;
+        if let Some(c) = self.world.colliders.get_mut(collider) {
+            if *c.position() != state.pose {
+                c.set_position(state.pose);
+                let aabb = c.compute_broad_phase_aabb(&self.world.integration_parameters, &self.world.bodies);
+                self.world.broad_phase.set_aabb(&self.world.integration_parameters, collider, aabb);
+                changed = true;
+            }
+        }
+        match state.surface {
+            UnpredictedSurface::None => {
+                changed |= self.anchored_vel.remove(&r).is_some();
+                if let Some(s) = &mut self.prediction_surfaces {
+                    changed |= s.moving.remove(&r).is_some();
+                }
+            }
+            UnpredictedSurface::Anchored(v, w) => {
+                changed |= self.anchored_vel.insert(r, (v, w)) != Some((v, w));
+                if let Some(s) = &mut self.prediction_surfaces {
+                    changed |= s.moving.remove(&r).is_some();
+                }
+            }
+            UnpredictedSurface::Free(v, w, com) => {
+                changed |= self.anchored_vel.remove(&r).is_some();
+                if let Some(s) = &mut self.prediction_surfaces {
+                    changed |= s.moving.insert(r, (v, w, com)) != Some((v, w, com));
+                }
+            }
+        }
+        if changed {
+            if let Some(sv) = self.studio.as_mut() {
+                sv.support_changed(collider);
+            }
+        }
+    }
+
+    /// Each contact uses the common assembly center, including when a
+    /// rotating member's collider is offset from it.
+    pub fn refresh_server_surfaces(&mut self, server: &Physics, c2s: &rustudio_core::RefMap) {
+        self.refresh_prediction_surfaces(|r| {
+            let body = server.world.bodies.get(server.body_of(*c2s.get(&r)?)?)?;
+            body.is_dynamic_or_kinematic().then(|| (gv(body.linvel()), gv(body.angvel()), gv(body.center_of_mass())))
+        });
+    }
+
+    /// Refresh only moving or changed nonpredicted surfaces.
+    fn refresh_prediction_surfaces(&mut self, motion: impl Fn(Ref) -> Option<(Vec3, Vec3, Vec3)>) {
+        let Some(s) = &mut self.prediction_surfaces else { return };
+        if s.moving.is_empty() {
+            return;
+        }
+        s.moving.retain(|&r, prior| {
+            let old = *prior;
+            if let Some(next) = motion(r).filter(|(v, w, com)| v.is_finite() && w.is_finite() && com.is_finite()) {
+                if *prior != next {
+                    *prior = next;
+                    if let (Some(sv), Some(p)) = (&mut self.studio, self.parts.get(&r)) {
+                        sv.support_changed(p.collider);
+                    }
+                }
+            }
+            let keep = prior.0 != Vec3::ZERO || prior.1 != Vec3::ZERO;
+            if (*prior != old || !keep) && !s.dirty_before.contains_key(&r) {
+                if let Some(pb) = self.parts.get(&r).filter(|p| p.asm.is_none()) {
+                    if let Some(co) = self.world.colliders.get(pb.collider) {
+                        let surface = if let Some(&(v, w)) = self.anchored_vel.get(&r) {
+                            UnpredictedSurface::Anchored(v, w)
+                        } else {
+                            UnpredictedSurface::Free(old.0, old.1, old.2)
+                        };
+                        s.dirty_before.insert(r, UnpredictedColliderState { pose: *co.position(), surface });
+                    }
+                }
+            }
+            keep
+        });
+    }
+
+    /// The guest mirror omits stopped bodies and zero spins. Read its shared
+    /// angular state once per live frame, only when there is a moving surface.
+    pub fn refresh_guest_surfaces(&mut self, doc: u64, velocities: &HashMap<Ref, Vec3>) {
+        if self.prediction_surfaces.as_ref().is_none_or(|s| s.moving.is_empty()) {
+            return;
+        }
+        let mut refresh = |stats: Option<&live::Stats>| {
+            self.refresh_prediction_surfaces(|r| {
+                let v = velocities.get(&r).copied().unwrap_or_default();
+                let (w, com) = stats.and_then(|s| s.spin.get(&r)).copied().unwrap_or_default();
+                Some((v, w, com))
+            });
+        };
+        if live::with_stats(doc, |s| refresh(Some(s))).is_none() {
+            refresh(None);
+        }
+    }
+
+    /// A replica gets property marks but no server-side velocity request.
+    fn read_conveyor(&mut self, doc: &Document, r: Ref, collider: rp::ColliderHandle, wake: bool) {
+        let Some(i) = doc.dom.get_by_ref(r) else { return };
+        let get = |k| i.properties.get(&k);
+        let vector = |key, legacy| {
+            vec3_of(get(key).or_else(|| get(legacy)).cloned()).filter(|v| v.is_finite()).unwrap_or(Vec3::ZERO)
+        };
+        let v = vector(rustudio_core::ukey!("AssemblyLinearVelocity"), rustudio_core::ukey!("Velocity"));
+        let w = vector(rustudio_core::ukey!("AssemblyAngularVelocity"), rustudio_core::ukey!("RotVelocity"));
+        if matches!(get(rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true))) {
+            self.set_conveyor(r, (v, w), wake.then_some(collider));
+        } else if let Some(s) = &mut self.prediction_surfaces {
+            if s.eligible.contains(&r) {
+                if self.adj.get(&r).is_some_and(|links| !links.is_empty()) {
+                    // A member's saved properties cannot supply the assembly COM.
+                    // Retain the previous sample until the next live refresh.
+                    s.moving.entry(r).or_default();
+                    return;
+                }
+                let com = self.world.colliders.get(collider).map_or(Vec3::ZERO, |c| gv(c.position().translation));
+                let old = s.moving.get(&r).copied();
+                if old != Some((v, w, com)) {
+                    if wake && !s.dirty_before.contains_key(&r) {
+                        if let Some(co) = self.world.colliders.get(collider) {
+                            let surface = match old {
+                                Some((ov, ow, ocom)) => UnpredictedSurface::Free(ov, ow, ocom),
+                                None => UnpredictedSurface::None,
+                            };
+                            s.dirty_before.insert(r, UnpredictedColliderState { pose: *co.position(), surface });
+                        }
+                    }
+                    s.moving.insert(r, (v, w, com));
+                    if wake {
+                        if let Some(sv) = &mut self.studio {
+                            sv.support_changed(collider);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_conveyor(&mut self, r: Ref, motion: (Vec3, Vec3), wake: Option<rp::ColliderHandle>) {
+        let will_change = if motion == (Vec3::ZERO, Vec3::ZERO) {
+            self.anchored_vel.contains_key(&r)
+        } else {
+            self.anchored_vel.get(&r) != Some(&motion)
+        };
+        if !will_change {
+            return;
+        }
+        if wake.is_some() && self.prediction_surfaces.is_some() {
+            self.note_unpredicted_before(r);
+        }
+        if motion == (Vec3::ZERO, Vec3::ZERO) {
+            self.anchored_vel.remove(&r);
+        } else {
+            self.anchored_vel.insert(r, motion);
+        }
+        if let (Some(sv), Some(c)) = (&mut self.studio, wake) {
+            sv.support_changed(c);
         }
     }
 
@@ -5404,15 +5815,26 @@ impl Physics {
         if let Some(body) = self.body_of(r) {
             if let Some(b) = self.world.bodies.get_mut(body) {
                 if b.is_dynamic() {
+                    let launch = v != Vec3::ZERO && gv(b.linvel()) == Vec3::ZERO;
                     b.set_linvel(rv(v), true);
+                    // SLEEP §7.2. Clearing Rapier's sleeping flag alone
+                    // misses a launch on the last tick of an idle history.
+                    if launch {
+                        self.reset_motion_history(body);
+                    }
                     return;
                 }
             }
         }
-        // A script can override (or clear) the retained assembly velocity.
-        // Don't walk a fixed map through joints between independent anchors.
+        // Anchored: kept for what stands on it (a conveyor). A script can
+        // override (or clear) the retained assembly velocity; don't walk a
+        // fixed map through joints between independent anchors.
+        let set = |p: &mut Self, part: Ref| {
+            let w = p.anchored_vel.get(&part).map_or(Vec3::ZERO, |m| m.1);
+            p.set_conveyor(part, (v, w), p.parts.get(&part).map(|pb| pb.collider));
+        };
         if self.adj.get(&r).is_none_or(Vec::is_empty) {
-            self.anchored_vel.insert(r, v);
+            set(self, r);
             return;
         }
         let mut seen = HashSet::default();
@@ -5424,24 +5846,124 @@ impl Physics {
                 continue;
             }
             found_root |= pb.fixed_root;
-            self.anchored_vel.insert(part, v);
+            set(self, part);
             pending.extend(self.neighbours(part));
         }
     }
 
-    /// The loose bodies the given assembly roots are in (the parts a player owns:
-    /// SetNetworkOwner(player) on their roots).
-    pub fn owned_bodies(&self, roots: &[Ref]) -> HashSet<rp::RigidBodyHandle> {
-        roots
-            .iter()
-            .filter_map(|r| self.body_of(*r))
-            .filter(|b| self.world.bodies.get(*b).is_some_and(|b| b.is_dynamic()))
-            .collect()
+    /// The guest mirror supplies ClientSim's neighbouring colliders. It
+    /// follows replication but must never integrate the same bodies.
+    pub fn sync_guest_colliders(&mut self, mirror: &mut Document) {
+        self.sync(mirror);
+        self.sync_terrain_colliders();
+        self.world.detect_collisions(&(), &());
     }
 
-    /// Whether part `r` moves with one of `bodies`.
-    pub fn in_bodies(&self, r: Ref, bodies: &HashSet<rp::RigidBodyHandle>) -> bool {
-        !bodies.is_empty() && self.parts.contains_key(&r) && self.body_of(r).is_some_and(|b| bodies.contains(&b))
+    /// A grant is valid for one body lifetime. Rebuilding a body clears
+    /// the hold. An old peer releasing it after handoff cannot unfreeze
+    /// the next peer's grant.
+    pub fn hold_remote(&mut self, part: Ref, player: Ref) -> bool {
+        let Some(body) = self.body_of(part) else { return false };
+        let Some(sv) = self.studio.as_mut() else { return false };
+        sv.remote.insert(body, player);
+        true
+    }
+
+    pub fn remote_held(&self, part: Ref, player: Ref) -> bool {
+        self.body_of(part).and_then(|body| self.studio.as_ref()?.remote.get(&body)) == Some(&player)
+    }
+
+    pub fn release_remote(&mut self, part: Ref, player: Ref) {
+        let Some(body) = self.body_of(part) else { return };
+        if let Some(sv) = self.studio.as_mut() {
+            if sv.remote.get(&body) == Some(&player) {
+                sv.remote.remove(&body);
+                // Frozen ticks skip sleep history. A body already awake can
+                // return with the old idle countdown exhausted, so the usual
+                // property wake alone would let it sleep on its first solve.
+                self.reset_motion_history(body);
+                self.wake_part(part);
+            }
+        }
+    }
+
+    fn reset_motion_history(&mut self, body: rp::RigidBodyHandle) {
+        let Some(sv) = self.studio.as_mut() else { return };
+        let (idx, generation) = body.into_raw_parts();
+        if let Some(p) = sv.bodies.persist.get_mut(idx as usize).filter(|p| p.live && p.generation == generation) {
+            if let Some(b) = self.world.bodies.get(body) {
+                p.sleep.wake_reset(gv(b.linvel()), gv(b.angvel()));
+            }
+        }
+    }
+
+    pub fn loose_revision(&self) -> (u64, u64) {
+        (self.dyn_version, self.loose_motion)
+    }
+
+    pub fn has_loose_assemblies(&self) -> bool {
+        !self.asms.is_empty()
+    }
+
+    /// Root, root-local box center and half diagonal of this part's rigid
+    /// assembly. A focus may be any member, even a non-root welded part.
+    pub fn ownership_geometry(&self, part: Ref) -> Option<(Ref, Vec3, f32)> {
+        let a = self.asms.get(&self.parts.get(&part)?.asm?)?;
+        Some((a.root, a.ownership_center, a.ownership_radius))
+    }
+
+    /// Static scenery and character bodies live elsewhere.
+    pub fn loose_assemblies(&self) -> impl Iterator<Item = LooseAssembly> + '_ {
+        self.asms.values().filter_map(|a| self.loose_state(a))
+    }
+
+    /// Avoid reading the document's joint journal for plain loose parts.
+    pub fn has_mechanism_candidates(&self) -> bool {
+        !self.joint_cons.is_empty() || !self.ropes.is_empty() || !self.movers.is_empty()
+    }
+
+    pub fn loose_assembly(&self, part: Ref) -> Option<LooseAssembly> {
+        self.loose_state(self.asms.get(&self.parts.get(&part)?.asm?)?)
+    }
+
+    fn loose_state(&self, a: &Assembly) -> Option<LooseAssembly> {
+        let body = self.world.bodies.get(a.body)?;
+        if !body.is_dynamic() || self.dead_parts.contains(&a.root) {
+            return None;
+        }
+        let position = gv(body.translation());
+        let welded = a.parts.len() > 1;
+        // Studio 0.750: a cube about the transformed
+        // center. Its half width is independent of body orientation.
+        let center = if welded {
+            position + gv(body.position().rotation * rv(a.ownership_center))
+        } else {
+            position
+        };
+        let extent = Vec3::splat(a.ownership_radius);
+        Some(LooseAssembly {
+            root: a.root,
+            position,
+            welded,
+            bounds: (center - extent, center + extent),
+        })
+    }
+
+    /// Only the assembly root drives the body's pose. Limb-local joint
+    /// offsets must never teleport the whole assembly.
+    pub fn set_loose_root_pose(&mut self, r: Ref, xf: &Xform) {
+        if self.parts.get(&r).and_then(|p| p.asm).and_then(|id| self.asms.get(&id))
+            .is_some_and(|a| a.root == r)
+        {
+            self.teleport(r, xf);
+        }
+    }
+
+    /// A script can address any welded member. Its graph's choice of root
+    /// can differ from the solver's for parts with equal root priority.
+    pub fn loose_members(&self, part: Ref) -> Option<&[Ref]> {
+        let id = self.parts.get(&part)?.asm?;
+        Some(&self.asms.get(&id)?.parts)
     }
 
     /// AssemblyAngularVelocity written (`add` = false) or changed by `w` (an angular
@@ -5450,10 +5972,15 @@ impl Physics {
         if !w.is_finite() {
             return;
         }
-        if let Some(b) = self.body_of(r).and_then(|body| self.world.bodies.get_mut(body)) {
+        let Some(body) = self.body_of(r) else { return };
+        if let Some(b) = self.world.bodies.get_mut(body) {
             if b.is_dynamic() {
-                let w = if add { gv(b.angvel()) + w } else { w };
+                let old = gv(b.angvel());
+                let w = if add { old + w } else { w };
                 b.set_angvel(rv(w), true);
+                if old == Vec3::ZERO && w != Vec3::ZERO {
+                    self.reset_motion_history(body);
+                }
             }
         }
     }
@@ -5556,10 +6083,30 @@ impl Physics {
         }
     }
 
-    /// Linear velocities exposed to scripts, including anchored conveyors.
+    /// Visit every member of the dynamic assemblies, including zero
+    /// velocities. A stopped predicted body must override the server mirror.
+    pub fn visit_motion(&self, mut visit: impl FnMut(Ref, Vec3, Vec3, Vec3)) {
+        for a in self.asms.values() {
+            let Some(b) = self.world.bodies.get(a.body) else { continue };
+            let (v, w, com) = (gv(b.linvel()), gv(b.angvel()), gv(b.center_of_mass()));
+            for &r in &a.parts {
+                visit(r, v, w, com);
+            }
+        }
+        for h in self.hums.by_model.values() {
+            let Some(b) = self.world.bodies.get(h.body) else { continue };
+            let (v, w, com) = (gv(b.linvel()), gv(b.angvel()), gv(b.center_of_mass()));
+            for part in &h.parts {
+                visit(part.part, v, w, com);
+            }
+        }
+    }
+
+    /// Linear velocities exposed to scripts: the parts on moving assemblies,
+    /// and anchored parts' surface velocities (conveyors, retained ones).
     pub fn velocities(&self) -> rustc_hash::FxHashMap<Ref, Vec3> {
         let mut out = HashMap::default();
-        for (&r, &v) in &self.anchored_vel {
+        for (&r, &(v, _)) in &self.anchored_vel {
             if v != Vec3::ZERO && self.parts.get(&r).is_some_and(|p| p.asm.is_none()) {
                 out.insert(r, v);
             }
@@ -5661,9 +6208,15 @@ impl Physics {
     }
 
     /// Fixed simulation: every `step` / `start_frame` is a whole simulation
-    /// frame of exactly dt × PHYSICS_HZ world ticks (4 at 1/60 s).
+    /// frame of exactly dt × PHYSICS_HZ world ticks (4 at 1/60 s), with
+    /// adaptive timestepping disabled (fixed 240 Hz, `max_level = 1`).
     pub fn set_fixed_step(&mut self, on: bool) {
         self.fixed_step = on;
+        if on {
+            if let Some(sv) = self.studio.as_mut() {
+                sv.cfg.max_level = 1;
+            }
+        }
     }
 
     pub fn sync_gravity(&mut self, doc: &Document) {
@@ -5965,7 +6518,9 @@ impl Physics {
             let external = self.studio.as_ref().map_or(0, |sv| sv.external_touching());
             rustudio_core::bench::perf::set_contacts(doc.id, self.world.narrow_phase.contact_pairs().filter(|p| p.has_any_active_contact()).count() + external);
         }
-        self.mover_events(doc);
+        if !self.is_prediction() {
+            self.mover_events(doc);
+        }
         self.publish_live(doc.id);
         let events: Vec<_> =
             std::mem::take(&mut *self.collector.0.lock().unwrap_or_else(|e| e.into_inner()));
@@ -6114,6 +6669,7 @@ impl Physics {
         // interpolated shown_pose would be read back as a script teleport on
         // the next sync).
         if !out.moved.is_empty() {
+            self.loose_motion += 1;
             if let doc::Marks::Some(rest) = self.journal.take_main(doc) {
                 let published: Option<rustc_hash::FxHashSet<Ref>> = (!edits.is_empty())
                     .then(|| out.moved.iter().map(|(r, _)| *r).collect());
@@ -6162,6 +6718,27 @@ impl Physics {
         // (its ticks may span two batches).
         let ticks_before = self.steps;
         self.update_stream_paused();
+        // Direct anchors and filtered supports have no dynamic body. Their
+        // poses and velocities can change between batches (sync or a script
+        // write), never in the substeps or the environment catch-up below.
+        if self.accum > due || self.env_owed != 0 {
+            if let Some(sv) = &mut self.studio {
+                sv.anchored_vel.clear();
+                if let Some(s) = &self.prediction_surfaces {
+                    for (r, &motion) in &s.moving {
+                        if let Some(p) = self.parts.get(r) {
+                            sv.anchored_vel.insert(p.collider, motion);
+                        }
+                    }
+                }
+                for (r, &(v, w)) in &self.anchored_vel {
+                    let Some(p) = self.parts.get(r).filter(|p| p.asm.is_none()) else { continue };
+                    if let Some(co) = self.world.colliders.get(p.collider) {
+                        sv.anchored_vel.insert(p.collider, (v, w, gv(co.position().translation)));
+                    }
+                }
+            }
+        }
         for _ in 0..max_steps {
             if self.accum <= due {
                 break;
@@ -6361,16 +6938,6 @@ impl Physics {
             sv.joint_instances.clear();
             for (r, l) in &self.live_joints {
                 sv.joint_instances.insert(l.handle(), *r);
-            }
-            // Anchored parts' script velocities (conveyors): the non-sim record of
-            // their contacts (solver/step.rs, STEP §7a).
-            sv.anchored_vel.clear();
-            for (r, v) in &self.anchored_vel {
-                if let Some(c) = self.parts.get(r).map(|p| p.collider) {
-                    if let Some(co) = world.colliders.get(c) {
-                        sv.anchored_vel.insert(c, (*v, Vec3::ZERO, gv(co.position().translation)));
-                    }
-                }
             }
             let g = gv(world.gravity);
             let ((), work) = rustudio_core::bench::measure(|| sv.step(world, g, hooks, collector));
@@ -6697,9 +7264,23 @@ impl Physics {
 /// it and the floor rays lift the character over it), and how
 /// far the root sits above `CharBody::pos`.
 impl Physics {
+    fn is_prediction(&self) -> bool {
+        self.root.is_none() && matches!(self.journal, JournalSource::Cursor { .. })
+    }
+
     /// Angular impulses scripts asked for (BasePart:ApplyAngularImpulse,
     /// ApplyImpulseAtPosition's turning part): added to the bodies' spin.
     fn take_script_impulses(&mut self, doc_id: u64) {
+        if self.is_prediction() {
+            // Leave writes to client-only bodies for ClientSim.
+            for (r, v) in live::take_spins_of(doc_id, |r| self.body_of(r).is_some()) {
+                self.set_spin(r, v, true);
+            }
+            for (r, v) in live::take_spin_sets_of(doc_id, |r| self.body_of(r).is_some()) {
+                self.set_spin(r, v, false);
+            }
+            return;
+        }
         let raw_spins = if self.root.is_some() {
             let parts = &self.parts;
             live::take_spins_of(doc_id, |r| parts.contains_key(&r))
@@ -6717,14 +7298,7 @@ impl Physics {
                 }
                 continue;
             }
-            if let Some(body) = self.body_of(r) {
-                if let Some(b) = self.world.bodies.get_mut(body) {
-                    if b.is_dynamic() && dw.is_finite() {
-                        let w = gv(b.angvel()) + dw;
-                        b.set_angvel(rv(w), true);
-                    }
-                }
-            }
+            self.set_spin(r, dw, true);
         }
         // AssemblyAngularVelocity writes replace the spin (a part made
         // this frame starts still, so the whole value waits as a delta).
@@ -6742,11 +7316,7 @@ impl Physics {
                 self.pending_spin.insert(r, (w, 1));
                 continue;
             }
-            if let Some(b) = self.body_of(r).and_then(|body| self.world.bodies.get_mut(body)) {
-                if b.is_dynamic() {
-                    b.set_angvel(rv(w), true);
-                }
-            }
+            self.set_spin(r, w, false);
         }
     }
 
@@ -6853,6 +7423,10 @@ impl Physics {
 
     /// What scripts read off the simulation (live::Stats) for this document.
     fn publish_live(&self, doc_id: u64) {
+        if self.is_prediction() {
+            live::overlay_prediction(doc_id, self);
+            return;
+        }
         let mut st = live::Stats { throttle_pct: Some(self.throttle.percent()), ..Default::default() };
         for a in self.asms.values() {
             let Some(b) = self.world.bodies.get(a.body) else { continue };
@@ -7277,13 +7851,13 @@ impl Physics {
                                             let c = gv(b.center_of_mass());
                                             (gv(b.linvel()) + w.cross(hit_pos - c), true)
                                         } else {
-                                            (self.anchored_vel.get(&p).copied().unwrap_or(Vec3::ZERO), false)
+                                            (self.anchored_vel.get(&p).map_or(Vec3::ZERO, |m| m.0), false)
                                         }
                                     } else {
                                         (Vec3::ZERO, false)
                                     }
                                 } else {
-                                    (self.anchored_vel.get(&p).copied().unwrap_or(Vec3::ZERO), false)
+                                    (self.anchored_vel.get(&p).map_or(Vec3::ZERO, |m| m.0), false)
                                 }
                             } else {
                                 (Vec3::ZERO, false)
@@ -7529,6 +8103,19 @@ pub mod live {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A departing client or stopped Play world will never consume
+    /// another impulse or read these solver mirrors. Other worlds may
+    /// still be running in the same process.
+    pub fn retire_document(doc: u64) {
+        let mut sh = shared();
+        sh.stats.remove(&doc);
+        sh.spins.remove(&doc);
+        sh.spin_sets.remove(&doc);
+        sh.reached.remove(&doc);
+        sh.drags.remove(&doc);
+        sh.air_impulses.remove(&doc);
+    }
+
     pub fn publish(doc: u64, st: Stats) {
         shared().stats.insert(doc, st);
     }
@@ -7572,6 +8159,35 @@ pub mod live {
         let mut sh = shared();
         let st = sh.stats.entry(doc).or_default();
         st.spin.extend(spins);
+    }
+
+    /// A prediction tick advances only a subset of the Workspace. Keep the
+    /// mirror for every other body, even between consecutive replay callbacks.
+    pub(super) fn overlay_prediction(doc: u64, p: &Physics) {
+        let mut sh = shared();
+        let st = sh.stats.entry(doc).or_default();
+        p.visit_motion(|r, _, w, com| {
+            // Zero overrides a still-spinning mirror or previous tick.
+            st.spin.insert(r, (w, com));
+        });
+        st.sensors.extend(p.sensor_results.iter().map(|(&r, s)| (r, s.to_live())));
+    }
+
+    /// Update a network guest's filtered source document before copying
+    /// it into the script world. No other solver stats are replaced.
+    pub fn apply_spin_changes(doc: u64, changes: Vec<(Ref, Option<(Vec3, Vec3)>)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut sh = shared();
+        let spin = &mut sh.stats.entry(doc).or_default().spin;
+        for (part, value) in changes {
+            if let Some(value) = value {
+                spin.insert(part, value);
+            } else {
+                spin.remove(&part);
+            }
+        }
     }
 
     pub fn with_stats<R>(doc: u64, f: impl FnOnce(&Stats) -> R) -> Option<R> {
@@ -7884,7 +8500,7 @@ impl Physics {
         let lin = self
             .anchored_vel
             .get(&part)
-            .copied()
+            .map(|m| m.0)
             .or_else(|| get_v3(rustudio_core::ukey!("AssemblyLinearVelocity")))
             .or_else(|| get_v3(rustudio_core::ukey!("Velocity")))
             .unwrap_or(Vec3::ZERO);
@@ -8958,6 +9574,183 @@ mod tests {
         }
     }
 
+    /// ServerAuthorityPhysics.rbxlx `S_FREEFALL 15/30/45/60`:
+    /// Under `AuthorityMode = Server` / `UseFixedSimulation = Enabled`, Studio
+    /// disables adaptive timestepping (`max_level = 1`, fixed 240 Hz) so a
+    /// free-falling part integrates exact `-49.05` studs/s per 15 frames with
+    /// zero mid-frame adaptive level-drop drift.
+    #[test]
+    fn fixed_simulation_freefall_matches_studio_240hz_ballistic_curve() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.set_prop_live(ws, ustr("AuthorityMode"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
+        doc.set_prop_live(ws, ustr("UseFixedSimulation"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)));
+        doc.set_prop_live(ws, ustr("Gravity"), Variant::Float32(196.2));
+        let freefall = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("FreeFall")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0)))
+                .with_property("CFrame", Variant::CFrame(Xform { pos: Vec3::new(30.0, 120.0, 0.0), rot: Mat3::IDENTITY }.to_cframe())),
+        );
+        let mut physics = Physics::new(&mut doc);
+        physics.set_fixed_step(true);
+        let mut samples = Vec::new();
+        for step in 1..=60 {
+            if step == 1 {
+                doc.set_prop_live(freefall, ustr("Anchored"), Variant::Bool(false));
+                physics.sync(&mut doc);
+                physics.set_velocity(freefall, Vec3::ZERO);
+            }
+            if matches!(step, 15 | 30 | 45 | 60) {
+                let y = match doc.prop(freefall, "CFrame") {
+                    Some(Variant::CFrame(cf)) => cf.position.y,
+                    _ => panic!("missing CFrame"),
+                };
+                let vy = physics.part_motion(freefall).map_or(0.0, |(v, _)| v.y);
+                samples.push((step, y, vy));
+            }
+            physics.step(&mut doc, 1.0 / 60.0);
+        }
+        // Studio 0.750 measured S_FREEFALL:
+        //   15: Y=114.56, Vy=-45.80
+        //   30: Y=96.88,  Vy=-94.85
+        //   45: Y=66.93,  Vy=-143.89
+        //   60: Y=24.73,  Vy=-192.93
+        let expected = [
+            (15, 114.56_f32, -45.78_f32),
+            (30, 96.89_f32, -94.83_f32),
+            (45, 66.94_f32, -143.88_f32),
+            (60, 24.74_f32, -192.93_f32),
+        ];
+        for ((step, y, vy), (es, ey, evy)) in samples.iter().zip(expected.iter()) {
+            assert_eq!(step, es);
+            assert!((y - ey).abs() < 0.02, "frame {step}: Y={y:.4}, expected {ey:.4}");
+            assert!((vy - evy).abs() < 0.02, "frame {step}: Vy={vy:.4}, expected {evy:.4}");
+        }
+        // Exact -49.05 studs/s delta per 15 frames (no -1.635 half-frame drift).
+        for w in samples.windows(2) {
+            let dv = w[1].2 - w[0].2;
+            assert!((dv - (-49.05)).abs() < 0.01, "frames {}->{}: dVy={dv:.4}", w[0].0, w[1].0);
+        }
+    }
+
+    /// ServerAuthorityPhysics.rbxlx `S_PLAT 15/30/45/60` & `C_FINAL`:
+    /// 1. When `Crate` is rigidly joined to `Platform` (as Studio's legacy
+    ///    `Studs`+`Inlet` -> `Snap` auto-join does on `.rbxlx` files without
+    ///    explicit `Smooth` surfaces), it rides with exact zero-slip and zero
+    ///    overshoot (`-17, -14, -11, -8` and `-8` at rest).
+    /// 2. When `Crate` is unwelded (`Smooth`, `mu = 0.3`), it wakes immediately
+    ///    and accelerates under Coulomb friction (`a = 0.3 * 196.2 = 58.86`,
+    ///    slip `v^2 / (2 * mu * g) ~= 1.25` studs at 240 Hz fixed stepping).
+    #[test]
+    fn moving_platform_welded_zero_slip_and_unwelded_coulomb_slip() {
+        let run_case = |welded: bool| -> (Vec<(usize, f32, f32, f32)>, f32) {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            doc.set_prop_live(ws, ustr("AuthorityMode"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
+            doc.set_prop_live(ws, ustr("UseFixedSimulation"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)));
+            doc.set_prop_live(ws, ustr("Gravity"), Variant::Float32(196.2));
+            let plat = doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("Platform")
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(20.0, 2.0, 20.0)))
+                    .with_property("CFrame", Variant::CFrame(Xform { pos: Vec3::new(-20.0, 12.0, 20.0), rot: Mat3::IDENTITY }.to_cframe())),
+            );
+            let crate_ref = doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("Crate")
+                    .with_property("Anchored", Variant::Bool(false))
+                    .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(4.0, 4.0, 4.0)))
+                    .with_property("CFrame", Variant::CFrame(Xform { pos: Vec3::new(-20.0, 15.0, 20.0), rot: Mat3::IDENTITY }.to_cframe())),
+            );
+            if welded {
+                doc.dom.insert(
+                    plat,
+                    InstanceBuilder::new("Snap")
+                        .with_name("Snap")
+                        .with_property("Part0", Variant::Ref(plat))
+                        .with_property("Part1", Variant::Ref(crate_ref))
+                        .with_property("C0", Variant::CFrame(Xform { pos: Vec3::new(0.0, 1.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()))
+                        .with_property("C1", Variant::CFrame(Xform { pos: Vec3::new(0.0, -2.0, 0.0), rot: Mat3::IDENTITY }.to_cframe())),
+                );
+            }
+            let mut physics = Physics::new(&mut doc);
+            physics.set_fixed_step(true);
+            // Settle for 1.2 s (72 frames) before starting platform motion.
+            for _ in 0..72 {
+                physics.step(&mut doc, 1.0 / 60.0);
+            }
+            let mut samples = Vec::new();
+            let crate_grounded = physics.parts[&crate_ref].asm.is_none();
+            if welded {
+                assert!(crate_grounded, "Snap-welded crate must join Platform's anchored assembly");
+            } else {
+                assert!(!crate_grounded, "unwelded crate must have a dynamic assembly");
+            }
+            for step in 1..=65 {
+                if step <= 60 {
+                    let px = -20.0 + 0.2 * step as f32;
+                    doc.set_prop_live(plat, ustr("CFrame"), Variant::CFrame(Xform { pos: Vec3::new(px, 12.0, 20.0), rot: Mat3::IDENTITY }.to_cframe()));
+                    if welded {
+                        // Luau `Platform.CFrame = ...` moves rigid-jointed members rigidly with the assembly.
+                        doc.set_prop_live(crate_ref, ustr("CFrame"), Variant::CFrame(Xform { pos: Vec3::new(px, 15.0, 20.0), rot: Mat3::IDENTITY }.to_cframe()));
+                    }
+                    doc.set_prop_live(plat, ustr("AssemblyLinearVelocity"), Variant::Vector3(rbx_dom_weak::types::Vector3::new(12.0, 0.0, 0.0)));
+                    physics.sync(&mut doc);
+                    physics.set_velocity(plat, Vec3::new(12.0, 0.0, 0.0));
+                } else if step == 61 {
+                    doc.set_prop_live(plat, ustr("AssemblyLinearVelocity"), Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)));
+                    physics.sync(&mut doc);
+                    physics.set_velocity(plat, Vec3::ZERO);
+                }
+                if matches!(step, 15 | 30 | 45 | 60) {
+                    let pos = match doc.prop(crate_ref, "CFrame") {
+                        Some(Variant::CFrame(cf)) => cf.position,
+                        _ => panic!("missing CFrame"),
+                    };
+                    let vx = physics.part_motion(crate_ref).map_or(0.0, |(v, _)| v.x);
+                    samples.push((step, pos.x, pos.y, vx));
+                }
+                physics.step(&mut doc, 1.0 / 60.0);
+            }
+            // Wait 0.5 s (30 frames) for C_FINAL.
+            for _ in 0..30 {
+                physics.step(&mut doc, 1.0 / 60.0);
+            }
+            let final_x = match doc.prop(crate_ref, "CFrame") {
+                Some(Variant::CFrame(cf)) => cf.position.x,
+                _ => panic!("missing CFrame"),
+            };
+            (samples, final_x)
+        };
+
+        // Case 1: Welded (Snap) — exact zero-slip and zero overshoot.
+        let (welded_samples, welded_final) = run_case(true);
+        for ((step, cx, cy, _), expected_x) in welded_samples.iter().zip([-17.0_f32, -14.0, -11.0, -8.0]) {
+            assert!((cx - expected_x).abs() < 1e-3, "welded frame {step}: X={cx}, expected {expected_x}");
+            assert!((cy - 15.0).abs() < 1e-3, "welded frame {step}: Y={cy}, expected 15.0");
+        }
+        assert!((welded_final - (-8.0)).abs() < 1e-3, "welded C_FINAL: X={welded_final}");
+
+        // Case 2: Unwelded (mu = 0.3 Coulomb friction at 240 Hz) — sampled inside
+        // BindToSimulation right after Platform.CFrame advances by +0.20 studs and
+        // before that frame's physics step: analytical Coulomb slip
+        // v^2 / (2 * 0.3 * 196.2) ~= 1.22 studs + 0.20 pre-step lead ~= 1.40 studs,
+        // then decelerates back to -8.00 after the platform stops.
+        let (free_samples, free_final) = run_case(false);
+        for ((step, cx, _, vx), plat_x) in free_samples.iter().zip([-17.0_f32, -14.0, -11.0, -8.0]) {
+            let slip = plat_x - cx;
+            assert!((slip - 1.40).abs() < 0.08, "unwelded frame {step}: slip={slip:.4}");
+            assert!((vx - 12.0).abs() < 0.05, "unwelded frame {step}: Vx={vx:.4}");
+        }
+        assert!((free_final - (-8.0)).abs() < 0.08, "unwelded C_FINAL: X={free_final:.4}");
+    }
+
     /// A body the timestep arbiter solves every 2nd or 4th tick, moving at a
     /// constant velocity, is drawn on a 144 Hz frame cadence (1.67 ticks a
     /// frame) where the world's ticks put it, not where its last solve ended
@@ -9158,6 +9951,119 @@ mod tests {
         let (xf, _, _) = p.humanoid_root(model).unwrap();
         assert!(worst_v < 1.0 && worst_w < 0.5 && lowest_up > 0.99, "standing: |v| up to {worst_v}, |ω| up to {worst_w}, up.y down to {lowest_up}");
         assert!((xf.pos - root_at.pos).length() < 0.2, "stays where it stood: {:?} from {:?}", xf.pos, root_at.pos);
+    }
+
+    #[test]
+    fn network_ownership_host_script_launch_survives_idle_boundary() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        for age in 29..=31 {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            doc.set_prop_live(ws, ustr("Gravity"), Variant::Float32(0.));
+            let linear = doc.dom.insert(ws, part("Linear", Vec3::Y * 20., false));
+            let angular = doc.dom.insert(ws, part("Angular", Vec3::Y * 28., false));
+            let impulse = doc.dom.insert(ws, part("Impulse", Vec3::Y * 36., false));
+            let mut p = Physics::new(&mut doc);
+            p.set_fixed_step(true);
+            run(&mut p, &mut doc, age);
+            p.set_velocity(linear, Vec3::X * 2.);
+            live::queue_spin_set(doc.id, angular, Vec3::X * 2.);
+            live::queue_spin(doc.id, impulse, Vec3::X * 2.);
+            run(&mut p, &mut doc, 12);
+            let x = pos_of(&doc, linear).x;
+            assert!(x > 0.3, "stalled at {age} idle frames, x={x}");
+            for r in [angular, impulse] {
+                let spin = p.part_motion(r).unwrap().1.x;
+                assert!(spin > 1.5, "stalled at {age} idle frames, spin={spin}");
+            }
+        }
+    }
+
+    #[test]
+    fn network_ownership_wakes_with_guest_motion_after_an_idle_hold() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return; // This solver keeps the body hosted.
+        }
+        // 30 frames gives 120 ticks, the end of the idle history.
+        // Cover both sides of that boundary, including a sleeping host.
+        for age in 29..=31 {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            doc.set_prop_live(ws, ustr("Gravity"), Variant::Float32(0.));
+            let r = doc.dom.insert(ws, part("Box", Vec3::Y * 20., false));
+            let owner = Ref::new();
+            let mut p = Physics::new(&mut doc);
+            p.set_fixed_step(true);
+            run(&mut p, &mut doc, age);
+            assert!(p.hold_remote(r, owner), "missing hold at {age} idle frames");
+            p.apply_remote_pose(r, &Xform { pos: Vec3::new(12., 20., 0.), rot: Mat3::IDENTITY });
+            p.set_velocity(r, Vec3::X * 2.);
+            run(&mut p, &mut doc, 15);
+            assert_eq!(p.part_motion(r).unwrap().0, Vec3::X * 2., "held at {age}");
+            p.release_remote(r, owner);
+            run(&mut p, &mut doc, 12);
+            let pos = pos_of(&doc, r);
+            assert!(pos.x > 12.3, "stalled after {age} idle frames: {pos:?}");
+            assert_eq!(p.part_motion(r).unwrap().0, Vec3::X * 2.);
+        }
+    }
+
+    #[test]
+    fn network_ownership_holds_host_without_double_integration() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let r = doc.dom.insert(ws, part("Box", Vec3::Y * 20., false));
+        let mut p = Physics::new(&mut doc);
+        let (a, b) = (Ref::new(), Ref::new());
+        if !p.hold_remote(r, a) { return; } // Rapier keeps the host path.
+        p.set_velocity(r, Vec3::X * 2.);
+        run(&mut p, &mut doc, 15);
+        assert_eq!(pos_of(&doc, r), Vec3::Y * 20.);
+        assert_eq!(p.part_motion(r).unwrap().0, Vec3::X * 2.);
+        assert!(p.hold_remote(r, b));
+        p.release_remote(r, a);
+        assert!(p.remote_held(r, b));
+        p.release_remote(r, b);
+        run(&mut p, &mut doc, 6);
+        let pos = pos_of(&doc, r);
+        assert!(pos.x > 0.1 && pos.y < 19.5, "{pos:?}");
+    }
+
+    #[test]
+    fn network_ownership_guest_uses_local_forces_and_replicated_floor() {
+        let mut mirror = Document::new_place();
+        let ws = mirror.workspace().unwrap();
+        let floor = mirror.dom.insert(ws, part("Floor", Vec3::Y * 9., true)
+            .with_property("Size", Vector3::new(100., 2., 100.)));
+        let r = mirror.dom.insert(ws, part("Box", Vec3::Y * 15., false));
+        let mut client = Document::new_place();
+        let ws = client.workspace().unwrap();
+        let cf = client.dom.insert(ws, part("Floor", Vec3::Y * 9., true)
+            .with_property("Size", Vector3::new(100., 2., 100.)));
+        let cr = client.dom.insert(ws, part("Box", Vec3::Y * 15., false));
+        client.dom.insert(cr, InstanceBuilder::new("BodyForce")
+            .with_property("Force", Vector3::new(56., 0., 0.)));
+        let s2c = [(floor, cf), (r, cr)].into_iter().collect();
+        let c2s = [(cf, floor), (cr, r)].into_iter().collect();
+        let server = Physics::new(&mut mirror);
+        let mut guest = client::ClientSim::default();
+        guest.delegate(cr, Some((Vec3::X, Vec3::ZERO)));
+        for _ in 0..6 {
+            guest.step(&server, &mirror, &mut client, &s2c, &c2s, &[], DT);
+        }
+        let velocity = guest.own_motion(&c2s)[&cr].0;
+        assert!((velocity.x - 2.).abs() < 0.1, "{velocity:?}");
+        for _ in 0..60 {
+            guest.step(&server, &mirror, &mut client, &s2c, &c2s, &[], DT);
+        }
+        let pos = pos_of(&client, cr);
+        assert!((pos.y - 11.).abs() < 0.1, "{pos:?}");
+        guest.delegate(cr, None);
+        guest.step(&server, &mirror, &mut client, &s2c, &c2s, &[], DT);
+        assert!(!guest.own_motion(&c2s).contains_key(&cr));
+        assert!(!guest.has_bodies());
     }
 
     /// A networked client's dead character (play.rs `kill_character`): its parts
@@ -9585,6 +10491,235 @@ mod tests {
                     CFrame::identity().orientation,
                 ),
             )
+    }
+
+    #[test]
+    fn prediction_surfaces_follow_motion_until_stop_or_handoff() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let floor = d.dom.insert(ws, part("Platform", Vec3::Y * 10., false)
+            .with_property("AssemblyLinearVelocity", Vector3::new(8., 0., 0.)));
+        let mut p = Physics::new_prediction(&mut d, ws, rustudio_core::collision_groups::shared(), HashSet::default());
+        let sample = |p: &Physics| p.prediction_surfaces.as_ref().unwrap().moving.get(&floor).map(|&(v, w, _)| (v, w));
+        p.refresh_prediction_surfaces(|_| None);
+        assert_eq!(sample(&p), Some((8. * Vec3::X, Vec3::ZERO)));
+        let moving = (10. * Vec3::Z, Vec3::Y);
+        let mut stats = live::Stats::default();
+        stats.spin.insert(floor, (moving.1, Vec3::Y * 10.));
+        stats.awake_parts = 7;
+        live::publish(d.id, stats);
+        p.refresh_guest_surfaces(d.id, &[(floor, moving.0)].into_iter().collect());
+        assert_eq!(sample(&p), Some(moving));
+        p.set_fixed_step(true);
+        let collider = p.parts[&floor].collider;
+        let steps = p.steps;
+        p.step(&mut d, DT);
+        assert_eq!(p.steps - steps, 4);
+        let record = |p: &Physics| p.studio.as_ref().unwrap().anchored_vel.get(&collider).copied();
+        assert_eq!(record(&p), Some((moving.0, moving.1, Vec3::Y * 10.)));
+        assert_eq!(gv(p.world.colliders[collider].position().translation), Vec3::Y * 10.);
+        assert_eq!(live::with_stats(d.id, |s| (s.awake_parts, s.spin[&floor].0)), Some((7, moving.1)));
+        live::publish(d.id, live::Stats::default());
+        p.refresh_guest_surfaces(d.id, &HashMap::default());
+        assert_eq!(sample(&p), None);
+        p.step(&mut d, DT);
+        assert_eq!(record(&p), None);
+        p.refresh_prediction_surfaces(|_| panic!("settled surface was polled"));
+        let raised = CFrame::new(Vector3::new(0., 40., 0.), CFrame::identity().orientation);
+        d.set_prop_live(floor, ustr("CFrame"), Variant::CFrame(raised));
+        p.sync(&mut d);
+        p.refresh_prediction_surfaces(|_| Some((moving.0, moving.1, Vec3::Y * 40.)));
+        assert_eq!(sample(&p), Some(moving));
+        p.step(&mut d, DT);
+        assert_eq!(record(&p), Some((moving.0, moving.1, Vec3::Y * 40.)));
+        p.set_step_filter(&d, Some([floor].into_iter().collect()));
+        p.sync(&mut d);
+        assert!(p.part_motion(floor).is_some());
+        assert_eq!(sample(&p), None);
+        live::overlay_spins(d.id, [(floor, (moving.1, Vec3::ZERO))]);
+        p.set_angular_velocity(floor, Vec3::ZERO);
+        p.step(&mut d, DT);
+        assert_eq!(live::with_stats(d.id, |s| s.spin[&floor].0), Some(Vec3::ZERO));
+        p.set_step_filter(&d, Some(HashSet::default()));
+        p.sync(&mut d);
+        assert!(p.part_motion(floor).is_none());
+        p.refresh_prediction_surfaces(|_| Some((moving.0, moving.1, Vec3::Y * 40.)));
+        assert_eq!(sample(&p), Some(moving));
+        d.set_prop_live(floor, ustr("Anchored"), Variant::Bool(true));
+        p.sync(&mut d);
+        assert_eq!(sample(&p), None);
+        assert_eq!(p.anchored_vel[&floor].0, 8. * Vec3::X);
+    }
+
+    #[test]
+    fn prediction_surfaces_share_welded_com_and_switch_as_a_unit() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let com = Vec3::new(19., 30., -12.);
+        let offset = Vec3::new(3., 0., 4.);
+        let a = d.dom.insert(ws, part("Left", com - offset, false));
+        let b = d.dom.insert(ws, part("Right", com + offset, false));
+        d.dom.insert(a, InstanceBuilder::new("WeldConstraint").with_property("Part0", a).with_property("Part1", b));
+        let mut p = Physics::new_prediction(&mut d, ws, rustudio_core::collision_groups::shared(), HashSet::default());
+        p.set_fixed_step(true);
+        let (v, w) = (Vec3::Z * 3., Vec3::Y * 0.5);
+        let velocities = [(a, v), (b, v)].into_iter().collect();
+        let publish = |p: &mut Physics, d: &mut Document| {
+            live::overlay_spins(d.id, [(a, (w, com)), (b, (w, com))]);
+            p.refresh_guest_surfaces(d.id, &velocities);
+            p.step(d, DT);
+            for (r, expected) in [(a, Vec3::new(-2., 0., 4.5)), (b, Vec3::new(2., 0., 1.5))] {
+                let collider = p.parts[&r].collider;
+                let (lin, ang, center) = p.studio.as_ref().unwrap().anchored_vel[&collider];
+                assert_eq!(center, com);
+                let pos = gv(p.world.colliders[collider].position().translation);
+                assert_eq!(lin + ang.cross(pos - center), expected);
+            }
+        };
+        publish(&mut p, &mut d);
+        p.set_step_filter(&d, Some([b].into_iter().collect()));
+        p.sync(&mut d);
+        assert!(p.body_of(a).is_some());
+        assert_eq!(p.body_of(a), p.body_of(b));
+        assert!(p.prediction_surfaces.as_ref().unwrap().moving.is_empty());
+        p.set_step_filter(&d, Some(HashSet::default()));
+        p.sync(&mut d);
+        publish(&mut p, &mut d);
+        d.set_prop_live(a, ustr("Anchored"), Variant::Bool(true));
+        p.sync(&mut d);
+        for r in [a, b] {
+            let surfaces = p.prediction_surfaces.as_ref().unwrap();
+            assert!(!surfaces.eligible.contains(&r));
+            assert!(!surfaces.moving.contains_key(&r));
+        }
+    }
+
+    #[test]
+    fn fixed_conveyor_tracks_replica_motion_and_drops_ineligible_surfaces() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let belt = doc.dom.insert(
+            ws,
+            part("Conveyor", Vec3::Y * 10., true)
+                .with_property("Velocity", Vector3::new(10., 0., 0.))
+                .with_property("RotVelocity", Vector3::new(0., 1., 0.)),
+        );
+        let mut p = Physics::new_prediction(&mut doc, ws, rustudio_core::collision_groups::shared(), HashSet::default());
+        let motion = (Vec3::X * 10., Vec3::Y);
+        assert_eq!(p.anchored_vel.get(&belt), Some(&motion));
+        let collider = p.parts[&belt].collider;
+        doc.set_prop_live(belt, ustr("RotVelocity"), Variant::Vector3(Vector3::new(0., 0., 0.)));
+        p.sync(&mut doc);
+        assert_eq!(p.parts[&belt].collider, collider);
+        assert_eq!(p.anchored_vel.get(&belt), Some(&(motion.0, Vec3::ZERO)));
+        doc.set_prop_live(belt, ustr("Anchored"), Variant::Bool(false));
+        p.sync(&mut doc);
+        assert!(p.parts[&belt].asm.is_none());
+        assert!(!p.anchored_vel.contains_key(&belt));
+        doc.set_prop_live(belt, ustr("Anchored"), Variant::Bool(true));
+        p.sync(&mut doc);
+        assert!(p.anchored_vel.contains_key(&belt));
+        doc.remove(&[belt]);
+        p.sync(&mut doc);
+        assert!(!p.anchored_vel.contains_key(&belt));
+    }
+
+    #[test]
+    fn unpredicted_collider_history_tracks_dirty_only_and_restores_pose_and_surface() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let still = doc.dom.insert(ws, part("Still", Vec3::new(0., 5., 0.), true));
+        let platform = doc.dom.insert(ws, part("Platform", Vec3::new(20., 10., 0.), true));
+        let free_deck = doc.dom.insert(ws, part("FreeDeck", Vec3::new(40., 10., 0.), false));
+        let mut p = Physics::new_prediction(&mut doc, ws, rustudio_core::collision_groups::shared(), HashSet::default());
+        p.clear_unpredicted_changes();
+
+        // Stationary frame: zero dirty entries, no work done.
+        p.sync(&mut doc);
+        assert!(p.take_unpredicted_changes().is_empty());
+
+        // Move anchored platform and set conveyor velocity.
+        let p0 = p.unpredicted_collider_state(platform).unwrap();
+        let moved_cf = CFrame::new(Vector3::new(22., 12., 0.), CFrame::identity().orientation);
+        doc.set_prop_live(platform, ustr("CFrame"), Variant::CFrame(moved_cf));
+        doc.set_prop_live(platform, ustr("AssemblyLinearVelocity"), Variant::Vector3(Vector3::new(10., 0., 0.)));
+        p.sync(&mut doc);
+        let deltas = p.take_unpredicted_changes();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].part, platform);
+        assert_eq!(deltas[0].before, p0);
+        assert_eq!(gv(deltas[0].after.pose.translation), Vec3::new(22., 12., 0.));
+        assert_eq!(deltas[0].after.surface, UnpredictedSurface::Anchored(Vec3::new(10., 0., 0.), Vec3::ZERO));
+        assert!(deltas.iter().all(|d| d.part != still));
+
+        // Move unpredicted free support and refresh its guest surface velocity.
+        let f0 = p.unpredicted_collider_state(free_deck).unwrap();
+        let free_cf = CFrame::new(Vector3::new(40., 13., 0.), CFrame::identity().orientation);
+        doc.set_prop_live(free_deck, ustr("CFrame"), Variant::CFrame(free_cf));
+        p.sync(&mut doc);
+        let mut stats = live::Stats::default();
+        stats.spin.insert(free_deck, (Vec3::Y, Vec3::new(40., 13., 0.)));
+        live::publish(doc.id, stats);
+        p.refresh_guest_surfaces(doc.id, &[(free_deck, Vec3::new(0., 6., 0.))].into_iter().collect());
+        let free_deltas = p.take_unpredicted_changes();
+        assert_eq!(free_deltas.len(), 1);
+        assert_eq!(free_deltas[0].part, free_deck);
+        assert_eq!(free_deltas[0].before, f0);
+        assert_eq!(
+            free_deltas[0].after.surface,
+            UnpredictedSurface::Free(Vec3::new(0., 6., 0.), Vec3::Y, Vec3::new(40., 13., 0.))
+        );
+
+        // Temporarily restore platform to its historical pose & surface.
+        p.apply_unpredicted_collider_state(platform, deltas[0].before);
+        assert_eq!(p.unpredicted_collider_state(platform), Some(deltas[0].before));
+        // Raycast at the historical X=20 position must hit the restored collider immediately.
+        let qp = p.world.query_pipeline();
+        let hit = qp.cast_ray(&rp::Ray::new(rv(Vec3::new(20., 15., 0.)), rv(-Vec3::Y)), 10.0, true);
+        assert!(hit.is_some(), "expected broad-phase raycast to hit restored historical platform");
+        // Replay restore must not pollute live dirty tracking.
+        assert!(p.take_unpredicted_changes().is_empty());
+
+        // Restore current pose and re-seed pending delta for the next live frame.
+        p.apply_unpredicted_collider_state(platform, deltas[0].after);
+        p.seed_unpredicted_before(&deltas);
+        let reseeded = p.take_unpredicted_changes();
+        assert_eq!(reseeded, deltas);
+    }
+
+    #[test]
+    fn rollback_solver_reset_clears_warmstart_contacts_and_sleep_state() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let _floor = doc.dom.insert(ws, part("Floor", Vec3::new(0., 0., 0.), true)
+            .with_property("Size", Vector3::new(20., 2., 20.)));
+        let box_ref = doc.dom.insert(ws, part("Box", Vec3::new(0., 2.0, 0.), false)
+            .with_property("Size", Vector3::new(2., 2., 2.)));
+        let mut p = Physics::new_prediction(
+            &mut doc,
+            ws,
+            rustudio_core::collision_groups::shared(),
+            [box_ref].into_iter().collect(),
+        );
+        p.set_fixed_step(true);
+        run(&mut p, &mut doc, 10);
+        let sv = p.studio.as_ref().expect("studio solver");
+        assert!(!sv.contacts.slots.is_empty(), "expected active contact manifold before reset");
+
+        p.reset_rollback_solver_state();
+        let sv = p.studio.as_ref().expect("studio solver");
+        assert!(sv.contacts.slots.is_empty());
+        assert!(sv.contacts.map.is_empty());
+        assert_eq!(sv.contacts.list.len(), 0);
+        for persist in &sv.bodies.persist {
+            if persist.live {
+                assert_eq!(persist.f_solver, Vec3::ZERO);
+                assert_eq!(persist.t_solver, Vec3::ZERO);
+                assert!(persist.pose.is_none());
+                assert!(persist.span.is_none());
+                assert!(!persist.asleep);
+            }
+        }
     }
 
     const DT: f32 = 1.0 / 60.0;

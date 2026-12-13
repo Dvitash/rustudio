@@ -1,5 +1,9 @@
-//! 1:1 Inverse Kinematics solver and hierarchy utilities for Rustudio's native
-//! `AnimationClipEditor` (matching `Util/RigIK` and `Util/IKControlManager`).
+//! Clip editor viewport drags use physical constraints or Blender-style R6 targets. BeeAnimate's sampled
+//! limb operations use the independent position solver below.
+
+mod physical;
+pub(super) mod r6;
+pub(crate) use physical::PhysicalRig;
 
 use std::collections::{HashMap, HashSet};
 
@@ -127,13 +131,23 @@ pub fn muscle_rest_pose_xform(part_or_joint_name: &str) -> Option<Xform> {
     })
 }
 
-/// Returns `(can_use_ik, is_r15)` for the currently cached rig.
+/// Returns (supported, Body Part mode available).
 pub fn can_use_ik(rig: &RigCache) -> (bool, bool) {
-    if rig.root_ref.is_none() || rig.joints_by_part.is_empty() {
-        return (false, false);
+    let classic = r6::supported(rig);
+    (classic || rig.ik.supported(), classic || rig.ik.temporary)
+}
+
+pub fn solve_ik_drag(
+    doc: &Document, rig: &RigCache, ik: &IkState, effector: &str, target: Xform, rotate: bool,
+) -> Option<IkSolveResult> {
+    if !target.pos.is_finite() || !target.rot.is_finite() {
+        return None;
     }
-    let is_r15 = rig.rig_type == RigTypeKind::R15;
-    (true, is_r15)
+    if r6::supported(rig) {
+        r6::solve(doc, rig, ik, effector, target)
+    } else {
+        physical::solve_ik_drag(doc, rig, ik, effector, target, rotate)
+    }
 }
 
 /// Returns `true` if `part_name` can be pinned in `FullBody` IK mode.
@@ -141,7 +155,9 @@ pub fn is_part_pinnable(rig: &RigCache, part_name: &str) -> bool {
     if rig.root_part_name.as_deref() == Some(part_name) {
         return false;
     }
-    rig.joints_by_part.contains_key(part_name)
+    rig.joints_by_part
+        .get(part_name)
+        .is_some_and(|j| j.kind != super::state::RigJointKind::Bone)
 }
 
 /// Toggles `part_name` in `state.ik.pinned_parts` (matching `Thunks/TogglePinnedPart`).
@@ -152,9 +168,18 @@ pub fn toggle_pin_part(state: &mut EditorState, part_name: &str) {
 }
 
 /// Effective pinned parts for a drag, applying `pinForLimbMode` when in `IkMode::BodyPart`.
-fn effective_pinned_parts(rig: &RigCache, ik: &IkState, effector_part: &str) -> HashSet<String> {
-    let mut pins = ik.pinned_parts.clone();
-    if ik.mode == IkMode::BodyPart && rig.rig_type == RigTypeKind::R15 {
+pub(super) fn effective_pinned_parts(rig: &RigCache, ik: &IkState, effector_part: &str) -> HashSet<String> {
+    let mut pins = HashSet::new();
+    if ik.mode == IkMode::FullBody {
+        pins.clone_from(&ik.pinned_parts);
+        pins.remove(effector_part);
+    } else if r6::supported(rig) {
+        if effector_part == "Torso" {
+            pins.extend(r6::LEGS.map(String::from));
+        } else {
+            pins.insert("Torso".to_owned());
+        }
+    } else if rig.ik.temporary || rig.rig_type == RigTypeKind::R15 {
         if effector_part == "UpperTorso" || effector_part == "LowerTorso" {
             pins.insert("LeftFoot".to_string());
             pins.insert("RightFoot".to_string());
@@ -217,71 +242,16 @@ pub fn get_active_chain_set(
     ik: &IkState,
     selected_part: Option<&str>,
 ) -> HashSet<String> {
-    let mut active = HashSet::new();
-    if !ik.enabled {
-        return active;
+    if !ik.enabled || selected_part.is_none() {
+        return HashSet::new();
     }
-    if let Some(part) = selected_part {
-        let chain = get_ik_chain_parts(rig, ik, part);
-        for p in &chain {
-            active.insert(p.clone());
-        }
-        if let Some(first) = chain.first() {
-            if let Some(parent) = rig.parent_map.get(first) {
-                active.insert(parent.clone());
-            }
-        }
-    }
-    if ik.mode == IkMode::FullBody {
-        for pinned in &ik.pinned_parts {
-            active.insert(pinned.clone());
-        }
+    let effector = selected_part.unwrap_or_default();
+    let pins = effective_pinned_parts(rig, ik, effector);
+    let mut active = physical::active_paths(rig, effector, &pins);
+    if !active.is_empty() {
+        active.extend(rig.root_part_name.clone());
     }
     active
-}
-
-/// Computes the current world `Xform` of a part via forward kinematics from the rig root.
-fn compute_part_world(
-    doc: &Document,
-    rig: &RigCache,
-    part_name: &str,
-    overrides: &HashMap<String, Xform>,
-    depth: usize,
-) -> Xform {
-    if let Some(xf) = overrides.get(part_name) {
-        return *xf;
-    }
-    if depth < 32 {
-        if let Some(joint) = rig.joints_by_part.get(part_name) {
-            if let Some(ref p0_name) = joint.part0_name {
-                let p0_world = compute_part_world(doc, rig, p0_name, overrides, depth + 1);
-                let t = read_cframe(doc, joint.joint_ref, "Transform").unwrap_or_else(ident);
-                return cf_mul(
-                    &cf_mul(&cf_mul(&p0_world, &joint.c0), &t),
-                    &joint.c1.inverse(),
-                );
-            }
-        }
-    }
-    if let Some(&r) = rig.part_refs.get(part_name) {
-        if let Some(xf) = rustudio_core::doc::xform_of(doc, r) {
-            return xf;
-        }
-    }
-    if let Some(&xf) = rig.starting_pose.get(part_name) {
-        return xf;
-    }
-    if rig.root_part_name.as_deref() == Some(part_name) {
-        if let Some(r) = rig.root_part_ref {
-            if let Some(xf) = rustudio_core::doc::xform_of(doc, r) {
-                return xf;
-            }
-        }
-        if let Some(xf) = rig.root_cframe {
-            return xf;
-        }
-    }
-    ident()
 }
 
 /// Builds a `JointLimit` from an `IkConstraintConfig` table entry.
@@ -793,114 +763,8 @@ pub(crate) fn solve_sampled_limb(
     Some(IkSolveResult {joint_transforms, actual_effector_world})
 }
 
-/// Solves an IK drag on `effector_part` toward `target_world`, returning the exact local
-/// `Motor6D.Transform` for every affected joint in the chain and the realized effector world frame.
-pub fn solve_ik_drag(
-    doc: &Document,
-    rig: &RigCache,
-    ik: &IkState,
-    effector_part: &str,
-    target_world: Xform,
-    apply_rotation: bool,
-) -> Option<IkSolveResult> {
-    let chain_parts = get_ik_chain_parts(rig, ik, effector_part);
-    if chain_parts.is_empty() {
-        return None;
-    }
-
-    let is_r15 = rig.rig_type == RigTypeKind::R15;
-    let is_torso_drag = is_r15 && (effector_part == "LowerTorso" || effector_part == "UpperTorso");
-    let pins = effective_pinned_parts(rig, ik, effector_part);
-
-    // Capture planted foot targets before moving the torso.
-    let empty_overrides = HashMap::new();
-    let planted_feet: Vec<(&str, Xform)> = if is_torso_drag {
-        ["LeftFoot", "RightFoot"]
-            .into_iter()
-            .filter(|foot| {
-                rig.joints_by_part.contains_key(*foot)
-                    && (ik.mode == IkMode::BodyPart || pins.contains(*foot))
-            })
-            .map(|foot| {
-                (
-                    foot,
-                    compute_part_world(doc, rig, foot, &empty_overrides, 0),
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let mut links = build_chain_links(doc, rig, &chain_parts)?;
-    let limits = resolve_chain_limits(doc, rig, &links);
-    let base_world = compute_part_world(doc, rig, &links[0].part0_name, &empty_overrides, 0);
-
-    // Allow translation when the single link is the rig's pelvis/root joint (LowerTorso).
-    let allow_root_translation = links.len() == 1
-        && (links[0].part1_name == "LowerTorso"
-            || rig.root_part_name.as_deref() == Some(links[0].part0_name.as_str()));
-
-    let (mut joint_transforms, actual_effector_world) = solve_chain(
-        base_world,
-        &mut links,
-        &limits,
-        target_world,
-        apply_rotation,
-        allow_root_translation,
-        is_r15,
-    );
-
-    // If dragging LowerTorso/UpperTorso with planted feet, solve each leg chain back to its foot.
-    if !planted_feet.is_empty() {
-        let (_, solved_parts) = forward_kinematics(&base_world, &links);
-        let mut world_overrides = HashMap::new();
-        for (l, p_world) in links.iter().zip(solved_parts.iter()) {
-            world_overrides.insert(l.part1_name.clone(), *p_world);
-        }
-
-        let leg_chains: &[(&str, [&str; 3])] = &[
-            ("LeftFoot", ["LeftUpperLeg", "LeftLowerLeg", "LeftFoot"]),
-            ("RightFoot", ["RightUpperLeg", "RightLowerLeg", "RightFoot"]),
-        ];
-
-        for (foot_name, foot_world) in planted_feet {
-            let Some((_, leg_part_names)) = leg_chains.iter().find(|&&(f, _)| f == foot_name)
-            else {
-                continue;
-            };
-            let leg_vec: Vec<String> = leg_part_names.iter().map(|s| (*s).to_string()).collect();
-            let Some(mut leg_links) = build_chain_links(doc, rig, &leg_vec) else {
-                continue;
-            };
-            let leg_limits = resolve_chain_limits(doc, rig, &leg_links);
-            let leg_base =
-                compute_part_world(doc, rig, &leg_links[0].part0_name, &world_overrides, 0);
-            let (leg_transforms, _) = solve_chain(
-                leg_base,
-                &mut leg_links,
-                &leg_limits,
-                foot_world,
-                true,
-                false,
-                is_r15,
-            );
-            for (name, xf) in leg_transforms {
-                if !joint_transforms.iter().any(|(n, _)| n == &name) {
-                    joint_transforms.push((name, xf));
-                }
-            }
-        }
-    }
-
-    Some(IkSolveResult {
-        joint_transforms,
-        actual_effector_world,
-    })
-}
-
 #[cfg(test)]
-mod tests {
+mod sampled_tests {
     use super::*;
     use crate::anim_editor::state::{RigJointInfo, RigJointKind};
 
@@ -990,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn test_two_link_arm_reaches_target() {
+    fn sampled_two_link_arm_reaches_target() {
         let (doc, rig) = make_two_link_arm_rig();
         let ik = IkState {
             enabled: true,
@@ -1003,9 +867,11 @@ mod tests {
             pos: Vec3::new(2.0, -2.0, 0.0),
             rot: Mat3::IDENTITY,
         };
-        let result = solve_ik_drag(&doc, &rig, &ik, "Hand", target, false).expect("IK solve");
-        assert_eq!(result.joint_transforms.len(), 3);
-        let dist = (result.actual_effector_world.pos - target.pos).length();
+        let chain = get_ik_chain_parts(&rig, &ik, "Hand");
+        let mut links = build_chain_links(&doc, &rig, &chain).unwrap();
+        let (transforms, actual) = solve_chain(ident(), &mut links, &[None; 3], target, false, false, false);
+        assert_eq!(transforms.len(), 3);
+        let dist = (actual.pos - target.pos).length();
         assert!(
             dist < 0.05,
             "Expected effector to reach target within 0.05 studs, got dist={dist}"
@@ -1089,3 +955,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

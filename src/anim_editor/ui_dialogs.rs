@@ -36,6 +36,7 @@ pub enum DialogOutcome {
     FetchExistingAnimations {
         group_id: Option<u64>,
     },
+    ImportFromRoblox(u64),
     SubmitPublishToRoblox {
         title: String,
         description: String,
@@ -73,7 +74,7 @@ pub fn show_start_screen(ui: &mut Ui, state: &mut EditorState, theme: &AceTheme)
     });
     let mut created: Option<String> = None;
     let area =
-        egui::Rect::from_center_size(rect.center(), Vec2::new(width, rect.height().min(102.)));
+        egui::Rect::from_center_size(rect.center(), Vec2::new(width, rect.height().min(138.)));
     ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
         form::style(ui);
         form::card(ui).show(ui, |ui| {
@@ -100,6 +101,16 @@ pub fn show_start_screen(ui: &mut Ui, state: &mut EditorState, theme: &AceTheme)
                     .clicked();
                 if (clicked || enter) && !name.is_empty() {
                     created = Some(name.to_string());
+                }
+            });
+            ui.add_space(2.);
+            ui.horizontal(|ui| {
+                if ui.button("Import from Roblox...").clicked() {
+                    state.active_dialog = ActiveDialog::ImportFromRoblox {
+                        asset_id_text: String::new(),
+                        error: None,
+                        loading: false,
+                    };
                 }
             });
         });
@@ -773,25 +784,94 @@ pub fn show_active_dialog(
         ActiveDialog::ImportFromRoblox {
             asset_id_text,
             error,
+            loading,
         } => {
-            show_text_entry_window(
-                ctx,
-                "Import from Roblox",
-                "Enter an Animation Asset ID:",
-                "Asset ID",
-                asset_id_text,
-                error,
-                "Import",
-                theme,
-                &mut |submitted| {
-                    if submitted.trim().parse::<u64>().is_ok() {
-                        Ok(())
-                    } else {
-                        Err("Enter a valid numeric Asset ID.".to_string())
+            if *loading {
+                ctx.request_repaint();
+            }
+            egui::Window::new("Import from Roblox")
+                .frame(crate::anim_editor::surfaces::window(ctx))
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(390.0, 0.0))
+                .show(ctx, |ui| {
+                    crate::anim_editor::surfaces::style(ui);
+                    ui.label(
+                        RichText::new("Enter a Roblox Animation ID, rbxassetid:// URI, or URL:")
+                            .color(theme.dialog_text),
+                    );
+                    ui.add_space(6.0);
+                    let resp = ui.add_enabled(
+                        !*loading,
+                        egui::TextEdit::singleline(asset_id_text)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("e.g. 507766388 or rbxassetid://507766388"),
+                    );
+                    let enter = !*loading
+                        && resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if *loading {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Downloading animation from Roblox...")
+                                    .color(theme.dimmed_text),
+                            );
+                        });
+                    } else if let Some(err) = error.as_ref() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(err)
+                                .size(theme.font_size_dialog_sub)
+                                .color(theme.dialog_error_text),
+                        );
                     }
-                },
-                &mut close_dialog,
-            );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let clicked = ui
+                                .add_enabled(
+                                    !*loading,
+                                    egui::Button::new(
+                                        RichText::new("Import").color(theme.accent_text),
+                                    )
+                                    .fill(theme.accent)
+                                    .min_size(Vec2::new(88.0, 26.0)),
+                                )
+                                .clicked();
+                            if clicked || enter {
+                                if let Some(id) =
+                                    crate::anim_editor::publish::parse_animation_asset_id(
+                                        asset_id_text,
+                                    )
+                                {
+                                    *error = None;
+                                    *loading = true;
+                                    outcome = DialogOutcome::ImportFromRoblox(id);
+                                } else {
+                                    *error = Some(
+                                        "Enter a valid numeric Animation ID, rbxassetid:// URI, or Roblox URL."
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new("Cancel")
+                                        .min_size(Vec2::new(80.0, 26.0)),
+                                )
+                                .clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                close_dialog = true;
+                            }
+                        });
+                    });
+                });
         }
 
         ActiveDialog::PublishToRoblox(ref mut ps) => {

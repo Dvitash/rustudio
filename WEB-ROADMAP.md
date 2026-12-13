@@ -57,6 +57,13 @@ Planned new workspace crate/folder structure (additive, preserving desktop build
 
 ## 3. Milestones
 
+### Next release candidate — Keep MCP connected during web updates
+
+- [ ] Deploy versioned editor assets independently of the MCP relay. Keep old bundles available for open tabs and let users choose when to reload.
+- [ ] Keep a stable client endpoint. Evaluate a dedicated relay service behind the existing URL before moving to `mcp.rustudio.org`. If the hostname changes, preserve existing URLs and test origin checks, OAuth and session ownership.
+- [ ] During a refresh, keep the client session alive while the authenticated tab reconnects. Resume only after the intended place is ready. Bound the wait and report timeouts clearly. Never replay a mutation whose outcome is unknown.
+- [ ] Verify a static update during a live call, a tab reload, a relay rollout and a failed reconnect. Confirm that clients need no manual reconfiguration, requests cannot reach a different place and mutations run at most once.
+
 ### Milestone 0 — Fork, Web Toolchain & Platform Abstraction Layer ✅
 **Goal:** Establish the web fork, local dev loop, CI check, and thin platform-abstraction seams without breaking native desktop builds.
 

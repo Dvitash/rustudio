@@ -410,9 +410,10 @@ M.RequestStreamAroundAsync = function(self, pos, timeout)
 	if typeof(pos) ~= "Vector3" then fail("Unable to cast value to Vector3") end
 	if not workspace.StreamingEnabled then fail("Workspace.StreamingEnabled is false, cannot RequestStreamAroundAsync") end
 	if timeout ~= nil and typeof(timeout) ~= "number" then fail("Unable to cast value to double") end
+	if self.Parent ~= svc.Players then fail("Player is disconnecting, cannot RequestStreamAroundAsync") end
 	local done = R.stream_around(self, pos)
-	local deadline = time() + (timeout or math.huge)
-	repeat task.wait() until done() or time() >= deadline
+	local deadline = if timeout and timeout ~= 0 then time() + timeout else math.huge
+	repeat task.wait() until done(time() >= deadline)
 end
 
 M.Kick = function(self, message)
@@ -1729,15 +1730,17 @@ local function client_setup(dt)
 	return ui ~= nil or pending_whisper ~= nil or not client_ready or (not ui and not expchat_target_synced)
 end
 
--- The engine queues this after constructing an avatar. Assigning
--- Player.Character in Luau does not load an appearance.
+-- The engine queues this after constructing an avatar and dispatching server
+-- CharacterAdded. Assigning Player.Character in Luau does not load an appearance.
 function __rs_character_appearance_loaded(player, character)
-	task.wait()
 	if player.Character ~= character then return end
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
 	if humanoid and not humanoid:FindFirstChildOfClass("HumanoidDescription") then
 		local ok, description = pcall(function()
-			if not player.CanLoadCharacterAppearance then return R.create("HumanoidDescription") end
+			local sp = svc.StarterPlayer
+			if not player.CanLoadCharacterAppearance or (sp and not sp.LoadCharacterAppearance) then
+				return R.create("HumanoidDescription")
+			end
 			return svc.Players:GetHumanoidDescriptionFromUserIdAsync(player.CharacterAppearanceId)
 		end)
 		if ok and description and player.Character == character then

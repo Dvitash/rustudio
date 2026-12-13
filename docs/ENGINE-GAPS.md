@@ -48,12 +48,26 @@ back inside their pcalls and every camo'd gun drew plain grey. Now
   `rustudio: Class.Member is a stub (it does nothing here)` to Output (once
   per member), so a test can't pass on one silently.
 
-Still open: edits to an EditableMesh after CreateMeshPartAsync don't reach
-the MeshPart (it holds a snapshot; CamoLayers' animated shell UVs stay at
-their first frame); bones / FACS, DrawImageProjected / SampleImageProjected,
-MergeVertices / Triangulate and the *WithAttribute queries are stubs; no
-Editable* memory budget (Create* never returns nil); EditableImage /
-EditableMesh are Instances here (typeof "Instance", Roblox: "Object").
+The generated mesh follows live edits. The mesh implementation also
+handles bones, FACS, MergeVertices, Triangulate and attribute queries.
+Projected image sampling and drawing are in `editable_project.rs`.
+
+[Editable asset creation and lifetime](../checks/parity/editable-budget.md)
+covers client-side memory limits, FixedSize topology checks, image dimensions,
+and release on destruction or collection. Limits in Team Create, independent
+Wrap API allocations and non-Linux memory detection still need verification.
+
+## Folder.IconTint
+
+[Explorer folder colors](../checks/parity/folder-icon-tint.md) now follow
+the theme's hue mapping. Fresh folders have a black property and use the
+ordinary icon. The separate Studio ExplorerIconContent override remains open.
+
+## VideoFrame
+
+[Standalone playback](../checks/parity/video-frame-audio.md) mixes decoded
+Opus audio with live volume, seek, pause and loop handling. Spatial gains
+are estimates. Windows and browser decoding and browser audio output remain open.
 
 ## InputBinding.UIButton (buttons bound to input actions)
 
@@ -94,6 +108,38 @@ Device Simulator):
 | Virtual controller (Controller Emulator): gamepad InputBegan / Changed / Ended from keys, GamepadConnected / Disconnected, GamepadEnabled, PreferredInput Gamepad | **done**: Studio's key map and events; Roblox's PlayerModule walks and jumps from it |
 | GuiObject.TouchTap | open: not fired yet (GuiObjects get the Touch InputBegan / InputEnded and their buttons' MouseButton1Click / Activated) |
 
+## Animation and editable assets
+
+[Animation graphs](../checks/parity/animation-graph.md) support direct
+ClipNode playback and nested Speed, Over, Add and Subtract operations.
+The first incoming connection to a shared pose node wins in saved pin
+order. Classic Play forwards track parameter changes to observers.
+Numeric inputs accept simple decimal constants and individual parameter
+references. State machines, general expressions and full graph state
+synchronization remain open. [Retargeting](../checks/retargeting/robust.md)
+handles described joints and merges selected source rotations. The
+separate limb IK pass and precise per-channel weights are still open.
+The [legacy blending option](../checks/parity/animation-blending.md) has
+independent priority and tie tests.
+
+[Editable asset checks](../checks/parity/editable-budget.md) cover
+Linux memory budgets, signed threshold boundaries, fixed topology and
+WrapDeformer output lifetime. Windows and Android memory detection
+has compile checks only.
+[WrapTextureTransfer](../checks/parity/wrap-transfer.md) shares prepared
+geometry across projected draw and sampling. [WrapTarget](../checks/parity/wrap-cage.md)
+projects textures in both directions. Boundary coverage, seams and
+non-Linux quota selection need further comparison.
+
+## Networking and streaming
+
+| Feature | Verified scope and limits |
+|---|---|
+| [Networked Play](../checks/parity/network-play.md) | Native Rustudio hosts and guests support separate-process joins, ReplicatedFirst startup, DataModel.Loaded, avatar readiness through respawn, remotes, live replication, input, scripted teleports, streaming and physics. The private QUIC protocol does not connect to Roblox game servers. |
+| [Streaming](../checks/parity/streaming-focus.md) | Additional foci, [queued requests, timeouts and low-memory cancellation](../checks/parity/streaming-requests.md), delivered-region pauses, effective radius limits, connected focus bounds, terrain updates, [held references through eviction and return](../checks/parity/streaming-parked.md), and wasm32 streaming. Velocity and latency buffers, adaptive quotas and Safari pressure remain unverified. |
+| [Physics replay](../checks/parity/rollback-physics.md) | Replay steps predicted physics, Humanoids and supported animation clocks with historical inputs, including speed and fade edits during fixed callbacks. Reconciliation includes implicit defaults on predicted keys. Conveyor and turntable motion survives replay. Nonpredicted colliders use current poses and solver caches are not rewound. |
+| [ProximityPrompt](../checks/parity/proximity-prompt.md) | Server checks the sending player and activation distance. Enabled and hold timing follow rollout flags. Line of sight stays client-side as in the inspected Studio build. |
+
 ## Server Authority
 
 Workspace.AuthorityMode was loaded and saved and nothing read it: a Server
@@ -112,6 +158,7 @@ Authority):
 | ControlState replication (Owner = the player) | **done**: the owner's fields become the server's state each simulation frame, no extra frame of delay |
 | Player:GetCameraState | **done** (1:1 Studio RE, exact error strings and defaults) |
 | RunService:GetPredictionStatus / SetPredictionMode / IsResimulating / Misprediction / Rollback | **done** (1:1 Studio RE, : warnings, assembly propagation, snapshot history, exact physics tolerances, `Misprediction` & `Rollback` events, `IsResimulating`, and forward resimulation with speculative stitch recycling) |
+| Automatic NetworkOwnership in classic Play | Nearby players can acquire loose assemblies and connected free mechanisms. Network guests simulate eligible primitives, fully mapped welded groups, standalone MeshParts with verified box collision and matching mass properties, and eligible articulated mechanisms. Loaded-client radius changes are unverified. |
 | The default character under Server Authority | **done**: the server's Humanoid moves it (Roblox's PlayerModule through the ControlState); the server-authority Animate (`MoodsEnabled` 1:1 RE); client physics/joint/request leaks blocked; `SetNetworkOwner`/`SetNetworkOwnershipAuto`/`CanSetNetworkOwnership` exact Studio SA errors |
 | Instance stitching (Instance.new / Clone / fromExisting in simulation callbacks) | **done**: deterministic GUID hash, same-frame chained stitching, default-reset + `Attributes`/`Tags` reconciliation, rollback preservation, resimulation recycling, and confirmed-frame expiry |
 | Attribute limits under NextGenerationReplication | **done** on the server (1:1 Studio RE, : UTF-8 byte limits, exact type sizes incl. `CFrame = 49`, sequences, Edit/internal/`TestService` exemptions) |
@@ -166,7 +213,7 @@ documented one (create.roblox.com/docs/reference/engine/classes/…).
 | 6 | 3 | GuiService.MenuOpened | event-unwired | Fires when the player opens the Roblox Esc menu | CameraInput | **done** (round 13): Esc in Play opens a game menu (Resume / Reset Character / Leave); MenuOpened / MenuClosed fire on the client and GuiService.MenuIsOpen follows. Proved on the control place: MenuOpened(true) MenuClosed(false) ×2; Reset killed the character (Died on server and client) |
 | 7 | 3 | UserInputService.TextBoxFocused | event-unwired | Fires when a TextBox gains focus, with that TextBox | ControlModule.Keyboard | **done**: fired with each TextBox.Focused |
 | 8 | 3 | UserInputService.WindowFocusReleased | event-unwired | Fires when the Roblox window loses focus | CameraInput | **done** (as WindowFocused) |
-| 9 | 2 | DataModel.PlaceId | default-only | The place's id; 0 for an unpublished place opened from a file in Studio | Place A PlayerSettings, Progression | **done**: 0, with GameId / CreatorId / PlaceVersion 0 and JobId / PrivateServerId "" |
+| 9 | 2 | DataModel.PlaceId | default-only | The place's id; 0 for an unpublished place opened from a file in Studio | Place A PlayerSettings, Progression | **done**. GameId, CreatorId and PlaceVersion are 0. JobId is the zero UUID on the Play client and empty on the server. PrivateServerId is empty. The RunService property resolves to the same service as GetService("RunService"). |
 | 10 | 2 | Humanoid.Climbing | event-unwired | Fires while climbing (a TrussPart or ladder) with the climb speed | Animate | **done** (round 13): walking into a TrussPart climbs at the move speed × 0.7, down when moving away from it, standing still holds on, jumping leaves away from it. Proved: Humanoid:MoveTo into a 24-stud truss rose 21.1 studs, Climbing(11.2) |
 | 11 | 2 | Humanoid.FallingDown | event-unwired | Fires on entering / leaving the FallingDown state (active) | Animate | **done** (round 13): Humanoid:ChangeState(FallingDown) holds the humanoid 3 s, then GettingUp until upright, then Running; FallingDown(true/false) fire. Proved: StateChanged FallingDown@0.0 → GettingUp@3.0 → Running |
 | 12 | 2 | Humanoid.GettingUp | event-unwired | Fires on entering / leaving the GettingUp state (active) | Animate | **done** (round 13): as FallingDown (GettingUp(true) on entering, (false) on leaving) |
@@ -275,6 +322,26 @@ round ending into intermission within the 60 s watched, not downed, 0
 error lines. Wall buys and doors (hold F), auto and R reload and the HUD
 (points, weapon, clip / reserve, buy hints) work. Noted, not an engine
 issue: `place-a.rbxl` is older than the Place A source (built 2026-10-26).
+
+### Match Actors and RemoteEvent delivery
+
+An Actor-only OnServerEvent connection was invisible to the reliable
+invocation queue. In a local match the client finished loading and sent
+MapReady, but the server kept waiting. A remote with a listener on the
+main server too delivered to that listener and failed on the Actor when
+a table or buffer was present. The internal copy-on-delivery wrapper
+could not cross VMs.
+
+The queue now checks listeners across the side and keeps early invocations
+as mapped wire values until a listener connects. Tables and buffers are
+copied into the destination VM and remain independent per callback.
+See the [Actor regression tests](../crates/rustudio-engine/src/actor_tests.rs).
+
+In a local copy of Place A, the server started the match in about eight
+seconds without the 20-second preload timeout. Holding F at a wall buy
+spent 500 points. In a separate run the server recorded two kills, 730
+points and four enemies remaining out of six. The client probe runs after
+the game's camera update because equal render priorities sort by name.
 
 ## What else came out of making Place A playable
 
@@ -385,8 +452,10 @@ not implemented.
    round 13); the Place A chapel's darkness comes mostly from this.
    **ForceField visual**: Studio draws the spawn bubble at 10 s in demo and
    control; rustudio draws none. Terrain editing from scripts (FillBlock …).
-2. **PathfindingService:CreatePath / Path:ComputeAsync / GetWaypoints** —
-   most NPC games.
+2. ~~PathfindingService:CreatePath / Path:ComputeAsync / GetWaypoints~~
+   work on persistent one-stud navigation tiles. Remaining Studio differences
+   include corner placement, slope boundaries and rebuild timing. See
+   [geometry parity](../checks/parity/geometry.md#pathfinding).
 3. **TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.
 4. ~~GuiService.MenuOpened / MenuClosed with an in-game Esc menu~~ (round 13).
 5. ~~Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes)~~ (crates/rustudio-player/src/gamepad.rs).

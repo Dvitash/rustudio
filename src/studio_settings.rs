@@ -91,6 +91,11 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Use Bounding Box Move Handles"),
     ("Studio", "DraggerShowTargetSnap"),
     ("Studio", "DraggerShowMeasurement"),
+    ("Studio", "GizmoSizePercent"),
+    ("Studio", "GizmoThicknessPercent"),
+    ("Studio", "GizmoXColor"),
+    ("Studio", "GizmoYColor"),
+    ("Studio", "GizmoZColor"),
     ("Studio", "DraggerActiveColor"),
     ("Studio", "DraggerPassiveColor"),
     ("Studio", "Pivot Snap To Geometry Color"),
@@ -404,6 +409,13 @@ fn apply_all() {
 }
 
 // ------------------------------------------------------------------ typed reads (the wired settings)
+
+pub(crate) const GIZMO_PERCENT: std::ops::RangeInclusive<i32> = 50..=200;
+
+pub(crate) fn gizmo_factor(prop: &str) -> f32 {
+    let pct = num("Studio", prop, 100.0) as i32;
+    pct.clamp(*GIZMO_PERCENT.start(), *GIZMO_PERCENT.end()) as f32 / 100.0
+}
 
 pub fn num(class: &str, prop: &str, or: f64) -> f64 {
     match get(class, prop) {
@@ -1050,6 +1062,35 @@ impl Dialog {
         }
         if ui.clip_rect().intersects(vr) {
             self.hits.push((Hit::Value(i), vr.intersect(ui.clip_rect())));
+        }
+        if d.cat == "Transform Gizmos" {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new().id_salt(("gizmo", i))
+                    .max_rect(vr.shrink2(Vec2::new(4.0, 1.0)))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            child.spacing_mut().item_spacing.x = 5.0;
+            match v {
+                Val::Num(n) => {
+                    let mut percent = n as i32;
+                    child.spacing_mut().slider_width = (child.available_width() - 110.0).clamp(32.0, 180.0);
+                    if child.add(egui::Slider::new(&mut percent, GIZMO_PERCENT).suffix("%")).changed() {
+                        set(d.class, d.prop, Val::Num(percent as f64));
+                    }
+                }
+                Val::Color(rgb) => {
+                    let mut bytes = rgb.map(byte);
+                    if egui::color_picker::color_edit_button_srgb(&mut child, &mut bytes).changed() {
+                        set(d.class, d.prop, Val::Color(bytes.map(|x| x as f32 / 255.0)));
+                    }
+                    child.label(shown(d, &v));
+                }
+                _ => unreachable!(),
+            }
+            if v != d.default_val() && child.small_button("Reset").clicked() {
+                set(d.class, d.prop, d.default_val());
+            }
+            return;
         }
         let mut value_tip: Option<String> = None;
         match (d.kind, &v) {
@@ -2086,7 +2127,7 @@ mod tests {
             assert!(rustudio_engine::runtime::domains::settings_host::is_item_class(d.class), "{}", d.class);
         }
         let count = |p: &str| DEFS.iter().filter(|d| d.page == p).count();
-        assert_eq!(count("Selection"), 25);
+        assert_eq!(count("Selection"), 30);
         assert_eq!(count("Diagnostics"), 8);
         assert_eq!(count("Network"), 13);
         assert_eq!(count("Rendering"), 11);

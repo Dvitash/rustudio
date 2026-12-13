@@ -535,7 +535,10 @@ impl Bench {
             cpu0: 0.0,
             cpu_ms: 0.0,
             per_frame: Vec::new(),
-            instr_last: 0,
+            // Prime the thread-local counter before warm-up. Linux can spend
+            // several milliseconds in perf_event_open on the first read.
+            // The measurement window takes a fresh baseline below.
+            instr_last: instructions(),
         }
     }
 

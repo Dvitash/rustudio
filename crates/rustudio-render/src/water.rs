@@ -39,6 +39,52 @@ pub struct WaterLook {
 pub const FRAMES: u32 = 25;
 const SIZE: u32 = 256;
 
+/// Studio advances the phase by the distance travelled since the last
+/// frame, so changing WaterWaveSpeed never restarts or jumps the animation.
+#[derive(Default)]
+pub(crate) struct WaterClock {
+    last_time: f32,
+    travel: f64,
+}
+
+impl WaterClock {
+    pub(crate) fn advance(&mut self, look: WaterLook) -> f64 {
+        if look.time < self.last_time {
+            *self = Self::default();
+        }
+        self.travel += f64::from((look.time - self.last_time) * look.wave_speed.max(0.0));
+        self.last_time = look.time;
+        self.travel
+    }
+}
+
+fn wave_params(size: f32, travel: f64) -> (f32, f32, f64) {
+    use rustudio_core::mech;
+    let wavelength = (size.max(0.0).sqrt() * mech::WATER_WAVELENGTH_SCALE).max(mech::WATER_MIN_WAVELENGTH);
+    let k = std::f32::consts::TAU / wavelength;
+    let phase = (travel as f32 * k) % std::f32::consts::TAU;
+    // normal_25 is the endpoint of the last blend. Loop back to normal_01.
+    let frame = (travel / mech::WATER_NORMAL_PERIOD).fract() * f64::from(FRAMES - 1);
+    (k, phase, frame)
+}
+
+#[test]
+fn wave_speed_changes_preserve_phase_and_wrap_all_normal_intervals() {
+    let mut clock = WaterClock::default();
+    let mut w = WaterLook { time: 1.0, wave_speed: 10.0, ..Default::default() };
+    let travel = clock.advance(w);
+    assert_eq!(wave_params(0.0, travel).2, 12.0);
+    w.time = 3.0;
+    w.wave_speed = 0.0;
+    assert_eq!(clock.advance(w), travel);
+    w.time = 5.0;
+    w.wave_speed = 5.0;
+    assert_eq!(wave_params(1.0, clock.advance(w)).2, 0.0);
+    assert_eq!(wave_params(0.25, 0.0).0, 2.0 * wave_params(1.0, 0.0).0);
+    w.time = 0.0;
+    assert_eq!(clock.advance(w), 0.0);
+}
+
 pub struct WaterPass {
     pipeline: std::sync::OnceLock<wgpu::RenderPipeline>,
     layout: wgpu::PipelineLayout,
@@ -236,15 +282,10 @@ impl WaterPass {
     }
 
     /// This frame's uniforms.
-    pub fn uniforms(&self, look: &WaterLook, size: [u32; 2]) -> WaterRaw {
-        // The normal maps play through their frames (an estimate of Studio's
-        // rate: WaterWaveSpeed 10 → 8 frames / s), blending between two.
-        let t = look.time * look.wave_speed.max(0.0) * rustudio_core::mech::WATER_FRAMES_PER_SPEED;
-        let n = self.layers.max(1) as f32;
-        let a = t.floor().rem_euclid(n);
-        let b = (a + 1.0).rem_euclid(n);
-        // Waves (SmoothWater VS): y += (sin((z − x)k − φ) + sin((z + x)k + φ)) × amplitude.
-        let phase = look.time * look.wave_speed * rustudio_core::mech::WATER_WAVE_PHASE_PER_SPEED;
+    pub fn uniforms(&self, look: &WaterLook, size: [u32; 2], travel: f64) -> WaterRaw {
+        let (k, phase, t) = wave_params(look.wave_size, travel);
+        let a = t.floor() as u32 % self.layers;
+        let b = (a + 1) % self.layers;
         // Depth blend toward the water colour (Studio's CB3[2], updateWater
         // Studio): cover = clamp(depth × T / (1990 T + 10) + 1 − T), T
         // the transparency: at 0.3 a 50-stud bottom shows 28 %, the sky
@@ -252,51 +293,61 @@ impl WaterPass {
         let clear = look.transparency.clamp(0.0, 1.0);
         let scale = clear / (1990.0 * clear + 10.0);
         WaterRaw {
-            wave: [
-                rustudio_core::mech::WATER_WAVE_NUMBER,
-                phase,
-                look.wave_size.max(0.0) * rustudio_core::mech::WATER_WAVE_AMPLITUDE,
-                t.fract(),
-            ],
-            frames: [a, b, scale, 1.0 - clear],
+            wave: [k, phase, look.wave_size.max(0.0), t.fract() as f32],
+            frames: [a as f32, b as f32, scale, 1.0 - clear],
             view: [size[0] as f32, size[1] as f32, rustudio_core::mech::WATER_WAVE_FADE, rustudio_core::mech::NEAR],
         }
     }
 }
 
+/// Preserve the authored roughness and normal channels at each distance.
+/// Generate only the tail when a content pack omits smaller mip levels.
+fn append_normal_frame(data: &mut Vec<u8>, mut size: u32, mut levels: impl Iterator<Item = Vec<u8>>) {
+    let mut level = levels.next().expect("water frame has a base level");
+    loop {
+        data.extend_from_slice(&level);
+        if size == 1 {
+            break;
+        }
+        level = levels.next().unwrap_or_else(|| halve(&level, size));
+        size /= 2;
+    }
+}
+
+#[test]
+fn water_preserves_authored_roughness_and_completes_partial_mip_chains() {
+    let mut data = Vec::new();
+    let base = [0, 130, 0, 126].repeat(16);
+    let authored = [51, 120, 0, 121].repeat(4);
+    append_normal_frame(&mut data, 4, [base.clone(), authored.clone()].into_iter());
+    assert_eq!(&data[..64], base);
+    assert_eq!(&data[64..80], authored);
+    assert_eq!(&data[80..], &authored[..4]);
+}
+
 /// The 25 normal map frames as one mipmapped array (a flat map if missing).
 fn load_normals(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView, u32) {
-    let mut frames: Vec<Vec<u8>> = Vec::new();
-    for i in 1..=FRAMES {
-        let id = format!("rbxasset://textures/water/normal_{i:02}.dds");
-        let img = rustudio_core::assets::read_local_bytes(&id, None)
-            .and_then(|b| rustudio_core::texture::decode(&b).ok())
-            .filter(|img| img.width == SIZE && img.height == SIZE);
-        match img {
-            Some(img) => frames.push(img.pixels),
-            None => break,
-        }
-    }
-    if frames.len() != FRAMES as usize {
-        // Flat: x, y at 0.5 (.wy), smooth.
-        frames = vec![[0u8, 128, 128, 128].repeat((SIZE * SIZE) as usize)];
-        if crate::gpu_caps::single_layer_arrays_break(device) {
-            frames.push(frames[0].clone());
-        }
-    }
-    let layers = frames.len() as u32;
     let mips = 32 - SIZE.leading_zeros();
     let mut data = Vec::new();
-    for f in &frames {
-        let mut level = f.clone();
-        let mut s = SIZE;
-        for _ in 0..mips {
-            data.extend_from_slice(&level);
-            if s == 1 {
-                break;
-            }
-            level = halve(&level, s);
-            s /= 2;
+    let mut layers = 0;
+    for i in 1..=FRAMES {
+        let id = format!("rbxasset://textures/water/normal_{i:02}.dds");
+        let Some(levels) = rustudio_core::assets::read_local_bytes(&id, None)
+            .and_then(|b| rustudio_core::texture::decode_dds_mips(&b).ok())
+            .filter(|levels| levels.first().is_some_and(|img| img.width == SIZE && img.height == SIZE))
+        else {
+            break;
+        };
+        append_normal_frame(&mut data, SIZE, levels.into_iter().map(|img| img.pixels));
+        layers += 1;
+    }
+    if layers != FRAMES {
+        // Flat: x, y at 0.5 (.wy), smooth.
+        layers = if crate::gpu_caps::single_layer_arrays_break(device) { 2 } else { 1 };
+        data.clear();
+        for _ in 0..layers {
+            let flat = [0, 128, 128, 128].repeat((SIZE * SIZE) as usize);
+            append_normal_frame(&mut data, SIZE, std::iter::once(flat));
         }
     }
     let tex = device.create_texture_with_data(

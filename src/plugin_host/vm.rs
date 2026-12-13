@@ -231,6 +231,12 @@ pub fn script_env(lua: &Lua, r: Ref, env: &Table) -> mlua::Result<()> {
         .class_of(r)
         .is_some_and(|c| c == "Script" || c == "LocalScript");
     if !is_script {
+        // A plugin's ModuleScripts share its _G and shared, even though
+        // they don't receive the plugin instance. Use the load manifest:
+        // requiring a place module must never give it plugin globals.
+        if lua.app_data_ref::<PluginVm>().and_then(|v| v.plugin_root_for_script(r)).is_some() {
+            rustudio_engine::globals_parity::use_privileged_globals(lua, env)?;
+        }
         return Ok(());
     }
     if let Some(root) = plugin_root_of(lua, r) {

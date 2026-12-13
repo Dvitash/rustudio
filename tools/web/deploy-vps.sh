@@ -19,11 +19,34 @@ Usage:
   $0 --local <ssh-host> [--with-packs] [--restart | --no-restart]
   $0 --release <tag> [--restart | --no-restart]   (run on the VPS as root)
 
-By default, rustudio-web.service is only restarted when a *.mjs server script
-changed (or the service is not running), so static dist/ and mobile.html
-deploys do not disconnect live MCP / Team Create sessions.
+Only web server changes restart a split web service. The router and dedicated
+MCP service are never restarted. On an older combined server, changes are staged
+until an explicit --restart, which will disconnect MCP clients. See docs/WEB.md.
 EOF
   exit 2
+}
+
+# Run the same checks for SSH uploads and release installs. Only hash modules
+# the web service uses in split mode. The live MCP code is in /opt/rustudio-mcp.
+web_hash() {
+  (cd "$1/scripts" && sha256sum serve-web.mjs tc-udp-relay.mjs rbx-ws-relay.mjs) 2>/dev/null || true
+}
+
+finish_deploy() {
+  local dir="$1" mode="$2" before="$3"
+  if [[ "$mode" == auto && "$before" != "$(web_hash "$dir")" ]]; then
+    if systemctl is-active --quiet rustudio-router.service; then
+      mode=always
+    else
+      echo "Web scripts staged. No active split router; skipping automatic restart to preserve MCP sessions." >&2
+    fi
+  fi
+  if [[ "$mode" == always ]]; then
+    systemctl restart rustudio-web.service
+  else
+    systemctl is-active --quiet rustudio-web.service || systemctl start rustudio-web.service
+  fi
+  curl -fsS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:8088/__health
 }
 
 [[ $# -ge 2 ]] || usage
@@ -49,7 +72,11 @@ case "$MODE" in
     ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
     [[ -f "$ROOT/dist/index.html" ]] || { echo "error: $ROOT/dist/index.html missing; run scripts/build-web-release.sh first" >&2; exit 1; }
 
-    BEFORE_MJS_HASH="$(ssh -o BatchMode=yes "$HOST" "sha256sum '${INSTALL_DIR}/scripts/'*.mjs 2>/dev/null | sort || true")"
+    BEFORE_MJS_HASH="$(ssh -o BatchMode=yes "$HOST" "bash -se" <<EOF
+$(declare -f web_hash)
+web_hash $(printf '%q' "$INSTALL_DIR")
+EOF
+)"
 
     echo "==> Syncing scripts/ to ${HOST}:${INSTALL_DIR}/scripts/"
     rsync -az --delete \
@@ -80,21 +107,11 @@ case "$MODE" in
         "${HOST}:${INSTALL_DIR}/studio-packs/"
     fi
 
-    AFTER_MJS_HASH="$(ssh -o BatchMode=yes "$HOST" "sha256sum '${INSTALL_DIR}/scripts/'*.mjs 2>/dev/null | sort || true")"
-    NEED_RESTART=0
-    if [[ "$RESTART_MODE" == "always" ]]; then
-      NEED_RESTART=1
-    elif [[ "$RESTART_MODE" == "auto" && "$BEFORE_MJS_HASH" != "$AFTER_MJS_HASH" ]]; then
-      NEED_RESTART=1
-    fi
-
-    if [[ "$NEED_RESTART" -eq 1 ]]; then
-      echo "==> Fixing ownership and restarting rustudio-web.service on ${HOST} (server scripts changed)"
-      ssh -o BatchMode=yes "$HOST" "chown -R rustudio:rustudio '${INSTALL_DIR}' && systemctl restart rustudio-web.service && sleep 1 && curl -fsS http://127.0.0.1:8088/__health"
-    else
-      echo "==> Fixing ownership on ${HOST} (no restart; static files served live from disk)"
-      ssh -o BatchMode=yes "$HOST" "chown -R rustudio:rustudio '${INSTALL_DIR}' && { systemctl is-active --quiet rustudio-web.service || systemctl start rustudio-web.service; } && curl -fsS http://127.0.0.1:8088/__health"
-    fi
+    ssh -o BatchMode=yes "$HOST" "bash -se" <<EOF
+$(declare -f web_hash finish_deploy)
+chown -R rustudio:rustudio $(printf '%q' "$INSTALL_DIR")
+finish_deploy $(printf '%q ' "$INSTALL_DIR" "$RESTART_MODE" "$BEFORE_MJS_HASH")
+EOF
     echo "==> Deployed successfully to ${HOST}"
     ;;
 
@@ -127,7 +144,7 @@ case "$MODE" in
     SRC="${TMP}/stage/rustudio-web"
     [[ -d "${SRC}/dist" && -d "${SRC}/scripts" ]] || { echo "error: unexpected archive layout" >&2; exit 1; }
 
-    BEFORE_MJS_HASH="$(sha256sum "${INSTALL_DIR}/scripts/"*.mjs 2>/dev/null | sort || true)"
+    BEFORE_MJS_HASH="$(web_hash "$INSTALL_DIR")"
 
     echo "==> Swapping dist/ and scripts/ (preserving studio-packs/)"
     rm -rf "${INSTALL_DIR}/dist.new" "${INSTALL_DIR}/scripts.new"
@@ -141,21 +158,7 @@ case "$MODE" in
     mv "${INSTALL_DIR}/dist.new" "${INSTALL_DIR}/dist"
     mv "${INSTALL_DIR}/scripts.new" "${INSTALL_DIR}/scripts"
 
-    AFTER_MJS_HASH="$(sha256sum "${INSTALL_DIR}/scripts/"*.mjs 2>/dev/null | sort || true)"
-    NEED_RESTART=0
-    if [[ "$RESTART_MODE" == "always" ]]; then
-      NEED_RESTART=1
-    elif [[ "$RESTART_MODE" == "auto" && "$BEFORE_MJS_HASH" != "$AFTER_MJS_HASH" ]]; then
-      NEED_RESTART=1
-    fi
-
-    if [[ "$NEED_RESTART" -eq 1 ]]; then
-      systemctl restart rustudio-web.service
-      sleep 1
-    else
-      systemctl is-active --quiet rustudio-web.service || systemctl start rustudio-web.service
-    fi
-    curl -fsS http://127.0.0.1:8088/__health
+    finish_deploy "$INSTALL_DIR" "$RESTART_MODE" "$BEFORE_MJS_HASH"
     rm -rf "${INSTALL_DIR}/dist.prev" "${INSTALL_DIR}/scripts.prev"
     echo "==> Updated ${INSTALL_DIR} to ${TAG}"
     ;;

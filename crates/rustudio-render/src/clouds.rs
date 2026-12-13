@@ -94,15 +94,14 @@ pub fn look(d: &Document) -> Option<CloudsLook> {
         _ => [1.0; 3],
     };
     let wind = crate::scene::vec3_of(d.prop(ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
-    let fog = match crate::lighting::atmosphere(d) {
+    let lighting = d.find_child(d.dom.root_ref(), "Lighting");
+    let fog = match crate::lighting::active_atmosphere(d, lighting) {
         // (0, Offset, −0.14427 · clamp(Density)⁴, 0): fog_k is that in natural log.
         Some(a) => [0.0, a.offset, -a.fog_k / std::f32::consts::LN_2, 0.0],
         None => {
-            let l = d.find_child(d.dom.root_ref(), "Lighting");
-            let g = |n: &str, dflt: f32| l.and_then(|l| crate::scene::f32_of(d.prop(l, n))).unwrap_or(dflt);
-            let (s, e) = (g("FogStart", 0.0), g("FogEnd", 100_000.0));
-            let span = (e - s).max(1e-3);
-            [e / span, 0.0, -1.0 / span, 1.0]
+            let (start, end) = crate::lighting::legacy_fog_range(d, lighting);
+            let k = 1.0 / (end - start);
+            [end * k, 0.0, -k, 1.0]
         }
     };
     Some(CloudsLook {
@@ -293,7 +292,6 @@ pub struct CloudsGpu {
     cover_view: wgpu::TextureView,
     cover_buf: wgpu::Buffer,
     dummy2d: wgpu::TextureView,
-    dummy_depth: wgpu::TextureView,
     rep: wgpu::Sampler,
     dist_s: wgpu::Sampler,
     clamp: wgpu::Sampler,
@@ -318,14 +316,19 @@ pub struct CloudsGpu {
     active: bool,
 }
 
+pub(crate) fn shader(base: &str) -> String {
+    format!("{base}\nconst CLOUD_COMPOSITE_DEPTH: f32 = {:?};\n{}",
+        rustudio_core::mech::CLOUD_COMPOSITE_DEPTH, include_str!("clouds.wgsl"))
+}
+
 impl CloudsGpu {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, shader_source: &str, hdr: wgpu::TextureFormat, depth_format: wgpu::TextureFormat, samples: u32) -> Self {
-        crate::with_shader_stack(|| Self::new_inner(device, queue, globals, shader_source, hdr, depth_format, samples))
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, shader_source: &str, hdr: wgpu::TextureFormat, samples: u32) -> Self {
+        crate::with_shader_stack(|| Self::new_inner(device, queue, globals, shader_source, hdr, samples))
     }
 
-    fn new_inner(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, shader_source: &str, hdr: wgpu::TextureFormat, depth_format: wgpu::TextureFormat, samples: u32) -> Self {
-        let src = format!("{shader_source}\n{}", include_str!("clouds.wgsl"));
-        let src = if samples == 1 { src.replace("texture_depth_multisampled_2d", "texture_depth_2d") } else { src };
+    fn new_inner(device: &wgpu::Device, queue: &wgpu::Queue, globals: &wgpu::BindGroupLayout, shader_source: &str, hdr: wgpu::TextureFormat, samples: u32) -> Self {
+        let src = shader(shader_source);
+        let src = if samples == 1 { crate::render::single_sample_shader(src) } else { src };
         let src = crate::gpu_caps::shader_for(device, &src);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("clouds"),
@@ -354,8 +357,6 @@ impl CloudsGpu {
                 samp(7),
                 tex(8, d2),
                 samp(9),
-                tex(10, d2),
-                E { binding: 11, visibility: S::FRAGMENT, ty: T::Texture { sample_type: crate::gpu_caps::depth_sample_type(device), view_dimension: d2, multisampled: samples > 1 }, count: None },
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -392,9 +393,9 @@ impl CloudsGpu {
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_clouds"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
+                format: crate::render::DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Equal),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -429,8 +430,6 @@ impl CloudsGpu {
         let cover_tex = target("clouds sun cover", 1, 1, wgpu::TextureFormat::R8Unorm, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
         let cover_view = cover_tex.create_view(&Default::default());
         let dummy2d = target("clouds none", 1, 1, f16, 1, rt).create_view(&Default::default());
-        // The intermediate cloud passes share the composite's depth layout.
-        let dummy_depth = target("clouds no depth", 1, 1, wgpu::TextureFormat::Depth32Float, samples, rt).create_view(&Default::default());
         let sampler = |label: &str, w: wgpu::AddressMode, uv: wgpu::AddressMode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(label),
@@ -470,7 +469,6 @@ impl CloudsGpu {
             cover_view,
             cover_buf,
             dummy2d,
-            dummy_depth,
             rep,
             dist_s,
             clamp,
@@ -493,7 +491,7 @@ impl CloudsGpu {
         }
     }
 
-    fn group(&self, device: &wgpu::Device, bsm: &wgpu::TextureView, input: &wgpu::TextureView, scene: &wgpu::TextureView, depth: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn group(&self, device: &wgpu::Device, bsm: &wgpu::TextureView, input: &wgpu::TextureView) -> wgpu::BindGroup {
         use wgpu::BindingResource as R;
         fn e(binding: u32, resource: R<'_>) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry { binding, resource }
@@ -512,8 +510,6 @@ impl CloudsGpu {
                 e(7, R::Sampler(&self.dist_s)),
                 e(8, R::TextureView(input)),
                 e(9, R::Sampler(&self.clamp)),
-                e(10, R::TextureView(scene)),
-                e(11, R::TextureView(depth)),
             ],
         })
     }
@@ -640,10 +636,10 @@ impl CloudsGpu {
         let key = [cdq[0], cdq[1], cdq[2], sun_y];
         if self.bsm_key != Some(key) {
             self.bsm_key = Some(key);
-            let bg = self.group(device, &self.dummy2d, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
+            let bg = self.group(device, &self.dummy2d, &self.dummy2d);
             pass(encoder, "clouds bsm", &self.bsm, &self.bsm_pipe, &bg);
         }
-        let quarter_bg = self.group(device, &self.bsm, &self.dummy2d, &self.dummy2d, &self.dummy_depth);
+        let quarter_bg = self.group(device, &self.bsm, &self.dummy2d);
         if self.readback == 0 {
             pass(encoder, "clouds sun cover", &self.cover_view, &self.cover_pipe, &quarter_bg);
             encoder.copy_texture_to_buffer(
@@ -657,12 +653,11 @@ impl CloudsGpu {
             self.readback = 1;
         }
         pass(encoder, "clouds wind", &s.quarter_view, &self.wind_pipe, &quarter_bg);
-        let half_bg = self.group(device, &self.bsm, &s.quarter_view, &self.dummy2d, &self.dummy_depth);
+        let half_bg = self.group(device, &self.bsm, &s.quarter_view);
         pass(encoder, "clouds upsample", &s.half_view, &self.up_pipe, &half_bg);
     }
 
-    /// Draws the clouds over the sky inside the main MSAA scene pass, before
-    /// opaque, terrain, water, glass and transparent passes.
+    /// Blend clouds at Studio’s fixed depth inside the main MSAA scene pass.
     pub fn draw_over_sky(
         &self,
         device: &wgpu::Device,
@@ -673,7 +668,7 @@ impl CloudsGpu {
             return;
         }
         let Some(s) = self.sized.as_ref() else { return };
-        let bg = self.group(device, &self.bsm, &s.half_view, &self.dummy2d, &self.dummy_depth);
+        let bg = self.group(device, &self.bsm, &s.half_view);
         pass.set_pipeline(&self.comp_pipe);
         pass.set_bind_group(0, globals_bg, &[]);
         pass.set_bind_group(3, &bg, &[]);
@@ -709,6 +704,37 @@ impl CloudsGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clouds_and_parts_share_studios_rendered_fog_range() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let sample = |start: f32, end: f32| {
+            let dom = WeakDom::new(
+                InstanceBuilder::new("DataModel")
+                    .with_child(InstanceBuilder::new("Workspace").with_name("Workspace")
+                        .with_child(InstanceBuilder::new("Terrain").with_child(InstanceBuilder::new("Clouds"))))
+                    .with_child(InstanceBuilder::new("Lighting").with_name("Lighting")
+                        .with_property("FogStart", start)
+                        .with_property("FogEnd", end)
+                        // Without a Sky the Atmosphere must not replace legacy fog.
+                        .with_child(InstanceBuilder::new("Atmosphere"))),
+            );
+            let doc = Document::from_play_dom(dom, "cloud fog".into());
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
+            let irr = [Vec3::ZERO; 6];
+            let frame = crate::lighting::globals(&doc, &crate::camera::Camera::default(), rect, 0, false, &irr, &irr);
+            let [s, e, enabled, _] = frame.globals.fog;
+            assert_eq!(enabled, 1.0);
+            let fog = look(&doc).unwrap().fog;
+            assert_eq!(fog[2], -1.0 / (e - s));
+            assert_eq!(fog[3], 1.0);
+            (s, e)
+        };
+        assert_eq!(sample(0.0, 100_000.0), (0.0, 100_000.0));
+        assert_eq!(sample(-10.0, 300.0), (0.0, 300.0));
+        assert_eq!(sample(50.0, 300.0), (50.0, 300.0));
+        assert_eq!(sample(1_500_000.0, 2_000_000.0), (99_999.9, 100_000.0));
+    }
 
     #[test]
     fn softness_takes_the_clouds_share() {

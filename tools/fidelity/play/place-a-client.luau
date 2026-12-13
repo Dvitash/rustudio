@@ -32,13 +32,12 @@ task.spawn(function()
 	end
 	local p0, c0 = root.Position, clip()
 	local spawnedAt = os.clock() - t0
-	-- The player aims: right after Place A's own camera step (same priority, bound
-	-- later) and before its weapons step fires, the view turns to the
-	-- nearest enemy in sight (what the mouse would do), so the harness's
-	-- clicks fire at enemies rather than at a wall.
+	-- Rustudio sorts equal priorities by name. Keep this binding after
+	-- T7Camera so the camera update cannot overwrite the probe's view
+	-- before the game processes the click at the next priority.
 	local aimed, seen = 0, 0
 	local RS = game:GetService("RunService")
-	RS:BindToRenderStep("PlaceAProbeAim", Enum.RenderPriority.Camera.Value + 1, function()
+	RS:BindToRenderStep("ZombieMatchProbe", Enum.RenderPriority.Camera.Value + 1, function()
 		local folder = workspace:FindFirstChild("ZombiesClient")
 		local cam = workspace.CurrentCamera
 		if not (folder and cam and root.Parent) then return end

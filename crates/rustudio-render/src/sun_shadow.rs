@@ -172,6 +172,20 @@ pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softnes
 }
 
 impl Cascade {
+    /// Keep stationary receivers on the same shadow texels as the camera
+    /// moves. Only the near cascade follows the camera continuously.
+    pub fn stabilize_xy(&mut self, atlas_scale: u32) {
+        let step = 2.0 * self.radius as f64 / (self.tile / atlas_scale.max(1)).max(1) as f64;
+        if !step.is_finite() || step <= 0.0 { return; }
+        let centre = self.centre.as_dvec3();
+        let correction = |axis: Vec3| {
+            let a = axis.as_dvec3();
+            let offset = centre.dot(a);
+            a * ((offset / step).round() * step - offset)
+        };
+        self.centre = (centre + correction(self.right) + correction(self.up)).as_vec3();
+    }
+
     fn matrix_at(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32, c: Vec3) -> Mat4 {
         let r = self.radius;
         let depth = 2.0 * r + toward_sun;
@@ -349,6 +363,7 @@ pub struct SunShadows {
     v_pipe: wgpu::RenderPipeline,
     drawn: [Option<Drawn>; CASCADES],
     last_tiles: Option<[u32; CASCADES]>,
+    had_moving: bool,
     needs_clear: bool,
     frame: u64,
 }
@@ -546,6 +561,7 @@ impl SunShadows {
             v_pipe,
             drawn: [None; CASCADES],
             last_tiles: None,
+            had_moving: false,
             needs_clear: true,
             frame: 0,
         }
@@ -568,6 +584,12 @@ impl SunShadows {
             self.drawn = [None; CASCADES];
             self.needs_clear = true;
         }
+        // Refresh once when the last dynamic caster leaves. Otherwise its
+        // shadow would stay in the atlas until the camera or scene moves.
+        if self.had_moving && !moving {
+            self.drawn = [None; CASCADES];
+        }
+        self.had_moving = moving;
         self.frame += 1;
         let f = self.frame;
         std::array::from_fn(|i| {
@@ -799,6 +821,20 @@ mod tests {
             let v = EVSM_V_WEIGHTS[k][0] + 2.0 * EVSM_V_WEIGHTS[k][1..].iter().sum::<f32>();
             assert!((h - 1.0).abs() < 1e-5 && (v - 1.0).abs() < 1e-5, "level {}", k + 1);
         }
+    }
+
+    #[test]
+    fn mobile_near_shadow_grid_follows_whole_texels() {
+        let mut c = cascades(Vec3::ZERO, Vec3::NEG_Z, [0.9, 0.5], Vec3::Y, 0.2)[0];
+        c.stabilize_xy(2);
+        let origin = c.centre;
+        let step = 2.0 * c.radius / (c.tile / 2) as f32;
+        c.centre += 0.3 * step * c.right;
+        c.stabilize_xy(2);
+        assert!(c.centre.abs_diff_eq(origin, 1e-5));
+        c.centre += 0.8 * step * c.right;
+        c.stabilize_xy(2);
+        assert!(c.centre.abs_diff_eq(origin + step * c.right, 1e-5));
     }
 
     #[test]

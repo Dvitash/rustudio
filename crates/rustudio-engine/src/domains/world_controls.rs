@@ -50,7 +50,7 @@ use crate::ltypes::*;
 use rustudio_core::math::Xform;
 use crate::runtime::*;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Bool,
     Number(f64, f64),
@@ -64,7 +64,7 @@ pub enum Kind {
 
 /// A ControlState field's value (Server Authority's input stream carries
 /// them from the owner's client to the server: input_stream.rs).
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Val {
     Bool(bool),
     Num(f64),
@@ -834,6 +834,74 @@ pub fn owned_fields(lua: &Lua, owner: Ref) -> Vec<(Ref, Vec<(String, Val)>)> {
             })
             .collect()
     })
+}
+
+/// A resimulated frame observes the recorded values and the preceding
+/// frame's values for GetChangedState. No new OnStateChanged is generated.
+type Fields = BTreeMap<String, Val>;
+
+pub(crate) struct ReplayControls {
+    id: u64,
+    saved: Vec<(Ref, Fields, Fields)>,
+}
+
+impl Drop for ReplayControls {
+    fn drop(&mut self) {
+        STATES.with(|states| {
+            let mut states = states.borrow_mut();
+            for (r, current, previous) in self.saved.drain(..) {
+                if let Some(st) = states.get_mut(&(self.id, r)) {
+                    st.current = current;
+                    st.previous = previous;
+                }
+            }
+        });
+    }
+}
+
+pub(crate) fn replay_fields(
+    id: u64, frame: &crate::input_stream::InputFrame, previous: Option<&crate::input_stream::InputFrame>,
+) -> ReplayControls {
+    let mut saved = Vec::with_capacity(frame.control.len());
+    STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        for (r, fields) in &frame.control {
+            let Some(st) = states.get_mut(&(id, *r)) else { continue };
+            let before = previous.and_then(|p| p.control.iter().find(|(c, _)| c == r))
+                .map_or(fields, |(_, f)| f);
+            let current = std::mem::replace(&mut st.current, fields.iter().cloned().collect());
+            let previous = std::mem::replace(&mut st.previous, before.iter().cloned().collect());
+            saved.push((*r, current, previous));
+        }
+    });
+    ReplayControls { id, saved }
+}
+
+/// Apply the receiving server's field types and limits to network values.
+/// The sender may have changed its local schema since joining.
+pub fn filter_peer_fields(id: u64, cs: Ref, fields: &mut Vec<(String, Val)>) {
+    STATES.with(|states| {
+        let states = states.borrow();
+        let Some(st) = states.get(&(id, cs)) else { fields.clear(); return };
+        fields.retain_mut(|(key, v)| {
+            match (st.kinds.get(key).copied(), v) {
+                (Some(Kind::Bool), Val::Bool(_)) | (Some(Kind::Instance), Val::Inst(_)) => {}
+                (Some(Kind::Number(lo, hi)), Val::Num(x)) if x.is_finite() => *x = x.clamp(lo, hi.max(lo)),
+                (Some(Kind::Int(lo, hi)), Val::Num(x)) if x.is_finite() => *x = x.round().clamp(lo, hi.max(lo)),
+                (Some(Kind::Vector3(max)), Val::V3(x)) if x.is_finite() => *x = x.clamp_length_max(max as f32),
+                (Some(Kind::Unit3), Val::V3(x)) if x.is_finite() => *x = x.normalize_or_zero(),
+                (Some(Kind::Vector2(max)), Val::V2(x)) if x.is_finite() => *x = x.clamp_length_max(max as f32),
+                (Some(Kind::CFrame), Val::CF(c)) if c.iter().all(|x| x.is_finite()) => {
+                    let rot = glam::Mat3::from_cols_slice(&c[3..]);
+                    if (rot.determinant() - 1.).abs() >= 0.01 || !(rot.transpose() * rot).abs_diff_eq(glam::Mat3::IDENTITY, 0.01) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            true
+        });
+    });
 }
 
 /// Server Authority (input_stream.rs), on the server: the owner's fields

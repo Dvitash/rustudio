@@ -90,6 +90,46 @@ impl Playability {
     }
 }
 
+// Develop v1 /activate returns code 3 for both missing permissions and failed
+// release requirements (https://devforum.roblox.com/t/4950361). Other 403s
+// include moderation and token errors and already have a specific reason.
+fn needs_activation_check(active: bool, status: u16, text: &str) -> bool {
+    if !active || status != 403 {
+        return false;
+    }
+    match parse_json(text).and_then(|v| v.pointer("/errors/0/code")?.as_i64()) {
+        Some(code) => code == 3,
+        None => error_message(text).is_some_and(|m| {
+            m.trim_end_matches('.').eq_ignore_ascii_case("You are not authorized to configure this universe")
+        }),
+    }
+}
+
+fn activation_error(text: &str, check: Result<(u16, String)>) -> Error {
+    // Only trust explicit results from ActivationEligibilityResponse. Roblox
+    // can allow a provisional rating even when maturityRated is false.
+    let eligibility = match check {
+        Ok((200, body)) => parse_json(&body).unwrap_or_default(),
+        _ => Value::Null,
+    };
+    let hint = match eligibility["isEligible"].as_bool() {
+        Some(false) => {
+            let unrated = eligibility["maturityRated"] == false && eligibility["provisionalRatingAllowed"] != true;
+            let blocked = eligibility["isUserEligibleForPublicPublish"] == false;
+            match (unrated, blocked) {
+                (true, true) => "Complete the content rating questionnaire and check your account’s publishing requirements in Creator Hub.",
+                (true, false) => "This experience needs a content rating. Complete the questionnaire in Creator Hub, then save again.",
+                (false, true) => "Your account doesn’t meet Roblox’s publishing requirements. Review them in Creator Hub.",
+                (false, false) => "Roblox says this experience isn’t eligible for release. Review its audience settings in Creator Hub.",
+            }
+        }
+        Some(true) => "Check that you can manage this experience’s audience in Creator Hub.",
+        None => "Check the content rating, publishing requirements and your access to manage this experience in Creator Hub.",
+    };
+    let why = error_message(text).map(|m| format!(": {m}")).unwrap_or_default();
+    Error::new(format!("{hint} Roblox activation returned HTTP 403{why}"))
+}
+
 /// Access-management status for `CanEnableMeshTextureApi` (`SecurityController`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MeshTextureAmpStatus {
@@ -1026,6 +1066,10 @@ impl CloudApi {
         let verb = if active { "activate" } else { "deactivate" };
         let url = format!("{}/v1/universes/{universe_id}/{verb}", self.ep.develop);
         let (status, text) = self.session.post_csrf(&url, "application/json", b"{}")?;
+        if needs_activation_check(active, status, &text) {
+            let url = format!("{}/v1/universes/{universe_id}/activation-eligibility", self.ep.develop);
+            return Err(activation_error(&text, self.session.get(&url)));
+        }
         if !(200..300).contains(&status) {
             let why = error_message(&text).map(|m| format!(": {m}")).unwrap_or_default();
             return Err(Error::new(format!("Set experience playability ({verb}) returned HTTP {status}{why}")));
@@ -1733,6 +1777,10 @@ impl CloudApi {
             .session
             .post_csrf_async(&url, "application/json", b"{}", &[])
             .await?;
+        if needs_activation_check(active, status, &text) {
+            let url = format!("{}/v1/universes/{universe_id}/activation-eligibility", self.ep.develop);
+            return Err(activation_error(&text, self.session.get_text_async(&url).await));
+        }
         if !(200..300).contains(&status) {
             let why = error_message(&text)
                 .map(|m| format!(": {m}"))
@@ -2207,6 +2255,50 @@ mod tests {
             },
         )
         .expect("patch ok");
+    }
+
+    #[test]
+    fn activation_denial_checks_the_same_universe_without_repeating_the_write() {
+        let srv = MockServer::start(Arc::new(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/develop/v1/universes/55/activate") => MockReply::json(
+                403,
+                r#"{"errors":[{"code":3,"message":"You are not authorized to configure this universe."}]}"#,
+            ),
+            ("GET", "/develop/v1/universes/55/activation-eligibility") => MockReply::json(
+                200,
+                r#"{"isEligible":false,"maturityRated":false,"isUserEligibleForPublicPublish":true}"#,
+            ),
+            _ => MockReply::json(404, "{}"),
+        })).unwrap();
+        let err = test_api(&srv).set_universe_active(55, true).unwrap_err().0;
+        assert!(err.contains("questionnaire") && err.contains("HTTP 403"), "{err}");
+        assert!(err.contains("You are not authorized to configure this universe."));
+        assert_eq!(srv.requests().len(), 2);
+    }
+
+    #[test]
+    fn activation_guidance_respects_eligibility_and_missing_data() {
+        let explain = |body: &str| activation_error("{}", Ok((200, body.into()))).0;
+        let account = explain(r#"{"isEligible":false,"isUserEligibleForPublicPublish":false,"maturityRated":true}"#);
+        assert!(account.contains("account") && !account.contains("questionnaire"));
+        let provisional = explain(r#"{"isEligible":false,"maturityRated":false,"provisionalRatingAllowed":true}"#);
+        assert!(!provisional.contains("questionnaire"));
+        let eligible = explain(r#"{"isEligible":true,"maturityRated":false}"#);
+        assert!(eligible.contains("manage") && !eligible.contains("questionnaire"));
+        let fallback = explain("invalid");
+        assert!(fallback.contains("HTTP 403") && !fallback.contains("needs a content rating"));
+        assert_eq!(fallback, activation_error("{}", Err(Error::new("offline"))).0);
+        assert_eq!(fallback, activation_error("{}", Ok((403, r#"{"isEligible":true}"#.into()))).0);
+    }
+
+    #[test]
+    fn activation_check_only_runs_for_ambiguous_authorization_errors() {
+        let denied = r#"{"message":"You are not authorized to configure this universe."}"#;
+        assert!(needs_activation_check(true, 403, denied));
+        assert!(!needs_activation_check(false, 403, denied));
+        assert!(!needs_activation_check(true, 200, denied));
+        assert!(!needs_activation_check(true, 403, r#"{"errors":[{"code":6,"message":"Under review"}]}"#));
+        assert!(!needs_activation_check(true, 403, r#"{"errors":[{"code":0,"message":"Token Validation Failed"}]}"#));
     }
 
     #[test]

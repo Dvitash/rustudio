@@ -11,6 +11,8 @@
 //!   insertion via `toolbox`, drag-and-drop, place opening, bulk import).
 
 pub mod api;
+mod permissions;
+mod local;
 pub mod glue;
 pub mod ui;
 
@@ -178,6 +180,7 @@ pub enum Scope {
     Places,
     /// Project > In Experience (all assets referenced by the open DataModel).
     Experience,
+    Local,
     /// Inventories > My Inventory (optionally inside a nested folder id).
     MyInventory { folder: Option<String> },
     /// Inventories > Group (optionally inside a nested folder id).
@@ -331,6 +334,7 @@ pub enum SortBy {
     AssetType,
     Creator,
     Id,
+    Uses,
 }
 
 impl SortBy {
@@ -351,6 +355,7 @@ impl SortBy {
             SortBy::AssetType => "Asset Type",
             SortBy::Creator => "Creator",
             SortBy::Id => "Asset ID",
+            SortBy::Uses => "Usage Count",
         }
     }
 }
@@ -503,6 +508,7 @@ pub struct PlacesCache {
 
 /// Worker thread messages returned to the UI thread.
 pub enum Msg {
+    LocalThumbnail(String, Option<egui::TextureHandle>),
     Groups(Result<Vec<(u64, String)>, Failure>),
     Places {
         universe_id: u64,
@@ -709,6 +715,7 @@ pub enum Action {
     PlaceRenamed { place_id: u64, name: String },
     SelectInstances(Vec<Ref>),
     CopyText(String, String),
+    ReviewPermissions,
     OpenImportDialog,
     SaveToRoblox,
     OpenAccount,
@@ -765,6 +772,8 @@ pub struct AssetManager {
     pub folder_dialog: Option<FolderDialog>,
     pub place_dialog: Option<PlaceDialog>,
     pub import_modal: Option<ImportModal>,
+    permission_review: Option<permissions::Review>,
+    local: local::Local,
     pub actions: Vec<Action>,
     pub log: Vec<(bool, String)>,
     pub dirty_since: Option<Instant>,
@@ -828,6 +837,8 @@ impl Default for AssetManager {
             folder_dialog: None,
             place_dialog: None,
             import_modal: None,
+            permission_review: None,
+            local: Default::default(),
             actions: Vec::new(),
             log: Vec::new(),
             dirty_since: None,
@@ -928,6 +939,7 @@ impl AssetManager {
         self.http = h.clone();
         self.pool.set_http(h.clone());
         self.thumbs.set_http(h);
+        self.local.account_changed();
         self.groups = None;
         self.groups_loading = false;
         self.inventories.clear();
@@ -1310,6 +1322,9 @@ impl AssetManager {
                         self.lookup_cache.insert(id, entry);
                     }
                 }
+                Msg::LocalThumbnail(key, texture) => {
+                    if let Some(slot) = self.local.thumbnails.get_mut(&key) { *slot = texture; }
+                }
                 Msg::UploadFinished { index, result } => {
                     let mut finished_entry: Option<(AssetEntry, Option<String>)> = None;
                     if let Some(modal) = &mut self.import_modal {
@@ -1505,6 +1520,7 @@ impl AssetManager {
         let mut list: Vec<AssetEntry> = match &self.persist.scope {
             Scope::Places => self.places.places.clone(),
             Scope::Experience => self.experience_assets.clone(),
+            Scope::Local => return Vec::new(),
             Scope::RecentUploads => self.persist.recent_uploads.clone(),
             Scope::MyInventory { folder } => {
                 let items = self.inventories.get("user").map(|c| c.items.as_slice()).unwrap_or(&[]);
@@ -1558,6 +1574,7 @@ impl AssetManager {
                 SortBy::AssetType => a.kind.label().cmp(b.kind.label()).then_with(|| natural_cmp(&a.name, &b.name)),
                 SortBy::Creator => natural_cmp(&a.creator_name, &b.creator_name).then_with(|| natural_cmp(&a.name, &b.name)),
                 SortBy::Id => a.id.cmp(&b.id),
+                SortBy::Uses => a.usages.len().cmp(&b.usages.len()),
             };
             match dir {
                 SortDir::Asc => ord,
@@ -1571,6 +1588,9 @@ impl AssetManager {
     }
 
     pub fn active_filter_count(&self) -> usize {
+        if self.persist.scope == Scope::Local {
+            return self.local.filters.len();
+        }
         let mut n = self.persist.type_filters.len();
         if self.persist.ownership != OwnershipFilter::All {
             n += 1;

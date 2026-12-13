@@ -99,14 +99,22 @@ pub fn android_vulkan_blocklist_reason(info: &wgpu::AdapterInfo) -> Option<&'sta
     None
 }
 
-/// True when requesting `wgpu::Features::PIPELINE_CACHE` risks crashing the
-/// driver on launch (PowerVR Vulkan drivers, or any adapter whose previous
-/// launch crashed during pipeline-cache initialization).
-pub fn skip_pipeline_cache(info: &wgpu::AdapterInfo, _limits: &wgpu::Limits) -> bool {
+// The cache creation guard cannot catch a crash during later compilation or
+// serialization. Keep the low-limit Android exclusion from 0.10.4. Avoid
+// loading the whole cache into the smaller 32-bit address space as well.
+fn android_skip_pipeline_cache(pointer_bits: u32, sampled_textures: u32) -> bool {
+    pointer_bits == 32 || sampled_textures <= 16
+}
+
+/// Skip Vulkan pipeline caching on known fragile drivers and after a failed init.
+pub fn skip_pipeline_cache(info: &wgpu::AdapterInfo, limits: &wgpu::Limits) -> bool {
     if info.backend != wgpu::Backend::Vulkan {
         return false;
     }
-    is_powervr_gpu(&info.name) || crate::pipeline_cache::is_disabled_for(info)
+    is_powervr_gpu(&info.name)
+        || (cfg!(target_os = "android")
+            && android_skip_pipeline_cache(usize::BITS, limits.max_sampled_textures_per_shader_stage))
+        || crate::pipeline_cache::is_disabled_for(info)
 }
 
 const ANDROID_LOW_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -151,14 +159,17 @@ pub fn android_total_ram_bytes() -> Option<u64> {
     }
 }
 
-/// True on Android devices with <= 4 GiB total RAM or under OS low-memory pressure.
+// A 32-bit process has at most 4 GiB of address space even on a large phone.
+#[cfg(any(target_os = "android", test))]
+fn android_low_ram_for(pointer_bits: u32, total: Option<u64>, low_memory: bool) -> bool {
+    pointer_bits == 32 || low_memory || total.is_some_and(|b| b <= ANDROID_LOW_RAM_BYTES)
+}
+
+/// Apply the lowest Android texture tier on 32-bit builds and low-memory devices.
 pub fn android_is_low_ram() -> bool {
     #[cfg(target_os = "android")]
     {
-        if rustudio_core::android_ffi::low_memory() {
-            return true;
-        }
-        android_total_ram_bytes().is_some_and(|b| b <= ANDROID_LOW_RAM_BYTES)
+        android_low_ram_for(usize::BITS, android_total_ram_bytes(), rustudio_core::android_ffi::low_memory())
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -499,11 +510,7 @@ impl GpuCaps {
         }
         #[cfg(target_os = "android")]
         {
-            return android_vram_budgets_for(
-                android_total_ram_bytes(),
-                rustudio_core::android_ffi::low_memory(),
-            )
-            .0;
+            return android_vram_budgets_for(android_total_ram_bytes(), android_is_low_ram()).0;
         }
         #[cfg(target_os = "ios")]
         {
@@ -684,11 +691,7 @@ pub fn gui_vram_budget() -> usize {
     }
     #[cfg(target_os = "android")]
     {
-        return android_vram_budgets_for(
-            android_total_ram_bytes(),
-            rustudio_core::android_ffi::low_memory(),
-        )
-        .1;
+        return android_vram_budgets_for(android_total_ram_bytes(), android_is_low_ram()).1;
     }
     #[cfg(target_os = "ios")]
     {
@@ -1419,6 +1422,15 @@ mod tests {
     }
 
     #[test]
+    fn android_pipeline_cache_excludes_arm32_and_low_limit_drivers() {
+        assert!(android_skip_pipeline_cache(32, 128));
+        assert!(android_skip_pipeline_cache(32, 16));
+        assert!(android_skip_pipeline_cache(64, 16));
+        assert!(android_skip_pipeline_cache(64, 13));
+        assert!(!android_skip_pipeline_cache(64, 24));
+    }
+
+    #[test]
     fn android_vram_budgets_scale_for_3gb_budget_vs_12gb_flagship() {
         const MIB: usize = 1024 * 1024;
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -1429,6 +1441,11 @@ mod tests {
         let ram_12gb = parse_meminfo_total_bytes(meminfo_12gb).expect("12 GB meminfo");
         assert!(ram_3gb < 4 * GIB);
         assert!(ram_12gb > 6 * GIB);
+        assert!(android_low_ram_for(32, Some(ram_12gb), false));
+        assert!(android_low_ram_for(32, None, false));
+        assert!(!android_low_ram_for(64, Some(ram_12gb), false));
+        assert!(android_low_ram_for(64, Some(ram_12gb), true));
+        assert!(android_low_ram_for(64, Some(ram_3gb), false));
 
         // 3 GB budget Android (e.g. Poco C71) -> (64 MiB, 32 MiB)
         assert_eq!(android_vram_budgets_for(Some(ram_3gb), false), (64 * MIB, 32 * MIB));

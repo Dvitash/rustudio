@@ -894,7 +894,12 @@ impl Voxels {
     }
 
     pub fn chunk_has_voxels(&self, v: [i32; 3]) -> bool {
-        self.chunks.contains_key(&chunk_key(v))
+        self.contains_chunk(chunk_key(v))
+    }
+
+    /// Test a storage chunk key, as returned by `chunk_keys`.
+    pub fn contains_chunk(&self, key: [i32; 3]) -> bool {
+        self.chunks.contains_key(&key)
     }
 
     /// Whether chunk `key` or any chunk beside it (the ones its surface is
@@ -1334,12 +1339,18 @@ impl Voxels {
     }
 
     pub fn encode_where(&self, include: impl Fn([i32; 3]) -> bool) -> Vec<u8> {
-        let mut out = vec![1u8, CHUNK_SHIFT as u8];
         let mut keys: Vec<[i32; 3]> = self.chunk_keys().filter(|&key| include(key)).collect();
         keys.sort();
+        self.encode_chunks(&keys)
+    }
+
+    /// SmoothGrid for a sorted list of unique chunk keys. A missing chunk
+    /// has no runs. Delta readers get its removal from the key list.
+    pub(crate) fn encode_chunks(&self, keys: &[[i32; 3]]) -> Vec<u8> {
+        let mut out = vec![1u8, CHUNK_SHIFT as u8];
         let mut prev = [0i32; 3];
-        for key in keys {
-            let c = &self.chunks[&key];
+        for &key in keys {
+            let Some(c) = self.chunks.get(&key) else { continue };
             let d = [0, 1, 2].map(|a| key[a].wrapping_sub(prev[a]) as u32);
             prev = key;
             for k in 0..4 {

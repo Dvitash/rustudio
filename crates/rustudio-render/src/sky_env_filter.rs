@@ -1,4 +1,4 @@
-//! Studio's outdoor environment mip pyramid after AdvSkyLinearEnvFS.
+//! Studio's environment mip pyramid after SkyLinearFS or AdvSkyLinearEnvFS.
 //! FastConvDownsamplePS builds the source pyramid. FastConvolutionPS
 //! uses it for the first two filtered mips, then SpecularConvFS samples
 //! the preceding filtered mip. Each pass stores R11G11B10 radiance.
@@ -180,7 +180,12 @@ fn specular_convolution(previous: &CubeLevel, mip: usize) -> CubeLevel {
 
 /// Mips 1 and 2 use CB4's coefficients and the downsample pyramid.
 /// Mips 3..5 use the previous filtered level and the mip's roughness.
-pub(super) fn filter(base: Vec<[f32; 3]>, width: u32, levels: usize) -> Vec<(u32, Vec<u8>)> {
+pub(super) fn filter(
+    base: Vec<[f32; 3]>,
+    width: u32,
+    levels: usize,
+    plain_base: Option<&[u8]>,
+) -> Vec<(u32, Vec<u8>)> {
     let base = CubeLevel {
         width: width as usize,
         pixels: base
@@ -210,14 +215,18 @@ pub(super) fn filter(base: Vec<[f32; 3]>, width: u32, levels: usize) -> Vec<(u32
     }
     std::iter::once(source.remove(0))
         .chain(filtered)
-        .map(|level| {
-            // The renderer shares its RGBA8 sky cube with the visible skybox.
-            // Encode the linear environment levels with its existing HDR mapping.
+        .enumerate()
+        .map(|(mip, level)| {
+            if let (0, Some(raw)) = (mip, plain_base) {
+                return (width, raw.to_vec());
+            }
+            // env_sky_lod decodes plain sky as rgb² and Atmosphere as 4 × rgb².
+            let scale = if plain_base.is_some() { 1.0 } else { 0.25 };
             let mut bytes = Vec::with_capacity(level.pixels.len() * 4);
             for c in level.pixels {
                 let [r, g, b] = c
                     .to_array()
-                    .map(|v| ((v * 0.25).clamp(0.0, 1.0).sqrt() * 255.0).round() as u8);
+                    .map(|v| ((v * scale).clamp(0.0, 1.0).sqrt() * 255.0).round() as u8);
                 bytes.extend_from_slice(&[r, g, b, 255]);
             }
             (level.width as u32, bytes)

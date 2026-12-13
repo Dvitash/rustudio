@@ -1870,6 +1870,20 @@ fn box_volume(b: ([usize; 3], [usize; 3])) -> usize {
     (0..3).map(|k| b.1[k] - b.0[k] + 1).product()
 }
 
+// Studio 0.750 splits the shadow sweep at floor(light), starting the
+// positive octant one cell later. Both halves
+// start at zero distance within the source chunk. Beyond its boundary the
+// sweep starts with the actual distance back to the source.
+// Only visibility uses this offset. Radiance uses the voxel centre.
+fn shadow_weight(cell: i32, source: i32, pos: f32, chunk: i32) -> f32 {
+    let cell = if cell > source && source >= 0 && cell / chunk == source / chunk {
+        cell - 1
+    } else {
+        cell
+    };
+    if cell == source { 0.0 } else { (cell as f32 - pos).powi(2) }
+}
+
 /// Light `l`'s unfiltered weight over its box `(a, b)` (box order: X
 /// fastest, then Z, then Y): energy × visibility, which its colour
 /// multiplies into the radiance. Everything but the colour (brightness)
@@ -1912,13 +1926,7 @@ fn light_field(
                 let mut visibility = 1.0;
                 if shadowed {
                     let w = [0, 1, 2].map(|k| {
-                        if p[k] as i32 == source[k] {
-                            0.0
-                        } else {
-                            // The shadow sweep uses the integer voxel coordinate;
-                            // the radiance writer uses its centre instead.
-                            (p[k] as f32 - pos[k]).powi(2)
-                        }
+                        shadow_weight(p[k] as i32, source[k], pos[k], CHUNK[k] as i32)
                     });
                     let total: f32 = w.iter().sum();
                     if total > 0.0 {
@@ -2475,13 +2483,11 @@ mod local_tests {
                     let mut visibility = 1.0;
                     if shadowed {
                         let w = [0, 1, 2].map(|k| {
-                            if p[k] as i32 == source[k] {
-                                0.0
-                            } else {
-                                // The shadow sweep uses the integer voxel coordinate;
-                                // the radiance writer uses its centre instead.
-                                (p[k] as f32 - pos[k]).powi(2)
+                            let mut step = p[k] as i32 - source[k];
+                            if step > 0 && source[k] >= (p[k] / CHUNK[k] * CHUNK[k]) as i32 {
+                                step -= 1;
                             }
+                            if step == 0 { 0.0 } else { (step as f32 - (pos[k] - source[k] as f32)).powi(2) }
                         });
                         let total: f32 = w.iter().sum();
                         if total > 0.0 {
@@ -2789,6 +2795,17 @@ mod local_tests {
             "Angle=0 SurfaceLight must illuminate directly ahead of its emitting face"
         );
         assert_eq!(decode(&collimated, [2, 4, 4]), 0.0);
+    }
+
+    #[test]
+    fn local_shadow_octants_and_chunk_boundary() {
+        let weight = |cell| shadow_weight(cell, 13, 13.25, 16);
+        assert_eq!(weight(12), 1.25 * 1.25);
+        assert_eq!(weight(13), 0.0);
+        assert_eq!(weight(14), 0.0);
+        assert_eq!(weight(15), 0.75 * 0.75);
+        assert_eq!(weight(16), 2.75 * 2.75);
+        assert_eq!(shadow_weight(0, -1, -0.5, 32), 0.25);
     }
 
     #[test]

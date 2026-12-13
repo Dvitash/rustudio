@@ -1516,45 +1516,28 @@ impl Editor {
                         .layout(egui::Layout::top_down(egui::Align::LEFT)),
                     |ui| {
                         ui.set_clip_rect(content_outer);
-                        if compact {
-                            if let Some(Err(err)) = self.game_settings.save_status.clone() {
-                                let mut dismiss = false;
-                                egui::Frame::NONE
-                                    .fill(Color32::from_rgba_unmultiplied(180, 48, 48, 36))
-                                    .stroke(Stroke::new(1.0, theme::error().gamma_multiply(0.7)))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_width((content_inner.width() - 20.0).max(160.0));
-                                        ui.horizontal_top(|ui| {
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new("×").size(14.0).color(theme::error()),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .on_hover_text("Dismiss")
-                                                    .clicked()
-                                                {
-                                                    dismiss = true;
-                                                }
-                                                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&err).size(12.0).color(theme::error()),
-                                                        )
-                                                        .wrap(),
-                                                    );
-                                                });
-                                            });
+                        // The single-line footer can cut off the reason and recovery steps.
+                        if let Some(Err(err)) = &self.game_settings.save_status {
+                            let mut dismiss = false;
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(180, 48, 48, 36))
+                                .stroke(Stroke::new(1.0, theme::error().gamma_multiply(0.7)))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                        dismiss = ui
+                                            .add(egui::Button::new(RichText::new("×").size(14.0).color(theme::error())).frame(false))
+                                            .on_hover_text("Dismiss")
+                                            .clicked();
+                                        ui.vertical(|ui| {
+                                            ui.add(egui::Label::new(RichText::new(err).size(12.0).color(theme::error())).wrap());
                                         });
                                     });
-                                ui.add_space(8.0);
-                                if dismiss {
-                                    self.game_settings.save_status = None;
-                                }
+                                });
+                            ui.add_space(8.0);
+                            if dismiss {
+                                self.game_settings.save_status = None;
                             }
                         }
                         egui::ScrollArea::vertical()
@@ -1963,8 +1946,7 @@ impl Editor {
                         ui.add(egui::Label::new(RichText::new(msg).size(12.0).color(STUDIO_GREEN)).truncate());
                     }
                     Err(err) => {
-                        let txt = if narrow { "Save failed" } else { err.as_str() };
-                        ui.add(egui::Label::new(RichText::new(txt).size(12.0).color(theme::error())).truncate())
+                        ui.add(egui::Label::new(RichText::new("Save failed").size(12.0).color(theme::error())).truncate())
                             .on_hover_text(err);
                     }
                 }
@@ -2654,7 +2636,11 @@ impl Editor {
                     ui.add_space(6.0);
                 }
 
-                if snap.config.is_active && !d.playability.is_active() {
+                if !snap.config.is_active && d.playability.is_active() {
+                    if link_button(ui, "Content rating questionnaire ↗") {
+                        open_url = Some(creator_hub::questionnaire(origin.universe_id));
+                    }
+                } else if snap.config.is_active && !d.playability.is_active() {
                     ui.add_space(4.0);
                     Self::draw_warning_banner(
                         ui,
@@ -3957,6 +3943,49 @@ mod tests {
         assert_eq!(transform_secret_value("", "cHJldg=="), ("cHJldg==".into(), false));
         assert_eq!(transform_secret_value("<blank>", "cHJldg=="), ("".into(), true));
         assert_eq!(transform_secret_value("abc", "cHJldg=="), ("YWJj".into(), true));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn activation_error_wraps_above_permissions_with_a_questionnaire_link() {
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc.cloud = Some(rustudio_account::CloudOrigin { universe_id: 55, ..Default::default() });
+        ed.cloud.settings_open = true;
+        let mut snap = GameSettingsSnapshot::default();
+        snap.config.universe_id = 55;
+        snap.can_manage_config = true;
+        let mut draft = CloudDraft::from_snapshot(&snap);
+        draft.playability = Playability::Public;
+        let state = &mut ed.game_settings;
+        state.loaded_universe = Some(55);
+        state.page = SettingsPage::Permissions;
+        state.snapshot = Some(snap);
+        state.cloud_draft = Some(draft);
+        let message = "Complete the content rating questionnaire in Creator Hub, then save again. Roblox activation returned HTTP 403: You are not authorized to configure this universe.";
+        state.save_status = Some(Err(message.into()));
+
+        let frame = |ed: &mut Editor| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 800.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| ed.game_settings_window(ui.ctx()));
+            output.textures_delta.clear();
+            output.shapes
+        };
+        frame(ed); // Initial window layout.
+        let shapes = frame(ed);
+        for label in [message, "Content rating questionnaire ↗"] {
+            assert!(shapes.iter().any(|s| {
+                matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == label
+                    && !t.galley.elided && s.clip_rect.contains_rect(t.galley.rect.translate(t.pos.to_vec2())))
+            }), "Missing or clipped text: {label}");
+        }
     }
 
     #[test]

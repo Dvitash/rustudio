@@ -521,3 +521,170 @@ fn controller_manager_drives_character_with_evaluate_state_machine_false() {
     let y1 = num(&mut game, Side::Server, "game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position.Y");
     assert!(y1 > y0 + 2.0, "expected AirController jump: y0={y0} y1={y1}");
 }
+
+/// Studio 0.750 parity (`ServerAuthorityPhysics.rbxlx` `S_CHAR` / `S_JUMP_APEX`):
+/// Under `AuthorityMode = Server`, PlayerModule's `ControlModule:ProcessInputs`
+/// runs in `BindToAnimation` (before `stepHumanoid`) and writes
+/// `humanoid.Jump = jumpTrigger or false` from `ControlState`. A server script
+/// setting `hum.Jump = true` inside `BindToSimulation` is overwritten back to
+/// `false` on the next frame before `stepHumanoid` reads it, so the character
+/// does not jump. Player Spacebar input (`ControlState.Jump`) and classic Play
+/// `hum.Jump = true` still jump normally.
+#[test]
+fn server_bind_to_simulation_jump_overwritten_by_player_module() {
+    if studio() {
+        let (mut game, ctx) = playing();
+        let rest_y = num(&mut game, Side::Server, "game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position.Y");
+        run(&mut game, Side::Server, r#"
+            local RunService = game:GetService("RunService")
+            local hum = game.Players:GetPlayers()[1].Character.Humanoid
+            local hrp = game.Players:GetPlayers()[1].Character.HumanoidRootPart
+            _G.step = 0
+            _G.maxY = hrp.Position.Y
+            _G.conn = RunService:BindToSimulation(function()
+                _G.step += 1
+                if _G.step == 1 or _G.step == 2 then
+                    hum.Jump = true
+                elseif _G.step == 3 then
+                    hum.Jump = false
+                end
+                if hrp.Position.Y > _G.maxY then
+                    _G.maxY = hrp.Position.Y
+                end
+            end, Enum.StepFrequency.Hz60)
+        "#);
+        tick(&mut game, &ctx, 40);
+        let max_y = num(&mut game, Side::Server, "_G.maxY");
+        assert!(
+            max_y - rest_y < 0.25,
+            "BindToSimulation hum.Jump = true should be overwritten by PlayerModule in BindToAnimation: rest={rest_y} max={max_y}"
+        );
+        run(&mut game, Side::Server, "_G.conn:Disconnect()");
+
+        // Spacebar via ControlState under Server Authority still jumps.
+        key(&mut game, egui::Key::Space, true);
+        let mut space_max_y = rest_y;
+        for _ in 0..30 {
+            tick(&mut game, &ctx, 1);
+            let y = num(&mut game, Side::Server, "game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position.Y");
+            if y > space_max_y {
+                space_max_y = y;
+            }
+        }
+        key(&mut game, egui::Key::Space, false);
+        assert!(
+            space_max_y > rest_y + 3.0,
+            "Spacebar jump under Server Authority must still jump: rest={rest_y} max={space_max_y}"
+        );
+    }
+
+    // Classic Play (AuthorityMode = Client): script setting Humanoid.Jump = true still jumps.
+    let mut classic = Game::new(None);
+    classic.fixed_dt = Some(1.0 / 60.0);
+    classic.start_play_joined();
+    let ctx = egui::Context::default();
+    tick(&mut classic, &ctx, 90);
+    let rest_y = num(&mut classic, Side::Client, "game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Y");
+    run(&mut classic, Side::Client, "game.Players.LocalPlayer.Character.Humanoid.Jump = true");
+    let mut classic_max_y = rest_y;
+    for _ in 0..30 {
+        tick(&mut classic, &ctx, 1);
+        let y = num(&mut classic, Side::Client, "game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Y");
+        if y > classic_max_y {
+            classic_max_y = y;
+        }
+    }
+    assert!(
+        classic_max_y > rest_y + 3.0,
+        "classic Play hum.Jump = true must still jump: rest={rest_y} max={classic_max_y}"
+    );
+}
+
+/// Studio 0.750 parity (`Workspace::joinAll` / `BasePart::applyImpulse`):
+/// 1. Parts with default `Studs`/`Inlet` surfaces touching at Play start get a
+///    `Snap` joint, so unanchoring `ImpulseBox` leaves it grounded to `Floor`
+///    and `ApplyImpulse` produces zero motion (`ServerAuthorityPhysics.rbxlx`).
+/// 2. Truly unjoined (`Smooth`) parts unanchored and given `ApplyImpulse` in
+///    the same `BindToSimulation` frame still receive the impulse and move.
+/// 3. Non-finite (`math.huge` / `NaN`) impulses are ignored without corrupting velocity.
+#[test]
+fn surface_auto_join_snap_and_same_frame_apply_impulse() {
+    use rbx_dom_weak::{InstanceBuilder, types::{CFrame, Enum, Matrix3, Variant, Vector3}};
+
+    let mut game = Game::new(None);
+    rustudio_core::authority::set_server(&mut game.doc);
+    game.fixed_dt = Some(1.0 / 60.0);
+    let ws = game.doc.workspace().unwrap();
+    let cf = |x, y, z| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), Matrix3::identity()));
+    let sz = |x, y, z| Variant::Vector3(Vector3::new(x, y, z));
+
+    // Floor & ImpulseBox with omitted TopSurface/BottomSurface (defaults: Studs / Inlet).
+    game.doc.dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_name("Floor")
+            .with_property("Anchored", Variant::Bool(true))
+            .with_property("CFrame", cf(0.0, 10.0, 0.0))
+            .with_property("Size", sz(100.0, 2.0, 100.0)),
+    );
+    game.doc.dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_name("ImpulseBox")
+            .with_property("Anchored", Variant::Bool(true))
+            .with_property("CFrame", cf(20.0, 13.0, -20.0))
+            .with_property("Size", sz(4.0, 4.0, 4.0)),
+    );
+    // SmoothBox: explicit Smooth surfaces (0) so Workspace::joinAll does NOT snap it to Floor.
+    game.doc.dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_name("SmoothBox")
+            .with_property("Anchored", Variant::Bool(true))
+            .with_property("TopSurface", Variant::Enum(Enum::from_u32(0)))
+            .with_property("BottomSurface", Variant::Enum(Enum::from_u32(0)))
+            .with_property("CFrame", cf(-20.0, 13.0, -20.0))
+            .with_property("Size", sz(4.0, 4.0, 4.0)),
+    );
+
+    game.start_play_joined();
+    let ctx = egui::Context::default();
+    tick(&mut game, &ctx, 10);
+
+    // Same-frame Anchored = false + ApplyImpulse inside BindToSimulation.
+    run(&mut game, Side::Server, r#"
+        local RunService = game:GetService("RunService")
+        local imp = workspace.ImpulseBox
+        local smooth = workspace.SmoothBox
+        _G.fired = false
+        _G.conn = RunService:BindToSimulation(function()
+            if _G.fired then return end
+            _G.fired = true
+            imp.Anchored = false
+            imp.AssemblyLinearVelocity = Vector3.zero
+            imp:ApplyImpulse(Vector3.new(0, 0, imp.AssemblyMass * 20))
+
+            smooth.Anchored = false
+            smooth.AssemblyLinearVelocity = Vector3.zero
+            smooth:ApplyImpulse(Vector3.new(0, 0, smooth.AssemblyMass * 20))
+            -- Non-finite impulse must be ignored.
+            smooth:ApplyImpulse(Vector3.new(0, 0, math.huge))
+            smooth:ApplyImpulse(Vector3.new(0/0, 0, 0))
+        end, Enum.StepFrequency.Hz60)
+    "#);
+    tick(&mut game, &ctx, 20);
+    run(&mut game, Side::Server, "_G.conn:Disconnect()");
+
+    let imp_z = num(&mut game, Side::Server, "workspace.ImpulseBox.Position.Z");
+    let imp_vz = num(&mut game, Side::Server, "workspace.ImpulseBox.AssemblyLinearVelocity.Z");
+    assert!(
+        (imp_z - (-20.0)).abs() < 0.01 && imp_vz.abs() < 0.01,
+        "Studs/Inlet-snapped ImpulseBox must stay stationary: Z={imp_z} Vz={imp_vz}"
+    );
+
+    let smooth_z = num(&mut game, Side::Server, "workspace.SmoothBox.Position.Z");
+    assert!(
+        smooth_z.is_finite() && smooth_z > -18.5,
+        "Unwelded SmoothBox same-frame unanchor + ApplyImpulse must still move: Z={smooth_z}"
+    );
+}

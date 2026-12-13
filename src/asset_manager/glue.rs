@@ -50,6 +50,8 @@ impl Editor {
             }
         }
 
+        self.asset_permission_tick(ctx);
+        self.local_upload_tick(ctx);
         let polled = self.asset_manager.poll();
         let thumbs_dirty = self.asset_manager.thumbs.tick(ctx);
 
@@ -66,7 +68,7 @@ impl Editor {
         }
 
         // Scan the active document for In-Experience assets when revision changes.
-        if self.ui.panels_open.contains("Asset Manager") {
+        if self.ui.panels_open.contains("Asset Manager") && self.asset_manager.persist.scope != Scope::Local {
             self.asset_manager.scan_document(&self.game.doc);
         }
 
@@ -80,8 +82,11 @@ impl Editor {
 
     /// Draws the Asset Manager dock panel.
     pub fn asset_manager_ui(&mut self, ui: &mut egui::Ui) {
-        // Ensure the in-experience scan is fresh.
-        self.asset_manager.scan_document(&self.game.doc);
+        if self.asset_manager.persist.scope == Scope::Local {
+            self.asset_manager.local.refresh(&self.game.doc, self.game.is_playing());
+        } else {
+            self.asset_manager.scan_document(&self.game.doc);
+        }
 
         let project_name = self
             .game
@@ -202,6 +207,7 @@ impl Editor {
                     ui.ctx().copy_text(text);
                     self.info(msg);
                 }
+                Action::ReviewPermissions => self.review_asset_permissions(),
                 Action::OpenImportDialog => {
                     self.asset_manager_open_import();
                 }

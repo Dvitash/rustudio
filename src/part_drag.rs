@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Pos2, Rect};
 use glam::{Mat3, Vec3};
+use rustudio_core::mech;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::ustr;
 
@@ -2506,14 +2507,12 @@ pub(crate) fn clamp_with_step(val: f64, min: f64, max: f64, step: f64) -> f64 {
 /// with `clamp_with_step`. So scaling a `16.5` part inward with `grid = 8` steps
 /// `16.5 -> 8.5 -> 0.5` instead of snapping to `16.0`.
 pub(crate) fn snap_scale_delta_from(
-    extent: f32,
+    (min_delta, max_delta): (f32, f32),
     raw_delta: f32,
     grid: f32,
     symmetric: bool,
     origin: f32,
 ) -> f32 {
-    let e = extent as f64;
-    let min_size = rustudio_core::mech::MIN_PART_SIZE as f64;
     let mult = if symmetric { 2.0 } else { 1.0 };
     let g = grid as f64;
     let o = origin as f64;
@@ -2523,15 +2522,16 @@ pub(crate) fn snap_scale_delta_from(
         raw_delta as f64
     };
     let delta_size = d_snapped * mult;
-    let min_delta = min_size - e;
     let step = if g > 0.0 { g * mult } else { 0.0 };
-    let clamped = clamp_with_step(delta_size, min_delta, f64::INFINITY, step);
+    let (min, max) = (min_delta as f64, max_delta as f64);
+    let clamped = clamp_with_step(delta_size, min, max, step).clamp(min, max);
     (clamped / mult) as f32
 }
 
-/// Studio scale-handle delta snapping from `origin = 0.0`.
+/// Single-axis part drag with no soft snap.
+#[cfg(test)]
 pub(crate) fn snap_scale_delta(extent: f32, raw_delta: f32, grid: f32, symmetric: bool) -> f32 {
-    snap_scale_delta_from(extent, raw_delta, grid, symmetric, 0.0)
+    snap_scale_delta_from((mech::MIN_PART_SIZE - extent, mech::MAX_PART_SIZE - extent), raw_delta, grid, symmetric, 0.0)
 }
 
 /// Scale modifiers from ExtrudeHandlesImplementation: Ctrl centers, Alt scales all axes.
@@ -2544,11 +2544,13 @@ pub(crate) fn scaled_size(
 ) -> (Vec3, f32) {
     let mult = if symmetric { 2.0 } else { 1.0 };
     let extent = ((size[axis] as f64 + delta as f64 * mult) as f32)
-        .max(rustudio_core::mech::MIN_PART_SIZE);
+        .clamp(mech::MIN_PART_SIZE, mech::MAX_PART_SIZE);
     let mut result = size;
     if uniform {
-        let factor = (extent / size[axis]).max(rustudio_core::mech::MIN_PART_SIZE / size.min_element());
-        result *= factor;
+        let factor = (extent / size[axis])
+            .max(mech::MIN_PART_SIZE / size.min_element())
+            .min(mech::MAX_PART_SIZE / size.max_element());
+        result = mech::clamp_part_size(size * factor, false);
     } else {
         result[axis] = extent;
     }
@@ -2640,8 +2642,8 @@ mod tests {
 
         // Soft-snap increment rebasing on Scale: after hitting a soft snap at +1.0 with
         // increment 2.0, subsequent grid steps advance to +3.0, +5.0, etc.
-        assert_eq!(snap_scale_delta_from(4.0, 2.5, 2.0, false, 1.0), 3.0);
-        assert_eq!(snap_scale_delta_from(4.0, 4.6, 2.0, false, 1.0), 5.0);
+        assert_eq!(snap_scale_delta_from((-3.999, 2044.0), 2.5, 2.0, false, 1.0), 3.0);
+        assert_eq!(snap_scale_delta_from((-3.999, 2044.0), 4.6, 2.0, false, 1.0), 5.0);
 
         // Default 1.2-tall part with 0.25 snapping steps in exact 0.25 delta increments.
         let base = Vec3::new(4.0, 1.2, 2.0);

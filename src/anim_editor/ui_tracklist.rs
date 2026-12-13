@@ -302,19 +302,21 @@ pub fn show_mode_toolbar(
     x = cv_rect.max.x + if compact { 2.0 } else { 8.0 };
 
     // IK toggle
-    let ik_w = if compact { 20.0 } else { 28.0 };
-    let ik_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(ik_w, btn_h));
-    if draw_toolbar_pill(
-        ui,
-        ik_rect,
-        "IK",
-        state.ik.enabled || state.ik.show_tree,
-        theme,
-        "Toggle Inverse Kinematics Window",
-    ) {
-        action = TrackListAction::ToggleIk;
+    if super::ik::can_use_ik(&state.rig_cache).0 {
+        let ik_w = if compact { 20.0 } else { 28.0 };
+        let ik_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(ik_w, btn_h));
+        if draw_toolbar_pill(
+            ui,
+            ik_rect,
+            "IK",
+            state.ik.enabled || state.ik.show_tree,
+            theme,
+            "Toggle Inverse Kinematics Window",
+        ) {
+            action = TrackListAction::ToggleIk;
+        }
+        x = ik_rect.max.x + if compact { 2.0 } else { 4.0 };
     }
-    x = ik_rect.max.x + if compact { 2.0 } else { 4.0 };
 
     // Transform gizmo mode toggle (Move / Rotate, synced with Studio ribbon & R key)
     {
@@ -841,19 +843,8 @@ fn show_track_context_menu_items(
     state: &mut EditorState,
 ) -> bool {
     let mut changed = false;
-    let tick = state.playback.playhead;
-
     if ui.button("Add Keyframe at Playhead").clicked() {
-        let val = sample_track_value_at_playhead(state, &row.instance, &row.path, row.track_type);
-        crate::anim_editor::ops::value_changed(
-            state,
-            &row.instance,
-            &row.path,
-            row.track_type,
-            tick,
-            val,
-            true,
-        );
+        crate::anim_editor::ops::add_keyframe_at_playhead(state, &row.instance, &row.path);
         changed = true;
         ui.close();
     }
@@ -1106,75 +1097,9 @@ fn sample_scalar_at_playhead(
     let Some(track) = anim.get_track(instance, path) else {
         return 0.0;
     };
-    let tick = state.playback.playhead;
-    if let Some(kf) = track.data.get(&tick) {
-        return kf.value.as_f32().unwrap_or(0.0);
-    }
-    if track.keyframes.is_empty() {
-        return KeyframeValue::default_for(track_type)
-            .as_f32()
-            .unwrap_or(0.0);
-    }
-    // Linear fallback between bracketing keyframes
-    match track.keyframes.binary_search(&tick) {
-        Ok(i) => track
-            .data
-            .get(&track.keyframes[i])
-            .and_then(|k| k.value.as_f32())
-            .unwrap_or(0.0),
-        Err(0) => track
-            .data
-            .get(&track.keyframes[0])
-            .and_then(|k| k.value.as_f32())
-            .unwrap_or(0.0),
-        Err(i) if i >= track.keyframes.len() => track
-            .data
-            .get(&track.keyframes[track.keyframes.len() - 1])
-            .and_then(|k| k.value.as_f32())
-            .unwrap_or(0.0),
-        Err(i) => {
-            let t0 = track.keyframes[i - 1];
-            let t1 = track.keyframes[i];
-            let v0 = track
-                .data
-                .get(&t0)
-                .and_then(|k| k.value.as_f32())
-                .unwrap_or(0.0);
-            let v1 = track
-                .data
-                .get(&t1)
-                .and_then(|k| k.value.as_f32())
-                .unwrap_or(0.0);
-            let alpha = ((tick - t0) as f32) / ((t1 - t0).max(1) as f32);
-            v0 + (v1 - v0) * alpha
-        }
-    }
-}
-
-fn sample_track_value_at_playhead(
-    state: &EditorState,
-    instance: &str,
-    path: &[String],
-    track_type: TrackType,
-) -> KeyframeValue {
-    if matches!(
-        track_type,
-        TrackType::Number | TrackType::Angle | TrackType::Facs
-    ) {
-        let v = sample_scalar_at_playhead(state, instance, path, track_type);
-        return match track_type {
-            TrackType::Angle => KeyframeValue::Angle(v),
-            TrackType::Facs => KeyframeValue::Facs(v),
-            _ => KeyframeValue::Number(v),
-        };
-    }
-    state
-        .animation_data
-        .as_ref()
-        .and_then(|d| d.get_track(instance, path))
-        .and_then(|t| t.data.get(&state.playback.playhead))
-        .map(|k| k.value)
-        .unwrap_or_else(|| KeyframeValue::default_for(track_type))
+    crate::anim_editor::curves::evaluate_number_track(track, state.playback.playhead)
+        .or_else(|| KeyframeValue::default_for(track_type).as_f32())
+        .unwrap_or(0.0)
 }
 
 fn add_track_to_state(state: &mut EditorState, instance: &str, name: &str, track_type: TrackType) {

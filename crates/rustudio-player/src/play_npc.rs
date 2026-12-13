@@ -382,9 +382,11 @@ impl Game {
         let gravity = self.play.as_ref().map(|s| s.physics.gravity).unwrap_or(mech::GRAVITY);
         // (SetNetworkOwner(nil) on their root) against the player's.
         {
-            let kept = rustudio_engine::runtime::domains::world::part::server_owned_roots(self.doc.id);
             let s = self.play.as_mut().expect("playing");
-            let server: Vec<Ref> = s.npcs.by_model.iter().filter(|(_, n)| kept.contains(&n.root)).map(|(m, _)| *m).collect();
+            let owners = s.server.as_ref().and_then(|x| x.world.as_ref()).map(|w| &w.network_owners);
+            let server: Vec<Ref> = s.npcs.by_model.iter()
+                .filter(|(_, n)| owners.and_then(|o| o.manual(n.root)) == Some(Ref::none()))
+                .map(|(m, _)| *m).collect();
             let clients = s.all_alive_player_character_models();
             s.physics.set_ownership_split_multi(&clients, &server);
         }

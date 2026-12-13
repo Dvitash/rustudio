@@ -47,7 +47,7 @@ pub const UNRELIABLE_RATE_LIMIT_MAX: f64 = 6000.0;
 pub const UNRELIABLE_RATE_LIMIT_WINDOW_SECS: f64 = 10.0;
 
 /// Content payload across VMs (matches wire type `0x3d`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum XferContent {
     None,
     Uri(String),
@@ -59,18 +59,18 @@ pub enum XferContent {
 /// Larger/rarer datatypes are boxed so `size_of::<Xfer>() <= 24` bytes (down from
 /// 64 bytes previously), improving cache density for every remote argument list
 /// and transferred table.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Xfer {
     Nil,
     Bool(bool),
     Num(f64),
-    Str(Box<[u8]>),
+    Str(#[serde(with = "byte_slice")] Box<[u8]>),
     /// A Luau buffer (copied, as Roblox copies buffers across remotes).
-    Buffer(Box<[u8]>),
+    Buffer(#[serde(with = "byte_slice")] Box<[u8]>),
     /// Studio `ValueArray` (`0x1e`): contiguous `1..=#t` array when `#t >= 1`.
-    Array(Box<[Xfer]>),
+    Array(#[serde(with = "array_items")] Box<[Xfer]>),
     /// Studio `ValueTable` (`0x1f`): string-keyed dictionary when `#t == 0`.
-    Dict(Box<[(Box<[u8]>, Xfer)]>),
+    Dict(#[serde(with = "dict_entries")] Box<[(Box<[u8]>, Xfer)]>),
     Inst(Ref),
     /// `InstanceHandle` (`Ref::none()` represents an empty handle).
     InstanceHandle(Ref),
@@ -85,8 +85,8 @@ pub enum Xfer {
     UDim2(LUDim2),
     EnumItem(Box<LEnumItem>),
     Ray(Box<LRay>),
-    Faces(u8),
-    Axes(u8),
+    Faces(#[serde(with = "faces_bits")] u8),
+    Axes(#[serde(with = "axes_bits")] u8),
     Rect(LRect),
     Region3(Box<LRegion3>),
     Region3i(LRegion3int16),
@@ -96,7 +96,7 @@ pub enum Xfer {
     ColorSequence(Box<[LColorSequenceKeypoint]>),
     ColorSequenceKeypoint(LColorSequenceKeypoint),
     PhysicalProperties(Box<LPhysicalProperties>),
-    DateTime(i64),
+    DateTime(#[serde(with = "datetime_millis")] i64),
     PathWaypoint(Box<LPathWaypoint>),
     Font(Box<Font>),
     SecurityCapabilities(Box<[String]>),
@@ -108,6 +108,256 @@ pub enum Xfer {
 // Keep `Xfer` compact (≤ 32 bytes on 64-bit, half the previous 64-byte size)
 // without heap-allocating `Ref` (`align_of::<Ref>() == 16`).
 const _: () = assert!(std::mem::size_of::<Xfer>() <= 32);
+
+impl Xfer {
+    /// Recursively remaps instance `Ref`s in place across `Inst`,
+    /// `InstanceHandle`, `Content(XferContent::Object)`, `Array`, and `Dict`.
+    ///
+    /// Unmapped refs (`f(r) == None` or `Ref::none()`) become `Xfer::Nil` for
+    /// `Inst`, `Ref::none()` for `InstanceHandle`, and `XferContent::None` for
+    /// `Content(Object)`.
+    pub fn remap_refs(&mut self, f: &impl Fn(Ref) -> Option<Ref>) {
+        let mut stack: Vec<&mut Xfer> = Vec::new();
+        let mut cur = self;
+        loop {
+            match cur {
+                Xfer::Inst(r) => match r.is_some().then(|| f(*r)).flatten().filter(Ref::is_some) {
+                    Some(mapped) => *r = mapped,
+                    None => *cur = Xfer::Nil,
+                },
+                Xfer::InstanceHandle(r) => {
+                    *r = r
+                        .is_some()
+                        .then(|| f(*r))
+                        .flatten()
+                        .filter(Ref::is_some)
+                        .unwrap_or_else(Ref::none);
+                }
+                Xfer::Content(c) => {
+                    if let XferContent::Object(r) = c.as_mut() {
+                        match r.is_some().then(|| f(*r)).flatten().filter(Ref::is_some) {
+                            Some(mapped) => *r = mapped,
+                            None => **c = XferContent::None,
+                        }
+                    }
+                }
+                Xfer::Array(items) => {
+                    stack.extend(items.iter_mut().rev());
+                }
+                Xfer::Dict(entries) => {
+                    stack.extend(entries.iter_mut().rev().map(|(_, v)| v));
+                }
+                _ => {}
+            }
+            let Some(next) = stack.pop() else {
+                break;
+            };
+            cur = next;
+        }
+    }
+}
+
+thread_local! {
+    static XFER_DESER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct DeserDepthGuard;
+
+impl DeserDepthGuard {
+    #[inline]
+    fn enter<E: serde::de::Error>() -> Result<Self, E> {
+        XFER_DESER_DEPTH.with(|d| {
+            let cur = d.get();
+            if cur >= MAX_TABLE_DEPTH {
+                return Err(E::custom("Xfer nesting depth limit exceeded"));
+            }
+            d.set(cur + 1);
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for DeserDepthGuard {
+    #[inline]
+    fn drop(&mut self) {
+        XFER_DESER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Cap initial `Vec::with_capacity` from untrusted wire `size_hint` values.
+const MAX_PREALLOC_BYTES: usize = 64 * 1024;
+const MAX_PREALLOC_ENTRIES: usize = 1024;
+
+mod byte_slice {
+    use super::MAX_PREALLOC_BYTES;
+    use serde::de::{SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub(super) struct Ref<'a>(pub(super) &'a [u8]);
+
+    impl serde::Serialize for Ref<'_> {
+        #[inline]
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(self.0)
+        }
+    }
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Box<[u8]>, D::Error> {
+        struct ByteSliceVisitor;
+
+        impl<'de> Visitor<'de> for ByteSliceVisitor {
+            type Value = Box<[u8]>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a byte string or sequence of bytes")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(Box::from(v))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v.into_boxed_slice())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let cap = seq.size_hint().unwrap_or(0).min(MAX_PREALLOC_BYTES);
+                let mut out = Vec::with_capacity(cap);
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out.into_boxed_slice())
+            }
+        }
+
+        deserializer.deserialize_byte_buf(ByteSliceVisitor)
+    }
+}
+
+mod array_items {
+    use super::{DeserDepthGuard, Xfer};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(items: &[Xfer], serializer: S) -> Result<S::Ok, S::Error> {
+        items.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Box<[Xfer]>, D::Error> {
+        let _depth = DeserDepthGuard::enter::<D::Error>()?;
+        Box::<[Xfer]>::deserialize(deserializer)
+    }
+}
+
+mod dict_entries {
+    use super::{DeserDepthGuard, MAX_PREALLOC_ENTRIES, Xfer, byte_slice};
+    use serde::de::{SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        entries: &[(Box<[u8]>, Xfer)],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(entries.len()))?;
+        for (k, v) in entries {
+            seq.serialize_element(&(byte_slice::Ref(k), v))?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Box<[(Box<[u8]>, Xfer)]>, D::Error> {
+        let _depth = DeserDepthGuard::enter::<D::Error>()?;
+
+        #[derive(serde::Deserialize)]
+        struct Entry(#[serde(with = "byte_slice")] Box<[u8]>, Xfer);
+
+        struct DictVisitor;
+
+        impl<'de> Visitor<'de> for DictVisitor {
+            type Value = Box<[(Box<[u8]>, Xfer)]>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a sequence of (bytes, Xfer) dictionary entries")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let cap = seq.size_hint().unwrap_or(0).min(MAX_PREALLOC_ENTRIES);
+                let mut out = Vec::with_capacity(cap);
+                while let Some(Entry(k, v)) = seq.next_element()? {
+                    out.push((k, v));
+                }
+                Ok(out.into_boxed_slice())
+            }
+        }
+
+        deserializer.deserialize_seq(DictVisitor)
+    }
+}
+
+mod faces_bits {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const VALID_MASK: u8 = 0x3f;
+
+    pub(super) fn serialize<S: Serializer>(bits: &u8, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(*bits)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+        let bits = u8::deserialize(deserializer)?;
+        if bits & !VALID_MASK != 0 {
+            return Err(serde::de::Error::custom(format!(
+                "invalid Faces bitmask: 0x{bits:02x}"
+            )));
+        }
+        Ok(bits)
+    }
+}
+
+mod axes_bits {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const VALID_MASK: u8 = 0x07;
+
+    pub(super) fn serialize<S: Serializer>(bits: &u8, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(*bits)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+        let bits = u8::deserialize(deserializer)?;
+        if bits & !VALID_MASK != 0 {
+            return Err(serde::de::Error::custom(format!(
+                "invalid Axes bitmask: 0x{bits:02x}"
+            )));
+        }
+        Ok(bits)
+    }
+}
+
+mod datetime_millis {
+    use crate::ltypes::LDateTime;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(ms: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i64(*ms)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        let ms = i64::deserialize(deserializer)?;
+        if !(LDateTime::MIN_MILLIS..=LDateTime::MAX_MILLIS).contains(&ms) {
+            return Err(serde::de::Error::custom(format!(
+                "DateTime millis out of range: {ms}"
+            )));
+        }
+        Ok(ms)
+    }
+}
 
 /// Zero-allocation active-ancestor table set for cycle detection.
 /// Uses an inline stack for depths ≤ 16 and spills to a `HashSet` only for deeper trees.
@@ -170,7 +420,7 @@ impl ActiveTables {
 fn key_to_bytes(lua: &Lua, k: &Value) -> mlua::Result<Box<[u8]>> {
     match k {
         Value::String(s) => Ok(Box::from(&*s.as_bytes())),
-        Value::Integer(i) => Ok(format_i64_bytes(*i)),
+        Value::Integer(i) => Ok(format_i64_bytes(i64::from(*i))),
         Value::Number(n) => {
             // Numeric dictionary keys truncate to int64 and format as base-10.
             let iv = if n.is_finite() && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
@@ -574,7 +824,7 @@ pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Re
                     None => Content::none(),
                 },
             };
-            ud(lua.create_userdata(LContent(content))?)
+            crate::runtime::editable::content_value(lua, &content)?
         }
         Xfer::Random(r) => ud(lua.create_userdata(*r)?),
         Xfer::TweenInfo(t) => ud(lua.create_userdata(t.as_ref().clone())?),
@@ -1121,5 +1371,393 @@ mod tests {
             let w = crate::runtime::world(lua).unwrap();
             assert_eq!(w.outbox.len(), 600, "1s elapsed must refill exactly 600 tokens");
         }
+    }
+
+    #[test]
+    fn serde_json_roundtrip_all_xfer_variants_and_binary_bytes() {
+        let rt = make_rt(Side::Client);
+        let lua = &rt.lua;
+        let val: Value = lua
+            .load(
+                r#"
+                local p = Instance.new("Part")
+                p.Parent = workspace
+                local r = Random.new(12345)
+                r:NextNumber()
+                return {
+                    b = true,
+                    n = 42.5,
+                    s = "hello\0\255\254world",
+                    buf = buffer.fromstring("\0\1\254\255abc"),
+                    arr = { 1, "two", { true, false } },
+                    inst = p,
+                    v3 = Vector3.new(1, 2, 3),
+                    v2 = Vector2.new(4, 5),
+                    v3i = Vector3int16.new(-10, 20, 300),
+                    v2i = Vector2int16.new(-7, 88),
+                    cf = CFrame.new(1, 2, 3) * CFrame.Angles(0.5, 0.25, 0.1),
+                    c3 = Color3.fromRGB(10, 20, 30),
+                    bc = BrickColor.new("Bright red"),
+                    ud = UDim.new(0.5, 12),
+                    ud2 = UDim2.new(0.25, 4, 0.75, -8),
+                    en = Enum.PartType.Ball,
+                    ray = Ray.new(Vector3.new(1, 2, 3), Vector3.new(0, 1, 0)),
+                    faces = Faces.new(Enum.NormalId.Top, Enum.NormalId.Front),
+                    axes = Axes.new(Enum.Axis.X, Enum.Axis.Z),
+                    rect = Rect.new(1, 2, 10, 20),
+                    reg = Region3.new(Vector3.new(-1, -2, -3), Vector3.new(4, 5, 6)),
+                    regi = Region3int16.new(Vector3int16.new(-1, -2, -3), Vector3int16.new(4, 5, 6)),
+                    nr = NumberRange.new(1.5, 9.5),
+                    ns = NumberSequence.new({NumberSequenceKeypoint.new(0, 1, 0.2), NumberSequenceKeypoint.new(1, 5, 0.4)}),
+                    nsk = NumberSequenceKeypoint.new(0.5, 3.0, 0.1),
+                    cs = ColorSequence.new(Color3.new(1, 0, 0), Color3.new(0, 0, 1)),
+                    csk = ColorSequenceKeypoint.new(0.5, Color3.new(0, 1, 0)),
+                    pp = PhysicalProperties.new(2.0, 0.4, 0.6, 1.5, 2.5, 0.8),
+                    dt = DateTime.fromUnixTimestampMillis(1700000000123),
+                    pw = PathWaypoint.new(Vector3.new(7, 8, 9), Enum.PathWaypointAction.Jump, "hop"),
+                    font = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold, Enum.FontStyle.Italic),
+                    caps = SecurityCapabilities.new(Enum.SecurityCapability.RunClientScript),
+                    c_none = Content.none,
+                    c_uri = Content.fromUri("rbxassetid://123456"),
+                    rng = r,
+                    ti = TweenInfo.new(1.5, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut, 2, true, 0.25),
+                    ["bin\0\255key"] = "binval",
+                }
+            "#,
+            )
+            .eval()
+            .unwrap();
+
+        let x = export(&val).expect("export must succeed");
+        let json = serde_json::to_string(&x).expect("Xfer must serialize to JSON");
+        let decoded: Xfer = serde_json::from_str(&json).expect("Xfer must deserialize from JSON");
+
+        let rt2 = make_rt(Side::Server);
+        let imported = import(&rt2.lua, &decoded, &|r| Some(r)).expect("import must succeed");
+        rt2.lua.globals().set("GOT", imported).unwrap();
+
+        rt2.lua
+            .load(
+                r#"
+                assert(GOT.b == true)
+                assert(GOT.n == 42.5)
+                assert(GOT.s == "hello\0\255\254world")
+                assert(buffer.tostring(GOT.buf) == "\0\1\254\255abc")
+                assert(GOT.arr[1] == 1 and GOT.arr[2] == "two" and GOT.arr[3][1] == true and GOT.arr[3][2] == false)
+                assert(typeof(GOT.inst) == "Instance")
+                assert(GOT.v3 == Vector3.new(1, 2, 3))
+                assert(GOT.v2 == Vector2.new(4, 5))
+                assert(GOT.v3i == Vector3int16.new(-10, 20, 300))
+                assert(GOT.v2i == Vector2int16.new(-7, 88))
+                assert((GOT.cf.Position - Vector3.new(1, 2, 3)).Magnitude < 1e-4)
+                assert(GOT.c3 == Color3.fromRGB(10, 20, 30))
+                assert(GOT.bc == BrickColor.new("Bright red"))
+                assert(GOT.ud == UDim.new(0.5, 12))
+                assert(GOT.ud2 == UDim2.new(0.25, 4, 0.75, -8))
+                assert(GOT.en == Enum.PartType.Ball)
+                assert(GOT.ray.Origin == Vector3.new(1, 2, 3) and GOT.ray.Direction == Vector3.new(0, 1, 0))
+                assert(GOT.faces.Top == true and GOT.faces.Front == true and GOT.faces.Back == false)
+                assert(GOT.axes.X == true and GOT.axes.Z == true and GOT.axes.Y == false)
+                assert(GOT.rect == Rect.new(1, 2, 10, 20))
+                assert((GOT.reg.Size - Vector3.new(5, 7, 9)).Magnitude < 1e-4)
+                assert(GOT.regi.Min == Vector3int16.new(-1, -2, -3) and GOT.regi.Max == Vector3int16.new(4, 5, 6))
+                assert(GOT.nr == NumberRange.new(1.5, 9.5))
+                assert(#GOT.ns.Keypoints == 2 and math.abs(GOT.ns.Keypoints[2].Value - 5) < 1e-4)
+                assert(math.abs(GOT.nsk.Time - 0.5) < 1e-4 and math.abs(GOT.nsk.Value - 3.0) < 1e-4)
+                assert(#GOT.cs.Keypoints == 2 and GOT.cs.Keypoints[1].Value == Color3.new(1, 0, 0))
+                assert(GOT.csk.Value == Color3.new(0, 1, 0))
+                assert(math.abs(GOT.pp.Density - 2.0) < 1e-4 and math.abs(GOT.pp.AcousticAbsorption - 0.8) < 1e-4)
+                assert(GOT.dt.UnixTimestampMillis == 1700000000123)
+                assert(GOT.pw.Position == Vector3.new(7, 8, 9) and GOT.pw.Action == Enum.PathWaypointAction.Jump and GOT.pw.Label == "hop")
+                assert(GOT.font.Family == "rbxasset://fonts/families/GothamSSm.json" and GOT.font.Weight == Enum.FontWeight.Bold and GOT.font.Style == Enum.FontStyle.Italic)
+                assert(typeof(GOT.caps) == "SecurityCapabilities")
+                assert(GOT.c_none.SourceType == Enum.ContentSourceType.None)
+                assert(GOT.c_uri.Uri == "rbxassetid://123456")
+                assert(GOT["bin\0\255key"] == "binval")
+                local expected_r = Random.new(12345)
+                expected_r:NextNumber()
+                assert(GOT.rng:NextNumber() == expected_r:NextNumber())
+                assert(math.abs(GOT.ti.Time - 1.5) < 1e-5 and GOT.ti.EasingStyle == Enum.EasingStyle.Quad and GOT.ti.RepeatCount == 2 and GOT.ti.Reverses == true)
+            "#,
+            )
+            .exec()
+            .unwrap();
+
+        // Also roundtrip variants not directly constructed in the Lua snippet above:
+        let extra = Xfer::Array(Box::new([
+            Xfer::Nil,
+            Xfer::InstanceHandle(Ref::some(0x1234)),
+            Xfer::InstanceHandle(Ref::none()),
+            Xfer::Content(Box::new(XferContent::Object(Ref::some(0x5678)))),
+        ]));
+        let extra_json = serde_json::to_string(&extra).unwrap();
+        let extra_dec: Xfer = serde_json::from_str(&extra_json).unwrap();
+        let Xfer::Array(items) = extra_dec else {
+            panic!("expected Array");
+        };
+        assert!(matches!(items[0], Xfer::Nil));
+        assert!(matches!(items[1], Xfer::InstanceHandle(r) if r == Ref::some(0x1234)));
+        assert!(matches!(items[2], Xfer::InstanceHandle(r) if r.is_none()));
+        assert!(matches!(
+            &items[3],
+            Xfer::Content(c) if matches!(c.as_ref(), XferContent::Object(r) if *r == Ref::some(0x5678))
+        ));
+    }
+
+    #[test]
+    fn byte_slice_uses_binary_serializer_and_visitor() {
+        use serde::de::value::Error as DeErr;
+        use serde::{Deserializer, Serializer};
+
+        struct ExpectBytesSer<'a>(&'a [u8]);
+        impl Serializer for ExpectBytesSer<'_> {
+            type Ok = ();
+            type Error = serde::de::value::Error;
+            type SerializeSeq = serde::ser::Impossible<(), Self::Error>;
+            type SerializeTuple = serde::ser::Impossible<(), Self::Error>;
+            type SerializeTupleStruct = serde::ser::Impossible<(), Self::Error>;
+            type SerializeTupleVariant = serde::ser::Impossible<(), Self::Error>;
+            type SerializeMap = serde::ser::Impossible<(), Self::Error>;
+            type SerializeStruct = serde::ser::Impossible<(), Self::Error>;
+            type SerializeStructVariant = serde::ser::Impossible<(), Self::Error>;
+
+            fn serialize_bytes(self, v: &[u8]) -> Result<(), Self::Error> {
+                assert_eq!(v, self.0);
+                Ok(())
+            }
+            fn serialize_bool(self, _: bool) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_i8(self, _: i8) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_i16(self, _: i16) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_i32(self, _: i32) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_i64(self, _: i64) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_u8(self, _: u8) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_u16(self, _: u16) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_u32(self, _: u32) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_u64(self, _: u64) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_f32(self, _: f32) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_f64(self, _: f64) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_char(self, _: char) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_str(self, _: &str) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_none(self) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_some<T: ?Sized + serde::Serialize>(self, _: &T) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_unit(self) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(self, _: &'static str, _: &T) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<(), Self::Error> { unreachable!() }
+            fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> { panic!("must serialize as bytes, not seq") }
+            fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> { unreachable!() }
+            fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, Self::Error> { unreachable!() }
+            fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, Self::Error> { unreachable!() }
+            fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> { unreachable!() }
+            fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, Self::Error> { unreachable!() }
+            fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, Self::Error> { unreachable!() }
+        }
+
+        let payload = b"\x00\xff\xfehello";
+        byte_slice::serialize(payload, ExpectBytesSer(payload)).unwrap();
+
+        struct BorrowedBytesDe<'a>(&'a [u8]);
+        impl<'de> Deserializer<'de> for BorrowedBytesDe<'de> {
+            type Error = DeErr;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeErr> {
+                visitor.visit_bytes(self.0)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+                option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+                enum identifier ignored_any
+            }
+        }
+        let got = byte_slice::deserialize(BorrowedBytesDe(payload)).unwrap();
+        assert_eq!(&*got, payload);
+    }
+
+    #[test]
+    fn remap_refs_handles_all_ref_variants_and_containers() {
+        let a = Ref::some(1);
+        let b = Ref::some(2);
+        let c = Ref::some(3);
+        let unmapped = Ref::some(99);
+        let maps_to_none = Ref::some(100);
+        let a2 = Ref::some(11);
+        let b2 = Ref::some(22);
+        let c2 = Ref::some(33);
+
+        let mapper = |r: Ref| -> Option<Ref> {
+            if r == a {
+                Some(a2)
+            } else if r == b {
+                Some(b2)
+            } else if r == c {
+                Some(c2)
+            } else if r == maps_to_none {
+                Some(Ref::none())
+            } else {
+                None
+            }
+        };
+
+        let mut x = Xfer::Dict(Box::new([
+            (Box::from(&b"inst_ok"[..]), Xfer::Inst(a)),
+            (Box::from(&b"inst_miss"[..]), Xfer::Inst(unmapped)),
+            (Box::from(&b"inst_none"[..]), Xfer::Inst(Ref::none())),
+            (Box::from(&b"inst_to_none"[..]), Xfer::Inst(maps_to_none)),
+            (
+                Box::from(&b"arr"[..]),
+                Xfer::Array(Box::new([
+                    Xfer::InstanceHandle(b),
+                    Xfer::InstanceHandle(unmapped),
+                    Xfer::InstanceHandle(Ref::none()),
+                    Xfer::Content(Box::new(XferContent::Object(c))),
+                    Xfer::Content(Box::new(XferContent::Object(unmapped))),
+                    Xfer::Content(Box::new(XferContent::Uri("rbxassetid://1".into()))),
+                    Xfer::Content(Box::new(XferContent::None)),
+                    Xfer::Num(7.5),
+                ])),
+            ),
+        ]));
+
+        x.remap_refs(&mapper);
+
+        let Xfer::Dict(entries) = x else {
+            panic!("expected Dict");
+        };
+        assert!(matches!(entries[0].1, Xfer::Inst(r) if r == a2));
+        assert!(matches!(entries[1].1, Xfer::Nil));
+        assert!(matches!(entries[2].1, Xfer::Nil));
+        assert!(matches!(entries[3].1, Xfer::Nil));
+
+        let Xfer::Array(ref arr) = entries[4].1 else {
+            panic!("expected Array");
+        };
+        assert!(matches!(arr[0], Xfer::InstanceHandle(r) if r == b2));
+        assert!(matches!(arr[1], Xfer::InstanceHandle(r) if r.is_none()));
+        assert!(matches!(arr[2], Xfer::InstanceHandle(r) if r.is_none()));
+        assert!(matches!(
+            &arr[3],
+            Xfer::Content(c) if matches!(c.as_ref(), XferContent::Object(r) if *r == c2)
+        ));
+        assert!(matches!(
+            &arr[4],
+            Xfer::Content(c) if matches!(c.as_ref(), XferContent::None)
+        ));
+        assert!(matches!(
+            &arr[5],
+            Xfer::Content(c) if matches!(c.as_ref(), XferContent::Uri(u) if u == "rbxassetid://1")
+        ));
+        assert!(matches!(
+            &arr[6],
+            Xfer::Content(c) if matches!(c.as_ref(), XferContent::None)
+        ));
+        assert!(matches!(arr[7], Xfer::Num(n) if n == 7.5));
+    }
+
+    #[test]
+    fn malformed_deserialization_rejected() {
+        // 1. LRandom with even PCG increment rejected; odd accepted.
+        assert!(serde_json::from_str::<Xfer>(r#"{"Random":{"state":1,"inc":0}}"#).is_err());
+        assert!(serde_json::from_str::<Xfer>(r#"{"Random":{"state":1,"inc":2}}"#).is_err());
+        assert!(serde_json::from_str::<Xfer>(r#"{"Random":{"state":1,"inc":105}}"#).is_ok());
+
+        // 2. Faces / Axes invalid bitmasks rejected.
+        assert!(serde_json::from_str::<Xfer>(r#"{"Faces":64}"#).is_err());
+        assert!(serde_json::from_str::<Xfer>(r#"{"Faces":255}"#).is_err());
+        assert!(serde_json::from_str::<Xfer>(r#"{"Faces":63}"#).is_ok());
+        assert!(serde_json::from_str::<Xfer>(r#"{"Axes":8}"#).is_err());
+        assert!(serde_json::from_str::<Xfer>(r#"{"Axes":255}"#).is_err());
+        assert!(serde_json::from_str::<Xfer>(r#"{"Axes":7}"#).is_ok());
+
+        // 3. DateTime out of supported Roblox range rejected.
+        assert!(serde_json::from_str::<Xfer>(&format!(r#"{{"DateTime":{}}}"#, i64::MAX)).is_err());
+        assert!(serde_json::from_str::<Xfer>(&format!(r#"{{"DateTime":{}}}"#, i64::MIN)).is_err());
+        assert!(serde_json::from_str::<Xfer>(&format!(r#"{{"DateTime":{}}}"#, LDateTime::MAX_MILLIS + 1)).is_err());
+        assert!(serde_json::from_str::<Xfer>(&format!(r#"{{"DateTime":{}}}"#, LDateTime::MIN_MILLIS - 1)).is_err());
+        assert!(serde_json::from_str::<Xfer>(&format!(r#"{{"DateTime":{}}}"#, LDateTime::MIN_MILLIS)).is_ok());
+        assert!(serde_json::from_str::<Xfer>(&format!(r#"{{"DateTime":{}}}"#, LDateTime::MAX_MILLIS)).is_ok());
+
+        // 4. Invalid BrickColor number and wrong Str/Buffer types rejected.
+        assert!(serde_json::from_str::<Xfer>(r#"{"Brick":65535}"#).is_err());
+        assert!(serde_json::from_str::<Xfer>(r#"{"Str":123}"#).is_err());
+        assert!(serde_json::from_str::<Xfer>(r#"{"Str":[256]}"#).is_err());
+        assert!(serde_json::from_str::<Xfer>(r#"{"Str":[-1]}"#).is_err());
+        assert!(serde_json::from_str::<Xfer>(r#"{"Buffer":{"a":1}}"#).is_err());
+
+        // 5. Unbounded recursion rejected by Xfer's own DeserDepthGuard even under a
+        //    Deserializer that imposes no recursion limit of its own.
+        use serde::de::value::Error as DeErr;
+        use serde::de::{DeserializeSeed, EnumAccess, SeqAccess, VariantAccess, Visitor};
+        use serde::{Deserialize, Deserializer};
+
+        struct InfiniteArrayXferDe;
+        struct ArrayVariantDe;
+        struct SingleNestedSeq(bool);
+
+        impl<'de> Deserializer<'de> for InfiniteArrayXferDe {
+            type Error = DeErr;
+            fn deserialize_any<V: Visitor<'de>>(self, _v: V) -> Result<V::Value, DeErr> {
+                unreachable!()
+            }
+            fn deserialize_enum<V: Visitor<'de>>(
+                self,
+                _name: &'static str,
+                _variants: &'static [&'static str],
+                visitor: V,
+            ) -> Result<V::Value, DeErr> {
+                visitor.visit_enum(self)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+                option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+                identifier ignored_any
+            }
+        }
+        impl<'de> EnumAccess<'de> for InfiniteArrayXferDe {
+            type Error = DeErr;
+            type Variant = Self;
+            fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self), DeErr> {
+                let v = seed.deserialize(serde::de::value::StrDeserializer::<DeErr>::new("Array"))?;
+                Ok((v, self))
+            }
+        }
+        impl<'de> VariantAccess<'de> for InfiniteArrayXferDe {
+            type Error = DeErr;
+            fn unit_variant(self) -> Result<(), DeErr> { unreachable!() }
+            fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, DeErr> {
+                seed.deserialize(ArrayVariantDe)
+            }
+            fn tuple_variant<V: Visitor<'de>>(self, _: usize, _: V) -> Result<V::Value, DeErr> { unreachable!() }
+            fn struct_variant<V: Visitor<'de>>(self, _: &'static [&'static str], _: V) -> Result<V::Value, DeErr> { unreachable!() }
+        }
+        impl<'de> Deserializer<'de> for ArrayVariantDe {
+            type Error = DeErr;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeErr> {
+                visitor.visit_seq(SingleNestedSeq(false))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+                option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+                enum identifier ignored_any
+            }
+        }
+        impl<'de> SeqAccess<'de> for SingleNestedSeq {
+            type Error = DeErr;
+            fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, DeErr> {
+                if self.0 {
+                    Ok(None)
+                } else {
+                    self.0 = true;
+                    seed.deserialize(InfiniteArrayXferDe).map(Some)
+                }
+            }
+        }
+
+        let err = Xfer::deserialize(InfiniteArrayXferDe).unwrap_err();
+        assert!(
+            err.to_string().contains("depth limit"),
+            "expected depth limit error, got: {err}"
+        );
+        // Depth counter must be cleanly restored after error.
+        assert!(serde_json::from_str::<Xfer>(r#"{"Array":["Nil"]}"#).is_ok());
     }
 }

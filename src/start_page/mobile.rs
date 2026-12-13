@@ -690,7 +690,7 @@ impl Editor {
                                     "Team Create experiences shared with your account will appear here.",
                                     todo,
                                 ),
-                                MobileTab::Files => self.mobile_files_view(ui, portrait, todo),
+                                MobileTab::Files => self.mobile_files_view(ui, portrait, compact, todo),
                                 MobileTab::Groups => self.mobile_groups_view(ui, compact, &visible_groups, todo),
                             }
                         }
@@ -1625,7 +1625,7 @@ impl Editor {
                 .thumb
                 .clone()
                 .or(c.preview.clone())
-                .and_then(|p| self.template_thumb_sized(ui.ctx(), &p)),
+                .and_then(|p| self.local_thumb_sized(ui.ctx(), &p)),
         };
         let sub = match e {
             Entry::Roblox(t) => t.kind.label().to_string(),
@@ -2064,14 +2064,8 @@ impl Editor {
 
     // ── Local Files tab ──────────────────────────────────────────────────────
 
-    fn mobile_files_view(&mut self, ui: &mut egui::Ui, portrait: bool, todo: &mut Vec<Do>) {
-        let files: Vec<PathBuf> = self
-            .ui
-            .recent
-            .iter()
-            .filter(|p| self.matches(&p.display().to_string()))
-            .cloned()
-            .collect();
+    fn mobile_files_view(&mut self, ui: &mut egui::Ui, portrait: bool, compact: bool, todo: &mut Vec<Do>) {
+        let files = self.matching_files();
 
         if files.is_empty() {
             empty_state_card(
@@ -2134,116 +2128,25 @@ impl Editor {
         }
 
         section_heading(ui, "Recent Files", Some(files.len().to_string()), None);
-        self.mobile_files_list(ui, &files, todo);
+        self.mobile_files_grid(ui, compact, &files, todo);
     }
 
-    fn mobile_files_list(&mut self, ui: &mut egui::Ui, files: &[PathBuf], todo: &mut Vec<Do>) {
-        let w = ui.available_width();
-        ui.spacing_mut().item_spacing.y = 8.0;
-        for p in files {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| p.display().to_string());
-            let exists = p.exists();
-            let is_dir = p.is_dir();
-            let kind = if is_dir {
-                "Folder".to_string()
-            } else {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| format!(".{e}"))
-                    .unwrap_or_else(|| "File".into())
-            };
-
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 60.0), Sense::click());
-            let active = exists && (resp.hovered() || resp.is_pointer_button_down_on());
-            let painter = ui.painter();
-            let cr = CornerRadius::same(12);
-            painter.rect_filled(r, cr, if active { card_hover_bg() } else { card_bg() });
-            painter.rect_stroke(
-                r,
-                cr,
-                Stroke::new(1.0, if active { theme::select() } else { card_border() }),
-                StrokeKind::Inside,
-            );
-
-            let badge = Rect::from_min_size(Pos2::new(r.min.x + 11.0, r.center().y - 19.0), Vec2::splat(38.0));
-            painter.rect_filled(
-                badge,
-                CornerRadius::same(9),
-                if exists { accent_tint_bg() } else { theme::panel_alt() },
-            );
-            ti::paint(
-                painter,
-                Rect::from_center_size(badge.center(), Vec2::splat(19.0)),
-                if is_dir { "folder-open" } else { "file" },
-                if exists { theme::accent() } else { theme::text_dim() },
-            );
-
-            let text_x = badge.max.x + 12.0;
-            let text_max = (r.max.x - text_x - 30.0).max(60.0);
-            let name_font = FontId::proportional(14.5);
-            let elided_name = elide(painter, &name, &name_font, text_max);
-            painter.text(
-                Pos2::new(text_x, r.center().y - 9.0),
-                Align2::LEFT_CENTER,
-                elided_name,
-                name_font,
-                if exists { theme::text() } else { theme::text_dim() },
-            );
-            let sub = if exists {
-                format!(
-                    "{} · {}",
-                    kind,
-                    p.parent().map(|d| d.display().to_string()).unwrap_or_default()
-                )
-            } else {
-                format!("Missing · {}", p.display())
-            };
-            let sub_font = FontId::proportional(12.0);
-            let elided_sub = elide(painter, &sub, &sub_font, text_max);
-            painter.text(
-                Pos2::new(text_x, r.center().y + 10.0),
-                Align2::LEFT_CENTER,
-                elided_sub,
-                sub_font,
-                theme::text_dim(),
-            );
-            if exists {
-                let chev = Rect::from_center_size(Pos2::new(r.max.x - 18.0, r.center().y), Vec2::splat(16.0));
-                ti::paint(painter, chev, "chevron-right", theme::text_dim());
-            }
-            if active {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if resp.clicked() && exists {
-                if is_dir {
-                    self.open_folder(p.clone(), true);
-                } else {
-                    todo.push(Do::OpenFile(Some(p.clone())));
-                }
-            }
-            resp.context_menu(|ui| {
-                if ui.add_enabled(exists, egui::Button::new("Open")).clicked() {
-                    if is_dir {
-                        self.open_folder(p.clone(), true);
-                    } else {
-                        todo.push(Do::OpenFile(Some(p.clone())));
-                    }
-                    ui.close();
-                }
-                if ui.button("Copy path").clicked() {
-                    todo.push(Do::Copy(p.display().to_string()));
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Remove from Recent").clicked() {
-                    todo.push(Do::ForgetFile(p.clone()));
-                    ui.close();
-                }
+    fn mobile_files_grid(&mut self, ui: &mut egui::Ui, compact: bool, files: &[PathBuf], todo: &mut Vec<Do>) {
+        let (cols, cs) = mobile_grid_metrics(ui.available_width(), compact);
+        let shown = if self.start.search.trim().is_empty() {
+            self.mobile_lazy_count("files", cols, files.len())
+        } else {
+            files.len()
+        };
+        mobile_grid(ui, compact, shown, |ui, i, cs| {
+            self.recent_file_card(ui, &files[i], todo, |ui, item, tex| {
+                mobile_card(ui, cs, &item.name, &item.sub, |p, r| {
+                    paint_full_bleed_thumb(p, r, cs.radius, tex, &item.name);
+                    paint_artwork_badge(p, r, &item.badge, theme::select());
+                })
             });
-        }
+        });
+        self.mobile_lazy_advance(ui, "files", cols, cs, shown, files.len(), None, false, false, todo);
     }
 
     // ── Groups tab ───────────────────────────────────────────────────────────
@@ -2383,17 +2286,11 @@ impl Editor {
         }
 
         // 3. Matching Local Files
-        let files: Vec<PathBuf> = self
-            .ui
-            .recent
-            .iter()
-            .filter(|p| self.matches(&p.display().to_string()))
-            .cloned()
-            .collect();
+        let files = self.matching_files();
         if !files.is_empty() {
             any = true;
             section_heading(ui, "Recent Files", Some(files.len().to_string()), None);
-            self.mobile_files_list(ui, &files, todo);
+            self.mobile_files_grid(ui, compact, &files, todo);
             ui.add_space(12.0);
         }
 

@@ -182,6 +182,10 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        --shots writes one picture per time, FILE-<t>s.png, the
                        view at the window's size (no FILE-<t>s.view.png; the
                        .frames.json / .cursor.json beside it as in the editor)
+  --play-host IP:PORT --play-invite FILE
+                       host a private network Play session and create a new invite
+  --play-connect IP:PORT --play-invite FILE
+                       join a trusted Rustudio host with its private invite
   --play-only          --no-ui --play
   --overlays           with --no-ui in Edit state: keep the editor's overlays
   --headless           no window, no compositor, no display server (no gamescope
@@ -608,6 +612,10 @@ pub fn run() -> eframe::Result<()> {
     // domain; see src/studio_hooks.rs). Before any command below makes a
     // runtime, so the engine's tables have the registered members.
     studio_hooks::install();
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::args().any(|a| matches!(a.as_str(), "--play-host" | "--play-connect")) {
+        return player_app::run();
+    }
     // RUSTUDIO_CRASH_TEST=panic|segv|thread: check the reports themselves.
     match std::env::var("RUSTUDIO_CRASH_TEST").as_deref() {
         Ok("panic") => panic!("RUSTUDIO_CRASH_TEST panic"),

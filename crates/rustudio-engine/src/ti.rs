@@ -156,7 +156,7 @@ fn paint_virtual_controller(p: &Painter, r: Rect, color: Color32) {
     p.circle_stroke(c, 0.85 * u, Stroke::new(0.6 * u, color));
 }
 
-fn paint_model(p: &Painter, r: Rect) {
+fn paint_model(p: &Painter, r: Rect, tint: Option<Color32>) {
     use egui::{pos2, Pos2, Shape, Stroke};
     let n = r.width().min(r.height());
     let o = r.center() - egui::vec2(n, n) / 2.0;
@@ -167,7 +167,7 @@ fn paint_model(p: &Painter, r: Rect) {
     let (x0, y0) = (o.x + pad, o.y + pad);
     let (x1, y1) = (x0 + c + g / 2.0, y0 + c + g / 2.0);
     let cx = o.x + n / 2.0;
-    let rgb = Color32::from_rgb;
+    let rgb = |r, g, b| tint.unwrap_or_else(|| Color32::from_rgb(r, g, b));
     let tri: Vec<Pos2> = vec![pos2(cx, y0), pos2(cx + h / 2.0, y0 + h), pos2(cx - h / 2.0, y0 + h)];
     p.add(Shape::convex_polygon(tri, rgb(255, 95, 150), Stroke::NONE));
     p.circle_filled(pos2(x0 + h / 2.0, y1 + h / 2.0), h / 2.0, rgb(80, 170, 255));
@@ -285,7 +285,50 @@ pub fn paint_cached_bitmap_tinted(
     bytes: &[u8],
     tint: Color32,
 ) -> bool {
-    let id = egui::Id::new((cache_tag, rev, key));
+    paint_cached_bitmap_impl(p, r, cache_tag, rev, key, bytes, tint, false)
+}
+
+/// Recolor colored artwork using a neutral intensity mask. The original RGB
+/// texture remains available to untinted callers; the mask is shared across
+/// all tint colors and instances, and retains the source alpha and shading.
+pub fn paint_cached_bitmap_recolored(
+    p: &Painter,
+    r: Rect,
+    cache_tag: &'static str,
+    rev: u64,
+    key: &str,
+    bytes: &[u8],
+    tint: Color32,
+) -> bool {
+    paint_cached_bitmap_impl(p, r, cache_tag, rev, key, bytes, tint, true)
+}
+
+fn neutral_icon_mask(rgba: &mut image::RgbaImage) {
+    for pixel in rgba.pixels_mut() {
+        // HSV value preserves bright saturated artwork and dark outlines,
+        // unlike multiplying a blue tint by the original yellow RGB.
+        let value = pixel[0].max(pixel[1]).max(pixel[2]);
+        pixel[0] = value;
+        pixel[1] = value;
+        pixel[2] = value;
+    }
+}
+
+fn paint_cached_bitmap_impl(
+    p: &Painter,
+    r: Rect,
+    cache_tag: &'static str,
+    rev: u64,
+    key: &str,
+    bytes: &[u8],
+    tint: Color32,
+    recolor: bool,
+) -> bool {
+    let id = if recolor {
+        egui::Id::new((cache_tag, rev, key, "neutral-mask"))
+    } else {
+        egui::Id::new((cache_tag, rev, key))
+    };
     let cached = p
         .ctx()
         .data_mut(|data| data.get_temp::<Option<egui::TextureHandle>>(id));
@@ -293,7 +336,10 @@ pub fn paint_cached_bitmap_tinted(
         Some(opt) => opt,
         None => {
             let loaded = image::load_from_memory(bytes).ok().map(|img| {
-                let rgba = img.to_rgba8();
+                let mut rgba = img.to_rgba8();
+                if recolor {
+                    neutral_icon_mask(&mut rgba);
+                }
                 let color_img = egui::ColorImage::from_rgba_unmultiplied(
                     [rgba.width() as usize, rgba.height() as usize],
                     rgba.as_raw(),
@@ -333,55 +379,136 @@ pub fn paint_cached_atlas_cell(
     bytes: &[u8],
     cell_index: u32,
 ) -> bool {
-    let id = egui::Id::new((cache_tag, rev, key));
+    paint_cached_atlas_cell_recolored(p, r, cache_tag, rev, key, bytes, cell_index, None)
+}
+
+/// Same atlas layout and sampling as the untinted path, with an optional
+/// instance color applied to a separately cached neutral mask of the sheet.
+pub fn paint_cached_atlas_cell_recolored(
+    p: &Painter,
+    r: Rect,
+    cache_tag: &'static str,
+    rev: u64,
+    key: &str,
+    bytes: &[u8],
+    cell_index: u32,
+    tint: Option<Color32>,
+) -> bool {
+    let id = if tint.is_some() {
+        egui::Id::new((cache_tag, rev, key, "neutral-mask"))
+    } else {
+        egui::Id::new((cache_tag, rev, key))
+    };
     let cached = p
         .ctx()
-        .data_mut(|data| data.get_temp::<Option<(egui::TextureHandle, u32)>>(id));
+        .data_mut(|data| data.get_temp::<Option<(egui::TextureHandle, u32, u32, u32)>>(id));
     let tex = match cached {
         Some(opt) => opt,
         None => {
+            let max_side = p.ctx().input(|i| i.max_texture_side).max(1) as u32;
             let loaded = image::load_from_memory(bytes).ok().and_then(|img| {
-                let rgba = img.to_rgba8();
+                let mut rgba = img.to_rgba8();
+                if tint.is_some() {
+                    neutral_icon_mask(&mut rgba);
+                }
                 let (w, h) = (rgba.width(), rgba.height());
-                if h == 0 || w < h {
+                if h == 0 || w < h || h > max_side {
                     return None;
                 }
                 let cols = (w / h).max(1);
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                    [w as usize, h as usize],
-                    rgba.as_raw(),
-                );
+                let (color_img, cols_per_row, rows) = if w <= max_side {
+                    (
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            rgba.as_raw(),
+                        ),
+                        cols,
+                        1u32,
+                    )
+                } else {
+                    // Wide horizontal strips (such as Studio's 2352x16 ClassImages.PNG)
+                    // exceed 2048px texture limits on headless/low-end backends; repack
+                    // into a 2D cell grid within `max_side`.
+                    let cols_per_row = (max_side / h).max(1);
+                    let rows = cols.div_ceil(cols_per_row);
+                    let out_w = cols_per_row.checked_mul(h)?;
+                    let out_h = rows.checked_mul(h)?;
+                    if out_w > max_side || out_h > max_side {
+                        return None;
+                    }
+                    let mut packed = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+                    let src = rgba.as_raw();
+                    let cell_bytes = (h as usize) * 4;
+                    let src_stride = (w as usize) * 4;
+                    let dst_stride = (out_w as usize) * 4;
+                    for idx in 0..cols {
+                        let dst_col = (idx % cols_per_row) as usize;
+                        let dst_row = (idx / cols_per_row) as usize;
+                        let sx = (idx as usize) * cell_bytes;
+                        let dx = dst_col * cell_bytes;
+                        let dy = dst_row * (h as usize);
+                        for y in 0..(h as usize) {
+                            let s0 = y * src_stride + sx;
+                            let d0 = (dy + y) * dst_stride + dx;
+                            packed[d0..d0 + cell_bytes].copy_from_slice(&src[s0..s0 + cell_bytes]);
+                        }
+                    }
+                    (
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [out_w as usize, out_h as usize],
+                            &packed,
+                        ),
+                        cols_per_row,
+                        rows,
+                    )
+                };
                 let handle = p.ctx().load_texture(
                     format!("{cache_tag}:{rev}:{key}"),
                     color_img,
                     egui::TextureOptions::NEAREST,
                 );
-                Some((handle, cols))
+                Some((handle, cols, cols_per_row, rows))
             });
             p.ctx()
                 .data_mut(|data| data.insert_temp(id, loaded.clone()));
             loaded
         }
     };
-    let Some((texture, cols)) = tex else {
+    let Some((texture, cols, cols_per_row, rows)) = tex else {
         return false;
     };
     if cell_index >= cols {
         return false;
     }
-    let u0 = cell_index as f32 / cols as f32;
-    let u1 = (cell_index + 1) as f32 / cols as f32;
+    let col = cell_index % cols_per_row;
+    let row = cell_index / cols_per_row;
+    let u0 = col as f32 / cols_per_row as f32;
+    let u1 = (col + 1) as f32 / cols_per_row as f32;
+    let v0 = row as f32 / rows as f32;
+    let v1 = (row + 1) as f32 / rows as f32;
     p.image(
         texture.id(),
         r,
-        Rect::from_min_max(egui::pos2(u0, 0.0), egui::pos2(u1, 1.0)),
-        Color32::WHITE,
+        Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
+        tint.unwrap_or(Color32::WHITE),
     );
     true
 }
 
 /// Paints icon `name` centred in `r`, sized to fit.
 pub fn paint(p: &Painter, r: Rect, name: &str, color: Color32) {
+    paint_with_instance_tint(p, r, name, color, None);
+}
+
+/// Keeps Icon Pack artwork overrides, but an explicit instance tint takes
+/// precedence over their colors. Ordinary UI callers continue to use paint.
+pub fn paint_with_instance_tint(
+    p: &Painter,
+    r: Rect,
+    name: &str,
+    color: Color32,
+    tint: Option<Color32>,
+) {
     let rev = ICON_PACK_REV.load(Ordering::Relaxed);
     let mut effective_name_owned: Option<String> = None;
     let mut effective_color = color;
@@ -395,7 +522,11 @@ pub fn paint(p: &Painter, r: Rect, name: &str, color: Color32) {
             )
         };
         if let Some(bytes) = img_bytes {
-            if paint_cached_bitmap(p, r, "addon-ui-icon", rev, name, &bytes) {
+            let painted = match tint {
+                Some(tint) => paint_cached_bitmap_recolored(p, r, "addon-ui-icon", rev, name, &bytes, tint),
+                None => paint_cached_bitmap(p, r, "addon-ui-icon", rev, name, &bytes),
+            };
+            if painted {
                 return;
             }
         }
@@ -409,15 +540,15 @@ pub fn paint(p: &Painter, r: Rect, name: &str, color: Color32) {
         }
     }
 
+    let effective_color = tint.unwrap_or(effective_color);
     let eff_name = effective_name_owned.as_deref().unwrap_or(name);
     if eff_name == "rs-virtual-controller" {
         paint_virtual_controller(p, r, effective_color);
         return;
     }
     if eff_name == "rs-model" {
-        // its own colours, whatever the caller's tint
-        let _ = effective_color;
-        paint_model(p, r);
+        // Ordinary UI model icons keep their own colors.
+        paint_model(p, r, tint);
         return;
     }
     if eff_name == "rs-bee-animate" {
@@ -675,5 +806,50 @@ mod tests {
 
         clear_icon_overlay();
         assert!(!has("custom-star"));
+    }
+
+    #[test]
+    fn wide_horizontal_atlas_repacks_within_max_texture_side() {
+        // 147 cells of 16x16 = 2352x16 (matches Roblox Studio's ClassImages.PNG),
+        // wider than headless egui's 2048px default max_texture_side.
+        let mut rgba = image::RgbaImage::new(2352, 16);
+        rgba.put_pixel(146 * 16, 0, image::Rgba([255, 0, 0, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode wide atlas png");
+
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let r = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(16.0, 16.0));
+            assert!(paint_cached_atlas_cell(
+                ui.painter(),
+                r,
+                "test-wide-atlas",
+                1,
+                "ClassImages.PNG",
+                &png,
+                0,
+            ));
+            assert!(paint_cached_atlas_cell(
+                ui.painter(),
+                r,
+                "test-wide-atlas",
+                1,
+                "ClassImages.PNG",
+                &png,
+                146,
+            ));
+            assert!(!paint_cached_atlas_cell(
+                ui.painter(),
+                r,
+                "test-wide-atlas",
+                1,
+                "ClassImages.PNG",
+                &png,
+                147,
+            ));
+        });
+        output.textures_delta.clear();
     }
 }

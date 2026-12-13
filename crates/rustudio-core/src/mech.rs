@@ -1,6 +1,26 @@
 //! Every number that shapes how the editor feels. Mirrored, with sources, in
 //! docs/MECHANICS.md and mechanics.json; keep the three in sync.
 
+// Player ping refresh in the transport statistics path, Studio 0.750.
+pub const PLAYER_PING_INTERVAL_S: f64 = 0.5;
+
+// GCJob::updateReplicationFocusTracking, Studio 0.750.
+pub const STREAM_FOCUS_LIMIT: f32 = 1_000_000.0;
+// Workspace radius validators, Studio 0.750.
+pub const STREAM_RADIUS_MIN: i32 = 64;
+pub const STREAM_RADIUS_MAX: i32 = 2_097_088;
+
+// AssetService, Studio 0.750. See checks/parity/editable-budget.md.
+pub const EDITABLE_IMAGE_MAX: u32 = 1024;
+pub const EDITABLE_IMAGE_EDIT_MAX: u32 = 2048;
+pub const EDITABLE_TRIANGLE_BYTES: u64 = 1024;
+pub const EDITABLE_TRIANGLE_BYTES_V2: u64 = 524;
+pub const EDITABLE_RESIZABLE_BYTES_V2: u64 = 10_480_000;
+// WrapTextureTransfer, Studio 0.750.
+pub const WRAP_UV_MATCH_SQUARED: f32 = 1.0 / (1 << 20) as f32;
+pub const WRAP_UV_TILE_EPSILON: f32 = 1e-6;
+pub const WRAP_RASTER_AREA_EPSILON: f32 = 1e-5;
+
 // Camera
 pub const FOV_DEG: f32 = 70.0;
 /// Studio's default R15 Play character's body part sizes (offline Studio,
@@ -26,8 +46,20 @@ pub const R15_DEFAULT_PART_SIZES: &[(&str, [f32; 3])] = &[
 pub const MATERIAL_AIR: u32 = 1792; // Enum.Material.Air (Humanoid.FloorMaterial in the air)
 pub const CORE_GUI_ALL: u32 = 4; // Enum.CoreGuiType.All: StarterGui::setCoreGuiEnabled branches on 4; the All entry key is the constant 4
 pub const CORE_GUI_TYPE_COUNT: u32 = 10; // setCoreGuiEnabled loops types 0..9
+/// Classic Play, Studio 0.750 Player creation and the
+/// stable-load radius adjustment.
+pub const INITIAL_SIMULATION_RADIUS: f32 = 10.0;
+pub const SIMULATION_RADIUS_INTERVAL_S: f64 = 1.0;
+pub const SIMULATION_RADIUS_FACTOR: f32 = 1.05;
+pub const SIMULATION_RADIUS_MIN_AREA_GROWTH: f32 = 500.0;
+pub const MAX_SIMULATION_RADIUS: f32 = 1000.0;
+/// Studio 0.750 NetworkOwnerJob, default 100 ms.
+pub const NETWORK_OWNER_BUFFER_S: f64 = 0.1;
 pub const PLACE_A_GATE_MIN_MOVE: f32 = 2.0; // self-test Place A match: studs the character must cover while the harness holds W (it walked 13 in 3 s; a downed player crawls)
 pub const MOON_PHASE: f32 = 0.75; // Lighting:GetMoonPhase: Roblox's moon has no cycle; the phase is a constant (estimated)
+/// Nominal grade of Studio's one-stud walkable climb per one-stud cell.
+/// The continuous face-angle cutoff approximates the voxel boundary.
+pub const NAV_MAX_SLOPE_DEG: f32 = 45.0;
 pub const SHAPECAST_MAX_SIZE: f32 = 512.0; // FInt ShapecastMaxSize (registered Studio, value at .data Studio): sphere diameter (radius + radius, compared at Studio), block / part side length
 pub const SHAPECAST_MAX_DISTANCE: f32 = 1024.0; // FInt ShapecastMaxDistance (registered Studio, value at .data Studio): the cast direction's length (Studio)
 pub const MOUSE_RAY_LENGTH: f32 = 10000.0; // studs: how far Mouse.Hit / Mouse.Target look for terrain in Play
@@ -90,7 +122,30 @@ pub const START_CAMERA_PITCH_DEG: f32 = -24.0;
 // Tools and snapping
 pub const MOVE_SNAP: f32 = 1.0; // studs; the Scale tool snaps to the same increment
 pub const ROTATE_SNAP_DEG: f32 = 45.0; // Studio Home toolbar rotate increment
+// Studio Primitive size storage and ScaleDragger.getMinMaxSizes.
+// The separate 0.05 physics floor never changes the reflected Size.
 pub const MIN_PART_SIZE: f32 = 0.001;
+pub const MAX_PART_SIZE: f32 = 2048.0;
+pub const TRUSS_WIDTH: f32 = 2.0;
+pub const MAX_TRUSS_SIZE: f32 = 512.0;
+
+/// Studio's Size setter for finite vectors. ExtrudedPartInstance
+/// passes through an already shaped truss, even one shorter than its width.
+/// Otherwise it picks the longest axis *after* clamping, breaking ties X, Y, Z.
+pub fn clamp_part_size(size: glam::Vec3, truss: bool) -> glam::Vec3 {
+    use glam::Vec3;
+    if truss && (size.cmpeq(Vec3::splat(TRUSS_WIDTH)).bitmask().count_ones() < 2
+        || size.max_element() > MAX_TRUSS_SIZE)
+    {
+        let bounded = size.clamp(Vec3::splat(TRUSS_WIDTH), Vec3::splat(MAX_TRUSS_SIZE));
+        let mut result = Vec3::splat(TRUSS_WIDTH);
+        let axis = if bounded.x >= bounded.y.max(bounded.z) { 0 } else if bounded.y >= bounded.z { 1 } else { 2 };
+        result[axis] = bounded[axis];
+        return result;
+    }
+    size.clamp(Vec3::splat(MIN_PART_SIZE), Vec3::splat(MAX_PART_SIZE))
+}
+
 pub const GIZMO_ARROW_PX: f32 = 180.0;
 pub const GIZMO_RING_PX: f32 = 160.0;
 pub const GIZMO_HIT_PX: f32 = 19.2;
@@ -148,13 +203,17 @@ pub const ATMOS_FOG_DENSITY_POW: f32 = 4.0;
 pub const ATMOS_FOG_MIP: f32 = 5.0; // fog colour = the sky cube along the view ray at mip max(Offset, visibility) × this (DefaultUnified*FS)
 pub const ATMOS_ENV_CUBE_LEVELS: f32 = 8.0; // mips of Studio's prefiltered sky cube the fog reads (estimated: 128 px); rustudio's skybox has more, so the fog lod is offset by the difference
 pub const ENV_PREFILTER_SIZE: u32 = 128; // the face size of that cube (2^(ATMOS_ENV_CUBE_LEVELS − 1)): render::cube_mips GGX-filters the sky's levels below it (Studio's FastConvolutionPS)
-pub const ENV_PREFILTER_SAMPLES: usize = 64; // GGX importance samples per texel of those levels (each reads the box chain at its solid angle)
 pub const ATMOS_HAZE_K: f32 = 2.65; // haze = skybox irradiance(dir) × Color² × mean irradiance × this (structure from AdvSkyFS +; this factor is Lighting's members, not yet read: measured on two Colors, day and night alike: 2.93-3.12 from the faces in Python, 2.65 once rustudio draws it (its haze read 6 % over Studio at 2.95))
 pub const TONE_CURVE: [f32; 5] = [6.0402, 0.0064675, 2.41386, 0.656391, 1.157207]; // Default tone curve a..e: y = x(ax+b)/(x(ax+c)+d)·e, fitted to 16 Studio screenshots, RMS 0.38 levels
 pub const LIGHT_INTENSITY: f32 = 1.06; // local light = Color² × Brightness × 1.06 × falloff × N·L (fit over 5 configurations)
 pub const LIGHT_MAX_RANGE: f32 = 120.0; // Range setters clamp to [0, 120]: SpotLight, PointLight/SurfaceLight
 pub const LIGHT_MAX_ANGLE: f32 = 180.0; // SpotLight.Angle and SurfaceLight.Angle clamp to [0, 180]
 pub const TONE_CURVE_DEFAULT: [f32; 5] = [0.3, 0.4, 0.38, 0.12, 1.0]; // Studio Default tone curve a..e, display-referred (no sqrt after); shared by postfx.wgsl apply_tonemap and world_gui
+/// Fixed reversed-Z depth emitted by Studio 0.750's Vulkan CloudsComp*FS variants.
+pub const CLOUD_COMPOSITE_DEPTH: f32 = 1e-7;
+/// Legacy fog uniforms in Studio 0.750, independent of the stored Lighting properties.
+pub const FOG_END_MAX: f32 = 100_000.0;
+pub const FOG_MIN_SPAN: f32 = 0.1;
 pub const SHADOW_CASTER_MIN_ALPHA: f32 = 0.252; // Sun shadow casters discard where texture alpha × part alpha < this (Transparency up to 0.748 casts)
 pub const CLOCK_TIME_MAX: f32 = 24.0; // ClockTime: clamp to [0, 24], × 3600, truncated to whole seconds, stored as µs (× 1 000 000)
 pub const SECONDS_PER_HOUR: f32 = 3600.0;
@@ -419,6 +478,9 @@ pub const SA_WORLD_STEPS_PER_SIM_FRAME: u32 = 4; // 240 Hz world steps per 60 Hz
 pub const SA_MISPREDICT_TOLERANCE: f32 = 0.1; // 100 * 0.001f (iRam_14cafa840 * DAT_148aa58c8)
 pub const SA_MISPREDICT_STEP_WINDOW: u32 = 4; // iRam_14cafa858 (1) * 4 world steps = 1/60 s
 pub const SA_MISPREDICT_ROT_SCALE: f32 = 0.5; // DAT_148a6d730 = 0.5f in |a-b| > (|a|+1)*tol*0.5
+// Studio 0.750, AuroraServerInputBufferSize times
+// AuroraServerInputBufferMaxSizeMultiplier (compiled defaults).
+pub const SA_SERVER_INPUT_CAPACITY: usize = 4 * 2;
 pub const SA_HISTORY_FRAMES: usize = 128; // predicted state / input history ring buffer depth
 pub const SA_MAX_RESIM_FRAMES: u32 = 30; // cap on forward resimulation steps per rollback (~0.5 s)
 pub const PROJECT_DEBOUNCE_MS: u64 = 150; // a project folder's disk changes are applied once the folder has been quiet this long (well inside the 1 s promise)
@@ -447,6 +509,10 @@ pub const WATER_DENSITY: f32 = 1.0; // Terrain Water density (Wood 0.35 / Plasti
 pub const ROOT_PART_FALLBACK_R15: &str = "UpperTorso"; // Humanoid RootPart / Torso getter Studio: R15 (RigType [] ≠ 0) slot (HumanoidRootPart, index 15 of the R15 name table Studio), else (index 1, "UpperTorso" .rdata Studio)
 pub const ROOT_PART_FALLBACK_R6: &str = "Torso"; // same getter, R6: slot (HumanoidRootPart, index 0 of table Studio), else (index 6, "Torso" .rdata Studio)
 pub const ATTRIBUTE_NAME_MAX: usize = 100; // Instance:SetAttribute name check Studio: at most 0x64 bytes, [A-Za-z0-9_./-] only, not empty
+pub const GRAPH_PARAM_SEND_HZ: f64 = 15.0; // Studio 0.750 AnimationGraphParamSendRateHz
+pub const GRAPH_PARAM_LIMIT: usize = 16; // Play transport bound based on AnimGraphMaxParameterCount
+pub const GRAPH_PARAM_ASSERT: f64 = 300.0; // Studio 0.750 AnimationGraphParamRateLimiterAssertAmount
+pub const GRAPH_PARAM_MAX: f64 = 360.0; // AnimationGraphParamRateLimiterMaxAmount, one-second decay
 pub const BENCH_WARMUP_S: f32 = 3.0; // frames ignored after load / Play start before measuring
 pub const PERF_SECONDS: f32 = 10.0; // --bench default measured time
 pub const SELFTEST_PERF_SECONDS: f32 = 5.0; // the self-test's perf step (round 20: it runs after the 74 s Place A child and the run has 90 s in all)
@@ -527,15 +593,12 @@ pub const JOURNAL_READER_LAG: usize = 200_000; // journal entries a reader may f
 pub const WATER_COLOR_DEFAULT: [u8; 3] = [12, 84, 92]; // Terrain.WaterColor default
 pub const WATER_TRANSPARENCY_DEFAULT: f32 = 0.3; // Terrain.WaterTransparency default
 pub const WATER_REFLECTANCE_DEFAULT: f32 = 1.0; // Terrain.WaterReflectance default
-// Round 24 water (water.rs, after Studio's SmoothWater FS / VS HQ). The
-// shader's forms follow Studio's; these rates and scales
-// feed its CB3 constants, which the engine sets, and are estimated.
-pub const WATER_WAVE_SIZE_DEFAULT: f32 = 0.15; // Terrain.WaterWaveSize default
-pub const WATER_WAVE_SPEED_DEFAULT: f32 = 10.0; // Terrain.WaterWaveSpeed default
-pub const WATER_FRAMES_PER_SPEED: f32 = 0.8; // normal-map frames / s per WaterWaveSpeed (estimated: 8 / s at the default 10)
-pub const WATER_WAVE_NUMBER: f32 = 0.2; // the VS sine waves' wave number, rad / stud (CB3[0].x, estimated)
-pub const WATER_WAVE_PHASE_PER_SPEED: f32 = 0.1; // their phase, rad / s per WaterWaveSpeed (CB3[0].y, estimated)
-pub const WATER_WAVE_AMPLITUDE: f32 = 1.0; // studs per WaterWaveSize (CB3[0].z, estimated)
+// Terrain water. Studio 0.750 updateWater and normal-map binding, see MECHANICS.md.
+pub const WATER_WAVE_SIZE_DEFAULT: f32 = 0.15;
+pub const WATER_WAVE_SPEED_DEFAULT: f32 = 10.0;
+pub const WATER_NORMAL_PERIOD: f64 = 20.0; // studs of accumulated wave travel per loop
+pub const WATER_WAVELENGTH_SCALE: f32 = 85.0; // studs times sqrt(WaterWaveSize)
+pub const WATER_MIN_WAVELENGTH: f32 = 0.001;
 pub const WATER_WAVE_FADE: f32 = 1.0 / 800.0; // waves fade out by this many studs of view depth (CB0[28].y, estimated)
 pub const WATER_DEPTH_SCALE: f32 = 0.0003; // how fast the bottom fades into WaterColor per stud of water (to Studio's 500-stud depth cap), × (1 − T) / (T + WATER_DEPTH_SOFT) (CB3[2].x, fitted to place-b-water W1/W2: 0.05 → MAE 25.5 / 20.6, 0.005 → 20.5 / 17.8, this → 17.1 / 15.7; Studio shows the bottom through 50+ studs at T 0.3)
 pub const WATER_DEPTH_SOFT: f32 = 0.05;
@@ -607,6 +670,17 @@ pub const MAX_SOFT_SNAPS: usize = 32;
 /// Physical dragger IK solver (`PartMover.moveToWithIk` / `rotateToWithIk`):
 /// 16 outer iterations, move stiffness (0.85, 0.4), rotate stiffness (0.4, 0.85).
 pub const IK_STEP_ITERS: usize = 16;
+/// Studio 0.750 position solver angular scaling, verified by the clip IK probe.
+pub const CLIP_IK_ANGULAR_FACTOR: f32 = 0.1;
+/// Blender R6 control armature in studs for a two-stud leg. See checks/parity/r6-ik.md.
+pub const R6_IK_LEG_LENGTHS: [f32; 2] = [0.707054, 1.198487];
+pub const R6_IK_HIP_INSET: f32 = 0.002006;
+pub const R6_IK_FOOT_HEIGHT: f32 = 0.092733;
+pub const R6_IK_TORSO_PIVOT: f32 = -0.822560;
+pub const R6_IK_POLE: [f32; 2] = [-0.029121, -1.518288];
+/// Optional R6 hand targets, measured relative to the arm centre.
+pub const R6_IK_ARM_LENGTHS: [f32; 2] = [0.8, 0.8];
+pub const R6_IK_HAND_Y: f32 = -0.9473;
 pub const IK_MOVE_TRANSLATE_STIFFNESS: f32 = 0.85;
 pub const IK_MOVE_ROTATE_STIFFNESS: f32 = 0.4;
 pub const IK_ROTATE_TRANSLATE_STIFFNESS: f32 = 0.4;
@@ -643,6 +717,7 @@ pub const FX_MIN_PIXELS: f32 = 0.35; // a particle narrower than this on screen 
 pub const FX_PARTICLE_HALF_SIZE: f32 = 1.0; // a particle quad's half-width per stud of Size: Size is its radius (measured: effects place, a Size 4 SquareParticle is 71 px wide in Studio, 35 px with Size as the full width)
 pub const FX_BEAM_MAX_SEGMENTS: i32 = 1000; // Beam.Segments is clamped to 1..1000 (Roblox's documented range)
 pub const FX_TRAIL_MAX_POINTS: usize = 2000; // trail points kept per Trail (estimated cap; MinLength 0.1 at 60 fps needs ~60 / s of Lifetime)
+pub const FX_SORT_BIAS: f32 = -0.1; // Studio 0.750 offsets effect sort depth toward the camera, in studs
 pub const FX_DT_MAX: f32 = 0.1; // simulation step cap per frame (s): a hitch doesn't fling particles
 pub const FX_FAST_FORWARD_DT: f32 = 0.01667; // s per frame in ParticleEmitter/Fire/Smoke/Sparkles:FastForward (Studio reads = 0.0166699998)
 pub const FX_FAST_FORWARD_MAX_FRAMES: u32 = 10_000; // safety guard on FastForward(numFrames)

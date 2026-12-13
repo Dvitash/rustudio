@@ -20,9 +20,9 @@
 //!
 //! Network ownership: no clients own anything in a Run session; the API
 //! keeps Studio's checks and messages, remembers SetNetworkOwner /
-//! SetNetworkOwnershipAuto per assembly, and a player's character answers
+//! SetNetworkOwnershipAuto per free mechanism, and a player's character answers
 //! its player under automatic ownership; loose assemblies go to the closest
-//! player within its simulation radius (`auto_owner`).
+//! player within its simulation region (`NetworkOwners`).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -56,6 +56,7 @@ struct JointRec {
     link: Option<(Ref, Ref)>,
     /// Joint class union rank (adapted from roblox-engine-emulator src/world/joints.rs).
     rank: u8,
+    mechanical: Option<u8>,
 }
 
 /// Parts, the rigid joints between them and the assemblies they form. Kept
@@ -80,6 +81,9 @@ pub struct Graph {
     claimed_roots: HashMap<Ref, Ref>,
     /// Joint or constraint under Workspace/WorldModel/JointsService → what it adds.
     recs: HashMap<Ref, JointRec>,
+    /// Active articulated joints, kept apart from rigid assemblies.
+    mechanical: HashMap<Ref, (u8, Ref, Ref)>,
+    mechanisms: std::cell::OnceCell<std::sync::Arc<mechanism::Mechanisms>>,
     /// Attachment → the constraints naming it (moving one moves the constraint).
     att: HashMap<Ref, Vec<Ref>>,
     /// Part → the joint its place in its assembly's member order came from
@@ -174,13 +178,14 @@ fn works_in_joints_service(class: &str) -> bool {
 /// (adapted from roblox-engine-emulator src/world/joints.rs).
 fn union_rank(class: &str) -> u8 {
     match class {
-        "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue" => 0,
-        "RigidConstraint" => 1,
-        "WeldConstraint" => 2,
-        "Motor" => 3,
-        "Motor6D" => 4,
-        "AnimationConstraint" => 5,
-        _ => 6,
+        "Weld" => 0,
+        "ManualWeld" | "Snap" | "Glue" | "ManualGlue" => 1,
+        "RigidConstraint" => 2,
+        "WeldConstraint" => 3,
+        "Motor" => 4,
+        "Motor6D" => 5,
+        "AnimationConstraint" => 6,
+        _ => 7,
     }
 }
 
@@ -226,6 +231,8 @@ fn joint_rec(d: &Document, wr: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
                 if !(anchored(d, a) && anchored(d, b)) {
                     rec.edge = Some((a, b));
                 }
+            } else {
+                rec.mechanical = mechanism::mechanical_edge(d, r, class);
             }
         }
     }
@@ -492,6 +499,10 @@ fn structural_prop(name: &str) -> bool {
             | "Enabled"
             | "State"
             | "IsKinematic"
+            | "Mode"
+            | "RelativeTo"
+            | "ReactionForceEnabled"
+            | "ReactionTorqueEnabled"
             | "Anchored"
             | "Massless"
             | "RootPriority"
@@ -518,11 +529,17 @@ impl Graph {
             self.rigid.entry(a).or_default().push(b);
             self.rigid.entry(b).or_default().push(a);
         }
+        if let Some(kind) = rec.mechanical {
+            self.mechanical.insert(r, (kind, rec.named[0], rec.named[1]));
+        }
         self.recs.insert(r, rec);
     }
 
     fn remove_rec(&mut self, r: Ref) -> Option<JointRec> {
         let rec = self.recs.remove(&r)?;
+        if rec.mechanical.is_some() {
+            self.mechanical.remove(&r);
+        }
         for p in &rec.named {
             remove_one(&mut self.joints, *p, r);
         }
@@ -649,7 +666,7 @@ impl Graph {
                     }
                     if structural_prop(n) {
                         self.touch(d, r, &mut dj, &mut dj_order, &mut dp);
-                    } else if (n == "Size" || n == "Name") && self.in_multi(r) {
+                    } else if (n == "Size" || n == "Name") && (self.in_multi(r) || self.joints.contains_key(&r)) {
                         // the root pick weighs each joined part's largest face,
                         // and its name (HumanoidRootPart, Torso)
                         dp.insert(r);
@@ -686,6 +703,7 @@ impl Graph {
         if dj.is_empty() && dp.is_empty() {
             return;
         }
+        self.mechanisms.take();
         let _b = rustudio_core::bench::scope("joint_graph_update");
         rustudio_core::bench::add("count: jg_marks", marks.len() as f64, 1);
         rustudio_core::bench::add("count: jg_joints", dj.len() as f64, 1);
@@ -1606,9 +1624,12 @@ fn pose_walk(
             {
                 continue;
             }
-            if !posed.insert(child) {
+            if posed.contains(&child) || g.joints.get(&child).is_some_and(|links| {
+                rustudio_core::body::redundant_manual_weld(d, *j, child, links, |p| posed.contains(&p))
+            }) {
                 continue;
             }
+            posed.insert(child);
             let Some(child_before) = xf(d, child, "CFrame") else { continue };
             let mut child_after = child_before;
             if let Some((edit, (_, _, c0, c1))) = edits.get(j).zip(joint_frames(d, *j)) {
@@ -1942,48 +1963,15 @@ fn outer(a: Vec3, b: Vec3) -> Mat3 {
 
 // ------------------------------------------------------ network ownership
 
-#[derive(Clone, Copy)]
-struct Owner {
-    player: Ref,
-    auto: bool,
-}
+#[path = "world_mechanism.rs"]
+mod mechanism;
+#[path = "world_ownership.rs"]
+mod ownership;
+pub use ownership::NetworkOwners;
 
 thread_local! {
-    /// (document id, assembly root) → what SetNetworkOwner* last said.
-    static OWNERS: RefCell<HashMap<(u64, Ref), Owner>> = RefCell::new(HashMap::new());
     /// (document id, model) → SetIdentityOrientation's rotation.
     static IDENTITY: RefCell<HashMap<(u64, Ref), Mat3>> = RefCell::new(HashMap::new());
-}
-
-/// The assembly roots a script gave to a player with SetNetworkOwner (the
-/// client simulates them: physics_humanoid.rs `set_owned_movers`).
-pub fn player_owned_roots(doc_id: u64) -> Vec<Ref> {
-    OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player.is_some()).map(|((_, r), _)| *r).collect())
-}
-
-/// The assembly roots a script gave `player` (SetNetworkOwner(player)).
-pub fn player_owned_roots_of(doc_id: u64, player: Ref) -> Vec<Ref> {
-    OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player == player).map(|((_, r), _)| *r).collect())
-}
-
-/// The assembly roots a script kept on the server with SetNetworkOwner(nil).
-pub fn server_owned_roots(doc_id: u64) -> Vec<Ref> {
-    OWNERS.with(|o| o.borrow().iter().filter(|((d, _), w)| *d == doc_id && !w.auto && w.player.is_none()).map(|((_, r), _)| *r).collect())
-}
-
-/// Clears any explicit `SetNetworkOwner(player)` assignments and join timing
-/// for a departing player so their assemblies fall back to Auto/Server.
-pub fn clear_player_owners(doc_id: u64, player: Ref) {
-    if player.is_none() {
-        return;
-    }
-    OWNERS.with(|o| {
-        o.borrow_mut()
-            .retain(|(d, _), w| !(*d == doc_id && w.player == player));
-    });
-    JOINED.with(|j| {
-        j.borrow_mut().remove(&(doc_id, player));
-    });
 }
 
 const NO_WS: &str = "Can only call Network Ownership API on a part that is descendent of Workspace";
@@ -1999,37 +1987,7 @@ fn ownership_check(d: &Document, r: Ref) -> Result<Ref, &'static str> {
     if !in_workspace(d, r) {
         return Err(NO_WS);
     }
-    with_graph(d, |g| if g.grounded(d, r) { Err(NO_ANCHORED) } else { Ok(g.root(d, r)) })
-}
-
-thread_local! {
-    /// (document id, player) → the run time it was first seen with a character.
-    static JOINED: RefCell<HashMap<(u64, Ref), f64>> = RefCell::new(HashMap::new());
-}
-
-/// Automatic ownership (Studio, Play): each player simulates loose
-/// assemblies within its SimulationRadius of its character, the closest
-/// player winning; the radius grows from 0 after joining to
-/// MaximumSimulationRadius (1000). Studio's growth adapts to the client's
-/// connection (50 studs reached 16.7 s and 27.5 s after joining in two
-/// runs, 100 at 30.8 s, 1000 by 152 s): rustudio grows it 4 studs/s.
-fn auto_owner(w: &World, d: &Document, root: Ref) -> Option<Ref> {
-    let at = xf(d, root, "CFrame")?.pos;
-    let players = d.find_child(d.dom.root_ref(), "Players")?;
-    let now = w.time;
-    let mut best: Option<(f32, Ref)> = None;
-    for p in d.dom.get_by_ref(players)?.children() {
-        let Some(c) = refp(d, *p, "Character") else { continue };
-        let Some(hrp) = d.dom.get_by_ref(c).and_then(|i| i.children().iter().copied().find(|k| d.dom.get_by_ref(*k).is_some_and(|x| x.name == "HumanoidRootPart"))) else { continue };
-        let Some(hx) = xf(d, hrp, "CFrame") else { continue };
-        let since = JOINED.with(|j| *j.borrow_mut().entry((d.id, *p)).or_insert(now));
-        let radius = ((now - since) * 4.0).min(1000.0) as f32;
-        let dist = (hx.pos - at).length();
-        if dist <= radius && best.is_none_or(|b| dist < b.0) {
-            best = Some((dist, *p));
-        }
-    }
-    best.map(|b| b.1)
+    with_graph(d, |g| if g.grounded(d, r) { Err(NO_ANCHORED) } else { Ok(g.ownership_root(d, r)) })
 }
 
 /// The player whose character holds `r`, if any.
@@ -2171,14 +2129,21 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             (|| {
                 let j = vec3_arg(args, 1)?;
                 let at = if name == "ApplyImpulseAtPosition" { Some(vec3_arg(args, 2)?) } else { None };
+                // Studio 0.750 RBX::BasePart::applyImpulse:
+                // ignore zero or non-finite impulse vectors (and non-finite
+                // application positions) before touching the body.
+                if j == Vec3::ZERO || !j.is_finite() || at.is_some_and(|p| !p.is_finite()) {
+                    return none();
+                }
                 let mut w = world(lua)?;
-                let (m, com, inertia, grounded, root, doc_id) = {
+                let (m, com, inertia, grounded, in_world, root, doc_id) = {
                     let d = w.d();
+                    let in_world = world_root_of(d, this).is_some();
                     let (m, com, i) = assembly_mass(d, this);
                     let (gr, root) = with_graph(d, |g| (g.grounded(d, this), g.root(d, this)));
-                    (m, com, i, gr, root, d.id)
+                    (m, com, i, gr, in_world, root, d.id)
                 };
-                if grounded || m <= 0.0 {
+                if !in_world || grounded || !m.is_finite() || m <= 0.0 {
                     return none();
                 }
                 let (lin, ang) = match (name, at) {
@@ -2255,7 +2220,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     Value::Nil => Ref::none(),
                     v => opt_inst(&v).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
                 };
-                let w = world(lua)?;
+                let mut w = world(lua)?;
                 let d = w.d();
                 if !in_workspace(d, this) {
                     return Err(rt_err(NO_WS));
@@ -2268,13 +2233,13 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 }
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 let player = if d.class_of(who).is_some_and(|c| c == "Player") { who } else { Ref::none() };
-                OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player, auto: false }));
+                w.network_owners.set_manual(root, player);
                 none()
             })()
         }
         "SetNetworkOwnershipAuto" if part => {
             (|| {
-                let w = world(lua)?;
+                let mut w = world(lua)?;
                 let d = w.d();
                 if !in_workspace(d, this) {
                     return Err(rt_err(NO_WS));
@@ -2286,43 +2251,33 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     return Err(rt_err(NO_SA_OWNERSHIP_API));
                 }
                 let root = ownership_check(d, this).map_err(rt_err)?;
-                OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player: Ref::none(), auto: true }));
+                w.network_owners.set_auto(root);
                 none()
             })()
         }
         "GetNetworkOwner" | "GetNetworkOwnershipAuto" if part => {
             (|| {
-                let (owner, doc_id, root, server_authority) = {
-                    let w = world(lua)?;
-                    let d = w.d();
-                    if !in_workspace(d, this) {
-                        return Err(rt_err(NO_WS));
-                    }
-                    if w.side == Side::Client {
-                        return Err(rt_err("Network Ownership API can only be called from the Server."));
-                    }
-                    let root = ownership_check(d, this).map_err(rt_err)?;
-                    let set = OWNERS.with(|o| o.borrow().get(&(d.id, root)).copied());
-                    // Server Authority: the server owns everything (Studio 0.749,
-                    // measured: nil and auto for the character and a car).
-                    let set = if w.authority.server { None } else { set };
-                    let owner = match set {
-                        _ if w.authority.server => Ref::none(),
-                        Some(o) if !o.auto => o.player,
-                        _ if in_dead_character(d, this) => Ref::none(),
-                        _ => character_owner(d, this)
-                            .or_else(|| auto_owner(&w, d, root))
-                            .unwrap_or_else(Ref::none),
-                    };
-                    (owner, d.id, root, w.authority.server)
-                };
-                if name == "GetNetworkOwner" {
-                    inst_value(lua, owner).and_then(one)
-                } else {
-                    let auto = server_authority
-                        || OWNERS.with(|o| o.borrow().get(&(doc_id, root)).is_none_or(|o| o.auto));
-                    one(Value::Boolean(auto))
+                let w = world(lua)?;
+                let d = w.d();
+                if !in_workspace(d, this) {
+                    return Err(rt_err(NO_WS));
                 }
+                if w.side == Side::Client {
+                    return Err(rt_err("Network Ownership API can only be called from the Server."));
+                }
+                let root = ownership_check(d, this).map_err(rt_err)?;
+                let manual = w.network_owners.manual(root);
+                if name == "GetNetworkOwnershipAuto" {
+                    return one(Value::Boolean(w.authority.server || manual.is_none()));
+                }
+                let owner = match manual {
+                    _ if w.authority.server => Ref::none(),
+                    Some(player) => player,
+                    None if in_dead_character(d, this) => Ref::none(),
+                    None => character_owner(d, root).unwrap_or_else(|| w.network_owners.owner_at_root(root)),
+                };
+                drop(w);
+                inst_value(lua, owner).and_then(one)
             })()
         }
         "CanSetNetworkOwnership" if part => {
@@ -2682,24 +2637,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             Err(not_member(lua, r, class, key)?)
         }
         ("TrussPart", "Size") => {
-            // Adapted from roblox-engine-emulator (lua/instance.rs truss_size):
-            // a TrussPart keeps 2 studs on two axes and up to 512 on one axis.
             if let Some(v) = ud::<LVector3>(value) {
-                let raw = [v.0.x, v.0.y, v.0.z];
-                if raw.iter().all(|c| c.is_finite()) {
-                    let mut kept = [2.0f32; 3];
-                    let other = (0..3).filter(|&a| raw[a] != 2.0).count();
-                    if other == 1 {
-                        let a = (0..3).find(|&a| raw[a] != 2.0).unwrap_or(0);
-                        kept[a] = raw[a].clamp(0.001, 512.0);
-                    } else if other > 1 {
-                        let a = (0..3).fold(0, |best, i| if raw[i] > raw[best] { i } else { best });
-                        kept[a] = raw[a].clamp(2.0, 512.0);
-                    }
-                    let v3 = Variant::Vector3(rbx_dom_weak::types::Vector3::new(kept[0], kept[1], kept[2]));
-                    store_prop(lua, r, "Size", v3)?;
-                    return Ok(true);
-                }
+                store_prop(lua, r, "Size", Variant::Vector3(rustudio_core::math::rv3(v.0)))?;
+                return Ok(true);
             }
             Ok(false)
         }
@@ -2876,7 +2816,7 @@ fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue
             if doc::is_a(c, "BasePart") {
                 if let (Some(x), Some(size)) = (xf(d, r, "CFrame"), v3p(d, r, "Size")) {
                     let pos = pivot.pos + (x.pos - pivot.pos) * k;
-                    writes.push((r, "Size", v3((size * k).clamp(Vec3::splat(0.001), Vec3::splat(2048.0)))));
+                    writes.push((r, "Size", v3(size * k)));
                     writes.push((r, "CFrame", Variant::CFrame(Xform { pos, rot: x.rot }.to_cframe())));
                 }
             } else if c == "Attachment" || c == "Bone" {
@@ -3277,35 +3217,48 @@ fn surface_joint_spec(sb: u32, sa: u32) -> Option<(&'static str, bool)> {
     None
 }
 
-/// Auto-creates explicit legacy surface joints (`Rotate` for `Hinge=6`, `RotateV`
-/// for `Motor=7`, `RotateP` for `SteppingMotor=8`, `Weld` for `Weld=2`, `Glue`
-/// for `Glue=1`) between touching unjoined `BasePart`s under `Workspace` when a
-/// play session starts (matching Studio's legacy surface joint instantiation).
-/// Intentionally skips default `Studs`/`Inlet`/`Universal` -> `Snap` welding so
-/// stacked loose parts don't unexpectedly fuse to the Baseplate.
+/// Auto-creates legacy surface joints (`Rotate` for `Hinge=6`, `RotateV` for
+/// `Motor=7`, `RotateP` for `SteppingMotor=8`, `Weld` for `Weld=2`, `Glue` for
+/// `Glue=1`, and `Snap` for `Studs=3`/`Inlet=4`/`Universal=5`) between touching
+/// unjoined `BasePart`s under `Workspace` when a play session starts, matching
+/// Studio's `RBX::DataModelLoad::processAfterLoad` -> `RBX::Workspace::joinAll`
+/// (`AutoJoinJoinAll`): every part with any
+/// non-`Smooth` / non-`SmoothNoOutlines` surface runs `createAutoJoints`.
 pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
     let Some(ws) = d.workspace() else { return };
-    let is_explicit = |s: u32| matches!(s, 1 | 2 | 6 | 7 | 8);
+    let is_joinable = |s: u32| !matches!(s, 0 | 10);
     let mut all_parts: Vec<(Ref, (Xform, Vec3), Vec3, Vec3, [u32; 6], bool)> = Vec::new();
     let mut existing: HashSet<(Ref, Ref)> = HashSet::new();
     for inst in d.dom.descendants_of(ws) {
         let r = inst.referent();
         if doc::is_a(&inst.class, "BasePart") && inst.class != "Terrain" {
             let Some(obb) = part_obb(d, r) else { continue };
+            let shape = if inst.class == "Part" {
+                rustudio_render::scene::enum_u32(d.prop(r, "Shape")).unwrap_or(1)
+            } else {
+                1
+            };
             let mut surfs = [0u32; 6];
-            let mut has_explicit = false;
+            let mut has_joinable = false;
             for f in 0..6 {
-                let s = rustudio_render::scene::enum_u32(d.prop(r, surface_prop(f))).unwrap_or(0);
+                // Curved faces on Ball (all faces) and Cylinder (non-endcap faces:
+                // Top=1, Back=2, Bottom=4, Front=5) never form legacy surface joints.
+                let curved = shape == 0 || (shape == 2 && !matches!(f, 0 | 3));
+                let s = if curved {
+                    0
+                } else {
+                    rustudio_render::scene::enum_u32(d.prop(r, surface_prop(f))).unwrap_or(0)
+                };
                 surfs[f] = s;
-                if is_explicit(s) {
-                    has_explicit = true;
+                if is_joinable(s) {
+                    has_joinable = true;
                 }
             }
             // Fast conservative world AABB for pair culling.
             let h = obb.1 * 0.5;
             let r_abs = obb.0.rot.abs();
             let ext = r_abs * h + Vec3::splat(0.1);
-            all_parts.push((r, obb, obb.0.pos - ext, obb.0.pos + ext, surfs, has_explicit));
+            all_parts.push((r, obb, obb.0.pos - ext, obb.0.pos + ext, surfs, has_joinable));
         } else if doc::is_a(&inst.class, "JointInstance") || inst.class == "WeldConstraint" {
             let p0 = match d.prop(r, "Part0") { Some(Variant::Ref(x)) if x.is_some() => Some(x), _ => None };
             let p1 = match d.prop(r, "Part1") { Some(Variant::Ref(x)) if x.is_some() => Some(x), _ => None };
@@ -3325,24 +3278,24 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
             }
         }
     }
-    let explicit_indices: Vec<usize> = all_parts
+    let joinable_indices: Vec<usize> = all_parts
         .iter()
         .enumerate()
         .filter_map(|(idx, p)| p.5.then_some(idx))
         .collect();
-    if explicit_indices.is_empty() {
+    if joinable_indices.is_empty() {
         return;
     }
     let mut specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = Vec::new();
     let n = all_parts.len();
-    for &i in &explicit_indices {
+    for &i in &joinable_indices {
         let (b, ob, b_min, b_max, sb_arr, _) = &all_parts[i];
         for j in 0..n {
             if j == i {
                 continue;
             }
-            let (a, oa, a_min, a_max, sa_arr, a_exp) = &all_parts[j];
-            if *a_exp && j < i {
+            let (a, oa, a_min, a_max, sa_arr, a_joinable) = &all_parts[j];
+            if *a_joinable && j < i {
                 continue;
             }
             if b_max.x < a_min.x || a_max.x < b_min.x
@@ -3357,13 +3310,10 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
             let Some((fb, fa)) = touching_faces(ob, oa) else { continue };
             let sb = sb_arr[fb];
             let sa = sa_arr[fa];
-            if !is_explicit(sb) && !is_explicit(sa) {
+            if !is_joinable(sb) && !is_joinable(sa) {
                 continue;
             }
             let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
-            if cls == "Snap" {
-                continue;
-            }
             existing.insert((*b, *a));
             existing.insert((*a, *b));
             let (p0, p1, c0, c1, hu, hv) = if p0_is_a {

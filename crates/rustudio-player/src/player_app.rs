@@ -22,7 +22,10 @@ impl GameHost for PlayerHost {
     }
 }
 
+use crate::play::network::Network;
+
 struct PlayerApp {
+    network: Option<Network>,
     game: Game,
     host: PlayerHost,
     run: RunHarness,
@@ -46,6 +49,7 @@ impl PlayerApp {
         run: RunHarness,
         demo: bool,
         multi_clients: Option<usize>,
+        network: Option<Network>,
     ) -> Self {
         rustudio_engine::ti::install(ctx);
         theme::apply(ctx);
@@ -95,7 +99,7 @@ impl PlayerApp {
             std::env::var("RUSTUDIO_FIXED_DT").ok()?.parse::<f32>().ok()
                 .filter(|hz| *hz > 0.0).map(|hz| 1.0 / hz)
         });
-        if (run.bench.is_none() || std::env::var_os("RUSTUDIO_SESSION").is_some())
+        if network.is_none() && (run.bench.is_none() || std::env::var_os("RUSTUDIO_SESSION").is_some())
             && std::env::var_os("RUSTUDIO_NO_SESSION").is_none()
         {
             game.account.restore();
@@ -105,7 +109,7 @@ impl PlayerApp {
             && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none();
         game.show_core_gui = run.show_core_gui;
         game.allow_multi_window = false;
-        Self { game, host: PlayerHost::default(), run, multi_clients, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None }
+        Self { game, host: PlayerHost::default(), run, multi_clients, network, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None }
     }
 
     fn frame(&mut self, ui: &mut egui::Ui) {
@@ -128,7 +132,21 @@ impl PlayerApp {
         game.frame_no += 1;
         rustudio_core::load_trace::frame(game.frame_no - 1, dt as f64 * 1000.0);
         game.poll_assets();
-        if game.is_playing() {
+        if let Some(net) = &mut self.network {
+            let step = game.play_step(dt);
+            if let Err(e) = net.tick(game, &mut self.host, &ctx, step, self.run.input.shift) {
+                game.error(format!("Network Play ended: {e}"));
+                self.run.finish_run(game, &ctx, "disconnect", []);
+                return;
+            }
+            if game.is_playing() {
+                self.run.start_play = false;
+                self.run.play_started.get_or_insert_with(rustudio_core::sim_clock::now);
+                if game.fixed_dt.is_some() {
+                    *self.run.play_game_time.get_or_insert(0.0) += step;
+                }
+            }
+        } else if game.is_playing() {
             let step = game.play_step(dt);
             if game.fixed_dt.is_some() {
                 *self.run.play_game_time.get_or_insert(0.0) += step;
@@ -197,7 +215,7 @@ impl PlayerApp {
                 });
         }
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, game.viewport_rect);
-        if self.run.start_play && game.viewport_rect.is_positive() && game.frame_no >= 2 {
+        if self.network.is_none() && self.run.start_play && game.viewport_rect.is_positive() && game.frame_no >= 2 {
             self.run.start_play = false;
             let multi = self.multi_clients.or_else(|| {
                 let n = rustudio_core::rustudio_settings::clients();
@@ -269,6 +287,12 @@ impl eframe::App for PlayerApp {
 pub fn run() -> eframe::Result<()> {
     let argv: Vec<String> = std::env::args().collect();
     let mut open: Option<PathBuf> = None;
+    let mut network_addr = None;
+    let mut invite = None;
+    fn invalid(reason: &str) -> ! {
+        eprintln!("Network Play: {reason}");
+        std::process::exit(2);
+    }
     let mut demo = false;
     let mut screenshot: Option<PathBuf> = None;
     let mut bench: Option<PathBuf> = None;
@@ -292,6 +316,13 @@ pub fn run() -> eframe::Result<()> {
     let mut args = argv.iter().skip(1).cloned();
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--play-host" | "--play-connect" => {
+                if network_addr.is_some() { invalid("specify exactly one host or connect address"); }
+                let addr = args.next().and_then(|v| v.parse::<std::net::SocketAddr>().ok())
+                    .unwrap_or_else(|| invalid("expected an IP address and port"));
+                network_addr = Some((a == "--play-host", addr));
+            }
+            "--play-invite" => invite = Some(PathBuf::from(args.next().unwrap_or_else(|| invalid("missing invite path")))),
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
             "--bench" => bench = args.next().map(PathBuf::from),
             "--profile-capture" => profile_capture = args.next().map(PathBuf::from),
@@ -485,6 +516,8 @@ pub fn run() -> eframe::Result<()> {
             "--audio" | "--play" | "--play-only" | "--no-ui" => {}
             "-h" | "--help" => {
                 println!("usage: rustudio-player [PLACE] [--clients N | --play-multi N] [--luau server|client[:N] FILE@S] [--headless | --no-render] [--seconds N] [--result FILE]");
+                println!("       rustudio-player [PLACE] --play-host IP:PORT --play-invite NEW_FILE");
+                println!("       rustudio-player --play-connect IP:PORT --play-invite FILE");
                 return Ok(());
             }
             _ if a.starts_with("--") => {
@@ -494,6 +527,18 @@ pub fn run() -> eframe::Result<()> {
             _ => open = Some(PathBuf::from(a)),
         }
     }
+    if invite.is_some() && network_addr.is_none() { invalid("--play-invite requires --play-host or --play-connect"); }
+    let network = network_addr.map(|(hosting, addr)| {
+        let path = invite.as_ref().unwrap_or_else(|| invalid("--play-invite FILE is required"));
+        if multi_clients.is_some() { invalid("network players join individually, omit --play-multi and --clients"); }
+        if hosting {
+            Network::host(addr, path)
+        } else {
+            if open.is_some() || demo { invalid("the place comes from the host"); }
+            let key = std::fs::read_to_string(path).unwrap_or_else(|e| invalid(&e.to_string()));
+            Network::connect(addr, &key)
+        }.unwrap_or_else(|e| invalid(&e))
+    });
     if headless && !argv.iter().any(|a| a == "--audio") && std::env::var_os("RUSTUDIO_NO_AUDIO").is_none() {
         std::env::set_var("RUSTUDIO_NO_AUDIO", "1");
     }
@@ -527,7 +572,7 @@ pub fn run() -> eframe::Result<()> {
     if let Some(dt) = fixed_dt {
         rustudio_core::sim_clock::enable(dt);
     }
-    demo |= screenshot.is_some() && open.is_none();
+    demo |= network.is_none() && screenshot.is_some() && open.is_none();
     let (show_core_gui, show_core_gui_explicit) = crate::run_harness::resolve_show_core_gui(
         show_core_ui,
         std::env::var("RUSTUDIO_SHOW_CORE_UI").ok().as_deref(),
@@ -581,7 +626,7 @@ pub fn run() -> eframe::Result<()> {
             wgpu_options,
             // (RUSTUDIO_HEADLESS_HZ paces a bench too: frame work at a display's rate)
             offscreen::Options { size: [width, height], render: !no_render, paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some() },
-            move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients),
+            move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network),
             PlayerApp::frame,
         );
         drain_render_thread();
@@ -602,7 +647,7 @@ pub fn run() -> eframe::Result<()> {
     let result = eframe::run_native("rustudio-player", options, Box::new(move |cc| {
         use eframe::egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
         let wayland = cc.window_handle().ok().map(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
-        Ok(Box::new(PlayerApp::new(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, run, demo, multi_clients)))
+        Ok(Box::new(PlayerApp::new(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, run, demo, multi_clients, network)))
     }));
     drain_render_thread();
     let code = EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed);

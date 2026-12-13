@@ -37,6 +37,9 @@ pub struct StudioSolver {
     /// pauses them (physics.rs `set_stream_pause`): frozen like a throttled tick's
     /// environment, their velocity kept for when they go on.
     pub paused: rustc_hash::FxHashSet<rp::RigidBodyHandle>,
+    /// Classic Play bodies stepped by a connected guest. Keep the dynamic
+    /// collider and its velocity for contacts, but integrate it only there.
+    pub remote: FxHashMap<rp::RigidBodyHandle, Ref>,
     /// An environment catch-up tick at this phase (physics.rs `catch_up_environment`): the
     /// reverse of a throttled tick. The bodies in `throttle_exempt` (Humanoid assemblies,
     /// the client's stand-ins) are held still and everything else steps the tick a
@@ -93,6 +96,7 @@ impl StudioSolver {
             throttled: false,
             throttle_exempt: Default::default(),
             paused: Default::default(),
+            remote: Default::default(),
             env_phase: None,
             cfg: Default::default(),
             bodies: Default::default(),
@@ -413,14 +417,14 @@ impl StudioSolver {
         }
         let env_only = self.env_phase.is_some();
         let throttled = self.throttled || env_only;
-        if !throttled && self.paused.is_empty() {
+        if !throttled && self.paused.is_empty() && self.remote.is_empty() {
             return;
         }
         for s in 0..b.len() {
             let f = b.flags[s];
             let h = &b.handle[s];
             if f & (flag::DYNAMIC | flag::AWAKE) == (flag::DYNAMIC | flag::AWAKE)
-                && (self.paused.contains(h) || (throttled && self.throttle_exempt.contains(h) == env_only))
+                && (self.paused.contains(h) || self.remote.contains_key(h) || (throttled && self.throttle_exempt.contains(h) == env_only))
             {
                 b.flags[s] = (f & !flag::AWAKE) | flag::FROZEN;
             }
@@ -686,6 +690,31 @@ impl StudioSolver {
     /// `support`; SLEEP §7.2's property-write wake through the changed part's contacts).
     pub fn support_changed(&mut self, c: rp::ColliderHandle) {
         self.sleep.support.insert(c);
+    }
+
+    /// Reset transient solver state (contact manifolds, warm-start impulses,
+    /// joint warm-starts, cached body poses/spans, solver force accumulators,
+    /// and sleep history) before replaying ticks from a rewound state.
+    pub fn reset_rollback_state(&mut self) {
+        self.contacts.clear_for_rollback();
+        self.joints.reset_warmstart();
+        self.sleep.support.clear();
+        self.sleep.regions.clear();
+        self.sleep.changed.clear();
+        self.queue.clear();
+        for p in &mut self.bodies.persist {
+            if !p.live {
+                continue;
+            }
+            p.f_solver = Vec3::ZERO;
+            p.t_solver = Vec3::ZERO;
+            p.gs = Vec3::ZERO;
+            p.pose = None;
+            p.span = None;
+            p.asleep = false;
+            p.quiet_ticks = 0;
+            p.sleep = super::sleep::Sleep::default();
+        }
     }
 
     /// Terrain changed inside [lo, hi] (studs): asleep bodies whose colliders reach into it

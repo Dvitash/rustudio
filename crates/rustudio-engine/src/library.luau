@@ -810,7 +810,307 @@ local function parse_curve(clip)
     return {joints = joints, frames = frames, facs = facs, length = length, loop = clip.Loop, priority = clip.Priority, curve = true}
 end
 
+-- Capture wired AnimationValueNodeDefinition Expression text for Rust's
+-- bounded expression compiler. Never execute asset text in Luau.
+local function bindExpressions(node, graph, attrs, allowedPins)
+    local inputs = {}
+    for _, wire in node:GetChildren() do
+        local name = wire.Name
+        if allowedPins[name] and wire:IsA("ObjectValue") then
+            local endpoint = wire.Value
+            if endpoint and endpoint:IsA("AnimationValueOutputDefinition") then
+                local source = endpoint.Parent
+                if source and source.Parent == graph and source:IsA("AnimationValueNodeDefinition")
+                    and source.NodeType == Enum.AnimationValueNodeType.Expression then
+                    inputs[name] = source
+                end
+            end
+        end
+    end
+    for name, source in inputs do
+        local text = source:GetAttribute("Expression")
+        if type(text) == "string" and #text <= 512 then
+            attrs[name .. "Expr"] = text
+        end
+    end
+end
+
+local nodeExprPins = {
+    Speed = true,
+    Weight = true,
+    TrimStart = true,
+    TrimEnd = true,
+    Reverse = true,
+    Trim = true,
+}
+
+local transitionExprPins = {
+    Condition = true,
+    Duration = true,
+    TransitionDuration = true,
+}
+
+-- Studio's AnimationGraphEditor creates a GraphOutput with an ObjectValue
+-- named Pose. Its Value is the upstream node, independent of the node's name
+-- and of the order in which nodes were inserted. Snapshot the definition
+-- before destroying a decoded asset's temporary model.
+local function parse_graph(clip)
+    local defaults = clip:GetAttributes()
+    for name in defaults do
+        if string.sub(name, 1, 3) == "RBX" then defaults[name] = nil end
+    end
+    local graph = {defaults = defaults}
+    local output, count, hasValues = nil, 0, false
+    for _, node in clip:GetChildren() do
+        -- The node count includes disconnected definitions.
+        if node:IsA("AnimationNodeDefinition") then
+            count += 1
+            if node.NodeType == Enum.AnimationNodeType.GraphOutput then output = node end
+        elseif node:IsA("AnimationValueNodeDefinition") then
+            hasValues = true
+        end
+    end
+    if count > 256 then
+        warn("Animation Graph '" .. clip.Name .. "' exceeds 256 nodes")
+    elseif output then
+        local function bind(attrs, key)
+            local value = attrs[key]
+            local binding = type(value) == "string" and string.match(value, "^param::(.+)$")
+            if binding then
+                attrs[key .. "Binding"] = binding
+                attrs[key] = defaults[binding]
+            end
+        end
+        -- Follow the connected pose inputs once. Propagate the speed
+        -- chain above a compositor to both branches, in output-to-source
+        -- order. A missing input emits an empty pose. Reject unsupported
+        -- graphs as a whole so a bad branch cannot expose a partial pose.
+        -- Studio visits ordered pins first, then unlisted names in
+        -- lexical order. Repeated pin names use the
+        -- last index. This order controls updates, not pose operands.
+        local function second_first(node, first, second)
+            local i, j = math.huge, math.huge
+            for index, pin in node:GetOrderedInputPinNames() do
+                if pin == first then i = index elseif pin == second then j = index end
+            end
+            return j < i or (i == j and second < first)
+        end
+        local seen = {}
+        local parse_node
+        local function input(parent, key, path, depth)
+            local wire = parent:FindFirstChild(key)
+            if not wire then return true end
+            if not wire:IsA("ObjectValue") then return false end
+            local node = wire.Value
+            if not node then return true end
+            if node.Parent ~= clip or not node:IsA("AnimationNodeDefinition") then
+                return false
+            end
+            return parse_node(node, path, depth)
+        end
+        parse_node = function(node, path, depth)
+            -- The value-nodes compiler connects each definition once.
+            -- A later edge stays empty. Keep rejecting cyclic graphs.
+            if seen[node] == "connected" then
+                warn("AnimationGraph: pose node '" .. node.Name .. "' is referenced by more than one connection (fan-in is not supported)")
+                return true
+            end
+            if seen[node] or depth > 16 then return false end
+            seen[node] = "visiting"
+            local ok = true
+            local attrs = node:GetAttributes()
+            if hasValues then bindExpressions(node, clip, attrs, nodeExprPins) end
+            if node.NodeType == Enum.AnimationNodeType.ClipNode then
+                for _, key in {"AnimationId", "Speed", "Reverse", "Trim", "TrimStart", "TrimEnd"} do
+                    bind(attrs, key)
+                end
+                path.clip = attrs
+            elseif node.NodeType == Enum.AnimationNodeType.SpeedNode then
+                bind(attrs, "Speed")
+                path.speeds = path.speeds or {}
+                table.insert(path.speeds, attrs)
+                ok = input(node, "Pose", path, depth + 1)
+            elseif node.NodeType == Enum.AnimationNodeType.StateMachineNode then
+                local container = node:FindFirstChildWhichIsA("StateMachineDefinition") or node
+                local smAttrs = container ~= node and container:GetAttributes() or {}
+                local entryName = attrs.DefaultState or attrs.EntryState or attrs.StartState
+                    or smAttrs.DefaultState or smAttrs.EntryState or smAttrs.StartState
+                local entryRef = nil
+                local rawStates = {}
+                local rawByTarget = {}
+                local rawByWire = {}
+                local pinOrder = {}
+                for idx, pin in node:GetOrderedInputPinNames() do
+                    pinOrder[pin] = idx
+                end
+
+                local function collect_container(parent)
+                    for _, child in parent:GetChildren() do
+                        if child:IsA("ObjectValue") then
+                            local cname = child.Name
+                            local val = child.Value
+                            if cname == "Entry" or cname == "DefaultState" or cname == "StartState" then
+                                if val then entryRef = val end
+                            elseif val and val:IsA("AnimationNodeDefinition")
+                                and (val.Parent == clip or val.Parent == node or val.Parent == container) then
+                                local entry = {name = cname, target = val, wire = child, order = pinOrder[cname] or math.huge}
+                                table.insert(rawStates, entry)
+                                rawByWire[child] = entry
+                                rawByTarget[val] = rawByTarget[val] or entry
+                            end
+                        elseif child:IsA("AnimationNodeDefinition") then
+                            if not rawByTarget[child] then
+                                local entry = {name = child.Name, target = child, wire = nil, order = pinOrder[child.Name] or math.huge}
+                                table.insert(rawStates, entry)
+                                rawByTarget[child] = entry
+                            end
+                        end
+                    end
+                end
+                collect_container(node)
+                if container ~= node then collect_container(container) end
+
+                table.sort(rawStates, function(a, b)
+                    if a.order ~= b.order then return a.order < b.order end
+                    return a.name < b.name
+                end)
+
+                local states = {}
+                local stateIndexByInst = {}
+                local stateIndexByName = {}
+                for i, st in rawStates do
+                    local stPath = {speeds = path.speeds and table.clone(path.speeds)}
+                    if not parse_node(st.target, stPath, depth + 1) then
+                        ok = false
+                        break
+                    end
+                    states[i] = {name = st.name, input = stPath}
+                    stateIndexByInst[st.target] = i
+                    if st.wire then stateIndexByInst[st.wire] = i end
+                    if not stateIndexByName[st.name] then stateIndexByName[st.name] = i end
+                end
+
+                if ok and #states > 0 then
+                    local entryIndex = 1
+                    if entryRef and stateIndexByInst[entryRef] then
+                        entryIndex = stateIndexByInst[entryRef]
+                    elseif type(entryName) == "string" and stateIndexByName[entryName] then
+                        entryIndex = stateIndexByName[entryName]
+                    end
+
+                    local transitions = {}
+                    local function collect_transitions(parent)
+                        for _, child in parent:GetChildren() do
+                            if child:IsA("StateMachineTransitionDefinition") then
+                                local fromIdx = nil
+                                local fromValid = true
+                                local fromRef = child.From
+                                local tAttrs = child:GetAttributes()
+                                if fromRef ~= nil then
+                                    fromIdx = stateIndexByInst[fromRef]
+                                    if not fromIdx then fromValid = false end
+                                elseif type(tAttrs.FromState) == "string" and tAttrs.FromState ~= ""
+                                    and tAttrs.FromState ~= "*" and tAttrs.FromState ~= "Any" then
+                                    fromIdx = stateIndexByName[tAttrs.FromState]
+                                    if not fromIdx then fromValid = false end
+                                end
+
+                                local toIdx = nil
+                                local toRef = child.To
+                                if toRef ~= nil then
+                                    toIdx = stateIndexByInst[toRef]
+                                elseif type(tAttrs.ToState) == "string" then
+                                    toIdx = stateIndexByName[tAttrs.ToState]
+                                end
+
+                                if fromValid and toIdx then
+                                    if hasValues then bindExpressions(child, clip, tAttrs, transitionExprPins) end
+                                    if tAttrs.Duration == nil and tAttrs.TransitionDuration ~= nil then
+                                        tAttrs.Duration = tAttrs.TransitionDuration
+                                    end
+                                    if tAttrs.DurationExpr == nil and tAttrs.TransitionDurationExpr ~= nil then
+                                        tAttrs.DurationExpr = tAttrs.TransitionDurationExpr
+                                    end
+                                    bind(tAttrs, "Duration")
+                                    if tAttrs.ConditionExpr == nil then
+                                        if type(tAttrs.Condition) == "string" then
+                                            local binding = string.match(tAttrs.Condition, "^param::(.+)$")
+                                            if binding then
+                                                tAttrs.ConditionBinding = binding
+                                                tAttrs.Condition = defaults[binding]
+                                            else
+                                                tAttrs.ConditionExpr = tAttrs.Condition
+                                                tAttrs.Condition = nil
+                                            end
+                                        elseif type(tAttrs.Expression) == "string" then
+                                            tAttrs.ConditionExpr = tAttrs.Expression
+                                        end
+                                    end
+                                    table.insert(transitions, {
+                                        from = fromIdx,
+                                        to = toIdx,
+                                        priority = child.Priority or 0,
+                                        Condition = tAttrs.Condition,
+                                        ConditionBinding = tAttrs.ConditionBinding,
+                                        ConditionExpr = tAttrs.ConditionExpr,
+                                        Duration = tAttrs.Duration,
+                                        DurationBinding = tAttrs.DurationBinding,
+                                        DurationExpr = tAttrs.DurationExpr,
+                                        TransitionWhen = tAttrs.TransitionWhen,
+                                        Interruptible = tAttrs.Interruptible,
+                                        CanTransitionToSelf = tAttrs.CanTransitionToSelf,
+                                    })
+                                end
+                            end
+                        end
+                    end
+                    collect_transitions(node)
+                    if container ~= node then collect_transitions(container) end
+
+                    path.kind = "StateMachineNode"
+                    path.entry = entryIndex
+                    path.states = states
+                    path.transitions = transitions
+                end
+            else
+                local first, second
+                if node.NodeType == Enum.AnimationNodeType.OverNode then
+                    first, second = "Base", "Over"
+                elseif node.NodeType == Enum.AnimationNodeType.AddNode then
+                    first, second = "Base", "Additive"
+                elseif node.NodeType == Enum.AnimationNodeType.SubtractNode then
+                    first, second = "A", "B"
+                else
+                    return false
+                end
+                bind(attrs, "Weight")
+                path.kind, path.Weight, path.WeightBinding, path.WeightExpr =
+                    node.NodeType.Name, attrs.Weight, attrs.WeightBinding, attrs.WeightExpr
+                path.first = {speeds = path.speeds}
+                path.second = {speeds = path.speeds and table.clone(path.speeds)}
+                if second_first(node, first, second) then
+                    path.secondFirst = true
+                    ok = input(node, second, path.second, depth + 1)
+                        and input(node, first, path.first, depth + 1)
+                else
+                    ok = input(node, first, path.first, depth + 1)
+                        and input(node, second, path.second, depth + 1)
+                end
+            end
+            seen[node] = "connected"
+            return ok
+        end
+        if not input(output, "Pose", graph, 1) then
+            graph = {defaults = defaults}
+        end
+    else
+        warn("Animation Graph '" .. clip.Name .. "': No GraphOutput node found")
+    end
+    return {graph = graph, joints = {}, frames = {}, length = 0, loop = clip.Loop, priority = clip.Priority}
+end
+
 local function parse_sequence(kfs)
+    if kfs:IsA("AnimationGraphDefinition") then return parse_graph(kfs) end
     if kfs:IsA("CurveAnimation") then return parse_curve(kfs) end
     -- Native extraction keeps each Pose under its parent Pose name.
     local joints, frames, length = __rs_kfs_parts(kfs)
@@ -872,6 +1172,7 @@ local function load_sequence(id)
                     owned_model = model
                     kfs = model:FindFirstChildWhichIsA("KeyframeSequence", true)
                         or model:FindFirstChildWhichIsA("CurveAnimation", true)
+                        or model:FindFirstChildWhichIsA("AnimationGraphDefinition", true)
                     if model:IsA("AnimationClip") then kfs = model end
                 end
             end

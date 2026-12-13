@@ -418,6 +418,12 @@ checksum = "9e1b586273c5702936fe7b7d6896644d8be71e6314cfe09d3167c95f712589e8"
 
 [[package]]
 name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
+name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -1927,6 +1933,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
 dependencies = [
  "bytemuck",
+ "serde_core",
 ]
 
 [[package]]
@@ -3647,6 +3654,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "pem"
+version = "3.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
+dependencies = [
+ "base64 0.22.1",
+ "serde_core",
+]
+
+[[package]]
 name = "pem-rfc7468"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4253,6 +4270,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna",
+]
+
+[[package]]
 name = "read-fonts"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4548,7 +4578,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "android-activity",
  "blake3",
@@ -4613,7 +4643,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-account"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "base64 0.23.1",
  "dirs",
@@ -4634,7 +4664,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-addons"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "flate2",
  "rustudio-core",
@@ -4645,7 +4675,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-android"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "android-activity",
  "log",
@@ -4655,9 +4685,10 @@ dependencies = [
 
 [[package]]
 name = "rustudio-core"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "android_log-sys",
+ "blake3",
  "bytemuck",
  "chrono",
  "dirs",
@@ -4694,7 +4725,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-engine"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "blake2",
  "blake3",
@@ -4735,7 +4766,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-ios"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "log",
  "rustudio",
@@ -4744,7 +4775,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-net"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -4788,7 +4819,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-physics"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "flate2",
  "glam 0.30.10",
@@ -4796,13 +4827,14 @@ dependencies = [
  "rbx_dom_weak",
  "rustc-hash 2.1.3",
  "rustudio-core",
+ "serde",
  "serde_json",
  "zstd",
 ]
 
 [[package]]
 name = "rustudio-player"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "bytemuck",
  "chrono",
@@ -4815,23 +4847,30 @@ dependencies = [
  "libc",
  "mlua",
  "pollster 1.0.1",
+ "quinn",
+ "rand 0.8.8",
  "rapier3d",
  "rbx_dom_weak",
+ "rcgen",
+ "rmp-serde",
  "rustc-hash 2.1.3",
+ "rustls",
  "rustudio-account",
  "rustudio-core",
  "rustudio-engine",
  "rustudio-physics",
  "rustudio-profiler-ui",
  "rustudio-render",
+ "serde",
  "serde_json",
+ "tokio",
  "wasm-bindgen-futures",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "rustudio-profiler-ui"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "eframe",
  "egui",
@@ -4847,7 +4886,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-render"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -4869,7 +4908,7 @@ dependencies = [
 
 [[package]]
 name = "rustudio-web"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "console_error_panic_hook",
  "eframe",
@@ -5621,6 +5660,7 @@ version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
+ "bytes",
  "libc",
  "mio",
  "pin-project-lite",
@@ -6823,6 +6863,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3a56132a0d6ecbe77352edc10232f788fc4ceefefff4cab784a98e0e16b6b51"
 dependencies = [
  "xml",
+]
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
 ]
 
 [[package]]

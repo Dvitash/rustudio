@@ -1,8 +1,8 @@
 //! PathfindingService / Path / PathWaypoint: a navmesh-style path solver
 //! over the place's collidable parts and terrain.
 //!
-//! The world around the request is rasterised into a heightfield of
-//! columns (1 stud cells, coarser for long requests): every collidable part
+//! Workers share immutable navigation tiles, built on demand with
+//! one-stud columns at every route length. Each collidable part
 //! (CanCollide, not under a Humanoid's model; a PathfindingModifier with
 //! PassThrough lets agents through its part) and solid terrain gives solid
 //! spans per column. A span top with AgentHeight of headroom is a walkable
@@ -34,6 +34,13 @@ use crate::ltypes::*;
 use rustudio_core::math::Xform;
 use crate::runtime::*;
 
+#[path = "geometry_nav_tiles.rs"]
+mod tiles;
+
+#[cfg(test)]
+#[path = "geometry_nav_door_tests.rs"]
+mod door_tests;
+
 const STEP: f32 = 1.05;
 const JUMP: f32 = 6.6;
 const MAX_REQUEST: f32 = 3000.0;
@@ -43,7 +50,7 @@ const MAX_DROP: f32 = 105.0;
 
 // ------------------------------------------------------------ PathWaypoint
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LPathWaypoint {
     pub pos: Vec3,
     pub action: u32,
@@ -150,21 +157,35 @@ const S_NO_PATH: u32 = 5;
 
 #[derive(Clone, Copy, Debug)]
 struct Span {
+    gradient: Vec2,
     lo: f32,
     hi: f32,
     /// Index into `Field::labels` of the surface on top.
     label: u16,
-    /// Passes agents (a PathfindingModifier with PassThrough) but labels.
-    pass: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Node {
+    /// World-space change in floor height per stud along X and Z.
+    gradient: Vec2,
     h: f32,
     label: u16,
     /// Distance (studs) to the nearest edge or wall.
     clear: f32,
 }
+
+impl Node {
+    /// Compare the two floor planes at their shared boundary. A continuous
+    /// incline can rise more than STEP across a diagonal.
+    fn can_step(&self, other: &Node, delta_xz: Vec2) -> bool {
+        let rise = other.h - self.h;
+        (rise - 0.5 * (self.gradient + other.gradient).dot(delta_xz)).abs() <= STEP
+    }
+}
+
+#[cfg(test)]
+#[path = "geometry_nav_slope_tests.rs"]
+mod slope_tests;
 
 pub struct Field {
     origin: Vec2,
@@ -176,8 +197,6 @@ pub struct Field {
     /// Per cell: merged solid spans (headroom / occlusion checks).
     solids: Vec<Vec<(f32, f32)>>,
     labels: Vec<String>,
-    /// Modifier volumes: (inverse xform, half size, label).
-    modifiers: Vec<(Xform, Vec3, u16)>,
 }
 
 #[derive(Clone)]
@@ -186,7 +205,6 @@ struct Obstacle {
     half: Vec3,
     shape: u8, // 0 box, 1 ball, 2 cylinder, 3 wedge, 4 corner wedge
     label: u16,
-    pass: bool,
     /// A MeshPart's / union's own triangles (unit box, centred on `xf`):
     /// Studio's navmesh follows that geometry whatever the CollisionFidelity
     /// (a doorway cut in a wall is walked through with Box or Hull).
@@ -204,38 +222,46 @@ fn mesh_id(doc: &Document, r: Ref, class: &str) -> Option<String> {
     }
 }
 
+/// Vertical intersections of a world-space triangle with cell centres.
+fn triangle_columns(w: [Vec3; 3], lo: Vec2, cs: f32, nx: usize, nz: usize, mut hit: impl FnMut(usize, f32, bool, Vec2)) {
+    let n = (w[1] - w[0]).cross(w[2] - w[0]);
+    if n.y.abs() < 1e-9 {
+        return;
+    }
+    let gradient = surface_gradient(n);
+    let mn = w[0].min(w[1]).min(w[2]);
+    let mx = w[0].max(w[1]).max(w[2]);
+    let x0 = (((mn.x - lo.x) / cs - 0.5).ceil() as i64).max(0);
+    let x1 = (((mx.x - lo.x) / cs - 0.5).floor() as i64).min(nx as i64 - 1);
+    let z0 = (((mn.z - lo.y) / cs - 0.5).ceil() as i64).max(0);
+    let z1 = (((mx.z - lo.y) / cs - 0.5).floor() as i64).min(nz as i64 - 1);
+    for iz in z0..=z1 {
+        for ix in x0..=x1 {
+            // Half-open edge rule gives exactly one hit on shared edges.
+            let p = lo + Vec2::new((ix as f32 + 0.5) * cs, (iz as f32 + 0.5) * cs);
+            let inside = |a: Vec3, b: Vec3| {
+                let (a, b) = if n.y < 0.0 { (a, b) } else { (b, a) };
+                let cross = (b.x - a.x) * (p.y - a.z) - (b.z - a.z) * (p.x - a.x);
+                cross > 0.0 || (cross == 0.0 && (b.z > a.z || (b.z == a.z && b.x < a.x)))
+            };
+            if inside(w[0], w[1]) && inside(w[1], w[2]) && inside(w[2], w[0]) {
+                let y = w[0].y + gradient.dot(p - Vec2::new(w[0].x, w[0].z));
+                hit(iz as usize * nx + ix as usize, y, n.y < 0.0, gradient);
+            }
+        }
+    }
+}
+
 /// Solid spans of a mesh obstacle per column: each triangle crossing a
 /// column's vertical line is an entry (facing down) or an exit (facing up).
 fn mesh_spans(o: &Obstacle, tris: &[[Vec3; 3]], lo: Vec2, cs: f32, nx: usize, nz: usize, out: &mut [Vec<Span>]) {
     let size = o.half * 2.0;
-    let mut crossings: HashMap<usize, Vec<(f32, bool)>> = HashMap::new();
+    let mut crossings: HashMap<usize, Vec<(f32, bool, Vec2)>> = HashMap::new();
     for t in tris {
         let w = t.map(|p| o.xf.apply(p * size));
-        let n = (w[1] - w[0]).cross(w[2] - w[0]);
-        if n.y.abs() < 1e-9 {
-            continue;
-        }
-        let mn = w[0].min(w[1]).min(w[2]);
-        let mx = w[0].max(w[1]).max(w[2]);
-        let x0 = (((mn.x - lo.x) / cs - 0.5).ceil() as i64).max(0);
-        let x1 = (((mx.x - lo.x) / cs - 0.5).floor() as i64).min(nx as i64 - 1);
-        let z0 = (((mn.z - lo.y) / cs - 0.5).ceil() as i64).max(0);
-        let z1 = (((mx.z - lo.y) / cs - 0.5).floor() as i64).min(nz as i64 - 1);
-        for iz in z0..=z1 {
-            for ix in x0..=x1 {
-                // Nudged off the cell centre so a line through a shared edge
-                // isn't counted twice.
-                let p = lo + Vec2::new((ix as f32 + 0.5) * cs + 1.3e-4, (iz as f32 + 0.5) * cs + 0.7e-4);
-                let e = |a: Vec3, b: Vec3| (b.x - a.x) * (p.y - a.z) - (b.z - a.z) * (p.x - a.x);
-                let (e0, e1, e2) = (e(w[0], w[1]), e(w[1], w[2]), e(w[2], w[0]));
-                if !((e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)) {
-                    continue;
-                }
-                // The plane's height at p.
-                let y = w[0].y - (n.x * (p.x - w[0].x) + n.z * (p.y - w[0].z)) / n.y;
-                crossings.entry(iz as usize * nx + ix as usize).or_default().push((y, n.y < 0.0));
-            }
-        }
+        triangle_columns(w, lo, cs, nx, nz, |i, y, enter, gradient| {
+            crossings.entry(i).or_default().push((y, enter, gradient));
+        });
     }
     for (i, mut c) in crossings {
         c.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -243,7 +269,7 @@ fn mesh_spans(o: &Obstacle, tris: &[[Vec3; 3]], lo: Vec2, cs: f32, nx: usize, nz
         let mut start = 0.0;
         let balanced = c.iter().filter(|x| x.1).count() * 2 == c.len();
         if balanced {
-            for (y, enter) in c {
+            for (y, enter, gradient) in c {
                 if enter {
                     if depth == 0 {
                         start = y;
@@ -252,14 +278,16 @@ fn mesh_spans(o: &Obstacle, tris: &[[Vec3; 3]], lo: Vec2, cs: f32, nx: usize, nz
                 } else if depth > 0 {
                     depth -= 1;
                     if depth == 0 {
-                        out[i].push(Span { lo: start, hi: y, label: o.label, pass: o.pass });
+                        out[i].push(Span { gradient, lo: start, hi: y, label: o.label });
                     }
                 }
             }
         } else {
-            // An open mesh: pair the crossings bottom-up.
-            for pair in c.chunks_exact(2) {
-                out[i].push(Span { lo: pair[0].0, hi: pair[1].0, label: o.label, pass: o.pass });
+            // Pair an open mesh bottom-up. Studio walks the unpaired
+            // surface in either winding, including above another floor.
+            for pair in c.chunks(2) {
+                let &(hi, _, gradient) = pair.last().unwrap();
+                out[i].push(Span { gradient, lo: pair[0].0, hi, label: o.label });
             }
         }
     }
@@ -285,16 +313,57 @@ fn bool_prop(doc: &Document, r: Ref, k: &str, default: bool) -> bool {
     }
 }
 
-fn under_humanoid(doc: &Document, r: Ref) -> bool {
-    let mut at = doc.dom.get_by_ref(r).map(|i| i.parent()).unwrap_or(Ref::none());
-    for _ in 0..4 {
-        let Some(i) = doc.dom.get_by_ref(at) else { return false };
-        if i.children().iter().any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid")) {
-            return true;
+#[derive(Clone, Copy)]
+struct Modifier {
+    label: Option<u16>,
+    pass: bool,
+}
+
+fn child_modifier(doc: &Document, owner: Ref, labels: &mut Vec<String>) -> Option<Modifier> {
+    let m = doc.dom.get_by_ref(owner)?.children().iter().copied()
+        .find(|&c| doc.class_of(c).is_some_and(|k| k == "PathfindingModifier"))?;
+    let label = match doc.prop(m, "Label") {
+        Some(Variant::String(s)) if !s.is_empty() => Some(label_id(labels, &s)),
+        _ => None,
+    };
+    Some(Modifier { label, pass: bool_prop(doc, m, "PassThrough", false) })
+}
+
+#[derive(Clone, Copy, Default)]
+struct NavAncestry {
+    modifier: Option<Modifier>,
+    humanoid: bool,
+}
+
+/// Resolve each shared ancestor once per gather. A model can own thousands of
+/// siblings, so looking for modifiers and Humanoids per part is quadratic.
+/// Nearest model wins (inferred), with folders transparent to inheritance.
+fn nav_ancestry(
+    doc: &Document, part: Ref, workspace: Ref, labels: &mut Vec<String>,
+    cache: &mut HashMap<Ref, NavAncestry>, pending: &mut Vec<Ref>,
+) -> NavAncestry {
+    let mut at = doc.dom.get_by_ref(part).unwrap().parent();
+    let mut inherited = NavAncestry::default();
+    while at != workspace && at.is_some() {
+        if let Some(&cached) = cache.get(&at) {
+            inherited = cached;
+            break;
         }
-        at = i.parent();
+        let Some(instance) = doc.dom.get_by_ref(at) else { break };
+        pending.push(at);
+        at = instance.parent();
     }
-    false
+    while let Some(owner) = pending.pop() {
+        let instance = doc.dom.get_by_ref(owner).unwrap();
+        if !inherited.humanoid {
+            inherited.humanoid = instance.children().iter().any(|&c| doc.class_of(c).is_some_and(|k| k == "Humanoid"));
+            if !inherited.humanoid && doc::is_a(&instance.class, "Model") {
+                inherited.modifier = child_modifier(doc, owner, labels).or(inherited.modifier);
+            }
+        }
+        cache.insert(owner, inherited);
+    }
+    inherited
 }
 
 fn shape_of(doc: &Document, r: Ref, class: &str) -> u8 {
@@ -312,103 +381,104 @@ fn shape_of(doc: &Document, r: Ref, class: &str) -> u8 {
     }
 }
 
-/// The interval of t where the vertical line (x, t, z) is inside the shape.
-fn column_interval(o: &Obstacle, x: f32, z: f32) -> Option<(f32, f32)> {
+/// dh/d(x,z) of a face in world space. A vertical tangent is never walkable.
+fn surface_gradient(normal: Vec3) -> Vec2 {
+    if normal.y == 0.0 {
+        return Vec2::INFINITY;
+    }
+    Vec2::new(-normal.x, -normal.z) / normal.y
+}
+
+/// Intersect a world vertical with the solid. Keep the normal of the plane
+/// that limits the upper end, including side faces of rotated parts.
+fn column_interval(o: &Obstacle, x: f32, z: f32) -> Option<(f32, f32, Vec2)> {
     let inv = o.xf.rot.transpose();
     let base = inv * (Vec3::new(x, 0.0, z) - o.xf.pos);
     let dir = inv * Vec3::Y;
     let h = o.half;
     let mut lo = f32::NEG_INFINITY;
     let mut hi = f32::INFINITY;
-    let mut slab = |b: f32, d: f32, e: f32| -> bool {
+    let mut normal = Vec3::ZERO;
+    let mut slab = |b: f32, d: f32, e: f32, axis: Vec3| -> bool {
         if d.abs() < 1e-7 {
+            // Half-open bounds assign a cell centre on a shared face to
+            // one box. A thin upright divider still occupies one column.
+            if o.shape == 0 && o.xf.rot == glam::Mat3::IDENTITY {
+                let width = e.max(0.5);
+                return b >= -width && b < width;
+            }
             return b.abs() <= e;
         }
         let (a, c) = ((-e - b) / d, (e - b) / d);
         let (a, c) = if a < c { (a, c) } else { (c, a) };
         lo = lo.max(a);
-        hi = hi.min(c);
+        if c < hi {
+            hi = c;
+            normal = axis;
+        }
         lo <= hi
     };
-    match o.shape {
-        1 => {
-            // Ball: sphere of the smallest half size.
-            let r = h.min_element();
-            let c = o.xf.pos;
-            let dx = x - c.x;
-            let dz = z - c.z;
-            let s = r * r - dx * dx - dz * dz;
-            if s < 0.0 {
-                return None;
-            }
-            let s = s.sqrt();
-            return Some((c.y - s, c.y + s));
-        }
-        2 => {
-            // Cylinder along local X: |x| ≤ hx and y² + z² ≤ r².
-            if !slab(base.x, dir.x, h.x) {
-                return None;
-            }
-            let r = h.y.min(h.z);
-            let (a, b, c) = (
-                dir.y * dir.y + dir.z * dir.z,
-                2.0 * (base.y * dir.y + base.z * dir.z),
-                base.y * base.y + base.z * base.z - r * r,
-            );
-            if a < 1e-9 {
-                if c > 0.0 {
-                    return None;
-                }
-            } else {
-                let disc = b * b - 4.0 * a * c;
-                if disc < 0.0 {
-                    return None;
-                }
-                let s = disc.sqrt();
-                lo = lo.max((-b - s) / (2.0 * a));
-                hi = hi.min((-b + s) / (2.0 * a));
-            }
-            return (lo <= hi).then_some((lo, hi));
-        }
-        _ => {}
+    if o.shape == 1 {
+        let r = h.min_element();
+        let dx = x - o.xf.pos.x;
+        let dz = z - o.xf.pos.z;
+        let s = (r * r - dx * dx - dz * dz).sqrt();
+        return (s >= 0.0).then(|| (o.xf.pos.y - s, o.xf.pos.y + s, surface_gradient(Vec3::new(dx, s, dz))));
     }
-    if !(slab(base.x, dir.x, h.x) && slab(base.y, dir.y, h.y) && slab(base.z, dir.z, h.z)) {
+    if !slab(base.x, dir.x, h.x, Vec3::X) {
         return None;
     }
-    if o.shape == 3 || o.shape == 4 {
-        // Wedge: solid below the plane through (y=-h, z=-h) .. (y=+h, z=+h)
-        // (full height at the back, +Z): n·p ≤ 0 with n = (0, hz, -hy).
-        let n = Vec3::new(0.0, h.z, -h.y);
-        let nb = n.dot(base);
-        let nd = n.dot(dir);
-        if nd.abs() < 1e-9 {
-            if nb > 0.0 {
+    if o.shape == 2 {
+        // Cylinder along local X. Either a cap or the curved side is on top.
+        let r = h.y.min(h.z);
+        let a = dir.y * dir.y + dir.z * dir.z;
+        let b = base.y * dir.y + base.z * dir.z;
+        let c = base.y * base.y + base.z * base.z - r * r;
+        if a < 1e-9 {
+            if c > 0.0 {
                 return None;
             }
         } else {
-            let t = -nb / nd;
-            if nd > 0.0 {
-                hi = hi.min(t);
-            } else {
-                lo = lo.max(t);
+            let disc = b * b - a * c;
+            if disc < 0.0 {
+                return None;
+            }
+            let s = disc.sqrt();
+            lo = lo.max((-b - s) / a);
+            let top = (-b + s) / a;
+            if top < hi {
+                hi = top;
+                normal = Vec3::new(0.0, base.y + top * dir.y, base.z + top * dir.z);
             }
         }
-        if o.shape == 4 {
-            // Corner wedge: also below the plane rising along -X.
-            let n = Vec3::new(h.y, h.x, 0.0);
-            let nb = n.dot(base) - h.x * h.y;
-            let nd = n.dot(dir);
-            if nd.abs() > 1e-9 {
-                let t = -nb / nd;
-                if nd > 0.0 {
-                    hi = hi.min(t);
-                } else {
-                    lo = lo.max(t);
-                }
+    } else {
+        if !(slab(base.y, dir.y, h.y, Vec3::Y) && slab(base.z, dir.z, h.z, Vec3::Z)) {
+            return None;
+        }
+        let mut clip = |n: Vec3| -> bool {
+            let b = n.dot(base);
+            let d = n.dot(dir);
+            if d.abs() < 1e-9 {
+                return b <= 0.0;
             }
+            let t = -b / d;
+            if d < 0.0 {
+                lo = lo.max(t);
+            } else if t <= hi {
+                hi = t;
+                normal = n;
+            }
+            lo <= hi
+        };
+        // Wedge rises towards +Z. CornerWedge's apex is at +X, -Z
+        // (the same two half-spaces as the physics query shapes).
+        match o.shape {
+            3 if !clip(Vec3::new(0.0, h.z, -h.y)) => return None,
+            4 if !clip(Vec3::new(0.0, h.z, h.y)) || !clip(Vec3::new(-h.y, h.x, 0.0)) => return None,
+            _ => {}
         }
     }
-    (lo <= hi).then_some((lo, hi))
+    (lo <= hi).then(|| (lo, hi, surface_gradient(o.xf.rot * normal)))
 }
 
 /// What a field reads besides the document's own tree, kept current by the
@@ -455,15 +525,25 @@ impl FieldInput {
 /// an off-centre union where its geometry is, the field where its CFrame is.
 pub const NAV_NEAR_PAD: f32 = 16.0;
 
+#[cfg(test)]
+#[path = "geometry_nav_modifier_tests.rs"]
+mod modifier_tests;
+
 fn obstacles(doc: &Document, labels: &mut Vec<String>, lo: Vec2, hi: Vec2, near: Option<&[Ref]>) -> (Vec<Obstacle>, Vec<(Xform, Vec3, u16)>) {
     let mut out = Vec::new();
     let mut mods = Vec::new();
     let Some(ws) = doc.workspace() else { return (out, mods) };
-    let all = match near {
-        Some(list) => list.to_vec(),
-        None => doc.subtree(ws),
+    let all;
+    let parts = match near {
+        Some(list) => list,
+        None => {
+            all = doc.subtree(ws);
+            &all
+        }
     };
-    for r in all {
+    let mut ancestors = HashMap::new();
+    let mut pending = Vec::new();
+    for &r in parts {
         let Some(class) = doc.class_of(r) else { continue };
         if !doc::is_a(&class, "BasePart") || class == "Terrain" {
             continue;
@@ -475,31 +555,26 @@ fn obstacles(doc: &Document, labels: &mut Vec<String>, lo: Vec2, hi: Vec2, near:
         if xf.pos.x + ext.x < lo.x || xf.pos.x - ext.x > hi.x || xf.pos.z + ext.z < lo.y || xf.pos.z - ext.z > hi.y {
             continue;
         }
-        // A PathfindingModifier child labels the part's volume.
-        let modifier = doc.dom.get_by_ref(r).and_then(|i| {
-            i.children().iter().copied().find(|c| doc.class_of(*c).is_some_and(|k| k == "PathfindingModifier"))
-        });
-        let (label, pass) = match modifier {
-            Some(m) => {
-                let l = match doc.prop(m, "Label") {
-                    Some(Variant::String(s)) => s,
-                    _ => String::new(),
-                };
-                let pass = bool_prop(doc, m, "PassThrough", false);
-                let l = if l.is_empty() { material_name(doc, r) } else { l };
-                let id = label_id(labels, &l);
+        let inherited = nav_ancestry(doc, r, ws, labels, &mut ancestors, &mut pending);
+        if inherited.humanoid {
+            continue;
+        }
+        // A direct modifier overrides both properties, including an explicit
+        // false PassThrough. Label each descendant, never the model's bounds.
+        let modifier = child_modifier(doc, r, labels).or(inherited.modifier);
+        let pass = modifier.is_some_and(|m| m.pass);
+        let label = modifier.and_then(|m| m.label);
+        if !bool_prop(doc, r, "CanCollide", true) || pass {
+            // Volumes paint the underlying walkable surface without supplying
+            // a floor. An unlabelled door leaves that surface's material alone.
+            if let Some(id) = label {
                 mods.push((xf, half, id));
-                (id, pass)
             }
-            None => (label_id(labels, &material_name(doc, r)), false),
-        };
-        let collide = bool_prop(doc, r, "CanCollide", true);
-        if !collide && !pass {
             continue;
         }
-        if under_humanoid(doc, r) {
-            continue;
-        }
+        // Solid geometry already labels its own span tops. Painting an extra
+        // bounding box would also mark unrelated surfaces in mesh openings.
+        let label = label.unwrap_or_else(|| label_id(labels, &material_name(doc, r)));
         let mut xf = xf;
         let mesh = mesh_id(doc, r, &class).and_then(|id| {
             let tris = rustudio_core::assets::mesh_triangles(&id)?;
@@ -507,7 +582,7 @@ fn obstacles(doc: &Document, labels: &mut Vec<String>, lo: Vec2, hi: Vec2, near:
             xf.pos += xf.rot * (rustudio_core::mesh_bvh::union_offset(&id) * size.abs());
             Some(tris)
         });
-        out.push(Obstacle { xf, half, shape: shape_of(doc, r, &class), label, pass, mesh });
+        out.push(Obstacle { xf, half, shape: shape_of(doc, r, &class), label, mesh });
     }
     (out, mods)
 }
@@ -525,26 +600,79 @@ impl Field {
         self.origin + Vec2::new((ix as f32 + 0.5) * self.cs, (iz as f32 + 0.5) * self.cs)
     }
 
-    /// Builds the heightfield for [lo, hi] (horizontal x, z) with cell `cs`.
-    pub fn build(doc: &Document, lo: Vec2, hi: Vec2, cs: f32, ylo: f32, yhi: f32, agent: &Agent) -> Field {
-        Self::build_in(doc, &NavWorld::default(), lo, hi, cs, ylo, yhi, agent)
-    }
-
-    /// `build` with the parts near the box and the terrain from `world`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_in(doc: &Document, world: &NavWorld, lo: Vec2, hi: Vec2, cs: f32, ylo: f32, yhi: f32, agent: &Agent) -> Field {
-        let g = FieldInput::gather(doc, world, lo, hi);
-        Self::rasterise(&g, lo, hi, cs, ylo, yhi, agent)
-    }
-
     /// The field from gathered inputs (no document: a worker can run it).
     fn rasterise(g: &FieldInput, lo: Vec2, hi: Vec2, cs: f32, ylo: f32, yhi: f32, agent: &Agent) -> Field {
         let nx = (((hi.x - lo.x) / cs).ceil() as usize).max(1);
         let nz = (((hi.y - lo.y) / cs).ceil() as usize).max(1);
         let mut labels = g.labels.clone();
-        let (obs, modifiers) = (&g.obs, g.modifiers.clone());
         let mut spans: Vec<Vec<Span>> = vec![Vec::new(); nx * nz];
-        for o in obs {
+        // Terrain: solid voxels (and water, walkable, labelled Water).
+        // (Only the columns and heights inside the terrain's voxel bounds:
+        // outside them every voxel is empty.)
+        if let Some((v, (blo, bhi))) = g.voxels.as_ref().map(|(v, b)| (&**v, *b)) {
+            if v.count() > 0 {
+                use rustudio_core::terrain::{VOXEL, WATER};
+                let sampler = v.sampler();
+                let vy0 = ((ylo / VOXEL).floor() as i32).max(blo[1]);
+                let vy1 = ((yhi / VOXEL).ceil() as i32).min(bhi[1]);
+                for iz in 0..nz {
+                    for ix in 0..nx {
+                        let c = lo + Vec2::new((ix as f32 + 0.5) * cs, (iz as f32 + 0.5) * cs);
+                        let vx = (c.x / VOXEL).floor() as i32;
+                        let vz = (c.y / VOXEL).floor() as i32;
+                        if vx < blo[0] || vx > bhi[0] || vz < blo[2] || vz > bhi[2] || vy0 > vy1 {
+                            continue;
+                        }
+                        let mut run: Option<(f32, f32, u8)> = None;
+                        let col = &mut spans[iz * nx + ix];
+                        let mut add_run = |(lo, hi, material)| {
+                            let label = label_id(&mut labels, rustudio_core::terrain::material_name(material));
+                            let gradient = if material == WATER { Vec2::ZERO } else { Vec2::INFINITY };
+                            col.push(Span { lo, hi, gradient, label });
+                        };
+                        for vy in vy0..=vy1 {
+                            let (m, occ) = sampler.get(vx, vy, vz);
+                            let y = vy as f32 * VOXEL;
+                            if m != 0 {
+                                let top = y + VOXEL * occ.clamp(0.25, 1.0);
+                                run = Some(match run {
+                                    Some((a, _, _)) => (a, top, m),
+                                    None => (y, top, m),
+                                });
+                            } else if let Some(span) = run.take() {
+                                add_run(span);
+                            }
+                        }
+                        if let Some(span) = run {
+                            add_run(span);
+                        }
+                    }
+                }
+                // Keep the voxel runs for occupancy and material, and use
+                // the collision surface for heights and gradients. A voxel
+                // staircase alone turns a gentle hillside into 4-stud walls.
+                // Unmatched runs remain solid but cannot support the agent.
+                if vy0 <= vy1 {
+                    v.any_solid_surface_tri_in_box(
+                        [lo.x, vy0 as f32 * VOXEL, lo.y],
+                        [hi.x, (vy1 as f32 + 1.0) * VOXEL, hi.y],
+                        |tri| {
+                            triangle_columns(tri.map(Vec3::from_array), lo, cs, nx, nz, |i, y, enter, gradient| {
+                                if enter {
+                                    return;
+                                }
+                                if let Some(run) = spans[i].iter_mut().find(|s| !s.gradient.is_finite() && (s.hi - y).abs() <= VOXEL && s.lo <= y) {
+                                    run.hi = y;
+                                    run.gradient = gradient;
+                                }
+                            });
+                            false
+                        },
+                    );
+                }
+            }
+        }
+        for o in &g.obs {
             let ext = o.xf.rot.x_axis.abs() * o.half.x + o.xf.rot.y_axis.abs() * o.half.y + o.xf.rot.z_axis.abs() * o.half.z;
             if o.xf.pos.y + ext.y < ylo || o.xf.pos.y - ext.y > yhi {
                 continue;
@@ -560,48 +688,8 @@ impl Field {
             for iz in z0..=z1 {
                 for ix in x0..=x1 {
                     let c = lo + Vec2::new((ix as f32 + 0.5) * cs, (iz as f32 + 0.5) * cs);
-                    if let Some((a, b)) = column_interval(o, c.x, c.y) {
-                        spans[iz as usize * nx + ix as usize].push(Span { lo: a, hi: b, label: o.label, pass: o.pass });
-                    }
-                }
-            }
-        }
-        // Terrain: solid voxels (and water, walkable, labelled Water).
-        // (Only the columns and heights inside the terrain's voxel bounds:
-        // outside them every voxel is empty.)
-        if let Some((v, (blo, bhi))) = g.voxels.as_ref().map(|(v, b)| (&**v, *b)) {
-            if v.count() > 0 {
-                let vy0 = ((ylo / rustudio_core::terrain::VOXEL).floor() as i32).max(blo[1]);
-                let vy1 = ((yhi / rustudio_core::terrain::VOXEL).ceil() as i32).min(bhi[1]);
-                for iz in 0..nz {
-                    for ix in 0..nx {
-                        let c = lo + Vec2::new((ix as f32 + 0.5) * cs, (iz as f32 + 0.5) * cs);
-                        let vx = (c.x / rustudio_core::terrain::VOXEL).floor() as i32;
-                        let vz = (c.y / rustudio_core::terrain::VOXEL).floor() as i32;
-                        if vx < blo[0] || vx > bhi[0] || vz < blo[2] || vz > bhi[2] || vy0 > vy1 {
-                            continue;
-                        }
-                        let mut run: Option<(f32, f32, u8)> = None;
-                        let col = &mut spans[iz * nx + ix];
-                        for vy in vy0..=vy1 {
-                            let (m, occ) = v.get(vx, vy, vz);
-                            let y = vy as f32 * rustudio_core::terrain::VOXEL;
-                            if m != 0 {
-                                let top = y + rustudio_core::terrain::VOXEL * occ.clamp(0.25, 1.0);
-                                run = Some(match run {
-                                    Some((a, _, _)) => (a, top, m),
-                                    None => (y, top, m),
-                                });
-                            } else if let Some((a, b, m)) = run.take() {
-                                let name = rustudio_core::terrain::material_name(m);
-                                let l = label_id(&mut labels, name);
-                                col.push(Span { lo: a, hi: b, label: l, pass: false });
-                            }
-                        }
-                        if let Some((a, b, m)) = run {
-                            let l = label_id(&mut labels, rustudio_core::terrain::material_name(m));
-                            col.push(Span { lo: a, hi: b, label: l, pass: false });
-                        }
+                    if let Some((a, b, gradient)) = column_interval(o, c.x, c.y) {
+                        spans[iz as usize * nx + ix as usize].push(Span { gradient, lo: a, hi: b, label: o.label });
                     }
                 }
             }
@@ -609,50 +697,53 @@ impl Field {
         // Merge solids; surfaces are span tops with headroom.
         let mut cells = vec![Vec::new(); nx * nz];
         let mut solids = vec![Vec::new(); nx * nz];
+        let max_grade = rustudio_core::mech::NAV_MAX_SLOPE_DEG.to_radians().tan();
         for i in 0..nx * nz {
-            let col = &mut spans[i];
-            col.sort_by(|a, b| a.lo.total_cmp(&b.lo));
-            let mut merged: Vec<Span> = Vec::new();
-            for s in col.iter().filter(|s| !s.pass) {
-                match merged.last_mut() {
-                    Some(m) if s.lo <= m.hi + 0.05 => {
-                        if s.hi >= m.hi {
-                            m.hi = s.hi;
-                            m.label = s.label;
-                        }
-                    }
-                    _ => merged.push(*s),
+            let merged = &mut spans[i];
+            merged.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+            // Compact in place. dedup_by passes the later span first.
+            merged.dedup_by(|s, m| {
+                if s.lo > m.hi + 0.05 {
+                    return false;
                 }
-            }
+                if s.hi >= m.hi {
+                    m.hi = s.hi;
+                    m.gradient = s.gradient;
+                    m.label = s.label;
+                }
+                true
+            });
             for (k, s) in merged.iter().enumerate() {
                 let ceiling = merged.get(k + 1).map(|n| n.lo).unwrap_or(f32::INFINITY);
-                if ceiling - s.hi >= agent.height * 0.999 {
-                    cells[i].push(Node { h: s.hi, label: s.label, clear: f32::INFINITY });
+                if ceiling - s.hi >= agent.height * 0.999 && s.gradient.length_squared() <= max_grade * max_grade {
+                    cells[i].push(Node { gradient: s.gradient, h: s.hi, label: s.label, clear: f32::INFINITY });
                 }
             }
             solids[i] = merged.iter().map(|s| (s.lo, s.hi)).collect();
         }
-        let mut f = Field { origin: lo, cs, nx, nz, cells, solids, labels, modifiers };
-        f.relabel_modifiers();
+        let mut f = Field { origin: lo, cs, nx, nz, cells, solids, labels };
+        f.relabel_modifiers(&g.modifiers);
         f.erode(agent.radius);
         f
     }
 
     /// Surfaces inside a modifier volume take its label.
-    fn relabel_modifiers(&mut self) {
-        if self.modifiers.is_empty() {
-            return;
-        }
-        let mods = self.modifiers.clone();
-        for iz in 0..self.nz {
-            for ix in 0..self.nx {
-                let c = self.center(ix as i64, iz as i64);
-                for n in self.cells[iz * self.nx + ix].iter_mut() {
-                    let p = Vec3::new(c.x, n.h + 0.5, c.y);
-                    for (xf, half, l) in &mods {
-                        let q = xf.rot.transpose() * (p - xf.pos);
-                        if q.abs().cmple(*half + Vec3::splat(0.6)).all() {
-                            n.label = *l;
+    fn relabel_modifiers(&mut self, modifiers: &[(Xform, Vec3, u16)]) {
+        // Visit only columns overlapping each oriented volume. Preserve the
+        // gather order for overlapping volumes, as in the original cell scan.
+        for &(xf, half, label) in modifiers {
+            let half = half + Vec3::splat(0.6);
+            let ext = xf.rot.x_axis.abs() * half.x + xf.rot.y_axis.abs() * half.y + xf.rot.z_axis.abs() * half.z;
+            let (x0, z0) = self.cell_of(xf.pos - ext);
+            let (x1, z1) = self.cell_of(xf.pos + ext);
+            let inverse = xf.rot.transpose();
+            for iz in z0.max(0)..=z1.min(self.nz as i64 - 1) {
+                for ix in x0.max(0)..=x1.min(self.nx as i64 - 1) {
+                    let c = self.center(ix, iz);
+                    for n in &mut self.cells[iz as usize * self.nx + ix as usize] {
+                        let p = Vec3::new(c.x, n.h + 0.5, c.y);
+                        if (inverse * (p - xf.pos)).abs().cmple(half).all() {
+                            n.label = label;
                         }
                     }
                 }
@@ -660,88 +751,172 @@ impl Field {
         }
     }
 
-    /// The node at (ix, iz) within `step` of height h.
-    fn node_near(&self, ix: i64, iz: i64, h: f32, step: f32) -> Option<(usize, usize)> {
-        let i = self.index(ix, iz)?;
-        let mut best: Option<(usize, f32)> = None;
-        for (k, n) in self.cells[i].iter().enumerate() {
-            let d = (n.h - h).abs();
-            if d <= step && best.is_none_or(|b| d < b.1) {
-                best = Some((k, d));
-            }
-        }
-        best.map(|b| (i, b.0))
-    }
-
-    /// Distance to the nearest edge / wall per node (two-pass chamfer over
-    /// the connected surfaces), compared against the agent radius by users.
-    fn erode(&mut self, _radius: f32) {
-        const D: [(i64, i64, f32); 8] = [
-            (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
-            (1, 1, std::f32::consts::SQRT_2), (-1, 1, std::f32::consts::SQRT_2),
-            (1, -1, std::f32::consts::SQRT_2), (-1, -1, std::f32::consts::SQRT_2),
-        ];
-        // Border: a node with a 4-neighbour missing at its height.
-        let mut dist: Vec<Vec<f32>> = self.cells.iter().map(|c| vec![f32::INFINITY; c.len()]).collect();
+    /// Only the band inside the radius can change connectivity. Outside it
+    /// clear stays infinite, including at the inner edge of a tile's halo.
+    fn erode(&mut self, radius: f32) {
+        let edge = self.cs * 0.5;
+        if radius <= edge { return; }
         let mut heap = BinaryHeap::new();
         for iz in 0..self.nz as i64 {
             for ix in 0..self.nx as i64 {
                 let i = iz as usize * self.nx + ix as usize;
                 for k in 0..self.cells[i].len() {
-                    let h = self.cells[i][k].h;
-                    let border = D[..4].iter().any(|(dx, dz, _)| self.node_near(ix + dx, iz + dz, h, STEP).is_none());
+                    let from = self.cells[i][k];
+                    let border = DIRS[..4].iter().any(|&(dx, dz)| {
+                        let Some(j) = self.index(ix + dx, iz + dz) else { return true };
+                        adjacent(&self.cells[j], &from, delta(dx, dz) * self.cs).is_none()
+                    });
                     if border {
-                        dist[i][k] = 0.5 * self.cs;
-                        heap.push(HeapItem { f: -dist[i][k], node: (i, k) });
+                        self.cells[i][k].clear = edge;
+                        if edge + self.cs < radius {
+                            heap.push(HeapItem { f: -edge, node: (i, k) });
+                        }
                     }
                 }
             }
         }
         while let Some(HeapItem { f, node: (i, k) }) = heap.pop() {
-            let d = -f;
-            if d > dist[i][k] {
-                continue;
-            }
+            let from = self.cells[i][k];
+            if -f > from.clear { continue; }
             let (ix, iz) = ((i % self.nx) as i64, (i / self.nx) as i64);
-            let h = self.cells[i][k].h;
-            for (dx, dz, w) in D {
-                if let Some((j, l)) = self.node_near(ix + dx, iz + dz, h, STEP) {
-                    let nd = d + w * self.cs;
-                    if nd < dist[j][l] {
-                        dist[j][l] = nd;
+            for (dx, dz) in DIRS {
+                let step = delta(dx, dz) * self.cs;
+                let nd = step.length() - f;
+                if nd >= radius { continue; }
+                let Some(j) = self.index(ix + dx, iz + dz) else { continue };
+                let Some(l) = adjacent(&self.cells[j], &from, step) else { continue };
+                if nd < self.cells[j][l].clear {
+                    self.cells[j][l].clear = nd;
+                    if nd + self.cs < radius {
                         heap.push(HeapItem { f: -nd, node: (j, l) });
                     }
                 }
             }
         }
-        for (i, c) in self.cells.iter_mut().enumerate() {
-            for (k, n) in c.iter_mut().enumerate() {
-                n.clear = dist[i][k];
-            }
+    }
+}
+
+const DIRS: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)];
+
+fn delta(dx: i64, dz: i64) -> Vec2 {
+    Vec2::new(dx as f32, dz as f32)
+}
+
+fn adjacent(nodes: &[Node], from: &Node, step: Vec2) -> Option<usize> {
+    nodes.iter().enumerate()
+        .filter(|(_, n)| from.can_step(n, step))
+        .min_by(|(_, a), (_, b)| (a.h - from.h).abs().total_cmp(&(b.h - from.h).abs()))
+        .map(|(k, _)| k)
+}
+
+/// A query holds only the tiles it visits. Slot indices are local to this
+/// search, while the underlying tiles use stable world coordinates. Label
+/// indices belong to a tile, so resolve them there, never in another tile.
+struct Mesh<'a> {
+    source: tiles::Tiles<'a>,
+    slots: Vec<std::cell::OnceCell<std::sync::Arc<tiles::Tile>>>,
+    bytes: std::cell::Cell<usize>,
+    origin: Vec2,
+    nx: usize,
+    nz: usize,
+}
+
+impl<'a> Mesh<'a> {
+    fn new(input: &'a FieldInput, lo: Vec2, hi: Vec2, ylo: f32, yhi: f32, agent: &'a Agent) -> Self {
+        let side = tiles::SIDE as f32;
+        let origin = (lo / side).floor() * side;
+        let extent = (hi / side).ceil() * side - origin;
+        let (nx, nz) = (extent.x as usize, extent.y as usize);
+        let count = (nx / tiles::SIDE as usize) * (nz / tiles::SIDE as usize);
+        Self {
+            source: tiles::Tiles::new(input, ylo, yhi, agent),
+            slots: (0..count).map(|_| std::cell::OnceCell::new()).collect(),
+            bytes: std::cell::Cell::new(0),
+            origin, nx, nz,
         }
     }
 
-    fn label(&self, n: &Node) -> &str {
-        self.labels.get(n.label as usize).map(String::as_str).unwrap_or("")
+    fn index(&self, ix: i64, iz: i64) -> Option<usize> {
+        ((ix as usize) < self.nx && (iz as usize) < self.nz).then(|| iz as usize * self.nx + ix as usize)
     }
 
-    /// Whether something solid now stands in an agent's way at p (its
-    /// cylinder from a step above the ground to its height).
+    fn cell_of(&self, p: Vec3) -> (i64, i64) {
+        ((p.x - self.origin.x).floor() as i64, (p.z - self.origin.y).floor() as i64)
+    }
+
+    fn center(&self, ix: i64, iz: i64) -> Vec2 {
+        self.origin + delta(ix, iz) + Vec2::splat(0.5)
+    }
+
+    #[inline]
+    fn tile(&self, i: usize) -> (&tiles::Tile, usize) {
+        let side = tiles::SIDE as usize;
+        let (x, z) = (i % self.nx, i / self.nx);
+        let slot = &self.slots[z / side * (self.nx / side) + x / side];
+        let tile = slot.get_or_init(|| {
+            let tile = self.source.get(self.origin.x as i64 / tiles::SIDE + (x / side) as i64,
+                                       self.origin.y as i64 / tiles::SIDE + (z / side) as i64);
+            self.bytes.set(self.bytes.get() + tile.bytes());
+            tile
+        });
+        (tile, z % side * side + x % side)
+    }
+
+    #[inline]
+    fn cells(&self, i: usize) -> &[Node] {
+        let (tile, local) = self.tile(i);
+        tile.cells(local)
+    }
+
+    fn solids(&self, i: usize) -> &[(f32, f32)] {
+        let (tile, local) = self.tile(i);
+        tile.solids(local)
+    }
+
+    fn label(&self, i: usize, n: &Node) -> &str {
+        self.tile(i).0.label(n.label)
+    }
+
+    fn neighbor(&self, x: i64, z: i64, dx: i64, dz: i64, from: &Node) -> Option<(usize, usize)> {
+        let i = self.index(x + dx, z + dz)?;
+        adjacent(self.cells(i), from, delta(dx, dz)).map(|k| (i, k))
+    }
+
+    /// A jump can clear a low wall, but cannot squeeze an agent through a
+    /// door where its cylinder intersects either jamb at the jump apex.
+    fn jump_blocked(&self, x: i64, z: i64, h: f32, agent: &Agent) -> bool {
+        let r = agent.radius.ceil() as i64;
+        for dz in -r..=r {
+            for dx in -r..=r {
+                if (dx != 0 || dz != 0) && (delta(dx, dz).abs() - Vec2::splat(0.5)).max(Vec2::ZERO).length_squared() >= agent.radius * agent.radius {
+                    continue;
+                }
+                let Some(i) = self.index(x + dx, z + dz) else { continue };
+                if self.solids(i).iter().any(|&(lo, hi)| hi > h + JUMP && lo < h + JUMP + agent.height) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn obstructed(&self, p: Vec3, agent: &Agent) -> bool {
-        let r = (agent.radius * 0.5).max(self.cs * 0.5);
+        let r = (agent.radius * 0.5).max(0.5);
         let (cx, cz) = self.cell_of(p);
-        let n = (r / self.cs).ceil() as i64;
+        let xz = Vec2::new(p.x, p.z);
+        let gradient = self.index(cx, cz)
+            .and_then(|i| self.cells(i).iter().filter(|n| (n.h - p.y).abs() <= STEP)
+                .min_by(|a, b| (a.h - p.y).abs().total_cmp(&(b.h - p.y).abs())))
+            .map_or(Vec2::ZERO, |n| n.gradient);
+        let n = r.ceil() as i64;
         for dz in -n..=n {
             for dx in -n..=n {
                 let Some(i) = self.index(cx + dx, cz + dz) else { continue };
-                let c = self.center(cx + dx, cz + dz);
-                if Vec2::new(c.x - p.x, c.y - p.z).length() > r + self.cs * 0.5 {
-                    continue;
-                }
-                for (lo, hi) in &self.solids[i] {
-                    if *hi > p.y + STEP && *lo < p.y + agent.height * 0.9 {
-                        return true;
-                    }
+                let offset = self.center(cx + dx, cz + dz) - xz;
+                if offset.length() > r + 0.5 { continue; }
+                let floor = p.y + gradient.dot(offset);
+                if self.solids(i).iter().any(|&(lo, hi)| hi > floor + STEP && lo < p.y + agent.height * 0.9) {
+                    return true;
                 }
             }
         }
@@ -827,29 +1002,31 @@ pub struct Solved {
     pub waypoints: Vec<LPathWaypoint>,
 }
 
-fn usable(f: &Field, agent: &Agent, i: usize, k: usize) -> bool {
-    let n = &f.cells[i][k];
+fn usable(f: &Mesh, agent: &Agent, i: usize, k: usize) -> bool {
+    let n = &f.cells(i)[k];
     if n.clear + 1e-3 < agent.radius {
         return false;
     }
-    !agent.costs.get(f.label(n)).is_some_and(|c| !c.is_finite())
+    agent.costs.is_empty() || !agent.costs.get(f.label(i, n)).is_some_and(|c| !c.is_finite())
 }
 
-fn node_cost(f: &Field, agent: &Agent, n: &Node) -> f32 {
-    agent.costs.get(f.label(n)).copied().unwrap_or(1.0).max(0.0)
+fn node_cost(f: &Mesh, agent: &Agent, i: usize, n: &Node) -> f32 {
+    if agent.costs.is_empty() { return 1.0; }
+    agent.costs.get(f.label(i, n)).copied().unwrap_or(1.0).max(0.0)
 }
 
 /// The surface below (or just above) p that the request snaps to: the
 /// usable node nearest p within a few cells (any standable one in the
 /// start's own column first, as Studio keeps the start's x, z).
-fn snap(f: &Field, agent: &Agent, p: Vec3) -> Option<(usize, usize)> {
+fn snap(f: &Mesh, agent: &Agent, p: Vec3) -> Option<(usize, usize)> {
+    if !p.is_finite() || p.abs().max_element() >= (1 << 23) as f32 { return None; }
     let (cx, cz) = f.cell_of(p);
-    let reach = ((agent.radius + 4.0) / f.cs).ceil() as i64;
+    let reach = (agent.radius + 4.0).ceil() as i64;
     let mut best: Option<((usize, usize), f32)> = None;
     for dz in -reach..=reach {
         for dx in -reach..=reach {
             let Some(i) = f.index(cx + dx, cz + dz) else { continue };
-            for (k, n) in f.cells[i].iter().enumerate() {
+            for (k, n) in f.cells(i).iter().enumerate() {
                 if n.h > p.y + agent.height || n.h < p.y - SNAP_BELOW || !usable(f, agent, i, k) {
                     continue;
                 }
@@ -865,27 +1042,38 @@ fn snap(f: &Field, agent: &Agent, p: Vec3) -> Option<(usize, usize)> {
 }
 
 /// Standing height at p's column nearest `h` (any surface, not eroded).
-fn ground(f: &Field, p: Vec2, h: f32) -> Option<f32> {
+fn ground(f: &Mesh, p: Vec2, h: f32) -> Option<f32> {
     let (cx, cz) = f.cell_of(Vec3::new(p.x, 0.0, p.y));
     let i = f.index(cx, cz)?;
-    f.cells[i].iter().map(|n| n.h).min_by(|a, b| (a - h).abs().total_cmp(&(b - h).abs()))
+    let offset = p - f.center(cx, cz);
+    f.cells(i).iter().map(|n| n.h + n.gradient.dot(offset)).min_by(|a, b| (a - h).abs().total_cmp(&(b - h).abs()))
 }
 
-/// A path request's field: horizontal box, cell size and height range.
-fn request_field(start: Vec3, finish: Vec3) -> (Vec2, Vec2, f32, f32, f32) {
+// Round outwards so small changes in endpoint height reuse the same tiles.
+fn height_range(lo: f32, hi: f32) -> (f32, f32) {
+    let band = 2.0 * tiles::SIDE as f32;
+    ((lo / band).floor() * band, (hi / band).ceil() * band)
+}
+
+fn valid_request(start: Vec3, finish: Vec3, agent: &Agent) -> bool {
+    start.is_finite() && finish.is_finite() && start.distance(finish) <= MAX_REQUEST
+        && start.abs().max(finish.abs()).max_element() < (1 << 23) as f32
+        && agent.radius <= tiles::MAX_RADIUS && agent.height.is_finite()
+}
+
+fn request_field(start: Vec3, finish: Vec3) -> (Vec2, Vec2, f32, f32) {
     let d = Vec2::new(finish.x - start.x, finish.z - start.z).length();
     let margin = 48.0 + d * 0.25;
     let lo = Vec2::new(start.x.min(finish.x), start.z.min(finish.z)) - Vec2::splat(margin);
     let hi = Vec2::new(start.x.max(finish.x), start.z.max(finish.z)) + Vec2::splat(margin);
-    let span = (hi - lo).max_element();
-    let cs = (span / 512.0).max(1.0);
-    let ylo = start.y.min(finish.y) - SNAP_BELOW - 64.0;
-    let yhi = start.y.max(finish.y) + 96.0;
-    (lo, hi, cs, ylo, yhi)
+    let (ylo, yhi) = height_range(start.y.min(finish.y) - SNAP_BELOW - 64.0, start.y.max(finish.y) + 96.0);
+    (lo, hi, ylo, yhi)
 }
 
-/// The world box (studs) `world` must cover for a field.
-fn near_box(lo: Vec2, hi: Vec2, ylo: f32, yhi: f32) -> (Vec3, Vec3) {
+/// Include the halo of every touched tile in both the spatial query and
+/// the document snapshot. Otherwise a wall in the halo can disappear.
+fn near_box(lo: Vec2, hi: Vec2, ylo: f32, yhi: f32, agent: &Agent) -> (Vec3, Vec3) {
+    let (lo, hi) = tiles::bounds(lo, hi, agent);
     (Vec3::new(lo.x, ylo, lo.y) - Vec3::splat(NAV_NEAR_PAD), Vec3::new(hi.x, yhi, hi.y) + Vec3::splat(NAV_NEAR_PAD))
 }
 
@@ -911,7 +1099,14 @@ pub struct NavInput {
 
 impl NavInput {
     pub fn gather(doc: &Document, world: &NavWorld, agent: &Agent, start: Vec3, finish: Vec3) -> NavInput {
+        if !valid_request(start, finish, agent) {
+            return NavInput {
+                agent: agent.clone(), start, finish, links: Vec::new(), trusses: Vec::new(),
+                field: FieldInput { obs: Vec::new(), modifiers: Vec::new(), labels: Vec::new(), voxels: None },
+            };
+        }
         let (lo, hi, ..) = request_field(start, finish);
+        let (lo, hi) = tiles::bounds(lo, hi, agent);
         let climb = agent.can_climb && agent.costs.get("Climb").copied().unwrap_or(1.0).is_finite();
         NavInput {
             agent: agent.clone(),
@@ -931,8 +1126,9 @@ impl NavInput {
 fn solve_gathered(input: &NavInput) -> Solved {
     let (agent, start, finish) = (&input.agent, input.start, input.finish);
     let fail = Solved { status: S_NO_PATH, waypoints: Vec::new() };
-    let (lo, hi, cs, ylo, yhi) = request_field(start, finish);
-    let f = Field::rasterise(&input.field, lo, hi, cs, ylo, yhi, agent);
+    if !valid_request(start, finish, agent) { return fail; }
+    let (lo, hi, ylo, yhi) = request_field(start, finish);
+    let f = Mesh::new(&input.field, lo, hi, ylo, yhi, agent);
     let Some(s) = snap(&f, agent, start) else { return fail };
     let Some(g) = snap(&f, agent, finish) else { return fail };
 
@@ -962,7 +1158,7 @@ fn solve_gathered(input: &NavInput) -> Solved {
             let near = |h_lo: f32, h_hi: f32, reach: f32| -> Vec<(usize, usize)> {
                 let mut out = Vec::new();
                 let (cx, cz) = f.cell_of(xf.pos);
-                let n = (reach / f.cs).ceil() as i64 + 1;
+                let n = reach.ceil() as i64 + 1;
                 for dz in -n..=n {
                     for dx in -n..=n {
                         let Some(i) = f.index(cx + dx, cz + dz) else { continue };
@@ -971,7 +1167,7 @@ fn solve_gathered(input: &NavInput) -> Solved {
                         if d > reach {
                             continue;
                         }
-                        for (k, nd) in f.cells[i].iter().enumerate() {
+                        for (k, nd) in f.cells(i).iter().enumerate() {
                             if nd.h >= h_lo && nd.h <= h_hi && usable(&f, agent, i, k) {
                                 out.push((i, k));
                             }
@@ -1004,27 +1200,56 @@ fn solve_gathered(input: &NavInput) -> Solved {
     // A* over (cell, surface).
     let pos = |(i, k): (usize, usize)| -> Vec3 {
         let c = f.center((i % f.nx) as i64, (i / f.nx) as i64);
-        Vec3::new(c.x, f.cells[i][k].h, c.y)
+        Vec3::new(c.x, f.cells(i)[k].h, c.y)
     };
     let goal = pos(g);
-    let mut best: HashMap<(usize, usize), (f32, (usize, usize), Edge)> = HashMap::new();
+    let mut best: rustc_hash::FxHashMap<(usize, usize), (f32, (usize, usize), Edge)> = Default::default();
     let mut heap = BinaryHeap::new();
     best.insert(s, (0.0, s, Edge::Walk));
-    heap.push(HeapItem { f: -(pos(s).distance(goal)), node: s });
-    const D: [(i64, i64); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)];
+    // Octile distance matches the 8-way walking graph. Discounted
+    // surfaces and links can make a cheaper route away from the goal.
+    let min_cost = agent.costs.values().copied().fold(1.0f32, f32::min).max(0.0);
+    let estimate = |to| {
+        let d = (pos(to) - goal).abs();
+        let horizontal = if link_edges.is_empty() && climb_edges.is_empty() {
+            d.x.max(d.z) + d.x.min(d.z) * (std::f32::consts::SQRT_2 - 1.0)
+        } else {
+            Vec2::new(d.x, d.z).length()
+        };
+        horizontal * min_cost
+    };
+    // A clear, unweighted walk is already the result of string pulling.
+    // Check the requested endpoints, since their sub-cell offsets can
+    // put the line on the opposite side of a corner from the cell centres.
+    let a = Vec3::new(start.x, pos(s).y, start.z);
+    let b = Vec3::new(finish.x, goal.y, finish.z);
+    // A coordinate exactly on a cell boundary can snap to either side.
+    // Only use the shortcut if the actual point also has a usable floor.
+    let on_floor = |p: Vec3| {
+        let (x, z) = f.cell_of(p);
+        f.index(x, z).is_some_and(|i| f.cells(i).iter().enumerate().any(|(k, n)| n.h == p.y && usable(&f, agent, i, k)))
+    };
+    let mut found = agent.costs.is_empty() && link_edges.is_empty() && climb_edges.is_empty()
+        && on_floor(a) && on_floor(b)
+        && line_clear(&f, agent, a, b, 0.0);
+    if found {
+        best.insert(g, (a.distance(b), s, Edge::Walk));
+    } else {
+        heap.push(HeapItem { f: -estimate(s), node: s });
+    }
     let mut closest = (s, pos(s).distance(goal));
-    let mut found = false;
     let mut expanded = 0usize;
-    while let Some(HeapItem { node, .. }) = heap.pop() {
+    while let Some(HeapItem { node, f: score }) = heap.pop() {
+        let gcost = best[&node].0;
+        if -score > gcost + estimate(node) { continue; }
         if node == g {
             found = true;
             break;
         }
         expanded += 1;
-        if expanded > 2_000_000 {
+        if expanded > 2_000_000 || f.bytes.get() > 128 << 20 {
             break;
         }
-        let gcost = best[&node].0;
         let here = pos(node);
         let hd = here.distance(goal);
         if hd < closest.1 {
@@ -1032,50 +1257,56 @@ fn solve_gathered(input: &NavInput) -> Solved {
         }
         let (i, k) = node;
         let (ix, iz) = ((i % f.nx) as i64, (i / f.nx) as i64);
-        let h = f.cells[i][k].h;
+        let from = &f.cells(i)[k];
+        let h = from.h;
         let mut relax = |to: (usize, usize), cost: f32, e: Edge, heap: &mut BinaryHeap<HeapItem>| {
             let ng = gcost + cost;
             if best.get(&to).is_none_or(|b| ng < b.0) {
                 best.insert(to, (ng, node, e));
-                heap.push(HeapItem { f: -(ng + pos(to).distance(goal)), node: to });
+                heap.push(HeapItem { f: -(ng + estimate(to)), node: to });
             }
         };
-        for (dx, dz) in D {
-            let Some(to) = f.node_near(ix + dx, iz + dz, h, STEP) else { continue };
+        for (dx, dz) in DIRS {
+            let Some(to) = f.neighbor(ix, iz, dx, dz, from) else { continue };
             if !usable(&f, agent, to.0, to.1) {
                 continue;
             }
             if dx != 0 && dz != 0 {
                 // No corner cutting.
-                let a = f.node_near(ix + dx, iz, h, STEP).is_some_and(|n| usable(&f, agent, n.0, n.1));
-                let b = f.node_near(ix, iz + dz, h, STEP).is_some_and(|n| usable(&f, agent, n.0, n.1));
+                let a = f.neighbor(ix, iz, dx, 0, from).is_some_and(|n| usable(&f, agent, n.0, n.1));
+                let b = f.neighbor(ix, iz, 0, dz, from).is_some_and(|n| usable(&f, agent, n.0, n.1));
                 if !(a && b) {
                     continue;
                 }
             }
-            let w = (dx as f32).hypot(dz as f32) * f.cs + (f.cells[to.0][to.1].h - h).abs();
-            let c = node_cost(&f, agent, &f.cells[to.0][to.1]);
+            let w = (dx as f32).hypot(dz as f32) + (f.cells(to.0)[to.1].h - h).abs();
+            let c = node_cost(&f, agent, to.0, &f.cells(to.0)[to.1]);
             relax(to, w * c, Edge::Walk, &mut heap);
         }
         let jump_cost = agent.costs.get("Jump").copied().unwrap_or(1.0);
         if agent.can_jump && jump_cost.is_finite() {
             // Jump links over low obstacles to the next usable surface, and
             // drops off ledges (Studio: up to ~100 studs; both "Jump").
-            let kmax = ((agent.radius * 2.0 + 6.0) / f.cs).ceil() as i64;
-            for (dx, dz) in D {
+            let kmax = (agent.radius * 2.0 + 6.0).ceil() as i64;
+            for (dx, dz) in DIRS {
                 let mut crossed = false;
                 for k2 in 1..=kmax {
                     let (jx, jz) = (ix + dx * k2, iz + dz * k2);
                     let Some(j) = f.index(jx, jz) else { break };
-                    let level = f.node_near(jx, jz, h, STEP);
-                    if !crossed && level.is_some_and(|t| usable(&f, agent, t.0, t.1)) {
-                        // Still on reachable ground: not a jump.
-                        break;
+                    let level = f.neighbor(jx - dx, jz - dz, dx, dz, from);
+                    if let Some((_, l)) = level {
+                        let n = &f.cells(j)[l];
+                        // A forbidden floor is not a gap. Neither it nor a
+                        // narrow corridor can be bypassed by a jump edge.
+                        if !node_cost(&f, agent, j, n).is_finite() { break; }
+                        if n.clear + 1e-3 >= agent.radius && !crossed { break; }
+                    } else {
+                        crossed = true;
                     }
                     // The best landing in this column: level (after an
                     // obstacle), up to the jump height, else the highest
                     // surface below within the drop.
-                    let land = f.cells[j]
+                    let land = f.cells(j)
                         .iter()
                         .enumerate()
                         .filter(|(l, n)| n.h <= h + JUMP && n.h >= h - MAX_DROP && usable(&f, agent, j, *l))
@@ -1086,25 +1317,21 @@ fn solve_gathered(input: &NavInput) -> Solved {
                         })
                         .map(|(l, _)| (j, l));
                     if let Some(to) = land {
-                        let th = f.cells[to.0][to.1].h;
-                        let w = (dx as f32).hypot(dz as f32) * k2 as f32 * f.cs + (h - th).max(0.0) * 0.25;
-                        let c = node_cost(&f, agent, &f.cells[to.0][to.1]);
+                        let th = f.cells(to.0)[to.1].h;
+                        let w = (dx as f32).hypot(dz as f32) * k2 as f32 + (h - th).max(0.0) * 0.25;
+                        let c = node_cost(&f, agent, to.0, &f.cells(to.0)[to.1]);
                         relax(to, w * c + 2.0 * jump_cost.max(0.0), Edge::Jump, &mut heap);
                         break;
                     }
                     // The column in between: anything above the jump height
                     // or no headroom over it stops the jump.
-                    let tall = f.solids[j].iter().any(|(lo, hi)| *hi > h + JUMP && *lo < h + JUMP + agent.height);
-                    if tall {
-                        break;
-                    }
-                    crossed = true;
+                    if f.jump_blocked(jx, jz, h, agent) { break; }
                 }
             }
         }
         if let Some(cs) = climb_edges.get(&node) {
             for (to, ci) in cs.clone() {
-                let rise = (f.cells[to.0][to.1].h - h).abs();
+                let rise = (f.cells(to.0)[to.1].h - h).abs();
                 relax(to, rise * climb_cost.max(0.0) + 1.0, Edge::Climb(ci), &mut heap);
             }
         }
@@ -1142,12 +1369,12 @@ fn solve_gathered(input: &NavInput) -> Solved {
 
     // Exact ends: the start's / finish's own x, z on their surface.
     let start_pos = {
-        let h = f.cells[s.0][s.1].h;
+        let h = f.cells(s.0)[s.1].h;
         let gh = ground(&f, Vec2::new(start.x, start.z), h).filter(|y| (y - h).abs() <= STEP).unwrap_or(h);
         Vec3::new(start.x, gh, start.z)
     };
     let end_pos = if status == S_SUCCESS {
-        let h = f.cells[end.0][end.1].h;
+        let h = f.cells(end.0)[end.1].h;
         let gh = ground(&f, Vec2::new(finish.x, finish.z), h).filter(|y| (y - h).abs() <= STEP).unwrap_or(h);
         Vec3::new(finish.x, gh, finish.z)
     } else {
@@ -1179,8 +1406,8 @@ fn solve_gathered(input: &NavInput) -> Solved {
     let label_at = |p: Vec3| -> String {
         let (cx, cz) = f.cell_of(p);
         f.index(cx, cz)
-            .and_then(|i| f.cells[i].iter().min_by(|a, b| (a.h - p.y).abs().total_cmp(&(b.h - p.y).abs())))
-            .map(|n| f.label(n).to_string())
+            .and_then(|i| f.cells(i).iter().min_by(|a, b| (a.h - p.y).abs().total_cmp(&(b.h - p.y).abs()))
+                .map(|n| f.label(i, n).to_string()))
             .unwrap_or_default()
     };
     let mut wps: Vec<LPathWaypoint> = Vec::new();
@@ -1222,28 +1449,46 @@ fn solve_gathered(input: &NavInput) -> Solved {
     Solved { status, waypoints: wps }
 }
 
-/// The straight-line test for string pulling: every cell along a→b has a
-/// usable surface within a step of the last.
-/// `relax`: within this distance of `a` (a climb's top, on the truss's
-/// edge) the ground needn't be clear of edges.
-fn line_clear(f: &Field, agent: &Agent, a: Vec3, b: Vec3, relax: f32) -> bool {
-    let d = Vec2::new(b.x - a.x, b.z - a.z);
-    let len = d.length();
-    let n = ((len / (f.cs * 0.5)).ceil() as usize).max(1);
-    let mut h = a.y;
-    for s in 1..n {
-        let p = a + (b - a) * (s as f32 / n as f32);
-        let (cx, cz) = f.cell_of(p);
-        let Some((i, k)) = f.node_near(cx, cz, h, STEP) else { return false };
-        if !usable(f, agent, i, k) && Vec2::new(p.x - a.x, p.z - a.z).length() > relax {
-            return false;
+/// Walk every grid boundary along the segment, including both flanks at
+/// a corner. Half-cell samples can miss a thin sliver of an expensive or
+/// blocked cell. Keep cost transitions selected by the search.
+fn line_clear(f: &Mesh, agent: &Agent, a: Vec3, b: Vec3, relax: f32) -> bool {
+    let (mut x, mut z) = f.cell_of(a);
+    let (ex, ez) = f.cell_of(b);
+    let Some(i) = f.index(x, z) else { return false };
+    let Some(mut from) = f.cells(i).iter().min_by(|p, q| (p.h - a.y).abs().total_cmp(&(q.h - a.y).abs())) else { return false };
+    let cost = node_cost(f, agent, i, from);
+    let dir = Vec2::new(b.x - a.x, b.z - a.z);
+    let (sx, sz) = ((ex - x).signum(), (ez - z).signum());
+    let distance = dir.length();
+    let origin = Vec2::new(a.x, a.z) - f.origin;
+    let allowed = |(j, k): (usize, usize)| {
+        usable(f, agent, j, k) && (agent.costs.is_empty() || node_cost(f, agent, j, &f.cells(j)[k]) == cost)
+    };
+    while (x, z) != (ex, ez) {
+        let tx = if x == ex { f32::INFINITY } else { ((x + i64::from(sx > 0)) as f32 - origin.x) / dir.x };
+        let tz = if z == ez { f32::INFINITY } else { ((z + i64::from(sz > 0)) as f32 - origin.y) / dir.y };
+        let dx = if tx <= tz { sx } else { 0 };
+        let dz = if tz <= tx { sz } else { 0 };
+        let Some(next) = f.neighbor(x, z, dx, dz, from) else { return false };
+        if relax <= 0.0 || tx.min(tz) * distance > relax {
+            if !allowed(next) { return false; }
+            if dx != 0 && dz != 0 && !(f.neighbor(x, z, dx, 0, from).is_some_and(allowed)
+                && f.neighbor(x, z, 0, dz, from).is_some_and(allowed)) { return false; }
         }
-        h = f.cells[i][k].h;
+        from = &f.cells(next.0)[next.1];
+        // Retain corners at crests and valleys. Otherwise the interpolated
+        // waypoints can hang above a floor or cut through a hill.
+        let t = tx.min(tz);
+        let offset = origin + dir * t - delta(x + dx, z + dz) - Vec2::splat(0.5);
+        if (from.h + from.gradient.dot(offset) - (a.y + (b.y - a.y) * t)).abs() > STEP { return false; }
+        x += dx;
+        z += dz;
     }
-    (h - b.y).abs() <= STEP * 1.5
+    (from.h - b.y).abs() <= STEP
 }
 
-fn string_pull(f: &Field, agent: &Agent, pts: &[Vec3], relax_first: f32) -> Vec<Vec3> {
+fn string_pull(f: &Mesh, agent: &Agent, pts: &[Vec3], relax_first: f32) -> Vec<Vec3> {
     if pts.len() <= 2 {
         return pts.to_vec();
     }
@@ -1251,10 +1496,21 @@ fn string_pull(f: &Field, agent: &Agent, pts: &[Vec3], relax_first: f32) -> Vec<
     let mut anchor = 0;
     while anchor < pts.len() - 1 {
         let mut far = anchor + 1;
-        for j in (anchor + 2..pts.len()).rev() {
-            if line_clear(f, agent, pts[anchor], pts[j], if anchor == 0 { relax_first } else { 0.0 }) {
-                far = j;
-                break;
+        let clear = |j| line_clear(f, agent, pts[anchor], pts[j], if anchor == 0 { relax_first } else { 0.0 });
+        let end = pts.len() - 1;
+        if end > far && clear(end) {
+            far = end;
+        } else if end - anchor <= tiles::SIDE as usize {
+            // On a short bend check every candidate, including ones that
+            // come back into view beyond an intervening corner.
+            if let Some(j) = (anchor + 2..end).rev().find(|&j| clear(j)) { far = j; }
+        } else {
+            // Avoid repeatedly tracing thousands of overlapping segments
+            // on long routes. Only accept a shortcut we actually walked.
+            let mut blocked = end;
+            while blocked > far + 1 {
+                let mid = (far + blocked) / 2;
+                if clear(mid) { far = mid; } else { blocked = mid; }
             }
         }
         out.push(pts[far]);
@@ -1265,8 +1521,7 @@ fn string_pull(f: &Field, agent: &Agent, pts: &[Vec3], relax_first: f32) -> Vec<
 
 /// CheckOcclusionAsync: the first waypoint after `start` (1-based) that is
 /// now obstructed, or -1.
-/// A computed path's re-check field: horizontal box, cell size and height range.
-fn occlusion_field(data: &PathData) -> (Vec2, Vec2, f32, f32, f32) {
+fn occlusion_field(data: &PathData) -> (Vec2, Vec2, f32, f32) {
     let w = &data.waypoints;
     let mut lo = Vec2::splat(f32::MAX);
     let mut hi = Vec2::splat(f32::MIN);
@@ -1280,8 +1535,8 @@ fn occlusion_field(data: &PathData) -> (Vec2, Vec2, f32, f32, f32) {
     let pad = data.agent.radius + 2.0;
     let lo = lo - Vec2::splat(pad);
     let hi = hi + Vec2::splat(pad);
-    let cs = ((hi - lo).max_element() / 512.0).max(1.0);
-    (lo, hi, cs, ylo - 8.0, yhi + data.agent.height + 8.0)
+    let (ylo, yhi) = height_range(ylo - SNAP_BELOW - 64.0, yhi + 96.0);
+    (lo, hi, ylo, yhi)
 }
 
 /// The world near a computed path's re-check field (runtime_ext.rs).
@@ -1289,8 +1544,8 @@ fn occlusion_world(lua: &Lua, data: &PathData) -> mlua::Result<NavWorld> {
     if data.waypoints.is_empty() {
         return Ok(NavWorld::default());
     }
-    let (lo, hi, _, ylo, yhi) = occlusion_field(data);
-    let (a, b) = near_box(lo, hi, ylo, yhi);
+    let (lo, hi, ylo, yhi) = occlusion_field(data);
+    let (a, b) = near_box(lo, hi, ylo, yhi, &data.agent);
     crate::runtime::ext::nav_world(lua, a, b)
 }
 
@@ -1299,8 +1554,10 @@ fn occlusion(doc: &Document, world: &NavWorld, data: &PathData, start: usize) ->
     if w.is_empty() {
         return -1;
     }
-    let (lo, hi, cs, ylo, yhi) = occlusion_field(data);
-    let f = Field::build_in(doc, world, lo, hi, cs, ylo, yhi, &data.agent);
+    let (lo, hi, ylo, yhi) = occlusion_field(data);
+    let (a, b) = tiles::bounds(lo, hi, &data.agent);
+    let input = FieldInput::gather(doc, world, a, b);
+    let f = Mesh::new(&input, lo, hi, ylo, yhi, &data.agent);
     for (i, p) in w.iter().enumerate().skip(start) {
         if f.obstructed(p.pos, &data.agent) {
             return i as i64 + 1;
@@ -1444,6 +1701,8 @@ fn agent_of(lua: &Lua, v: &Value) -> mlua::Result<Agent> {
         let val: Value = t.raw_get(name)?;
         Ok((!matches!(val, Value::Nil)).then_some(val))
     };
+    // CreatePath ignores unknown slope options. MaxSlopeAngle
+    // belongs to Humanoid. Unknown dictionary keys stay unexamined.
     if let Some(val) = entry("AgentCanJump")? {
         if let Some(x) = cast_bool(&val)? { a.can_jump = x; }
     }
@@ -1561,9 +1820,9 @@ fn compute(lua: &Lua, r: Ref, start: Vec3, finish: Vec3) -> mlua::Result<u64> {
         });
         return Err(rt_err("PathfindingService: path request is too long."));
     }
-    let near = {
-        let (lo, hi, _, ylo, yhi) = request_field(start, finish);
-        let (a, b) = near_box(lo, hi, ylo, yhi);
+    let near = if !valid_request(start, finish, &agent) { NavWorld::default() } else {
+        let (lo, hi, ylo, yhi) = request_field(start, finish);
+        let (a, b) = near_box(lo, hi, ylo, yhi, &agent);
         crate::runtime::ext::nav_world(lua, a, b)?
     };
     // The place is read here, on the main thread; the field and the

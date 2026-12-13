@@ -1032,6 +1032,47 @@ pub struct Connection {
     pub stats: Ref,
 }
 
+/// Syncs `World.predicted.character` from `Players.LocalPlayer.Character` on the
+/// client under Server Authority
+/// so `RunService:GetPredictionStatus(hrp)` returns `Predicted` immediately on
+/// `CharacterAdded` / respawn before the next fixed-step `copy_inputs()`.
+fn sync_local_character_prediction(lua: &Lua) -> mlua::Result<()> {
+    let mut w = world(lua)?;
+    if w.side != Side::Client || !w.authority.server {
+        return Ok(());
+    }
+    let hrp = {
+        let d = w.d();
+        let root = d.dom.root_ref();
+        d.find_child(root, "Players")
+            .and_then(|ps| match d.prop(ps, "LocalPlayer") {
+                Some(Variant::Ref(lp)) if lp.is_some() => Some(lp),
+                _ => None,
+            })
+            .and_then(|lp| match d.prop(lp, "Character") {
+                Some(Variant::Ref(ch)) if ch.is_some() => Some(ch),
+                _ => None,
+            })
+            .and_then(|ch| {
+                d.find_named(ch, "HumanoidRootPart").or_else(|| match d.prop(ch, "PrimaryPart") {
+                    Some(Variant::Ref(pp)) if pp.is_some() => Some(pp),
+                    _ => None,
+                })
+            })
+    };
+    match hrp {
+        Some(h) if w.predicted.character.map(|c| c.0) != Some(h) => {
+            let now = w.time;
+            w.predicted.character = Some((h, now));
+        }
+        None if w.predicted.character.is_some_and(|(old, _)| !w.d().exists(old)) => {
+            w.predicted.character = None;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     let me = arg(args, 0);
     match (owner, name) {
@@ -1204,7 +1245,11 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("RunService", "GetPredictionStatus") => {
             // The server is authoritative over all of its instances; a
             // client predicts under Server Authority only (prediction.rs).
+            // Studio auto-predicts
+            // the local player's character assembly immediately on spawn, even
+            // inside `CharacterAdded` before the next fixed-step `copy_inputs()`.
             let r = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            sync_local_character_prediction(lua)?;
             let v = crate::prediction::status(lua, r)?;
             ok(enum_val(lua, "PredictionStatus", v)?)
         }
@@ -4812,7 +4857,7 @@ fn fire_sync(lua: &Lua, r: Ref, name: &str, args: Vec<Value>) {
         let funcs: Vec<(Function, u8, Option<Ref>)> =
             s.conns.get(&key).map(|v| v.iter().map(|c| (c.func.clone(), c.ident, c.owner)).collect()).unwrap_or_default();
         s.remove_connections(&key, false, |c| c.once);
-        let waiters: Vec<mlua::Thread> = s.waiters.remove(&key).unwrap_or_default().into_iter().map(|(_, t)| t).collect();
+        let waiters: Vec<mlua::Thread> = s.take_waiters(&key, u64::MAX).into_iter().map(|(_, t)| t).collect();
         (funcs, waiters)
     };
     for (f, ident, owner) in funcs {

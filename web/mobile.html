@@ -514,6 +514,23 @@
       color: #7ee3a0;
     }
 
+    .upgrade-warning {
+      margin: 0 0 12px;
+      padding: 12px 14px;
+      border-left: 3px solid #eeb35a;
+      border-radius: 4px;
+      background: rgba(238, 179, 90, .09);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .upgrade-warning strong {
+      display: block;
+      color: #ffcf87;
+      margin-bottom: 3px;
+    }
+
     /* Quiet inline hint */
     .hint {
       margin-top: 10px;
@@ -727,7 +744,7 @@
       const ABIS = [
         { key: "arm64-v8a", name: "64-bit ARM", sub: "Most Android phones & tablets", primary: true },
         { key: "armeabi-v7a", name: "32-bit ARM", sub: "Older or 32-bit Android devices", primary: false },
-        { key: "x86_64", name: "Intel / AMD", sub: "Chromebooks & Android emulators", primary: false },
+        { key: "x86_64", name: "Intel / AMD", sub: "x86-64 devices & Android emulators", primary: false },
       ];
 
       const ICO_DL = `<svg class="ico-dl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M5 19.5h14"/></svg>`;
@@ -785,7 +802,16 @@
       }
 
       function renderAndroid(rel) {
-        const apks = rel?.android || {};
+        const apks = { ...rel?.android };
+        const changedKey = rel?.version === "0.11.0";
+        // This APK was published after the ARM builds. Older catalogs can omit it.
+        if (changedKey && !apks.x86_64?.url) {
+          apks.x86_64 = {
+            url: "https://github.com/rustudio-org/rustudio/releases/download/v0.11.0/rustudio-0.11.0-x86_64.apk",
+            size: 42425393,
+            sha256: "afe80c8da7db985d31659cd7ae1f798d08b3cfcf1dbc2b229af502d30d4bc461",
+          };
+        }
         const items = ABIS.filter((a) => apks[a.key]?.url);
         if (!items.length) {
           return `<div class="list"><div class="row">
@@ -817,8 +843,14 @@
             </a>
           </div>`;
         }).join("");
-        return `<div class="list">${rows}</div>
-          <p class="hint">Unsure? Try <strong>64-bit ARM</strong> first. Use <strong>32-bit ARM</strong> if Android reports incompatible architecture. Future updates install in-app.</p>`;
+        const warning = changedKey ? `<aside class="upgrade-warning">
+          <strong>Upgrading from v0.10.4?</strong>
+          The signing certificate changed, so Android cannot update in place.
+          Back up your projects and app data outside Rustudio and verify the backup
+          before uninstalling v0.10.4. Then install the v0.11.0 APK for your device.
+        </aside>` : "";
+        return `${warning}<div class="list">${rows}</div>
+          <p class="hint">Unsure? Try <strong>64-bit ARM</strong> first. Use <strong>32-bit ARM</strong> if Android reports incompatible architecture.</p>`;
       }
 
       function renderIOS(rel) {

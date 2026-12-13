@@ -24,6 +24,7 @@ use glam::{Vec2, Vec3};
 use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::ltypes::*;
+use crate::runtime::{RunMode, world};
 use rustudio_core::math::Xform;
 
 pub const K_VERTEX: u64 = 1;
@@ -219,6 +220,8 @@ pub struct Mesh {
     pub n: u64,
     pub gen: u64,
     pub fixed: bool,
+    /// WrapDeformer results do not receive AssetService's Edit exception.
+    pub(super) fixed_in_edit: bool,
     /// A MeshPart draws it (CreateMeshPartAsync): edits go in `journal`.
     pub live: bool,
     pub journal: Journal,
@@ -274,6 +277,7 @@ impl Default for Mesh {
             n: 0,
             gen: 0,
             fixed: false,
+            fixed_in_edit: false,
             live: false,
             journal: Journal::default(),
             verts: Slab::new(K_VERTEX),
@@ -326,8 +330,9 @@ fn want(id: f64, kind: u64) -> mlua::Error {
     }
 }
 
-fn check_fixed(m: &Mesh) -> mlua::Result<()> {
-    if m.fixed {
+// AssetService preserves FixedSize in Edit but sets a separate Edit bypass.
+fn check_fixed(lua: &Lua, m: &Mesh) -> mlua::Result<()> {
+    if m.fixed && (m.fixed_in_edit || world(lua)?.mode != RunMode::Edit) {
         return Err(rt_err(
             "EditableMesh is fixed-size, adding or removing elements is not allowed in-experience",
         ));
@@ -340,6 +345,46 @@ fn second_diagonal(p: [Vec3; 4]) -> bool {
 }
 
 impl Mesh {
+    /// WrapDeformer returns a position-welded triangle mesh in first-use
+    /// order. Keep the source's per-corner UV, color and normal seams.
+    pub(super) fn wrap_result(&self) -> mlua::Result<Mesh> {
+        // A fixed output pays per triangle. Copy only referenced attributes,
+        // never the source's potentially large unused slabs.
+        fn copy<T: Copy>(
+            src: &Slab<T>, dst: &mut Slab<T>, ids: &mut HashMap<u64, u64>, attrs: &[u64], corners: [usize; 3],
+        ) -> Vec<u64> {
+            corners.into_iter().filter_map(|i| {
+                let key = *attrs.get(i)?;
+                let value = *src.get(key)?;
+                Some(*ids.entry(key).or_insert_with(|| dst.add(value)))
+            }).collect()
+        }
+        let mut result = Mesh { fixed: true, fixed_in_edit: true, ..Default::default() };
+        let (mut normals, mut uvs, mut colors) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let mut by_position = HashMap::new();
+        for (_, face, corners) in self.tris() {
+            let mut ids = Vec::with_capacity(3);
+            for i in corners {
+                let p = self.pos(face.v[i]).ok_or_else(|| rt_err("Failed to create EditableMesh from deformed mesh"))?;
+                ids.push(*by_position.entry(p.to_array().map(f32::to_bits)).or_insert_with(|| result.add_vertex(p)));
+            }
+            let n = copy(&self.normals, &mut result.normals, &mut normals, &face.n, corners);
+            let uv = copy(&self.uvs, &mut result.uvs, &mut uvs, &face.uv, corners);
+            let c = copy(&self.colors, &mut result.colors, &mut colors, &face.c, corners);
+            result.faces.add(Face { v: ids, n, uv, c });
+        }
+        Ok(result)
+    }
+
+    /// Only for unpublished snapshots. No renderer or cage edits to queue.
+    pub(super) fn set_wrap_positions(&mut self, points: &[Vec3], offset: Vec3) {
+        for (&slot, &p) in self.verts.order.iter().zip(points) {
+            if let Some(v) = &mut self.verts.items[slot as usize] {
+                v.p = p + offset;
+            }
+        }
+    }
+
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
         let mut it = self.verts.iter().map(|(_, v)| v.p);
         let first = it.next()?;
@@ -1413,7 +1458,7 @@ fn batch_type_error(index: i32, expected: &str, v: &Value) -> mlua::Error {
 
 fn luau_int64_arg(v: &Value, arg_pos: usize, method: Option<&str>) -> mlua::Result<i64> {
     match v {
-        Value::Integer(n) => Ok(*n),
+        Value::Integer(n) => Ok(i64::from(*n)),
         Value::Number(n) => Ok(n.round() as i64),
         other => {
             let to = match method {
@@ -1614,7 +1659,7 @@ impl Mesh {
         Ok(())
     }
 
-    fn closest_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, Vec3) {
+    pub(super) fn closest_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, Vec3) {
         // Ericson, Real-Time Collision Detection 5.1.5, with barycentrics.
         let ab = b - a;
         let ac = c - a;
@@ -1738,28 +1783,28 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
     let id1 = idv(&a1);
     let r = match name {
         "AddVertex" => {
-            check_fixed(m)?;
+            check_fixed(lua, m)?;
             let p = v3(&a1).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
             one(Value::Number(m.add_vertex(p) as f64))
         }
         "AddNormal" => {
-            check_fixed(m)?;
+            check_fixed(lua, m)?;
             let n = v3(&a1);
             one(Value::Number(m.add_normal(n) as f64))
         }
         "AddUV" => {
-            check_fixed(m)?;
+            check_fixed(lua, m)?;
             let p = v2(&a1).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
             one(Value::Number(m.add_uv(p) as f64))
         }
         "AddColor" => {
-            check_fixed(m)?;
+            check_fixed(lua, m)?;
             let c = ud::<LColor3>(&a1).map(|c| c.0).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
             let a = num(&a2).ok_or_else(|| rt_err("Argument 2 missing or nil"))? as f32;
             one(Value::Number(m.add_color(c, a) as f64))
         }
         "AddTriangle" => {
-            check_fixed(m)?;
+            check_fixed(lua, m)?;
             let vs = [loose_id(&a1) as i64, loose_id(&a2) as i64, loose_id(&a3) as i64];
             let mut ok = Vec::with_capacity(3);
             for v in vs {
@@ -1769,7 +1814,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "AddFace" => {
             // Adapted from `roblox-engine-emulator` `src/meshes.rs` AddFace.
-            check_fixed(m)?;
+            check_fixed(lua, m)?;
             if matches!(a1, Value::Table(_)) {
                 return Err(rt_err(
                     "AddFace takes vertex IDs as separate arguments, e.g. AddFace(v0, v1, v2).",
@@ -1792,7 +1837,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(Value::Number(m.add_face(&ok)? as f64))
         }
         "RemoveFace" => {
-            check_fixed(m)?;
+            check_fixed(lua, m)?;
             if !matches!(parse(id1), Some((K_FACE, _, _))) {
                 return Err(want(id1, K_FACE));
             }
@@ -1804,7 +1849,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "BatchRemove" => {
-            check_fixed(m)?;
+            check_fixed(lua, m)?;
             if args.len() != 2 {
                 return Err(rt_err("BatchRemove: expects 1 argument (faceIds)"));
             }
@@ -1830,7 +1875,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "RemoveUnused" => {
-            check_fixed(m)?;
+            check_fixed(lua, m)?;
             let mut used: HashSet<u64> = HashSet::new();
             for (_, f) in m.faces.iter() {
                 used.extend(f.v.iter().chain(&f.n).chain(&f.uv).chain(&f.c));
@@ -1863,7 +1908,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(list(lua, removed)?)
         }
         "Clear" => {
-            check_fixed(m)?;
+            check_fixed(lua, m)?;
             let (n, gen, fixed, live) = (m.n, m.gen, m.fixed, m.live);
             *m = Mesh { n, gen, fixed, live, ..Default::default() };
             none()
@@ -2115,7 +2160,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(list(lua, m.verts.iter().filter(|(_, v)| v.p.distance_squared(c) <= reach).map(|(i, _)| i))?)
         }
         "BatchAdd" => {
-            check_fixed(m)?;
+            check_fixed(lua, m)?;
             if args.len() < 3 {
                 return Err(rt_err("BatchAdd: expects at least 2 arguments (attr, data)"));
             }
@@ -2675,7 +2720,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         "IdDebugString" => {
             let id: i64 = match &a1 {
                 Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
-                Value::Integer(n) => *n,
+                Value::Integer(n) => i64::from(*n),
                 Value::Number(n) => n.round() as i64,
                 Value::String(s) => s
                     .to_str()
@@ -2789,6 +2834,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         // ---------------------------------------------------------- bones
         "AddBone" => {
+            check_fixed(lua, m)?;
             let t = match &a1 {
                 Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
                 Value::Table(t) => t.clone(),
@@ -2841,6 +2887,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(Value::Number(m.bones.add(Bone { name, cf: cframe, parent, virt }) as f64))
         }
         "RemoveBone" => {
+            check_fixed(lua, m)?;
             let b = m.check(id1, K_BONE)?;
             m.bones.remove(b);
             for s in m.bones.order.clone() {
@@ -2983,9 +3030,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             pose_out(lua, &pose)
         }
         "SetFacsPose" => {
-            if m.fixed {
-                return Err(rt_err("EditableMesh is fixed-size, adding or removing elements is not allowed in-experience"));
-            }
+            check_fixed(lua, m)?;
             let a = facs_arg(&a1)?;
             let pose = pose_in(m, &a2, &a3)?;
             if pose.is_empty() {
@@ -2996,9 +3041,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             none()
         }
         "SetFacsBonePose" => {
-            if m.fixed {
-                return Err(rt_err("EditableMesh is fixed-size, adding or removing elements is not allowed in-experience"));
-            }
+            check_fixed(lua, m)?;
             let a = facs_arg(&a1)?;
             let b = m.check(idv(&a2), K_BONE)?;
             m.check_virtual(b)?;
@@ -3049,9 +3092,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             pose_out(lua, &pose)
         }
         "SetFacsCorrectivePose" => {
-            if m.fixed {
-                return Err(rt_err("EditableMesh is fixed-size, adding or removing elements is not allowed in-experience"));
-            }
+            check_fixed(lua, m)?;
             let acts = corrective_key(&a1)?;
             let pose = pose_in(m, &a2, &a3)?;
             if pose.is_empty() {

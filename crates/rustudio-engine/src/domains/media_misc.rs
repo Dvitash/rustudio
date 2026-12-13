@@ -11,9 +11,9 @@
 //!   others raises Studio's error; GetChatGroupsAsync is disabled.
 //! - Video: VideoPlayer / VideoFrame load the WebM (session download),
 //!   read its duration and frame size from the container, and keep time
-//!   (TimePosition, DidEnd / Ended, DidLoop) and their events. Frames are
-//!   not decoded (no VP8/VP9 decoder in rustudio), so VideoSampler can't be
-//!   made and VideoDisplay shows nothing.
+//!   (TimePosition, DidEnd / Ended, DidLoop) and their events. media_video
+//!   decodes VP8/VP9 frames and Opus. VideoFrame plays directly to the
+//!   local device while VideoPlayer routes its soundtrack through wires.
 //! - VideoCaptureService mocks and VideoDeviceInput are InternalTest /
 //!   RobloxScript only in Studio: the same capability errors.
 
@@ -104,6 +104,9 @@ struct VideoState {
     track: Option<Arc<Track>>,
     stream: Option<Stream>,
     pos: f64,
+    /// Next sample to enqueue for a standalone VideoFrame. The device
+    /// requests uneven blocks, often ahead of the picture's position.
+    next_sample: Option<usize>,
     playing: bool,
     tried: bool,
 }
@@ -345,7 +348,14 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         ("VideoPlayer" | "VideoFrame", "TimePosition") => {
             if let Some(n) = crate::ltypes::num(value) {
-                misc(lua)?.misc.videos.entry(r).or_default().pos = n.max(0.0);
+                let id = content_of(lua, r, class)?;
+                let mut m = misc(lua)?;
+                let v = m.misc.videos.entry(r).or_default();
+                if v.content != id {
+                    *v = VideoState { content: id, ..Default::default() };
+                }
+                v.pos = n.max(0.0);
+                v.next_sample = None;
             }
             Ok(false)
         }
@@ -561,6 +571,12 @@ fn video_call(lua: &Lua, r: Ref, class: &str, name: &str) -> mlua::Result<MultiV
                 let mut m = misc(lua)?;
                 let v = m.misc.videos.entry(r).or_default();
                 let c = v.playing != on;
+                if c {
+                    v.next_sample = None;
+                    if on && v.info.is_some_and(|info| v.pos >= info.len) {
+                        v.pos = 0.0;
+                    }
+                }
                 v.playing = on;
                 c
             };
@@ -575,26 +591,158 @@ fn video_call(lua: &Lua, r: Ref, class: &str, name: &str) -> mlua::Result<MultiV
     }
 }
 
-pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+/// Synchronize playback before asking the device for this block's length.
+pub fn prepare_videos(lua: &Lua) -> mlua::Result<bool> {
     // VideoFrames playing from the file or by replication (no script call).
-    let nodes = misc(lua)?.nodes.clone();
-    for (r, c) in nodes.iter() {
-        if c != "VideoFrame" {
-            continue;
-        }
-        let want = pb(world(lua)?.d(), *r, "Playing", false);
-        let (have, failed) = {
-            let m = misc(lua)?;
+    let lists = misc(lua)?.lists.clone();
+    for r in &lists.video_frames {
+        let (want, have, failed) = {
+            let w = world(lua)?;
+            let d = w.d();
+            let Some(i) = d.dom.get_by_ref(*r) else { continue };
+            let mut m = misc(lua)?;
+            // Compare the borrowed URI so an unchanged frame never allocates
+            // content strings on the mixer path.
+            let uri = |key| match i.properties.get(&key) {
+                Some(Variant::Content(c)) => c.as_uri().unwrap_or(""),
+                Some(Variant::ContentId(c)) => c.as_str(),
+                Some(Variant::String(s)) => s.as_str(),
+                _ => "",
+            };
+            let mut id = uri(rustudio_core::ukey!("VideoContent"));
+            if id.is_empty() {
+                id = uri(rustudio_core::ukey!("Video"));
+            }
+            if m.misc.videos.get(r).is_some_and(|v| v.content != id) {
+                m.misc.videos.remove(r);
+                vid::set_surface(*r, None);
+            }
             let v = m.misc.videos.get(r);
-            (v.is_some_and(|v| v.playing), v.is_some_and(|v| v.info.is_none() && v.tried))
+            (pb(d, *r, "Playing", false), v.is_some_and(|v| v.playing), v.is_some_and(|v| v.info.is_none() && v.tried))
         };
         if want != have && !(want && failed) {
-            video_call(lua, *r, c, if want { "Play" } else { "Pause" })?;
+            video_call(lua, *r, "VideoFrame", if want { "Play" } else { "Pause" })?;
             if want {
                 misc(lua)?.misc.videos.entry(*r).or_default().tried = true;
             }
         }
     }
+    let m = misc(lua)?;
+    if m.misc.videos.is_empty() {
+        return Ok(false);
+    }
+    let w = world(lua)?;
+    Ok((w.side == Side::Client || !w.has_peer) && m.misc.videos.iter().any(|(&r, v)| {
+        v.playing && v.track.as_ref().is_some_and(|t| t.audio.is_some())
+            && w.d().class_of(r).as_deref() == Some("VideoFrame") && super::in_dm(w.d(), r)
+    }))
+}
+
+/// Studio only spatializes a SurfaceGuiBase whose direct parent is a part
+///. A ScreenGui or a SurfaceGui using only Adornee stays stereo.
+fn frame_gains(w: &World, r: Ref) -> (f32, f32) {
+    use rustudio_core::doc::{is_a, xform_of};
+    use super::{pe, pf, pref};
+    let d = w.d();
+    let vol = pf(d, r, "Volume", 1.0).clamp(0.0, 10.0);
+    if !vol.is_finite() || vol == 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut cur = r;
+    while let Some(i) = d.dom.get_by_ref(cur) {
+        cur = i.parent();
+        if !is_a(&i.class, "SurfaceGuiBase") {
+            continue;
+        }
+        if !d.class_of(cur).is_some_and(|c| is_a(&c, "BasePart")) {
+            break;
+        }
+        let Some(part) = xform_of(d, cur) else { break };
+        let camera = d.workspace().and_then(|ws| pref(d, ws, "CurrentCamera").or_else(|| d.find_child(ws, "Camera")))
+            .and_then(|camera| xform_of(d, camera));
+        let (mut pos, mut right) = camera.map_or((glam::Vec3::ZERO, glam::Vec3::X), |c| (c.pos, c.rot.x_axis));
+        if let Some((mode, cf, target)) = w.input.sound_listener {
+            if let Some(listener) = cf.or_else(|| target.and_then(|t| xform_of(d, t))) {
+                pos = listener.pos;
+                if mode != 2 {
+                    right = listener.rot.x_axis;
+                }
+            }
+        }
+        let delta = part.pos - pos;
+        let distance = delta.length();
+        let scale = d.find_child(d.dom.root_ref(), "SoundService").map_or(1.0, |s| pf(d, s, "RolloffScale", 1.0));
+        let gain = vol * crate::audio_dsp::rolloff(
+            pe(d, r, "RollOffMode", 0), distance, pf(d, r, "RollOffMinDistance", 1.0),
+            pf(d, r, "RollOffMaxDistance", 10000.0), scale,
+        );
+        let (left, right) = super::dsp::pan(delta.dot(right), distance);
+        return (gain * left, gain * right);
+    }
+    (vol, vol)
+}
+
+/// Add the standalone tracks directly to the device block after graph routing.
+/// Opus and the mixer both run at 48 kHz. No decoder, resampler, or temporary
+/// per-video buffer is needed here, even across an in-block loop boundary.
+pub fn mix_video_frames(lua: &Lua, drop: usize, stereo: &mut [f32]) -> mlua::Result<()> {
+    let w = world(lua)?;
+    if w.side != Side::Client && w.has_peer {
+        return Ok(());
+    }
+    let d = w.d();
+    let mut m = misc(lua)?;
+    for (&r, v) in &mut m.misc.videos {
+        if !v.playing || d.class_of(r).as_deref() != Some("VideoFrame") || !super::in_dm(d, r) {
+            continue;
+        }
+        let Some(track) = v.track.as_ref() else { continue };
+        let Some(pcm) = &track.audio else { continue };
+        let Some(left) = pcm.chans.first() else { continue };
+        let right = pcm.chans.get(1).unwrap_or(left);
+        let period = (track.len * pcm.rate as f64).round() as usize;
+        if period == 0 {
+            continue;
+        }
+        let looped = pb(d, r, "Looped", false);
+        let now = (v.pos * pcm.rate as f64).round() as usize;
+        // A newly started track owes no samples from a previous device
+        // underrun. Otherwise skip exactly the silence already played.
+        let mut at = v.next_sample.map_or(now, |s| s.saturating_add(drop));
+        let mut skew = at.abs_diff(now);
+        if looped {
+            at %= period;
+            skew %= period;
+            skew = skew.min(period - skew);
+        }
+        // Keep contiguous reads across ordinary frame jitter. Recover from
+        // a clock discontinuity larger than an entire mixer step.
+        if skew > super::MAX_STEP_FRAMES {
+            at = if looped { now % period } else { now };
+        }
+        let (l, r_gain) = frame_gains(&w, r);
+        let mut dst = &mut *stereo;
+        while dst.len() >= 2 && at < period {
+            let n = (dst.len() / 2).min(period - at);
+            let available = left.len().min(right.len()).saturating_sub(at).min(n);
+            if l != 0.0 || r_gain != 0.0 {
+                for (i, pair) in dst[..available * 2].chunks_exact_mut(2).enumerate() {
+                    pair[0] += left[at + i] * l;
+                    pair[1] += right[at + i] * r_gain;
+                }
+            }
+            dst = &mut dst[n * 2..];
+            at += n;
+            if looped && at == period {
+                at = 0;
+            }
+        }
+        v.next_sample = Some(at);
+    }
+    Ok(())
+}
+
+pub fn advance_videos(lua: &Lua, dt: f64) -> mlua::Result<()> {
     let refs: Vec<Ref> = misc(lua)?.misc.videos.keys().copied().collect();
     for r in refs {
         let (class, looped, speed) = {
@@ -684,5 +832,138 @@ fn show_frames(lua: &Lua) -> mlua::Result<()> {
         vid::set_surface(d, src.and_then(|s| keys.get(&s).copied()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::Pcm;
+    use rustudio_core::doc::Document;
+
+    fn client() -> Runtime {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        w.has_peer = true;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt
+    }
+
+    // A four-sample clip with known channel values, independent of libopus,
+    // audio hardware or the wall clock. Exercise the public playback methods.
+    fn frame(lua: &Lua, name: &str, chans: Vec<Vec<f32>>) {
+        let v: Value = lua.load(format!("{name} = Instance.new('VideoFrame', workspace) return {name}")).eval().unwrap();
+        let r = opt_inst(&v).unwrap();
+        let len = 4.0 / 48000.0;
+        let track = Track {
+            audio: Some(Arc::new(Pcm { rate: 48000, chans })),
+            bytes: Arc::new(Vec::new()), codec: vid::Codec::Other, w: 1, h: 1, len, packets: Vec::new(),
+        };
+        misc(lua).unwrap().misc.videos.insert(r, VideoState {
+            info: Some(VideoInfo { len, w: 1.0, h: 1.0 }), track: Some(Arc::new(track)), ..Default::default()
+        });
+        lua.load(format!("{name}:Play()")).exec().unwrap();
+    }
+
+    fn block(lua: &Lua, n: usize) -> Vec<f32> {
+        let mut samples = vec![0.0; n * 2];
+        mix_video_frames(lua, 0, &mut samples).unwrap();
+        samples
+    }
+
+    #[test]
+    fn video_frame_volume_pause_seek_loop_and_end() {
+        let rt = client();
+        let lua = &rt.lua;
+        let run = |s: &str| lua.load(s).exec().unwrap();
+        frame(lua, "v", vec![vec![1.0, 2.0, 3.0, 4.0], vec![-1.0, -2.0, -3.0, -4.0]]);
+        assert!(prepare_videos(lua).unwrap());
+        run(r#"
+            assert(v.Volume == 1, v.Volume)
+            v.Volume = -1 assert(v.Volume == 0)
+            v.Volume = 20 assert(v.Volume == 10)
+            v.Volume = 0/0 assert(v.Volume == 10)
+            v.Volume = .5
+            loops, ends = 0, 0
+            v.DidLoop:Connect(function() loops += 1 end)
+            v.Ended:Connect(function() ends += 1 end)
+        "#);
+        assert_eq!(block(lua, 1), [0.5, -0.5]);
+        assert_eq!(block(lua, 1), [1.0, -1.0]);
+        advance_videos(lua, 2.0 / 48000.0).unwrap();
+        run("v:Pause()");
+        assert!(!prepare_videos(lua).unwrap());
+        assert_eq!(block(lua, 1), [0.0, 0.0]);
+        advance_videos(lua, 1.0).unwrap();
+        run("v.Playing = true v.Volume = 1");
+        assert_eq!(block(lua, 1), [3.0, -3.0]);
+        run("v.TimePosition = 1/48000 v.Looped = true");
+        assert_eq!(block(lua, 5), [2.0,-2.0,3.0,-3.0,4.0,-4.0,1.0,-1.0,2.0,-2.0]);
+        advance_videos(lua, 5.0 / 48000.0).unwrap();
+        rt.dispatch();
+        run("assert(loops == 1 and v.Playing) v.Looped = false");
+        assert_eq!(block(lua, 3), [3.0, -3.0, 4.0, -4.0, 0.0, 0.0]);
+        advance_videos(lua, 3.0 / 48000.0).unwrap();
+        rt.dispatch();
+        run("assert(ends == 1 and not v.Playing)");
+        assert!(!prepare_videos(lua).unwrap());
+    }
+
+    #[test]
+    fn video_frame_mix_is_additive_local_and_spatial_only_on_a_part() {
+        let rt = client();
+        let lua = &rt.lua;
+        frame(lua, "v", vec![vec![0.25; 4]]);
+        frame(lua, "other", vec![vec![0.5; 4]]);
+        let mut mixed = [0.125; 2];
+        mix_video_frames(lua, 0, &mut mixed).unwrap();
+        assert_eq!(mixed, [0.875; 2]);
+        lua.load(r#"
+            other.Parent = nil
+            part = Instance.new("Part", workspace)
+            part.Position = Vector3.new(20, 0, 0)
+            gui = Instance.new("SurfaceGui", part)
+            v.Parent = Instance.new("Frame", gui)
+            v.RollOffMaxDistance = 10
+            game:GetService("SoundService"):SetListener(Enum.ListenerType.CFrame, CFrame.identity)
+        "#).exec().unwrap();
+        assert_eq!(block(lua, 1), [0.0; 2]);
+        lua.load("part.Position = Vector3.new(8, 0, 0) v.RollOffMinDistance = 8").exec().unwrap();
+        let pan = block(lua, 1);
+        assert!(pan[0].abs() < 1e-6 && (pan[1] - 0.25).abs() < 1e-6, "{pan:?}");
+        lua.load("gui.Parent = workspace gui.Adornee = part").exec().unwrap();
+        assert_eq!(block(lua, 1), [0.25; 2]);
+        world(lua).unwrap().side = Side::Server;
+        lua.load("v.TimePosition = 0").exec().unwrap();
+        assert!(!prepare_videos(lua).unwrap());
+        assert_eq!(block(lua, 1), [0.0; 2]);
+    }
+
+    #[test]
+    fn video_frame_opus_fixture_without_wires() {
+        // Same optional local VP9/Opus test clip as media_video.rs.
+        let path = rustudio_core::paths::data().join("rustudio/assets/8000000000099010.webm");
+        let Ok(bytes) = std::fs::read(path) else { return };
+        if vid::demux(Arc::new(bytes.clone())).is_none_or(|t| t.audio.is_none()) {
+            return;
+        }
+        let rt = client();
+        let id = "rbxtemp://rustudio/video-frame-opus-fixture";
+        rustudio_core::assets::register_generated(id, bytes);
+        let result = rt.lua.load(format!(r#"
+            v = Instance.new("VideoFrame", workspace)
+            v.Video = "{id}"
+            v.TimePosition = 1
+            v:Play()
+            assert(v.IsLoaded and v.Playing and v.TimePosition == 1)
+        "#)).exec();
+        rustudio_core::assets::unregister_generated(id);
+        result.unwrap();
+        assert!(prepare_videos(&rt.lua).unwrap());
+        let samples = block(&rt.lua, 4800);
+        let rms = (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt();
+        assert!((0.08..0.10).contains(&rms), "{rms}");
+    }
 }
 

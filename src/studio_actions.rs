@@ -116,6 +116,9 @@ impl Editor {
         let open = |n: &str| Some(self.ui.panels_open.contains(n));
         match a {
             "new" | "open" | "open_roblox" | "open_folder" | "close_place" => (edit, None),
+            #[cfg(not(target_arch = "wasm32"))]
+            "version_history" => (edit && (self.live_team_create_place().is_some()
+                || self.game.doc.cloud.as_ref().is_some_and(|o| o.place_id != 0)), None),
             "import_model" => (true, None),
             "export_obj" | "export_gltf" | "export_bundle" => (edit && sel, None),
             "import_3d" => {
@@ -538,6 +541,15 @@ impl Editor {
             "open_folder" => self.request(PendingAction::OpenFolder),
             "export_project" => self.open_export_dialog(),
             "project_settings" => self.open_settings_dialog(),
+            #[cfg(not(target_arch = "wasm32"))]
+            "version_history" => {
+                if let Some(place) = self.live_team_create_place()
+                    .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.place_id))
+                    .filter(|&p| p != 0)
+                {
+                    self.show_version_history(place, self.game.doc.title.clone());
+                }
+            }
             "open_roblox" => {
                 self.cloud.open = true;
                 let client = self.game.account.shared_client();

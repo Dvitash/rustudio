@@ -6,7 +6,7 @@ use rbx_dom_weak::{
     types::{Ref, Variant},
     AHashMap, Instance, PropMap, Ustr,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustudio_core::doc::{Document, Mark, Marks, Reader};
 
 use crate::{camera::Camera, effects::SnapshotRequests};
@@ -15,7 +15,7 @@ use crate::{camera::Camera, effects::SnapshotRequests};
 struct CaptureScratch {
     tree_roots: FxHashSet<Ref>,
     prop_keys: FxHashSet<(Ref, Ustr)>,
-    copy_map: FxHashSet<Ref>,
+    first_map_key: FxHashMap<Ref, Ustr>,
     pending: Vec<Ref>,
     visited: FxHashSet<Ref>,
 }
@@ -31,9 +31,9 @@ impl CaptureScratch {
         if self.prop_keys.capacity() > MAX_CAP {
             self.prop_keys.shrink_to(MAX_CAP);
         }
-        self.copy_map.clear();
-        if self.copy_map.capacity() > MAX_CAP {
-            self.copy_map.shrink_to(MAX_CAP);
+        self.first_map_key.clear();
+        if self.first_map_key.capacity() > MAX_CAP {
+            self.first_map_key.shrink_to(MAX_CAP);
         }
         self.pending.clear();
         if self.pending.capacity() > MAX_CAP {
@@ -228,7 +228,7 @@ impl Delta {
         let CaptureScratch {
             tree_roots,
             prop_keys,
-            copy_map,
+            first_map_key,
             pending,
             visited,
         } = scratch;
@@ -252,8 +252,11 @@ impl Delta {
                 }
                 Mark::Prop(r, key) if prop_keys.insert((r, key)) => {
                     delta.marks.push(mark);
-                    if !matches!(key.as_str(), "CFrame" | "Transform" | "Name") {
-                        copy_map.insert(r);
+                    // These frequent independent writes can travel as values.
+                    // Name lives outside the map. Other setters may also change
+                    // XML aliases or Content twins without marking them.
+                    if !matches!(key.as_str(), "CFrame" | "Transform" | "Brightness" | "Name") {
+                        first_map_key.entry(r).or_insert(key);
                     }
                 }
                 _ => {}
@@ -282,13 +285,17 @@ impl Delta {
                 delta
                     .properties
                     .push(PropertyEdit::Name(r, node.name.clone()));
-            } else if copy_map.remove(&r) {
-                // Script setters can update XML aliases or Content twins
-                // while journaling only the public property name.
+            } else if let Some(&first) = first_map_key.get(&r) {
+                // The map covers all writes to this instance in either order.
+                // Keep every journal mark, but never reapply a value to the
+                // shared map and trigger a copy-on-write allocation.
+                if first != key {
+                    continue;
+                }
                 delta
                     .properties
                     .push(PropertyEdit::Map(r, node.properties.clone()));
-            } else if matches!(key.as_str(), "CFrame" | "Transform") {
+            } else {
                 delta.properties.push(PropertyEdit::Value(
                     r,
                     key,
@@ -354,6 +361,60 @@ mod tests {
 
     use super::*;
     use crate::scene::Scene;
+
+    #[test]
+    fn brightness_only_sends_the_last_value_or_removal() {
+        let mut live = Document::empty();
+        let light = live.insert(live.dom.root_ref(), InstanceBuilder::new("PointLight"));
+        let key = ustr("Brightness");
+        let mark = Mark::Prop(light, key);
+        let mut scratch = CaptureScratch::default();
+        live.set_prop_live(light, key, Variant::Float32(2.0));
+        live.set_prop_live(light, key, Variant::Float32(0.0));
+        let delta = Delta::capture(&live, vec![mark, mark], &mut scratch);
+        assert_eq!(delta.marks, [mark]);
+        assert!(matches!(
+            delta.properties.as_slice(),
+            [PropertyEdit::Value(r, k, Some(Variant::Float32(0.0)))] if *r == light && *k == key
+        ));
+
+        live.dom
+            .get_by_ref_mut(light)
+            .unwrap()
+            .properties
+            .remove(&key);
+        let delta = Delta::capture(&live, vec![mark], &mut scratch);
+        assert!(matches!(
+            delta.properties.as_slice(),
+            [PropertyEdit::Value(r, k, None)] if *r == light && *k == key
+        ));
+    }
+
+    #[test]
+    fn mixed_light_writes_send_one_map_and_keep_all_marks_in_either_order() {
+        let mut live = Document::empty();
+        let light = live.insert(live.dom.root_ref(), InstanceBuilder::new("PointLight"));
+        let brightness = ustr("Brightness");
+        let range = ustr("Range");
+        live.set_prop_live(light, brightness, Variant::Float32(2.5));
+        live.set_prop_live(light, range, Variant::Float32(16.0));
+        live.rename(light, "Lamp");
+        let mut scratch = CaptureScratch::default();
+        for keys in [[brightness, range], [range, brightness]] {
+            let [a, b] = keys.map(|key| Mark::Prop(light, key));
+            let name = Mark::Prop(light, ustr("Name"));
+            let delta = Delta::capture(&live, vec![a, b, name], &mut scratch);
+            assert_eq!(delta.marks, [a, b, name]);
+            let [PropertyEdit::Map(r, props), PropertyEdit::Name(n, label)] =
+                delta.properties.as_slice()
+            else {
+                panic!("expected one property map and a separate name edit");
+            };
+            assert_eq!((*r, *n, label.as_str()), (light, light, "Lamp"));
+            assert_eq!(props.get(&brightness), Some(&Variant::Float32(2.5)));
+            assert_eq!(props.get(&range), Some(&Variant::Float32(16.0)));
+        }
+    }
 
     #[test]
     fn publishes_camera_and_coalesced_draw_changes_without_live_access() {

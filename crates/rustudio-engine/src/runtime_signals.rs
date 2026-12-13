@@ -339,7 +339,8 @@ fn has_handlers(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), seq: u64) -> bool {
     signals(lua).is_ok_and(|s| {
         s.conns.get(key).is_some_and(|v| !v.is_empty())
             || s.waiters.get(key).is_some_and(|v| !v.is_empty())
-            || s.retired.get(key)
+            || !s.retired.is_empty()
+                && s.retired.get(key)
                     .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty())
     })
 }
@@ -382,14 +383,8 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
             c.once && c.id <= seq && ((c.ident >= super::security::CORE) == core_only)
         });
         let waiters = if !core_only {
-            let all = s.waiters.remove(&key).unwrap_or_default();
-            let (now, later): (Vec<(u64, Thread)>, Vec<(u64, Thread)>) =
-                all.into_iter().partition(|(id, _)| *id <= seq);
-            if !later.is_empty() {
-                s.waiters.insert(key.clone(), later);
-            } else {
-                removed |= !now.is_empty();
-            }
+            let now = s.take_waiters(&key, seq);
+            removed |= !now.is_empty() && !s.waiters.contains_key(&key);
             now.into_iter().map(|(_, t)| t).collect::<Vec<Thread>>()
         } else {
             Vec::new()
@@ -889,7 +884,8 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
     let plan = match unsafe {
         lua.with_fast_slot_mut::<SLOT_SIGNALS, Signals, _>(|s| {
             let has_waiters = !s.waiters.is_empty() && s.waiters.get(key).is_some_and(|w| !w.is_empty());
-            let has_retired = !s.retired.is_empty() && s.retired.get(key)
+            let has_retired = !s.retired.is_empty()
+                && s.retired.get(key)
                     .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty());
             if has_sent || has_waiters || has_retired || in_actor {
                 FastPlan::Fallback
@@ -1205,17 +1201,9 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                 }
             }
         }
-        let all = s.waiters.remove(key).unwrap_or_default();
-        let (now, later): (Vec<(u64, Thread)>, Vec<(u64, Thread)>) =
-            all.into_iter().partition(|(id, _)| *id <= seq);
-        let mut removed = false;
-        if !later.is_empty() {
-            s.waiters.insert(*key, later);
-        } else {
-            removed |= !now.is_empty();
-        }
+        let now = s.take_waiters(key, seq);
+        let removed = !now.is_empty() && !s.waiters.contains_key(key);
         for (id, th) in now {
-            s.waiter_threads.remove(&(th.to_pointer() as usize));
             targets.push(Target::Waiter { id, th });
         }
         (targets, removed)
@@ -1427,6 +1415,83 @@ mod tests {
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "SYNC"), "changed5,prop,a,b,bind1,bind2,inner,c");
         assert_eq!(line(&out, "LATER"), "changed5,prop,a,b,bind1,bind2,inner,c,descP,childP");
+    }
+
+    #[test]
+    fn destroy_only_wakes_waiters_for_fires_from_before_disconnection() {
+        let src = r#"
+            local f = Instance.new("Folder", workspace)
+            local e = Instance.new("BindableEvent", f)
+            local stale, dead, prior, fresh = 0, 0, 0, 0
+            for i = 1, 2 do
+                task.spawn(function()
+                    if e.Event:Wait() == "before" then prior += 1 else stale += 1 end
+                end)
+            end
+            task.spawn(function() f.Destroying:Wait() dead += 1 end)
+            task.spawn(function() f:GetAttributeChangedSignal("X"):Wait() stale += 1 end)
+            local other = Instance.new("BindableEvent", f)
+            task.spawn(function() other.Event:Wait() stale += 1 end)
+            e:Fire("before")
+            f:Destroy()
+            task.spawn(function()
+                if other.Event:Wait() == "after" then fresh += 1 end
+            end)
+            other:Fire("after")
+            e:Fire("after")
+            task.wait()
+            f:SetAttribute("X", true)
+            task.wait()
+            print("COUNTS", prior, stale, dead, fresh)
+        "#;
+        for mode in [1, 2, 3] {
+            let out = run(Some(mode), src);
+            assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+            assert_eq!(line(&out, "COUNTS"), "2 0 1 1");
+        }
+    }
+
+    #[test]
+    fn destroying_unfired_waits_releases_reverse_entries() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local b = Instance.new("BindableEvent")
+            task.spawn(function() b.Event:Wait() end)
+            b:Destroy()
+        "#).exec().unwrap();
+        rt.dispatch();
+        let s = signals(&rt.lua).unwrap();
+        assert!(s.retired.is_empty() && s.waiters.is_empty() && s.waiter_threads.is_empty());
+    }
+
+    #[test]
+    fn destroy_disconnects_now_but_preserves_prior_fires_unless_cancelled() {
+        let src = r#"
+            local parent = Instance.new("Folder", workspace)
+            local part = Instance.new("Part", parent)
+            local seen, root, child, cancelled = 0, 0, 0, 0
+            local a = parent.Destroying:Connect(function() root += 1 end)
+            local b = part.Destroying:Once(function() child += 1 end)
+            local c = part:GetAttributeChangedSignal("X"):Connect(function() seen += 1 end)
+            local d = part.Destroying:Connect(function() cancelled += 1 end)
+            part:SetAttribute("X", 1)
+            parent:Destroy()
+            assert(not a.Connected and not b.Connected and not c.Connected and not d.Connected)
+            d:Disconnect()
+            part:SetAttribute("X", 2)
+            task.wait()
+            part:Destroy()
+            part:SetAttribute("X", 3)
+            task.wait()
+            print("DELIVERED", seen, root, child, cancelled)
+        "#;
+        for mode in [1, 2, 3] {
+            let out = run(Some(mode), src);
+            assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+            assert_eq!(line(&out, "DELIVERED"), if mode == 2 { "1 1 1 0" } else { "1 1 1 1" });
+        }
     }
 
     #[test]

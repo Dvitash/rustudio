@@ -224,6 +224,9 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("PlayEmoteAsync", "Humanoid"),
     ("ApplyAvatarRulesAsync", "Humanoid"),
     ("GetAnimationClipAsync", "AnimationClipProvider"),
+    ("GetKeyframeSequenceAsync", "KeyframeSequenceProvider"),
+    ("GetKeyframeSequence", "KeyframeSequenceProvider"),
+    ("GetKeyframeSequenceById", "KeyframeSequenceProvider"),
     ("GetAnimations", "AnimationClipProvider"),
     ("GetAnimationsAsync", "AnimationClipProvider"),
     ("GetAnimations", "KeyframeSequenceProvider"),
@@ -2311,6 +2314,181 @@ print("anim-pass")
     }
 
     #[test]
+    fn graph_output_samples_its_connected_clip_with_track_local_parameters() {
+        // StepAnimations is a plugin API. Step this rig in Edit so the
+        // automatic RunService step never interleaves with the checks.
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Edit));
+        rt.bind_globals().unwrap();
+        let code = r#"
+local defer = ...
+local model = Instance.new("Model", workspace)
+local animator = Instance.new("Animator", Instance.new("AnimationController", model))
+local root = Instance.new("Part", model); root.Name = "Root"
+local limb = Instance.new("Part", model); limb.Name = "Limb"
+local motor = Instance.new("Motor6D", root); motor.Part0 = root; motor.Part1 = limb
+local provider = game:GetService("AnimationClipProvider")
+local seq = Instance.new("KeyframeSequence"); seq.Loop = false
+for i = 0, 1 do
+    local k = Instance.new("Keyframe", seq); k.Time = i
+    local p = Instance.new("Pose", k); p.Name = "Root"
+    local q = Instance.new("Pose", p); q.Name = "Limb"; q.CFrame = CFrame.new(4 * i, 0, 0)
+end
+local g = Instance.new("AnimationGraphDefinition")
+g.Priority = Enum.AnimationPriority.Movement
+g:SetAttribute("Rate", 1)
+g:SetAttribute("Backwards", false)
+local function add(kind)
+    local node = Instance.new("AnimationNodeDefinition", g)
+    node.NodeType = kind
+    return node
+end
+local unused = add(Enum.AnimationNodeType.ClipNode)
+local output = add(Enum.AnimationNodeType.GraphOutput)
+local source = add(Enum.AnimationNodeType.ClipNode)
+source:SetAttribute("AnimationId", provider:RegisterAnimationClip(seq))
+source:SetAttribute("Speed", "param::Rate")
+source:SetAttribute("Reverse", "param::Backwards")
+local wire = Instance.new("ObjectValue", output); wire.Name = "Pose"; wire.Value = source
+local a = Instance.new("Animation"); a.AnimationId = provider:RegisterAnimationClip(g)
+local t = animator:LoadAnimation(a)
+local other = animator:LoadAnimation(a)
+local defaults = t:GetParameterDefaults()
+assert(defaults.Rate == 1 and defaults.Backwards == false, "missing defaults")
+defaults.Rate = 42
+assert(t:GetParameterDefaults().Rate == 1 and t:GetParameter("Rate") == 1)
+assert(t.Length == 0 and t.Priority == Enum.AnimationPriority.Movement)
+local function step(dt, x)
+    animator:StepAnimations(dt)
+    assert(math.abs(motor.Transform.X - x) < 0.0001, tostring(motor.Transform.X) .. " expected " .. x)
+end
+t:Play(0)
+step(0.25, 1)
+t:SetParameter("Rate", 2)
+t:SetParameter("Rate", "wrong")
+t:SetParameter("Unused", 99)
+assert(t:GetParameter("Rate") == 2 and other:GetParameter("Rate") == 1)
+assert(t:GetParameter("Unused") == nil)
+step(0.25, 3)
+step(0.25, 1)
+t:SetParameter("Backwards", true)
+step(0, 1)
+step(0.0625, 0.5)
+t:Play(0)
+step(0.125, 3)
+t:Stop(0)
+other:Play(0)
+step(0.125, 0.5)
+other:Stop(0)
+-- Both tracks share one pending definition. Each must get its own valid
+-- overrides before the first seek, even while playback speed is zero.
+local early, bad = animator:LoadAnimation(a), animator:LoadAnimation(a)
+for _, track in {early, bad} do defer(track, a.AnimationId) end
+early:SetParameter("Rate", 2)
+early:SetParameter("Unknown", 7)
+bad:SetParameter("Rate", "wrong")
+bad:SetParameter("Backwards", 1)
+assert(early:GetParameterDefaults().Rate == nil and early:GetParameter("Rate") == 2)
+early:Play(0, 1, 0)
+early.TimePosition = 0.25
+step(0, 2)
+assert(early:GetParameter("Unknown") == nil and early:GetParameter("Rate") == 2)
+assert(early:GetParameterDefaults().Rate == 1)
+early.TimePosition = 0.125
+step(0, 1)
+early:Stop(0)
+bad:Play(0, 1, 0)
+bad.TimePosition = 0.25
+step(0, 1)
+assert(bad:GetParameter("Rate") == 1, "bad Rate " .. tostring(bad:GetParameter("Rate")))
+assert(bad:GetParameter("Backwards") == false, "bad Backwards " .. tostring(bad:GetParameter("Backwards")))
+assert(early:GetParameter("Rate") == 2 and other:GetParameter("Rate") == 1)
+bad:Stop(0)
+-- GraphOutput -> SpeedNode -> SpeedNode -> ClipNode.
+local function speed(input, scale)
+    local node = add(Enum.AnimationNodeType.SpeedNode)
+    local pose = Instance.new("ObjectValue", node)
+    pose.Name, pose.Value = "Pose", input
+    if scale ~= nil then node:SetAttribute("Speed", scale) end
+    return node
+end
+g:SetAttribute("Outer", 0.5)
+local inner = speed(source, 2)
+local outer = speed(inner, "param::Outer")
+wire.Value = speed(outer) -- the node default is 1
+local fast = Instance.new("Animation")
+fast.AnimationId = provider:RegisterAnimationClip(g)
+local u = animator:LoadAnimation(fast)
+local v = animator:LoadAnimation(fast)
+u:Play(0)
+step(0.125, 0.5)
+u:SetParameter("Outer", 1)
+step(0.125, 1.5)
+u:SetParameter("Outer", 0)
+step(0.25, 1.5)
+u:SetParameter("Outer", -0.5)
+step(0.125, 1)
+u:SetParameter("Rate", -2)
+step(0.125, 2)
+u:Stop(0)
+v:Play(0)
+step(0.125, 0.5)
+assert(v:GetParameter("Outer") == 0.5)
+v:Stop(0)
+local delayed = animator:LoadAnimation(fast)
+defer(delayed, fast.AnimationId)
+delayed:SetParameter("Outer", 1)
+delayed:Play(0, 1, 0)
+delayed.TimePosition = 0.25
+step(0, 2)
+delayed:Stop(0)
+-- A cycle must never recurse through ObjectValues, or silently pick
+-- the unrelated source clip.
+inner.Pose.Value = outer
+local loop = Instance.new("Animation")
+loop.AnimationId = provider:RegisterAnimationClip(g)
+local broken = animator:LoadAnimation(loop)
+motor.Transform = CFrame.new(7, 0, 0)
+broken:Play(0)
+step(0.25, 7)
+broken:Stop(0)
+wire.Value = source
+source:SetAttribute("Trim", true)
+source:SetAttribute("TrimStart", 0.25)
+source:SetAttribute("TrimEnd", 0.75)
+for mode, expected in {
+    [Enum.AnimationNodePlayMode.Loop] = 1.5,
+    [Enum.AnimationNodePlayMode.PingPong] = 2.5,
+    [Enum.AnimationNodePlayMode.OnceAndHold] = 3,
+    [Enum.AnimationNodePlayMode.OnceAndReset] = 1,
+} do
+    source:SetAttribute("PlayMode", mode)
+    local a = Instance.new("Animation")
+    a.AnimationId = provider:RegisterAnimationClip(g)
+    local track = animator:LoadAnimation(a)
+    track:Play(0)
+    step(0.625, expected)
+    track:Stop(0)
+end
+local cyclic = Instance.new("Animation")
+cyclic.AnimationId = provider:RegisterAnimationClip(g)
+source:SetAttribute("AnimationId", cyclic.AnimationId)
+local cycle = animator:LoadAnimation(cyclic)
+cycle:Play(0)
+animator:StepAnimations(0.25)
+assert(cycle.Length == 0)
+return "graph-pass"
+"#;
+        let chunk = rt.lua.load(code).set_name("=graph_probe").into_function().unwrap();
+        let th = rt.lua.create_thread(chunk).unwrap();
+        crate::runtime::security::set(&th, crate::runtime::security::PLUGIN_IDENT);
+        let defer = rt.lua.create_function(super::anim_tracks::defer_registered_clip).unwrap();
+        let result = th.resume::<String>(defer);
+        let output = rt.leave().output;
+        assert_eq!(result.unwrap(), "graph-pass", "{output:?}");
+    }
+
+    #[test]
     fn curve_animation_from_script_keys_plays() {
         run(r#"
 local model = Instance.new("Model", workspace)
@@ -2407,6 +2585,51 @@ assert(math.abs(motor.Transform.LookVector.X + 1) < 1e-3, tostring(motor.Transfo
 assert(math.abs(bone.Transform.Y - 2) < 1e-3, tostring(bone.Transform))
 print("anim-pass")
 "#, 30);
+    }
+
+    #[test]
+    fn graph_serialized_pin_order_survives_clone_and_edits() {
+        run_with(r#"
+local nd = workspace.Saved
+local function order(node) return table.concat(node:GetOrderedInputPinNames(), ",") end
+assert(order(nd) == "Over,Base,Over", order(nd))
+local names = nd:GetOrderedInputPinNames()
+names[1] = "ignored"
+assert(order(nd) == "Over,Base,Over")
+nd:AddInputPin("Tail")
+local copy = nd:Clone()
+assert(order(copy) == "Over,Base,Over,Tail", order(copy))
+copy:RemoveInputPin("Over")
+assert(order(copy:Clone()) == "Base,Over,Tail")
+copy:SetOrderedInputPinNames({"Additive", "Base"})
+assert(order(copy:Clone()) == "Additive,Base")
+assert(order(nd) == "Over,Base,Over,Tail")
+assert(#workspace.Boundary:GetOrderedInputPinNames() == 128)
+assert(order(workspace.Future) == "" and order(workspace.TooMany) == "")
+assert(order(workspace.LongName) == "A" and order(workspace.Truncated) == "")
+print("anim-pass")
+"#, 1, |d| {
+            let ws = d.workspace().unwrap();
+            let mut add = |name: &str, bytes: Vec<u8>| {
+                d.dom.insert(
+                    ws,
+                    InstanceBuilder::new("AnimationNodeDefinition")
+                        .with_name(name)
+                        .with_property("InputPinData", rbx_dom_weak::types::BinaryString::from(bytes)),
+                );
+            };
+            add("Saved", b"\x01\0\0\0\x03\0\0\0\x04\0\0\0Over\x04\0\0\0Base\x04\0\0\0Over".to_vec());
+            let mut full = vec![1, 0, 0, 0, 128, 0, 0, 0];
+            for _ in 0..128 {
+                full.extend(32u32.to_le_bytes());
+                full.extend([b'x'; 32]);
+            }
+            add("Boundary", full);
+            add("Future", b"\x02\0\0\0\x01\0\0\0\x01\0\0\0X".to_vec());
+            add("TooMany", b"\x01\0\0\0\x81\0\0\0\x01\0\0\0X".to_vec());
+            add("LongName", b"\x01\0\0\0\x02\0\0\0\x01\0\0\0A\x21\0\0\0abcdefghijklmnopqrstuvwxyz1234567".to_vec());
+            add("Truncated", b"\x01\0\0\0\x01\0\0\0\x04\0\0\0X".to_vec());
+        });
     }
 
     #[test]
@@ -3002,7 +3225,9 @@ print("anim-pass")
             }
         }
         let shown_after = crate::runtime::editable::shown_mesh(cage_part);
-        let output = rt.leave().output;
+        // Display snapshots are owned by this World.
+        let world = rt.leave();
+        let output = &world.output;
         assert!(
             output.iter().any(|(_, m)| m.starts_with("anim-pass")),
             "{output:?}"
@@ -3013,5 +3238,174 @@ print("anim-pass")
         let parsed = rustudio_core::mesh::parse(&after_bytes).expect("shown mesh parses");
         let max_x = parsed.positions.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
         assert!((max_x - 2.0).abs() < 0.05, "live cage edit should stretch vertex to x=2.0, got max_x={max_x}");
+    }
+
+    #[test]
+    fn keyframe_sequence_provider_loads_real_clip_not_empty_stub() {
+        use rustudio_core::assets::AssetRef;
+        use rustudio_core::log::Level;
+        use std::time::{Duration, Instant};
+
+        // Both providers can yield while the asset worker decodes the fixture.
+        // Advancing simulated time alone can outrun that worker.
+        fn wait_for_clip(rt: &Runtime, marker: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                rt.step(1.0 / 60.0);
+                let done = rt.world_mut().unwrap().output.iter().any(|(level, msg)| {
+                    *level == Level::Error || msg.starts_with(marker)
+                });
+                if done || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let output = rt.leave().output;
+            assert!(
+                !output.iter().any(|(level, _)| *level == Level::Error),
+                "script failed while waiting for {marker}: {output:?}"
+            );
+            assert!(
+                output.iter().any(|(_, msg)| msg.starts_with(marker)),
+                "timed out waiting for {marker}: {output:?}"
+            );
+        }
+
+        // Build and binary-encode a real KeyframeSequence with 2 keyframes & poses.
+        let mut src = Document::new_place();
+        let root = src.dom.root_ref();
+        let kfs_ref = src.dom.insert(
+            root,
+            InstanceBuilder::new("KeyframeSequence")
+                .with_name("Runni")
+                .with_property("Loop", rbx_dom_weak::types::Variant::Bool(true))
+                .with_property("Priority", rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)))
+                .with_child(
+                    InstanceBuilder::new("Keyframe")
+                        .with_name("Start")
+                        .with_property("Time", rbx_dom_weak::types::Variant::Float32(0.0))
+                        .with_child(
+                            InstanceBuilder::new("Pose")
+                                .with_name("RightUpperArm")
+                                .with_property("Weight", rbx_dom_weak::types::Variant::Float32(1.0))
+                                .with_property(
+                                    "CFrame",
+                                    rbx_dom_weak::types::Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                                        rbx_dom_weak::types::Vector3::new(0.0, 1.5, 0.0),
+                                        rbx_dom_weak::types::Matrix3::identity(),
+                                    )),
+                                ),
+                        ),
+                )
+                .with_child(
+                    InstanceBuilder::new("Keyframe")
+                        .with_name("Peak")
+                        .with_property("Time", rbx_dom_weak::types::Variant::Float32(0.5))
+                        .with_child(
+                            InstanceBuilder::new("Pose")
+                                .with_name("RightUpperArm")
+                                .with_property("Weight", rbx_dom_weak::types::Variant::Float32(1.0))
+                                .with_property(
+                                    "CFrame",
+                                    rbx_dom_weak::types::Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                                        rbx_dom_weak::types::Vector3::new(0.0, 3.0, 0.0),
+                                        rbx_dom_weak::types::Matrix3::identity(),
+                                    )),
+                                ),
+                        ),
+                ),
+        );
+        let bytes = src.encode(&[kfs_ref], false).expect("encode kfs");
+
+        // Parallel test binaries must not remove each other's fixture.
+        let test_asset_id = 9_876_543_210_987 + u64::from(std::process::id());
+        let cache_file = rustudio_core::assets::cache_path(AssetRef {
+            id: test_asset_id,
+            version: None,
+        });
+        if let Some(parent) = cache_file.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&cache_file, &bytes).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(cache_file);
+
+        // 1. Game script: GetKeyframeSequenceAsync loads real clip (and registered clip);
+        //    deprecated PluginSecurity methods are blocked.
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let s = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                format!(
+                    r#"
+local KSP = game:GetService("KeyframeSequenceProvider")
+
+-- Real asset load
+local clip = KSP:GetKeyframeSequenceAsync("rbxassetid://{test_asset_id}")
+assert(clip:IsA("KeyframeSequence"), "expected KeyframeSequence, got " .. clip.ClassName)
+assert(clip.Parent == nil, "returned clip should be parentless")
+assert(clip.Name == "Runni", "name=" .. clip.Name)
+assert(clip.Loop == true, "Loop=" .. tostring(clip.Loop))
+assert(clip.Priority == Enum.AnimationPriority.Action, "Priority=" .. tostring(clip.Priority))
+local kfs = clip:GetKeyframes()
+assert(#kfs == 2, "expected 2 keyframes, got " .. #kfs)
+table.sort(kfs, function(a, b) return a.Time < b.Time end)
+assert(kfs[2].Name == "Peak" and math.abs(kfs[2].Time - 0.5) < 1e-4, "kf2=" .. kfs[2].Name .. "@" .. kfs[2].Time)
+local poses = kfs[2]:GetPoses()
+assert(#poses == 1 and poses[1].Name == "RightUpperArm", "poses=" .. #poses)
+assert(math.abs(poses[1].CFrame.Position.Y - 3.0) < 1e-4, "pose Y=" .. tostring(poses[1].CFrame.Position.Y))
+
+-- Registered clip round-trip
+local regId = KSP:RegisterKeyframeSequence(clip)
+local regClip = KSP:GetKeyframeSequenceAsync(regId)
+assert(regClip == clip, "registered clip must be returned as-is")
+
+-- Invalid id errors rather than returning an empty KeyframeSequence
+local okBad = pcall(function() return KSP:GetKeyframeSequenceAsync("not-a-valid-id") end)
+assert(not okBad, "invalid id must error")
+
+-- PluginSecurity blocks GetKeyframeSequence / GetKeyframeSequenceById in game scripts
+local okLegacy1 = pcall(function() return KSP:GetKeyframeSequence("rbxassetid://{test_asset_id}") end)
+local okLegacy2 = pcall(function() return KSP:GetKeyframeSequenceById({test_asset_id}, false) end)
+assert(not okLegacy1 and not okLegacy2, "PluginSecurity methods must be rejected in game scripts")
+
+print("ksp-game-pass")
+"#
+                ),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        wait_for_clip(&rt, "ksp-game-pass");
+
+        // 2. Plugin security: GetKeyframeSequence and GetKeyframeSequenceById load the real clip.
+        let d2 = Document::new_place();
+        let rt2 = Runtime::new().unwrap();
+        rt2.enter(World::new(d2, RunMode::Edit));
+        rt2.bind_globals().unwrap();
+        let plugin_code = format!(
+            r#"
+local KSP = game:GetService("KeyframeSequenceProvider")
+local c1 = KSP:GetKeyframeSequence("rbxassetid://{test_asset_id}")
+assert(c1:IsA("KeyframeSequence") and #c1:GetKeyframes() == 2, "GetKeyframeSequence failed")
+local c2 = KSP:GetKeyframeSequenceById({test_asset_id}, false)
+assert(c2:IsA("KeyframeSequence") and #c2:GetKeyframes() == 2, "GetKeyframeSequenceById failed")
+print("ksp-plugin-pass")
+"#
+        );
+        let chunk = rt2.lua.load(&plugin_code).set_name("=ksp_plugin").into_function().unwrap();
+        let th = rt2.lua.create_thread(chunk).unwrap();
+        crate::runtime::security::set(&th, crate::runtime::security::PLUGIN_IDENT);
+        th.resume::<mlua::MultiValue>(()).expect("start plugin clip load");
+        wait_for_clip(&rt2, "ksp-plugin-pass");
     }
 }

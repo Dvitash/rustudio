@@ -22,6 +22,8 @@ struct Node {
 }
 
 pub struct MeshBvh {
+    /// Original bounds of a mesh normalized to a unit box.
+    pub extent: Vec3,
     pub tris: Arc<Vec<[Vec3; 3]>>,
     nodes: Vec<Node>,
     order: Vec<u32>,
@@ -75,7 +77,53 @@ impl MeshBvh {
             stack.push(left);
             stack.push(left + 1);
         }
-        MeshBvh { tris, nodes, order }
+        MeshBvh { tris, nodes, order, extent: Vec3::ONE }
+    }
+
+    /// Find the nearest triangle and its barycentric coordinates. The
+    /// callback supplies the caller's closest-point rule. Visit nearer
+    /// child boxes first so large cages prune as soon as a match is found.
+    pub fn nearest_triangle(
+        &self,
+        point: Vec3,
+        closest: impl Fn([Vec3; 3]) -> (Vec3, Vec3),
+    ) -> Option<(usize, Vec3)> {
+        if self.tris.is_empty() {
+            return None;
+        }
+        let distance = |i: u32| {
+            let node = self.nodes[i as usize];
+            point.distance_squared(point.max(node.lo).min(node.hi))
+        };
+        let mut best = (f32::INFINITY, usize::MAX, Vec3::ZERO);
+        // build() splits the u32 triangle range at the median each time.
+        let mut stack = [0u32; 64];
+        let mut count = 1;
+        while count != 0 {
+            count -= 1;
+            let index = stack[count];
+            if distance(index) > best.0 {
+                continue;
+            }
+            let node = self.nodes[index as usize];
+            if node.count == 0 {
+                let (l, r) = (node.first, node.first + 1);
+                let (near, far) = if distance(l) <= distance(r) { (l, r) } else { (r, l) };
+                stack[count] = far;
+                stack[count + 1] = near;
+                count += 2;
+            } else {
+                for &k in &self.order[node.first as usize..(node.first + node.count) as usize] {
+                    let k = k as usize;
+                    let (p, bary) = closest(self.tris[k]);
+                    let d = point.distance_squared(p);
+                    if d.is_finite() && (d, k) < (best.0, best.1) {
+                        best = (d, k, bary);
+                    }
+                }
+            }
+        }
+        (best.1 != usize::MAX).then_some((best.1, best.2))
     }
 
     /// Visits every triangle whose node bounds pass `keep(lo, hi)`;
@@ -222,15 +270,20 @@ pub fn clear_cache() {
     }
 }
 
+/// Lookup only. Never reads an asset or constructs a tree.
+pub fn cached(id: &str) -> Option<Arc<MeshBvh>> {
+    BVH_CACHE.lock().ok()?.as_ref()?.get(id)?.clone()
+}
+
 /// The BVH of a mesh content id (built once, shared).
 pub fn for_mesh(id: &str) -> Option<Arc<MeshBvh>> {
-    if let Some(hit) = BVH_CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
-        return hit.clone();
+    if let Some(hit) = cached(id) {
+        return Some(hit);
     }
-    let tris = crate::assets::mesh_triangles(id);
-    // A mesh still downloading isn't cached as missing.
-    let tris = tris?;
-    let bvh = Some(Arc::new(MeshBvh::build(tris)));
+    let (tris, extent) = crate::assets::mesh_geometry(id)?;
+    let mut tree = MeshBvh::build(tris);
+    tree.extent = extent;
+    let bvh = Some(Arc::new(tree));
     if let Ok(mut g) = BVH_CACHE.lock() {
         let map = g.get_or_insert_with(HashMap::new);
         #[cfg(any(target_os = "ios", target_os = "android"))]

@@ -154,6 +154,22 @@ a `Place` metadata object. Save sends `published: false` and Publish sends
 `published: true`. The editor waits for the upload operation to finish before
 recording the new place version.
 
+### SurfaceAppearance texture packs
+
+Desktop Save to Roblox and Publish prepare the place snapshot in
+`crates/rustudio-core/src/texture_pack/publish.rs`. Studio can preview loose
+image maps even when the game client cannot load the material. The snapshot
+keeps those maps and adds a `TexturePack` asset reference. Existing packs are
+preserved. Changing a map or alpha mode invalidates its pack.
+
+The signed-in session uploads one version 2 XML descriptor per distinct set
+of image IDs and alpha mode. The descriptor uses the SurfaceAppearance
+layout observed in Studio assets. The editor caches successful IDs by creator
+under `texture-packs/` in its asset cache. A failed upload stops the place
+submission. Completed packs remain available for a retry. This step runs on
+the desktop place upload path. Local file saves and server-side Team Create
+publishing use separate paths.
+
 ## Code
 
 | Where | What |

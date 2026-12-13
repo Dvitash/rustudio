@@ -133,7 +133,11 @@ pub fn local_asset_path(id: u64) -> Option<PathBuf> {
 /// stand-ins of another size, and a smaller image drawn in place of a sprite
 /// sheet puts every ImageRect frame in the wrong cell.
 pub fn local_store_path(id: u64) -> Option<PathBuf> {
-    if let Some(dir) = local_assets_dir() {
+    store_entry(local_assets_dir().as_deref(), id)
+}
+
+fn store_entry(dir: Option<&Path>, id: u64) -> Option<PathBuf> {
+    if let Some(dir) = dir {
         for ext in [
             "",
             ".mesh",
@@ -164,17 +168,33 @@ pub fn upload_ledger_path(id: u64) -> Option<PathBuf> {
     let ledger = std::env::var("RUSTUDIO_ASSET_LEDGER")
         .map(PathBuf::from)
         .unwrap_or_else(|_| crate::paths::data().join("rbxasset/ledger.json"));
-    static LEDGER: Mutex<Option<(PathBuf, std::time::SystemTime, HashMap<u64, PathBuf>)>> = Mutex::new(None);
-    path_map(&LEDGER, &ledger, id)
+    static LEDGER: PathMap = Mutex::new(None);
+    path_map(&LEDGER, &ledger)?.get(&id).filter(|p| p.is_file()).cloned()
 }
 
 /// Entry from rustudio's local `asset-sources.json` (`~/.local/share/rustudio/asset-sources.json`).
 pub fn asset_source_path(id: u64) -> Option<PathBuf> {
+    source_map()?.get(&id).filter(|p| p.is_file()).cloned()
+}
+
+// Snapshot the settings and source index once per Asset Manager scan. A
+// cloud-only place can have thousands of distinct IDs.
+pub(crate) fn local_fallbacks() -> impl Fn(u64) -> Option<PathBuf> {
+    let store = local_assets_dir();
+    let map = source_map();
+    move |id| {
+        let path = map.as_ref().and_then(|m| m.get(&id));
+        store_entry(store.as_deref(), id).or_else(|| path.filter(|p| p.is_file()).cloned())
+    }
+}
+
+type PathMap = Mutex<Option<(PathBuf, std::time::SystemTime, Arc<HashMap<u64, PathBuf>>)>>;
+fn source_map() -> Option<Arc<HashMap<u64, PathBuf>>> {
     let sources = std::env::var("RUSTUDIO_ASSET_SOURCES")
         .map(PathBuf::from)
         .unwrap_or_else(|_| crate::paths::data().join("rustudio/asset-sources.json"));
-    static SOURCES: Mutex<Option<(PathBuf, std::time::SystemTime, HashMap<u64, PathBuf>)>> = Mutex::new(None);
-    path_map(&SOURCES, &sources, id)
+    static SOURCES: PathMap = Mutex::new(None);
+    path_map(&SOURCES, &sources)
 }
 
 /// Local-only asset source (`RUSTUDIO_LOCAL_ASSETS` or `asset-sources.json`),
@@ -216,11 +236,7 @@ fn ledger_path(id: u64) -> Option<PathBuf> {
 /// One id → file map from a JSON file, reloaded when the file or path changes.
 /// Takes either the ledger's shape (objects with `assetId` + `path`) or plain
 /// `"id": "path"` pairs. Only files that exist count.
-fn path_map(
-    cache: &Mutex<Option<(PathBuf, std::time::SystemTime, HashMap<u64, PathBuf>)>>,
-    file: &std::path::Path,
-    id: u64,
-) -> Option<PathBuf> {
+fn path_map(cache: &PathMap, file: &Path) -> Option<Arc<HashMap<u64, PathBuf>>> {
     let mtime = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
     let mut guard = cache.lock().ok()?;
     if guard.as_ref().is_none_or(|(p, t, _)| p != file || *t != mtime) {
@@ -243,9 +259,9 @@ fn path_map(
                 }
             }
         }
-        *guard = Some((file.to_path_buf(), mtime, map));
+        *guard = Some((file.to_path_buf(), mtime, Arc::new(map)));
     }
-    guard.as_ref()?.2.get(&id).filter(|p| p.is_file()).cloned()
+    Some(guard.as_ref()?.2.clone())
 }
 
 /// Content made while the program runs (meshes and textures from imported
@@ -401,6 +417,54 @@ fn legacy_lookup(table: &HashMap<String, u64>, rest: &str) -> Option<u64> {
     table.get(&format!("sounds/{stem}.mp3")).copied()
 }
 
+/// Distinguish project files installed under content/ from the Studio files
+/// sharing that directory. Missing project references still need to be listed.
+/// Never resolve or fetch a URL just to validate a cloud save.
+pub(crate) fn project_content(id: &str) -> Option<String> {
+    let rest = normalize_rbxasset(strip_rbxasset_prefix(id)?);
+    let rest = rest.split('/').filter(|s| *s != ".").collect::<Vec<_>>().join("/");
+    let key = rest.to_ascii_lowercase();
+    static STOCK: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        include_str!("../../../assets/studio-content-roots.txt")
+            .lines().filter(|s| !s.starts_with('#')).map(str::to_owned)
+            .chain(include_str!("../../../assets/legacy-content.tsv").lines()
+                .filter_map(|l| l.split_once('\t')).map(|(path, _)| path.to_ascii_lowercase()))
+            .collect()
+    });
+    let stock = &*STOCK;
+    if key.is_empty() || matches!(key.as_str(), "guac" | "sounds/uuhhh.mp3" | "sounds/uuhhh.wav")
+        || key.starts_with("guac/") || stock.contains(&key)
+        || key.match_indices('/').any(|(i, _)| stock.contains(&key[..i]))
+    {
+        return None;
+    }
+    if key.starts_with("sounds/") {
+        if let Some(stem) = key.strip_suffix(".wav").or_else(|| key.strip_suffix(".ogg")) {
+            if stock.contains(&format!("{stem}.mp3")) { return None; }
+        }
+    }
+    Some(rest)
+}
+
+/// Keep the matching root for callers that must reject symlink escapes.
+/// The caller has already rejected parent components.
+pub(crate) fn content_file(content: &Path, rest: &str) -> Option<(PathBuf, PathBuf)> {
+    let find = |root: PathBuf| {
+        let exact = root.join(rest);
+        let file = if exact.is_file() { exact } else { resolve_case_insensitive(&root, rest)? };
+        Some((root, file))
+    };
+    find(content.to_owned()).or_else(|| {
+        content.canonicalize().ok().and_then(|c| c.parent().map(Path::to_owned))
+            .into_iter()
+            .chain(crate::default_scripts::studio_dir())
+            .chain(crate::paths::installed_studio())
+            .chain(crate::paths::windows_studio_install())
+            .flat_map(|s| ["content", "StudioContent", "PlatformContent/pc", "ExtraContent"].map(|d| s.join(d)))
+            .find_map(find)
+    })
+}
+
 /// A local file for a non-cloud content id.
 pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
     let id = id.trim();
@@ -419,50 +483,8 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
         // plugin & DeveloperFramework UI textures), PlatformContent/pc (default
         // skybox, terrain), or ExtraContent beside it.
         if !p.exists() {
-            if let Some(ci) = resolve_case_insensitive(&content_dir(), rest) {
-                return Some(ci);
-            }
-            if let Some(alt) = content_dir()
-                .canonicalize()
-                .ok()
-                .and_then(|c| c.parent().map(|s| s.to_path_buf()))
-                .into_iter()
-                .chain(crate::default_scripts::studio_dir())
-                .chain(crate::paths::installed_studio())
-                .chain(crate::paths::windows_studio_install())
-                .flat_map(|s| [
-                    s.join("content"),
-                    s.join("StudioContent"),
-                    s.join("PlatformContent/pc"),
-                    s.join("ExtraContent"),
-                ])
-                .find_map(|root| {
-                    let exact = root.join(rest);
-                    if exact.is_file() {
-                        Some(exact)
-                    } else {
-                        resolve_case_insensitive(&root, rest)
-                    }
-                })
-            {
-                return Some(alt);
-            }
-            // ... or in its ExtraContent, which the client serves under
-            // rbxasset:// too (the CoreScripts' icon font,
-            // rbxasset://LuaPackages/Packages/_Index/BuilderIcons/…, and
-            // rbxasset://models/ServerCoreScripts.rbxm live there).
-            if let Some(alt) = content_dir()
-                .canonicalize()
-                .ok()
-                .and_then(|c| c.parent().map(|s| s.join("ExtraContent").join(rest)))
-                .filter(|a| a.is_file())
-                .or_else(|| {
-                    crate::default_scripts::studio_dir()
-                        .map(|s| s.join("ExtraContent").join(rest))
-                        .filter(|a| a.is_file())
-                })
-            {
-                return Some(alt);
+            if let Some((_, path)) = content_file(&content_dir(), rest) {
+                return Some(path);
             }
             // The retired death sound: Studio plays sounds/oof.ogg (its 2022
             // replacement) for it; rustudio plays the classic Oof once fetched.
@@ -718,7 +740,7 @@ fn texture_asset_uri(a: AssetRef) -> String {
     }
 }
 
-fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
+pub(crate) fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
     use rbx_dom_weak::types::Variant;
     let invalid = |why: &str| TextureResolveError::InvalidWrapper(why.to_string());
     if bytes.len() > 1024 * 1024 { return Err(invalid("wrapper exceeds 1 MiB")); }
@@ -1964,7 +1986,7 @@ fn read_cache_file(path: &Path) -> Option<Vec<u8>> {
 /// Atomically writes a non-empty asset file into the disk cache via a sibling
 /// temporary file and rename so concurrent readers on Windows/Unix never read
 /// a partially written or truncated 0-byte file.
-fn write_cache_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_cache_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
     }
@@ -4405,10 +4427,12 @@ impl MeshCache {
             None => match store.content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if asset_ref(id).is_none() {
+                    if id.starts_with(crate::asset_import::IMPORT_PREFIX) {
                         self.messages.push(format!(
-                            "Mesh {id} not loaded ({why}); showing a placeholder"
+                            "Missing imported mesh {id}. Reimport the original model and save a new local copy."
                         ));
+                    } else if asset_ref(id).is_none() {
+                        self.messages.push(format!("Mesh {id} not loaded ({why})"));
                     }
                     self.reasons.insert(id.to_string(), format!("not fetched: {why}"));
                     self.entries.insert(key.to_string(), None);
@@ -4447,7 +4471,7 @@ impl MeshCache {
             }
             Err(e) => {
                 self.messages
-                    .push(format!("Mesh {id} not loaded: {e}; showing a placeholder"));
+                    .push(format!("Mesh {id} not loaded: {e}"));
                 self.reasons.insert(id.to_string(), format!("not decoded: {e}"));
                 None
             }
@@ -7121,27 +7145,12 @@ mod tests {
     }
 }
 
-/// A mesh's triangles in its unit box (-0.5..0.5, stretched to a part's
-/// Size), read straight from local files (generated, local store / ledger,
-/// disk cache, content folder) for ray tests; None when it isn't here.
-/// A mesh's bounds size (its unit-box triangles × this = mesh space).
+/// Keep the normalization scale with the triangles. A second parse can
+/// miss in-memory assets and would block the viewport on a second file read.
+type MeshGeometry = (Arc<Vec<[Vec3; 3]>>, Vec3);
+
 pub fn mesh_extent(id: &str) -> Option<Vec3> {
-    static CACHE: Mutex<Option<HashMap<String, Vec3>>> = Mutex::new(None);
-    if let Some(hit) = CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
-        return Some(*hit);
-    }
-    mesh_triangles(id)?;
-    let bytes: Option<Vec<u8>> = generated(id)
-        .map(|b| b.to_vec())
-        .or_else(|| match asset_ref(id) {
-            Some(a) => local_asset(a.id).or_else(|| std::fs::read(cache_path(a)).ok()),
-            None => resolve(id, None).and_then(|p| std::fs::read(p).ok()),
-        });
-    let ext = bytes.and_then(|b| mesh::parse(&b).ok()).map(|m| (m.max - m.min).max(Vec3::splat(1e-4)))?;
-    if let Ok(mut g) = CACHE.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id.to_string(), ext);
-    }
-    Some(ext)
+    mesh_geometry(id).map(|(_, extent)| extent)
 }
 
 static MESH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -7157,7 +7166,7 @@ pub fn bump_mesh_generation() {
     MESH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
-static MESH_TRIANGLES_CACHE: Mutex<Option<HashMap<String, Option<Arc<Vec<[Vec3; 3]>>>>>> = Mutex::new(None);
+static MESH_TRIANGLES_CACHE: Mutex<Option<HashMap<String, MeshGeometry>>> = Mutex::new(None);
 
 /// Total bytes held in the global parsed mesh triangle cache.
 pub fn mesh_triangles_bytes() -> usize {
@@ -7167,8 +7176,7 @@ pub fn mesh_triangles_bytes() -> usize {
         .and_then(|g| {
             g.as_ref().map(|m| {
                 m.values()
-                    .flatten()
-                    .map(|v| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .map(|(v, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
                     .sum()
             })
         })
@@ -7185,11 +7193,15 @@ pub fn clear_mesh_triangles_cache() {
 }
 
 pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
+    mesh_geometry(id).map(|(triangles, _)| triangles)
+}
+
+pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
     if !place_content_ok(id) {
         return None;
     }
     if let Some(hit) = MESH_TRIANGLES_CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
-        return hit.clone();
+        return Some(hit.clone());
     }
     let bytes: Option<Vec<u8>> =
         generated(id)
@@ -7205,17 +7217,18 @@ pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
     let tris = bytes.and_then(|b| mesh::parse(&b).ok()).map(|m| {
         let ext = (m.max - m.min).max(Vec3::splat(1e-4));
         let c = (m.max + m.min) * 0.5;
-        Arc::new(
+        let triangles = Arc::new(
             m.positions
                 .chunks_exact(3)
                 .map(|t| [(t[0] - c) / ext, (t[1] - c) / ext, (t[2] - c) / ext])
                 .collect::<Vec<_>>(),
-        )
+        );
+        (triangles, ext)
     });
     // A mesh can still be downloading when decals first ask for geometry.
     // Retain successful parses only, so the overlay can follow the mesh once
     // its bytes arrive instead of permanently keeping the box fallback.
-    if tris.is_some() {
+    if let Some(geometry) = &tris {
         if let Ok(mut g) = MESH_TRIANGLES_CACHE.lock() {
             let map = g.get_or_insert_with(HashMap::new);
             #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -7223,14 +7236,13 @@ pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
                 const IOS_TRIS_CAP: usize = 16 << 20;
                 let cur: usize = map
                     .values()
-                    .flatten()
-                    .map(|v| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .map(|(v, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
                     .sum();
                 if cur > IOS_TRIS_CAP {
                     map.clear();
                 }
             }
-            map.insert(id.to_string(), tris.clone());
+            map.insert(id.to_string(), geometry.clone());
         }
         bump_mesh_generation();
     }

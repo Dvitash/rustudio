@@ -164,7 +164,7 @@ print(tostring(PathWaypoint.new(Vector3.new(1,2,3),Enum.PathWaypointAction.Jump,
 "#), |_| {}, 30);
     for want in [
         "pre NoPath Path Instance",
-        "around Success",
+        "around Success 16",
         "-20, 0, 0 20, 0, 0 Plastic",
         "detour true",
         "gap true",

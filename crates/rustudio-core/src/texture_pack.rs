@@ -3,6 +3,9 @@
 //! XML, and the packs registered for a MaterialVariant's own loose maps
 //! (`terrain_mat.rs`, `scene.rs`). `matpack.rs` (render) loads them.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod publish;
+
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 

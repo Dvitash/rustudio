@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use rbx_dom_weak::types::{CFrame, Color3, Content, ContentId, Enum, Matrix3, Ref, UDim, UDim2, Variant, Vector3};
@@ -40,12 +39,6 @@ pub enum TargetKind {
     GuiObject,
 }
 
-static IMPORT_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn next_import_id() -> u64 {
-    IMPORT_SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
 /// True if `ext` (case-insensitive, without leading dot) is supported for local import.
 pub fn is_supported_import_ext(ext: &str) -> bool {
     let lower = ext.to_ascii_lowercase();
@@ -70,10 +63,69 @@ fn file_ext(filename: &str) -> String {
         .unwrap_or_default()
 }
 
-fn register_uri(batch: u64, slot: &str, bytes: Vec<u8>) -> String {
-    let uri = format!("rbxtemp://rustudio/import/{batch}/{slot}");
+pub(crate) const IMPORT_PREFIX: &str = "rbxtemp://rustudio/import/";
+
+/// A process-local counter would let the first import after a restart replace
+/// geometry from a different saved place. Bind each URI to its exact bytes.
+fn register_uri(slot: &str, bytes: Vec<u8>) -> String {
+    let uri = format!("{IMPORT_PREFIX}{}/{slot}", blake3::hash(&bytes));
     assets::register_generated(&uri, bytes);
     uri
+}
+
+fn imported_uri(value: &Variant) -> Option<&str> {
+    let uri = match value {
+        Variant::ContentId(id) => id.as_str(),
+        Variant::Content(content) => content.as_uri()?,
+        _ => return None,
+    };
+    uri.starts_with(IMPORT_PREFIX).then_some(uri)
+}
+
+/// Local files carry each referenced payload once, as a BinaryStringValue
+/// under its first user. Keep these out of the live tree and cloud uploads.
+pub(crate) fn with_imports(dom: &WeakDom, roots: &[Ref]) -> Option<WeakDom> {
+    let mut saved = None;
+    let mut seen = std::collections::HashSet::new();
+    for inst in roots.iter().flat_map(|&r| dom.descendants_of(r)) {
+        for (key, value) in &inst.properties {
+            let Some(uri) = imported_uri(value) else { continue };
+            if doc::shadowed_decal_view(inst, key.as_str()) || !seen.insert(uri) {
+                continue;
+            }
+            let Some(bytes) = assets::generated(uri) else { continue };
+            saved.get_or_insert_with(|| dom.clone()).insert(
+                inst.referent(),
+                InstanceBuilder::new("BinaryStringValue")
+                    .with_name(uri)
+                    .with_property("Value", rbx_dom_weak::types::BinaryString::from(bytes.as_slice())),
+            );
+        }
+    }
+    saved
+}
+
+/// Only consume our own leaf records. A file cannot replace the contents of
+/// a URI already in use by another open document.
+pub(crate) fn restore_imports(dom: &mut WeakDom) {
+    let records: Vec<_> = dom.descendants().filter_map(|inst| {
+        if inst.class != "BinaryStringValue" || !inst.children().is_empty() {
+            return None;
+        }
+        let (digest, _) = inst.name.strip_prefix(IMPORT_PREFIX)?.split_once('/')?;
+        let digest = blake3::Hash::from_hex(digest).ok()?;
+        let Variant::BinaryString(bytes) = inst.properties.get(&"Value".into())? else { return None };
+        let parent = dom.get_by_ref(inst.parent())?;
+        let referenced = parent.properties.values().filter_map(imported_uri).any(|uri| uri == inst.name);
+        (referenced && blake3::hash(bytes.as_ref()) == digest).then_some(inst.referent())
+    }).collect();
+    for r in records {
+        let inst = dom.get_by_ref_mut(r).unwrap();
+        if let Some(Variant::BinaryString(bytes)) = inst.properties.remove(&"Value".into()) {
+            assets::register_generated(&inst.name, bytes.into_vec());
+        }
+        dom.destroy(r);
+    }
 }
 
 /// Imports raw file bytes into a `WeakDom` ready for pasting into a document.
@@ -153,7 +205,6 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<W
         }
     };
 
-    let batch = next_import_id();
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
     let model = dom.insert(root, InstanceBuilder::new("Model").with_name(stem.to_string()));
@@ -163,13 +214,13 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<W
         let parent = n.parent.and_then(|p| made.get(p).copied()).unwrap_or(model);
         let r = match &n.mesh {
             Some(g) => {
-                let mesh_uri = register_uri(batch, &format!("fbx_{i}.mesh"), fbx::mesh_v2(g));
+                let mesh_uri = register_uri(&format!("fbx_{i}.mesh"), fbx::mesh_v2(g));
                 let tex_uri = n.texture.as_ref().and_then(|(tex_name, data)| {
                     if !data.is_empty() {
-                        Some(register_uri(batch, &format!("fbx_{i}.tex"), data.clone()))
+                        Some(register_uri(&format!("fbx_{i}.tex"), data.clone()))
                     } else {
                         read_sibling_file(base_dir, tex_name)
-                            .map(|b| register_uri(batch, &format!("fbx_{i}.tex"), b))
+                            .map(|b| register_uri(&format!("fbx_{i}.tex"), b))
                     }
                 });
                 let (centre, size) = bounds_of(&g.positions);
@@ -261,8 +312,7 @@ fn insert_fbx_keyframe_sequence(dom: &mut WeakDom, parent: Ref, stem: &str, clip
 
 fn import_obj_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<WeakDom, String> {
     let parsed = mesh::parse(bytes)?;
-    let batch = next_import_id();
-    let mesh_uri = register_uri(batch, "model.obj", bytes.to_vec());
+    let mesh_uri = register_uri("model.obj", bytes.to_vec());
     let (mut color, mut tex_uri) = ([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0], None);
     if let Some(dir) = base_dir {
         if let Some((kd, map_kd)) = parse_obj_mtl(bytes, dir) {
@@ -270,7 +320,7 @@ fn import_obj_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<W
                 color = c;
             }
             if let Some(tex_bytes) = map_kd {
-                tex_uri = Some(register_uri(batch, "albedo.tex", tex_bytes));
+                tex_uri = Some(register_uri("albedo.tex", tex_bytes));
             }
         }
     }
@@ -329,8 +379,7 @@ fn parse_obj_mtl(obj_bytes: &[u8], base_dir: &Path) -> Option<(Option<[f32; 3]>,
 
 fn import_roblox_mesh_dom(stem: &str, bytes: &[u8]) -> Result<WeakDom, String> {
     let parsed = mesh::parse(bytes)?;
-    let batch = next_import_id();
-    let mesh_uri = register_uri(batch, "model.mesh", bytes.to_vec());
+    let mesh_uri = register_uri("model.mesh", bytes.to_vec());
     let size = (parsed.max - parsed.min).max(Vec3::splat(0.001));
     let centre = (parsed.min + parsed.max) * 0.5;
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
@@ -436,7 +485,6 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<
         .cloned()
         .unwrap_or_default();
 
-    let batch = next_import_id();
     let mut reg_images: HashMap<usize, String> = HashMap::new();
     let mut reg_rough: HashMap<usize, String> = HashMap::new();
     let mut reg_metal: HashMap<usize, String> = HashMap::new();
@@ -447,7 +495,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<
             return Some(u.clone());
         }
         let raw = image_bytes.get(img_idx)?.as_ref()?;
-        let u = register_uri(batch, &format!("gltf_img_{img_idx}.tex"), raw.clone());
+        let u = register_uri(&format!("gltf_img_{img_idx}.tex"), raw.clone());
         reg_images.insert(img_idx, u.clone());
         Some(u)
     };
@@ -474,12 +522,12 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<
         let rough_png = encode_channel_png(&rgba, 1);
         let metal_png = encode_channel_png(&rgba, 2);
         let r_uri = rough_png.map(|b| {
-            let u = register_uri(batch, &format!("gltf_rough_{img_idx}.png"), b);
+            let u = register_uri(&format!("gltf_rough_{img_idx}.png"), b);
             reg_rough.insert(img_idx, u.clone());
             u
         });
         let m_uri = metal_png.map(|b| {
-            let u = register_uri(batch, &format!("gltf_metal_{img_idx}.png"), b);
+            let u = register_uri(&format!("gltf_metal_{img_idx}.png"), b);
             reg_metal.insert(img_idx, u.clone());
             u
         });
@@ -689,7 +737,9 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<
                             name: prim_name,
                             geom: fbx::Geometry { positions, normals, uvs },
                             color,
-                            alpha,
+                            // glTF 2.0 OPAQUE (also the default) ignores
+                            // baseColorFactor.a, even when it is zero.
+                            alpha: if alpha_mode == 0 { 1.0 } else { alpha },
                             alpha_mode,
                             base_tex,
                             normal_tex,
@@ -734,7 +784,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<
     };
 
     for (i, p) in out_prims.into_iter().enumerate() {
-        let mesh_uri = register_uri(batch, &format!("gltf_{i}.mesh"), fbx::mesh_v2(&p.geom));
+        let mesh_uri = register_uri(&format!("gltf_{i}.mesh"), fbx::mesh_v2(&p.geom));
         let (centre, size) = bounds_of(&p.geom.positions);
         let needs_sa = p.normal_tex.is_some()
             || p.rough_tex.is_some()
@@ -1383,8 +1433,7 @@ fn import_image_dom(
     target: TargetKind,
 ) -> Result<WeakDom, String> {
     let decoded = texture::decode(bytes)?;
-    let batch = next_import_id();
-    let uri = register_uri(batch, &format!("image.{ext}"), bytes.to_vec());
+    let uri = register_uri(&format!("image.{ext}"), bytes.to_vec());
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
     match target {
@@ -1428,8 +1477,7 @@ fn import_audio_dom(stem: &str, ext: &str, bytes: &[u8]) -> Result<WeakDom, Stri
     if !is_audio_magic(bytes) {
         return Err(format!("{stem}.{ext}: unrecognised audio format (expected MP3, OGG, WAV, or FLAC)"));
     }
-    let batch = next_import_id();
-    let uri = register_uri(batch, &format!("sound.{ext}"), bytes.to_vec());
+    let uri = register_uri(&format!("sound.{ext}"), bytes.to_vec());
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
     dom.insert(
@@ -1763,6 +1811,52 @@ mod tests {
     }
 
     #[test]
+    fn imported_fbx_survives_reopening_without_session_assets() {
+        let bytes = fbx::sample([230., 170., 110.], [0., 130., 0.]);
+        let model = import_local_bytes("Box.fbx", &bytes, None, TargetKind::Workspace).unwrap();
+        let mut place = doc::Document::new_place();
+        place.try_paste_dom(model, place.workspace().unwrap(), "Import");
+        let mesh_id = |d: &doc::Document| {
+            let part = d.dom.descendants().find(|i| i.class == "MeshPart").unwrap();
+            assert!(part.children().is_empty());
+            doc::content_string(d.prop(part.referent(), "MeshId")).unwrap()
+        };
+        let uri = mesh_id(&place);
+        let original = assets::generated(&uri).unwrap();
+        for xml in [false, true] {
+            let saved = place.encode_all(xml).unwrap();
+            assets::unregister_generated(&uri);
+            let reopened = doc::Document::from_place_bytes(&saved, "Box".into()).unwrap();
+            let restored = assets::generated(&mesh_id(&reopened)).expect("missing FBX geometry");
+            assert_eq!(original, restored);
+            assert_eq!(mesh::parse(&restored).unwrap().positions.len(), 36);
+        }
+    }
+
+    #[test]
+    fn imported_mesh_records_are_scoped_and_verified() {
+        let uri = register_uri("test.mesh", vec![1, 2, 3]);
+        let mut place = doc::Document::new_place();
+        let ws = place.workspace().unwrap();
+        let part = || mesh_part_builder("Copy", &uri, None, Vec3::ZERO, Vec3::ONE, [1.0; 3], 0.0);
+        let first = place.dom.insert(ws, part());
+        place.dom.insert(ws, part());
+        let mut saved = with_imports(&place.dom, &[ws]).unwrap();
+        let record = saved.get_by_ref(first).unwrap().children()[0];
+        assert_eq!(saved.len(), place.dom.len() + 1);
+        let other = place.dom.insert(ws, InstanceBuilder::new("Part"));
+        assert!(with_imports(&place.dom, &[other]).is_none());
+        let plain = place.encode(&[first], false).unwrap();
+        assert_eq!(doc::Document::decode(&plain).unwrap().len(), 2);
+        saved.get_by_ref_mut(record).unwrap().properties.insert(
+            "Value".into(), Variant::BinaryString(vec![4, 5, 6].into()),
+        );
+        restore_imports(&mut saved);
+        assert!(saved.get_by_ref(record).is_some());
+        assert_eq!(assets::generated(&uri).unwrap().as_slice(), &[1, 2, 3]);
+    }
+
+    #[test]
     fn imports_glb_with_embedded_texture() {
         // Minimal 1-triangle GLB with embedded 1x1 PNG baseColorTexture.
         let mut png = Vec::new();
@@ -1792,7 +1886,9 @@ mod tests {
                 "attributes": {"POSITION": 0, "TEXCOORD_0": 1},
                 "material": 0
             }]}],
-            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+            "materials": [{"pbrMetallicRoughness": {
+                "baseColorTexture": {"index": 0}, "baseColorFactor": [1, 1, 1, 0]
+            }}],
             "textures": [{"source": 0}],
             "images": [{"bufferView": 2, "mimeType": "image/png"}],
             "accessors": [
@@ -1806,30 +1902,51 @@ mod tests {
             ],
             "buffers": [{"byteLength": bin.len()}]
         });
-        let mut json_bytes = serde_json::to_vec(&json).unwrap();
-        while json_bytes.len() % 4 != 0 {
-            json_bytes.push(b' ');
-        }
-        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
-        let mut glb = Vec::with_capacity(total);
-        glb.extend_from_slice(b"glTF");
-        glb.extend_from_slice(&2u32.to_le_bytes());
-        glb.extend_from_slice(&(total as u32).to_le_bytes());
-        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
-        glb.extend_from_slice(&json_bytes);
-        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
-        glb.extend_from_slice(&bin);
+        let make_glb = |json: &serde_json::Value| {
+            let mut json_bytes = serde_json::to_vec(&json).unwrap();
+            while json_bytes.len() % 4 != 0 {
+                json_bytes.push(b' ');
+            }
+            let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+            let mut glb = Vec::with_capacity(total);
+            glb.extend_from_slice(b"glTF");
+            glb.extend_from_slice(&2u32.to_le_bytes());
+            glb.extend_from_slice(&(total as u32).to_le_bytes());
+            glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+            glb.extend_from_slice(&json_bytes);
+            glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+            glb.extend_from_slice(&bin);
+            glb
+        };
+        let glb = make_glb(&json);
 
         let dom = import_local_bytes("Cape.glb", &glb, None, TargetKind::Workspace).unwrap();
         let mp = dom.descendants().find(|i| i.class == "MeshPart").expect("MeshPart");
         let mesh_uri = doc::content_string(mp.properties.get(&"MeshId".into()).cloned()).unwrap();
         let tex_uri = doc::content_string(mp.properties.get(&"TextureID".into()).cloned()).unwrap();
+        assert_eq!(mp.properties.get(&"Transparency".into()), Some(&Variant::Float32(0.0)));
         assert!(assets::generated(&mesh_uri).is_some());
         assert!(assets::generated(&tex_uri).is_some());
         let Variant::Vector3(sz) = mp.properties.get(&"Size".into()).unwrap() else { panic!() };
         assert!((sz.x - 1.0).abs() < 1e-3 && (sz.y - 2.0).abs() < 1e-3, "size={sz:?}");
+
+        let mut bytes = Vec::new();
+        doc::local_to_writer(&dom, &[mp.referent()], false, &mut bytes).unwrap();
+        assets::unregister_generated(&mesh_uri);
+        assets::unregister_generated(&tex_uri);
+        let model = import_local_bytes("Cape.rbxm", &bytes, None, TargetKind::Workspace).unwrap();
+        assert_eq!(model.len(), 2);
+        assert_eq!(assets::generated(&tex_uri).unwrap().as_slice(), png);
+        assert_eq!(mesh::parse(&assets::generated(&mesh_uri).unwrap()).unwrap().positions.len(), 3);
+
+        let mut blend = json;
+        blend["materials"][0]["alphaMode"] = "BLEND".into();
+        blend["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][3] = 0.25.into();
+        let blended = import_gltf_dom("Cape", &make_glb(&blend), None).unwrap();
+        let part = blended.descendants().find(|i| i.class == "MeshPart").unwrap();
+        assert_eq!(part.properties.get(&"Transparency".into()), Some(&Variant::Float32(0.75)));
     }
 
     #[test]

@@ -34,6 +34,12 @@ fullscreen. Check that saved layout and resolution preferences are unchanged.
 
 ## Command-line options
 
+Use `--play-host IP:PORT --play-invite NEW_FILE` with a place to start a
+native network playtest. Join from a second process with
+`--play-connect IP:PORT --play-invite FILE`. The invitation grants
+access to the running session. See [Networked Play](../checks/parity/network-play.md)
+for a local example, test commands and limits.
+
 Mostly for automated testing and benchmarking.
 
 ```sh

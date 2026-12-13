@@ -16,6 +16,7 @@ use rustudio_core::{
 };
 
 use crate::runtime::RepOp;
+use rustudio_physics::physics::{Physics, streaming_part_extent};
 
 const CELL: f32 = 64.0;
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,10 +25,20 @@ const INTERVAL: f64 = 0.1;
 const INTERVAL: f64 = 0.25;
 const REQUEST_HOLD: f64 = 5.0;
 const STREAM_OUT_GRACE: f64 = 5.0;
-const JUMP_PAUSE: f64 = 4.0 / 60.0;
+const FOCUS_REMOVAL_GRACE: f64 = 0.1;
 const JOIN_TARGET_DELAY: f64 = 0.12;
 
 type CellKey = [i32; 3];
+
+/// Reuse Play's one-second pressure poll on both ends of a network session.
+/// The cadence and the platform warning are estimates of Studio's GC policy.
+pub fn sample_stream_pressure(time: f64, next_check: &mut f64) -> Option<bool> {
+    if time < *next_check {
+        return None;
+    }
+    *next_check = time + 1.0;
+    Some(rustudio_core::platform::low_memory())
+}
 
 #[derive(Clone)]
 pub struct StreamRequest {
@@ -36,9 +47,25 @@ pub struct StreamRequest {
     pub complete: Arc<AtomicBool>,
 }
 
+/// The region stays selected while a call is pending. The usual finite
+/// interest hold is independent of the caller's optional timeout.
+#[derive(Default)]
+struct RequestHold {
+    waiting: usize,
+    until: f64,
+}
+
+struct ActiveRequest {
+    center: CellKey,
+    until: f64,
+    through: Option<u64>,
+    complete: Arc<AtomicBool>,
+}
+
 pub struct Streaming {
     pub player: Ref,
     pub spawn_focus: Option<Vec3>,
+    pub await_character: bool,
     pub departures: Vec<Ref>,
     pub collider_revision: u64,
     visible: Vec<bool>,
@@ -56,26 +83,34 @@ pub struct Streaming {
     assemblies: Vec<Vec<Ref>>,
     selected: FxHashMap<Ref, f32>,
     selection_scratch: FxHashMap<Ref, f32>,
-    outside_since: FxHashMap<Ref, f64>,
+    outside_until: FxHashMap<Ref, f64>,
     joined: bool,
     target_at: Option<f64>,
     target_started: bool,
     topology_dirty: bool,
     has_assembly_joints: bool,
+    has_mechanical_joints: bool,
     assemblies_dirty: bool,
     selection_dirty: bool,
     focus_dirty: bool,
     focus: Option<Vec3>,
+    // Additional centers belong only to this map's player. Keep the part
+    // identity even when several centers occupy the same cell.
+    extra_foci: FxHashMap<Ref, Option<CellKey>>,
+    removed_foci: Vec<CellKey>,
     evaluated_cell: Option<CellKey>,
     character: Ref,
     next_step: f64,
     memory_check_at: f64,
     low_memory: bool,
-    requests: Vec<(f64, StreamRequest)>,
+    guest_low_memory: bool,
+    guest_pressure_pending: bool,
+    requests: Vec<ActiveRequest>,
+    request_holds: FxHashMap<CellKey, RequestHold>,
     terrain: Option<Voxels>,
     terrain_dirty: bool,
     terrain_loaded: FxHashSet<CellKey>,
-    terrain_outside_since: FxHashMap<CellKey, f64>,
+    terrain_outside_until: FxHashMap<CellKey, f64>,
     /// The client's terrain: the server's chunks in `terrain_loaded`, kept
     /// as a shared grid (`rustudio_core::terrain_store`) so a chunk streaming
     /// in or out writes that chunk and the client's readers (physics, drawn
@@ -86,11 +121,51 @@ pub struct Streaming {
     /// `terrain_shared` at its new revision.
     pub terrain_stand_in: Option<Vec<u8>>,
     pub paused: bool,
-    /// The join's GameplayPaused, held until the client is ready
-    /// (`pauses_at_join`).
-    pub join_hold: bool,
-    paused_until: f64,
-    pub ready: bool,
+    integrity: u32,
+    min_rings: i32,
+    pause_area: Option<(CellKey, CellKey)>,
+    focus_geometry: Option<FocusGeometry>,
+    initial_through: Option<u64>,
+    ready: bool,
+}
+
+/// For characters, anchored parts and frames when physics is unavailable.
+/// The box is in the root's frame, so rigid movement needs no group walk.
+struct FocusGeometry {
+    focus: Ref,
+    members: FxHashSet<Ref>,
+    root: Ref,
+    local_center: Vec3,
+    radius: f32,
+}
+
+impl FocusGeometry {
+    fn build(d: &Document, focus: Ref, joints: bool) -> Option<Self> {
+        let (root, parts) = if joints {
+            crate::runtime::domains::world::part::with_graph(d, |g| (g.root(d, focus), g.assembly(focus)))
+        } else {
+            (focus, Vec::new())
+        };
+        let (local_center, radius) = Self::local_cube(d, root, &parts)?;
+        let members = if parts.len() > 1 { parts.into_iter().collect() } else { FxHashSet::default() };
+        Some(Self { focus, root, members, local_center, radius })
+    }
+
+    fn local_cube(d: &Document, root: Ref, parts: &[Ref]) -> Option<(Vec3, f32)> {
+        if parts.len() <= 1 {
+            return Some((Vec3::ZERO, streaming_part_extent(d, root)?.length() * 0.5));
+        }
+        let frame = doc::xform_of(d, root)?;
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for &part in parts {
+            let local = frame.to_local(&doc::xform_of(d, part)?);
+            let half = local.rot.abs() * (streaming_part_extent(d, part)? * 0.5);
+            lo = lo.min(local.pos - half);
+            hi = hi.max(local.pos + half);
+        }
+        Some(((lo + hi) * 0.5, (hi - lo).length() * 0.5))
+    }
 }
 
 struct Node {
@@ -150,14 +225,6 @@ fn cell_count(lo: CellKey, hi: CellKey) -> i64 {
 /// sends the whole Workspace as before streaming existed (an escape hatch if a
 /// place behaves worse with streaming on).
 pub fn enabled(d: &Document) -> bool {
-    // On wasm32, StreamingEnabled wipes Terrain.SmoothGrid & Workspace on Play
-    // start and re-streams / re-meshes 40k+ parts and 500k terrain triangles
-    // chunk-by-chunk, causing a huge WASM memory spike (iOS Safari Jetsam).
-    // Replicating the full Workspace once on start lets Edit <-> Play reuse
-    // GPU terrain chunks cleanly with zero part-by-part rebuild.
-    if cfg!(target_arch = "wasm32") {
-        return false;
-    }
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_STREAMING").is_some_and(|v| v == "1")) {
         return false;
@@ -192,8 +259,11 @@ fn enum_property(d: &Document, r: Ref, name: &str) -> u32 {
 }
 
 fn radius(d: &Document, r: Ref, name: &str, fallback: f32) -> f32 {
+    use rustudio_core::mech::{STREAM_RADIUS_MAX, STREAM_RADIUS_MIN};
+    // Workspace validates the integer before GCJob rounds to whole rings.
+    // The target is also raised to the current minimum when selecting cells.
     match d.prop(r, name) {
-        Some(Variant::Int32(v)) => (v as f32).max(0.0),
+        Some(Variant::Int32(v)) => v.clamp(STREAM_RADIUS_MIN, STREAM_RADIUS_MAX) as f32,
         _ => fallback,
     }
 }
@@ -244,10 +314,12 @@ fn bounds(d: &Document, r: Ref) -> Option<Bounds> {
 
 impl Streaming {
     pub fn new(d: &Document) -> Self {
+        let workspace = d.workspace().unwrap();
         let mut state = Self {
-            workspace: d.workspace().unwrap(),
+            workspace,
             player: Ref::none(),
             spawn_focus: None,
+            await_character: false,
             departures: Vec::new(),
             collider_revision: 0,
             visible: Vec::new(),
@@ -264,31 +336,40 @@ impl Streaming {
             assemblies: Vec::new(),
             selected: FxHashMap::default(),
             selection_scratch: FxHashMap::default(),
-            outside_since: FxHashMap::default(),
+            outside_until: FxHashMap::default(),
             joined: false,
             target_at: None,
             target_started: false,
             topology_dirty: false,
             has_assembly_joints: false,
+            has_mechanical_joints: false,
             assemblies_dirty: false,
             selection_dirty: false,
             focus_dirty: false,
             focus: None,
+            extra_foci: FxHashMap::default(),
+            removed_foci: Vec::new(),
             evaluated_cell: None,
             character: Ref::none(),
             next_step: 0.0,
             memory_check_at: 0.0,
             low_memory: false,
+            guest_low_memory: false,
+            guest_pressure_pending: false,
             requests: Vec::new(),
+            request_holds: FxHashMap::default(),
             terrain: None,
             terrain_dirty: true,
             terrain_loaded: FxHashSet::default(),
-            terrain_outside_since: FxHashMap::default(),
+            terrain_outside_until: FxHashMap::default(),
             terrain_shared: None,
             terrain_stand_in: None,
             paused: false,
-            join_hold: false,
-            paused_until: 0.0,
+            integrity: integrity_mode(d, workspace),
+            min_rings: (radius(d, workspace, "StreamingMinRadius", 64.0) / CELL) as i32,
+            pause_area: None,
+            focus_geometry: None,
+            initial_through: None,
             ready: false,
         };
         let previous = state.index(d);
@@ -309,6 +390,7 @@ impl Streaming {
         self.cells.clear();
         self.large.clear();
         self.has_assembly_joints = false;
+        self.has_mechanical_joints = false;
         let mut classes = FxHashMap::default();
         self.topology_dirty = false;
         let mut stack = vec![(self.workspace, None, 0)];
@@ -316,15 +398,18 @@ impl Streaming {
             let Some(i) = d.dom.get_by_ref(id) else {
                 continue;
             };
-            let (part, model, joint) = *classes.entry(i.class).or_insert_with(|| {
+            let (part, model, joint, mechanical) = *classes.entry(i.class).or_insert_with(|| {
                 let class = i.class.as_str();
                 (
                     class != "Terrain" && doc::is_a(class, "BasePart"),
                     doc::is_a(class, "Model"),
                     assembly_joint(class),
+                    matches!(class, "Rotate" | "RotateP" | "RotateV")
+                        || (class != "RigidConstraint" && doc::is_a(class, "Constraint")),
                 )
             });
             self.has_assembly_joints |= joint;
+            self.has_mechanical_joints |= mechanical;
             let index = self.nodes.len();
             self.indices.insert(id, index);
             let mode = (id != self.workspace && model).then(|| enum_property(d, id, "ModelStreamingMode"));
@@ -346,6 +431,7 @@ impl Streaming {
     }
 
     fn index_assemblies(&mut self, d: &Document) {
+        self.focus_geometry = None;
         self.assemblies_dirty = false;
         self.assemblies.clear();
         if self.has_assembly_joints {
@@ -440,6 +526,134 @@ impl Streaming {
         self.indices.get(&r).is_none_or(|&index| self.visible[index])
     }
 
+    fn occupied_bounds(&mut self, d: &Document, part: Ref, physics: Option<&Physics>) -> Option<Bounds> {
+        let (root, local, radius) = if let Some(geometry) = physics.and_then(|p| p.ownership_geometry(part)) {
+            self.focus_geometry = None;
+            geometry
+        } else {
+            if self.focus_geometry.as_ref().is_none_or(|g| g.focus != part) {
+                self.focus_geometry = FocusGeometry::build(d, part, self.has_assembly_joints);
+            }
+            let g = self.focus_geometry.as_ref()?;
+            (g.root, g.local_center, g.radius)
+        };
+        let center = doc::xform_of(d, root)?.apply(local);
+        (center.is_finite() && radius.is_finite()).then_some(Bounds { center, half: Vec3::splat(radius) })
+    }
+
+    // Studio unions the cubes of connected assemblies on
+    // the same side of ground. Use the receiving graph: server-only links
+    // and attachments still in transit cannot expand a client's pause.
+    fn mechanism_bounds(
+        &self, server: &Document, client: &Document, c2s: &rustudio_core::RefMap, focus: Ref, occupied: Bounds,
+    ) -> Bounds {
+        if !self.has_mechanical_joints {
+            return occupied;
+        }
+        let mut lo = occupied.center - occupied.half;
+        let mut hi = occupied.center + occupied.half;
+        let mut expanded = false;
+        crate::runtime::domains::world::part::with_graph(client, |g| {
+            g.other_assemblies(client, focus, |root, members| {
+                let Some((local, radius)) = FocusGeometry::local_cube(client, root, members) else { return };
+                // Evaluate all mapped bodies at the same instant as the focus.
+                // Its old replica position may be a whole teleport behind.
+                let frame = c2s.get(&root).and_then(|&r| doc::xform_of(server, r))
+                    .or_else(|| doc::xform_of(client, root));
+                let Some(frame) = frame else { return };
+                let center = frame.apply(local);
+                if center.is_finite() && radius.is_finite() {
+                    lo = lo.min(center - radius);
+                    hi = hi.max(center + radius);
+                    expanded = true;
+                }
+            });
+        });
+        if expanded {
+            Bounds { center: (lo + hi) * 0.5, half: (hi - lo) * 0.5 }
+        } else {
+            occupied
+        }
+    }
+
+    /// GCJob compares the occupied cells of the assembly against the
+    /// minimum-radius cube centered on the focus part, even off-center.
+    fn required_area(&self, focus: Bounds, occupied: Option<Bounds>) -> Option<(CellKey, CellKey)> {
+        if !matches!(self.integrity, 2 | 3) {
+            return None;
+        }
+        let center = cell(focus.center);
+        let min = center.map(|c| c.saturating_sub(self.min_rings));
+        if self.integrity == 3 {
+            let max = center.map(|c| c.saturating_add(self.min_rings));
+            let bounds = occupied.unwrap_or(focus);
+            let limit = Vec3::splat(rustudio_core::mech::STREAM_FOCUS_LIMIT);
+            let lo = cell((bounds.center - bounds.half).clamp(-limit, limit));
+            let end = ((bounds.center + bounds.half).clamp(-limit, limit) / CELL).ceil().as_ivec3().to_array();
+            let hi = std::array::from_fn(|i| end[i].saturating_sub(1).max(lo[i]));
+            if (0..3).all(|i| min[i] <= lo[i] && hi[i] <= max[i]) {
+                return Some((lo, hi));
+            }
+        }
+        // The radius test accepts a loaded face exactly at the minimum
+        // distance. A region beginning at that upper
+        // face can still be in flight. Keep the full selection cube above
+        // when deciding whether a mode 3 assembly fits.
+        let end = (focus.center / CELL).ceil().as_ivec3().to_array();
+        Some((min, end.map(|c| c.saturating_add(self.min_rings - 1))))
+    }
+
+    /// Selection only queues arrivals. Until the corresponding client
+    /// mappings exist, a delayed or partially drained region isn't ready.
+    /// Check when entering a region and while waiting, not on idle frames.
+    fn update_pause(
+        &mut self, d: &Document, mapped: &rustudio_core::RefMap, focus: Option<Bounds>, occupied: Option<Bounds>,
+    ) {
+        if !self.initial_stream_delivered() {
+            self.paused = matches!(self.integrity, 2 | 3);
+            return;
+        }
+        let area = focus.and_then(|b| self.required_area(b, occupied));
+        if area == self.pause_area && !self.paused {
+            return;
+        }
+        self.pause_area = area;
+        let Some((lo, hi)) = area else {
+            self.paused = false;
+            return;
+        };
+        let inside = |key: CellKey| (0..3).all(|i| lo[i] <= key[i] && key[i] <= hi[i]);
+        let missing = |r: &Ref| {
+            !mapped.contains_key(r) && crate::replicate::replicated_for(d, *r, Some(self.player))
+        };
+        // Bound work by occupied buckets even for an extreme saved radius.
+        let missing_parts = if cell_count(lo, hi) > self.cells.len() as i64 {
+            self.cells.iter().any(|(&key, parts)| inside(key) && parts.iter().any(missing))
+        } else {
+            cells(lo, hi).any(|key| self.cells.get(&key).is_some_and(|parts| parts.iter().any(missing)))
+        };
+        self.paused = missing_parts || self.large.iter().any(|r| {
+            let (a, b) = self.parts[r].cells();
+            (0..3).all(|i| a[i] <= hi[i] && lo[i] <= b[i]) && missing(r)
+        }) || self.terrain.as_ref().is_some_and(|terrain| {
+            // A 128-stud SmoothGrid chunk spans two regions per axis.
+            let a = lo.map(|c| c.div_euclid(2));
+            let b = hi.map(|c| c.div_euclid(2));
+            let pending = |key| self.terrain_stand_in.is_some() || !self.terrain_loaded.contains(&key);
+            if cell_count(a, b) > terrain.chunk_count() as i64 {
+                terrain.chunk_keys().any(|k| (0..3).all(|i| a[i] <= k[i] && k[i] <= b[i]) && pending(k))
+            } else {
+                cells(a, b).any(|k| terrain.contains_chunk(k) && pending(k))
+            }
+        });
+    }
+
+    fn invalidate_focus_member(&mut self, part: Ref) {
+        if self.focus_geometry.as_ref().is_some_and(|g| g.focus == part || g.members.contains(&part)) {
+            self.focus_geometry = None;
+        }
+    }
+
     pub fn changed(&mut self, d: &Document, ops: &[RepOp]) {
         for op in ops {
             match op {
@@ -467,9 +681,13 @@ impl Streaming {
                             "ModelStreamingBehavior"
                                 | "StreamingMinRadius"
                                 | "StreamingTargetRadius"
+                                | "StreamingIntegrityMode"
+                                | "StreamingPauseMode"
                                 | "StreamOutBehavior"
                         ) =>
                 {
+                    self.integrity = integrity_mode(d, self.workspace);
+                    self.min_rings = (radius(d, self.workspace, "StreamingMinRadius", 64.0) / CELL) as i32;
                     self.selection_dirty = true;
                 }
                 RepOp::Prop(r, name) if name == "ModelStreamingMode" => {
@@ -498,9 +716,22 @@ impl Streaming {
                     if (name == "CFrame" || name == "Size" || name == "size")
                         && self.parts.contains_key(r) =>
                 {
+                    if name != "CFrame" {
+                        self.invalidate_focus_member(*r);
+                    }
                     self.update_part(d, *r)
                 }
+                RepOp::Prop(r, name) if name == "Shape" || name == "shape" => self.invalidate_focus_member(*r),
                 RepOp::Moved(r) if self.parts.contains_key(r) => self.update_part(d, *r),
+                RepOp::ReplicationFocus(player, part, add) if *player == self.player => {
+                    if *add {
+                        self.extra_foci.insert(*part, None);
+                    } else if let Some(Some(center)) = self.extra_foci.remove(part) {
+                        self.removed_foci.push(center);
+                    }
+                    self.focus_dirty = true;
+                    self.next_step = 0.0;
+                }
                 RepOp::Persistence(model, player, add) => {
                     let set = self.persistence.entry(*model).or_default();
                     if *add {
@@ -515,11 +746,10 @@ impl Streaming {
         }
     }
 
-    fn nearby(&self, p: Vec3, radius: f32, out: &mut FxHashMap<Ref, f32>) {
+    fn nearby(&self, center: CellKey, radius: f32, out: &mut FxHashMap<Ref, f32>) {
         // The Studio grid probe loads a cube of 64-stud regions around the
         // region containing the focus. The outer face is one region beyond
         // a part measured at the same distance in the opposite direction.
-        let center = cell(p);
         let rings = (radius / CELL).floor() as i32;
         let lo = center.map(|v| v.saturating_sub(rings));
         let hi = center.map(|v| v.saturating_add(rings));
@@ -611,8 +841,79 @@ impl Streaming {
         }));
     }
 
-    pub fn step(&mut self, d: &Document, time: f64, requests: Vec<StreamRequest>) -> bool {
-        self.paused = time < self.paused_until;
+    pub fn set_guest_pressure(&mut self, low: bool) {
+        self.guest_low_memory = low;
+        // A warning and its recovery can arrive in the same receive batch.
+        self.guest_pressure_pending |= low;
+    }
+
+    fn update_pressure(&mut self, host_sample: Option<bool>) -> bool {
+        // Act on warnings immediately. Only the periodic host check can
+        // clear pressure, so a guest cannot cancel a host warning or force
+        // a full interest rebuild every frame by alternating hints.
+        let warning = std::mem::take(&mut self.guest_pressure_pending);
+        let low = warning || self.guest_low_memory || host_sample.unwrap_or(self.low_memory);
+        std::mem::replace(&mut self.low_memory, low) != low
+    }
+
+    /// Selection is cell-based, but completion belongs to the individual
+    /// caller. Refreshing an existing hold changes neither part nor terrain
+    /// interest, even if the previous caller has already resumed.
+    fn update_requests(&mut self, time: f64, requests: Vec<StreamRequest>) -> bool {
+        // Pressure abandons temporary foci including requests still in
+        // flight. The primary and explicit replication foci are independent.
+        if self.low_memory {
+            let changed = !self.request_holds.is_empty();
+            self.request_holds.clear();
+            for request in self.requests.drain(..) {
+                request.complete.store(true, Ordering::Relaxed);
+            }
+            for request in requests {
+                request.complete.store(true, Ordering::Relaxed);
+            }
+            return changed;
+        }
+        let mut changed = false;
+        for request in requests {
+            if request.player != self.player || !request.position.is_finite() {
+                request.complete.store(true, Ordering::Relaxed);
+                continue;
+            }
+            if request.complete.load(Ordering::Relaxed) {
+                continue;
+            }
+            let center = cell(request.position);
+            let hold = self.request_holds.entry(center).or_insert_with(|| {
+                changed = true;
+                RequestHold::default()
+            });
+            hold.waiting += 1;
+            self.requests.push(ActiveRequest {
+                center,
+                until: time + REQUEST_HOLD,
+                through: None,
+                complete: request.complete,
+            });
+        }
+        self.requests.retain(|request| {
+            if request.complete.load(Ordering::Relaxed) {
+                // Caller timed out. Do not extend the hold for this call.
+                self.request_holds.get_mut(&request.center).unwrap().waiting -= 1;
+                return false;
+            }
+            true
+        });
+        let count = self.request_holds.len();
+        if count != 0 {
+            self.request_holds.retain(|_, hold| hold.waiting > 0 || hold.until > time);
+        }
+        changed || count != self.request_holds.len()
+    }
+
+    pub fn step(
+        &mut self, d: &Document, time: f64, requests: Vec<StreamRequest>, mapped: &rustudio_core::RefMap,
+        physics: Option<&Physics>, client: Option<(&Document, &rustudio_core::RefMap)>,
+    ) -> bool {
         let rebuilt = self.topology_dirty;
         let assemblies_changed = self.assemblies_dirty;
         let selection_changed = std::mem::take(&mut self.selection_dirty);
@@ -630,11 +931,19 @@ impl Streaming {
         let root = d
             .find_named(character, "HumanoidRootPart")
             .unwrap_or(primary);
-        let position = bounds(d, focus)
-            .or_else(|| bounds(d, primary))
-            .or_else(|| bounds(d, root))
-            .map(|b| b.center)
+        let part_bounds = |r| bounds(d, r).map(|b| (r, b));
+        let character_bounds = || part_bounds(primary).or_else(|| part_bounds(root));
+        let focus_bounds = part_bounds(focus).or_else(character_bounds);
+        let position = focus_bounds.map(|(_, b)| b.center)
             .or_else(|| (time > 0.0).then_some(self.spawn_focus).flatten());
+        let mut extra_moved = false;
+        for (part, previous) in &mut self.extra_foci {
+            let current = self.parts.get(part).copied()
+                .or_else(|| self.indices.contains_key(part).then(|| bounds(d, *part)).flatten())
+                .map(|b| cell(b.center));
+            extra_moved |= *previous != current;
+            *previous = current;
+        }
         let region = position.map(cell);
         let moved = self.evaluated_cell != region;
         let jumped = self
@@ -646,42 +955,40 @@ impl Streaming {
         self.character = character;
         let joining = !self.joined && self.player.is_some() && time > 0.0;
         self.joined |= joining;
-        if position.is_some() && self.target_at.is_none() {
+        if (position.is_some() || !self.extra_foci.is_empty()) && self.target_at.is_none() {
             self.target_at = Some(time + JOIN_TARGET_DELAY);
         }
         let target_started = self.target_at.is_some_and(|at| time >= at);
         let new_phase = target_started != self.target_started;
         self.target_started = target_started;
-        let mut new_request = false;
-        for request in requests {
-            if request.player == self.player && request.position.is_finite() {
-                new_request = true;
-                self.requests.push((time + REQUEST_HOLD, request));
-            } else {
-                request.complete.store(true, Ordering::Relaxed);
-            }
-        }
-        let old_requests = self.requests.len();
-        self.requests.retain(|(until, request)| {
-            if *until <= time {
-                request.complete.store(true, Ordering::Relaxed);
-                false
-            } else {
-                true
-            }
-        });
-        let request_changed = new_request || old_requests != self.requests.len();
-        let memory_changed = if time >= self.memory_check_at {
-            self.memory_check_at = time + 1.0;
-            let low = rustudio_core::platform::low_memory();
-            std::mem::replace(&mut self.low_memory, low) != low
+        // Check the client's region before mirroring this batch's terrain
+        // and enqueuing its parts. An explicit focus reference resolves
+        // only when its part arrives (Studio's opportunistic probe).
+        let client_focus = if focus.is_some() && !mapped.contains_key(&focus) {
+            character_bounds()
         } else {
-            false
+            focus_bounds
         };
+        let occupied = if self.integrity == 3 && self.initial_stream_delivered() {
+            client_focus.and_then(|(part, _)| {
+                let occupied = self.occupied_bounds(d, part, physics)?;
+                Some(match (client, mapped.get(&part)) {
+                    (Some((client, c2s)), Some(&local)) => self.mechanism_bounds(d, client, c2s, local, occupied),
+                    _ => occupied,
+                })
+            })
+        } else {
+            None
+        };
+        self.update_pause(d, mapped, client_focus.map(|(_, b)| b), occupied);
+        let host_sample = sample_stream_pressure(time, &mut self.memory_check_at);
+        let memory_changed = self.update_pressure(host_sample);
+        let request_changed = self.update_requests(time, requests);
         let invalidated = rebuilt
             || assemblies_changed
             || selection_changed
             || memory_changed
+            || extra_moved
             || changed_character
             || joining
             || new_phase
@@ -692,16 +999,16 @@ impl Streaming {
                 return false;
             }
             if !moved && !self.focus_dirty {
-                if self.outside_since.is_empty() && self.terrain_outside_since.is_empty() {
+                if self.outside_until.is_empty() && self.terrain_outside_until.is_empty() {
                     return false;
                 }
                 // With stable interest, only an expired grace period can
                 // change the selection. Keep the same rescan cadence.
                 if self
-                    .outside_since
+                    .outside_until
                     .values()
-                    .chain(self.terrain_outside_since.values())
-                    .all(|since| time - since < STREAM_OUT_GRACE)
+                    .chain(self.terrain_outside_until.values())
+                    .all(|&until| time < until)
                 {
                     self.next_step = time + INTERVAL;
                     return false;
@@ -721,11 +1028,14 @@ impl Streaming {
         let retain = !self.low_memory && enum_property(d, self.workspace, "StreamOutBehavior") != 2;
         let mut next = std::mem::take(&mut self.selection_scratch);
         next.clear();
-        if let Some(p) = position {
-            self.nearby(p, target, &mut next);
+        if let Some(center) = region {
+            self.nearby(center, target, &mut next);
         }
-        for (_, request) in &self.requests {
-            self.nearby(request.position, min, &mut next);
+        for &center in self.extra_foci.values().flatten() {
+            self.nearby(center, target, &mut next);
+        }
+        for &center in self.request_holds.keys() {
+            self.nearby(center, min, &mut next);
         }
         for members in &self.assemblies {
             let nearest = members
@@ -740,23 +1050,30 @@ impl Streaming {
                 }
             }
         }
+        let removed_foci = std::mem::take(&mut self.removed_foci);
         let entering = next.keys().any(|r| !self.selected.contains_key(r));
-        self.outside_since
+        self.outside_until
             .retain(|r, _| self.parts.contains_key(r) && !next.contains_key(r));
-        let entering_min = next
-            .iter()
-            .any(|(r, d)| *d <= min * min && !self.selected.contains_key(r));
         for (&r, &dist) in &self.selected {
             if !self.parts.contains_key(&r) || next.contains_key(&r) {
                 continue;
             }
-            if retain
-                || (!self.low_memory
-                    && time - *self.outside_since.entry(r).or_insert(time) < STREAM_OUT_GRACE)
-            {
+            let from_removed_focus = !removed_foci.is_empty()
+                && self.parts.get(&r).is_some_and(|b| {
+                    removed_foci
+                        .iter()
+                        .any(|&center| b.region_distance(center) <= target)
+                });
+            let grace = if from_removed_focus {
+                FOCUS_REMOVAL_GRACE
+            } else {
+                STREAM_OUT_GRACE
+            };
+            let until = *self.outside_until.entry(r).or_insert(time + grace);
+            if retain || (!self.low_memory && time < until) {
                 next.insert(r, dist);
             } else {
-                self.outside_since.remove(&r);
+                self.outside_until.remove(&r);
             }
         }
         let dirty = rebuilt
@@ -769,22 +1086,19 @@ impl Streaming {
         if dirty {
             self.select(d, previous);
         }
-        let integrity = integrity_mode(d, self.workspace);
-        if entering_min
-            && moved
-            && jumped
-            && self.ready
-            && !changed_character
-            && (integrity == 2 || (integrity == 3 && focus.is_none()))
-        {
-            self.paused_until = time + JUMP_PAUSE;
-            self.paused = true;
-        }
-        self.update_terrain(d, target, min, retain, time);
+        self.update_terrain(d, target, min, retain, time, &removed_foci);
         dirty
     }
 
-    fn update_terrain(&mut self, d: &Document, target: f32, min: f32, retain: bool, time: f64) {
+    fn update_terrain(
+        &mut self,
+        d: &Document,
+        target: f32,
+        min: f32,
+        retain: bool,
+        time: f64,
+        removed_foci: &[CellKey],
+    ) {
         let dirty = std::mem::take(&mut self.terrain_dirty);
         if dirty {
             self.terrain = Voxels::from_dom(&d.dom).and_then(Result::ok);
@@ -809,26 +1123,38 @@ impl Streaming {
                 };
                 self.focus
                     .is_some_and(|p| bounds.region_distance(cell(p)) <= target)
+                    || self.extra_foci.values().flatten().any(|&key| bounds.region_distance(key) <= target)
                     || self
-                        .requests
-                        .iter()
-                        .any(|(_, r)| bounds.region_distance(cell(r.position)) <= min)
+                        .request_holds
+                        .keys()
+                        .any(|&center| bounds.region_distance(center) <= min)
             })
             .collect();
-        self.terrain_outside_since
-            .retain(|key, _| !next.contains(key) && terrain.chunk_has_voxels(*key));
+        self.terrain_outside_until
+            .retain(|key, _| !next.contains(key) && terrain.contains_chunk(*key));
         for &key in old {
-            if next.contains(&key) || !terrain.chunk_has_voxels(key) {
+            if next.contains(&key) || !terrain.contains_chunk(key) {
                 continue;
             }
-            if retain
-                || (!self.low_memory
-                    && time - *self.terrain_outside_since.entry(key).or_insert(time)
-                        < STREAM_OUT_GRACE)
-            {
+            let from_removed_focus = !removed_foci.is_empty() && {
+                let bounds = Bounds {
+                    center: Vec3::from_array(key.map(|x| x as f32 * 128.0 + 64.0)),
+                    half: Vec3::splat(63.875),
+                };
+                removed_foci
+                    .iter()
+                    .any(|&center| bounds.region_distance(center) <= target)
+            };
+            let grace = if from_removed_focus {
+                FOCUS_REMOVAL_GRACE
+            } else {
+                STREAM_OUT_GRACE
+            };
+            let until = *self.terrain_outside_until.entry(key).or_insert(time + grace);
+            if retain || (!self.low_memory && time < until) {
                 next.insert(key);
             } else {
-                self.terrain_outside_since.remove(&key);
+                self.terrain_outside_until.remove(&key);
             }
         }
         if dirty || *old != next {
@@ -859,10 +1185,37 @@ impl Streaming {
         self.joined && self.target_started
     }
 
-    pub fn complete_requests(&self) {
-        for (_, request) in &self.requests {
-            request.complete.store(true, Ordering::Relaxed);
+    /// Record each batch's last sequence once its arrivals have been enqueued.
+    /// Attach continuations keep their parent's sequence. Later writes and
+    /// requests cannot postpone an earlier batch. Returns true exactly once
+    /// for Workspace.PersistentLoaded.
+    pub fn finish_delivery(&mut self, last: u64, first_waiting: Option<u64>, mapped: &rustudio_core::RefMap) -> bool {
+        let delivered = |through: &mut Option<u64>| {
+            let end = *through.get_or_insert(last);
+            first_waiting.is_none_or(|seq| seq > end)
+        };
+        self.requests.retain_mut(|request| {
+            if delivered(&mut request.through) {
+                let hold = self.request_holds.get_mut(&request.center).unwrap();
+                hold.waiting -= 1;
+                if !request.complete.swap(true, Ordering::Relaxed) {
+                    hold.until = hold.until.max(request.until);
+                }
+                return false;
+            }
+            true
+        });
+        if !self.ready
+            && self.initial_stream_delivered()
+            && (!self.await_character
+                || (self.character.is_some() && mapped.contains_key(&self.character)))
+            && delivered(&mut self.initial_through)
+            && mapped.contains_key(&self.player)
+        {
+            self.ready = true;
+            return true;
         }
+        false
     }
 
     pub fn atomic(&self, r: Ref) -> bool {
@@ -911,6 +1264,263 @@ mod tests {
     }
 
     #[test]
+    fn pressure_abandons_temporary_requests_only_for_the_affected_view() {
+        let d = Document::new_place();
+        let mut a = Streaming::new(&d);
+        let mut b = Streaming::new(&d);
+        a.player = Ref::new();
+        b.player = Ref::new();
+        let request = |player| StreamRequest {
+            player,
+            position: Vec3::X * 1024.,
+            complete: Arc::new(AtomicBool::new(false)),
+        };
+        let pending = request(a.player);
+        let concurrent = request(a.player);
+        let other = request(b.player);
+        assert!(a.update_requests(0., vec![pending.clone()]));
+        assert!(b.update_requests(0., vec![other.clone()]));
+        a.set_guest_pressure(true);
+        a.set_guest_pressure(false);
+        assert!(a.update_pressure(Some(false)));
+        assert!(a.update_requests(1., vec![concurrent.clone()]));
+        assert!(pending.complete.load(Ordering::Relaxed));
+        assert!(concurrent.complete.load(Ordering::Relaxed));
+        assert!(a.requests.is_empty() && a.request_holds.is_empty());
+        assert!(!b.update_requests(1., vec![]));
+        assert!(!other.complete.load(Ordering::Relaxed));
+        assert_eq!(b.request_holds.len(), 1);
+        let during = request(a.player);
+        assert!(!a.update_pressure(None));
+        assert!(!a.update_requests(2., vec![during.clone()]));
+        assert!(during.complete.load(Ordering::Relaxed));
+        assert!(a.update_pressure(Some(false)));
+        let recovered = request(a.player);
+        assert!(a.update_requests(3., vec![recovered.clone()]));
+        assert!(!recovered.complete.load(Ordering::Relaxed));
+        a.finish_delivery(1, None, &rustudio_core::RefMap::default());
+        assert!(recovered.complete.load(Ordering::Relaxed));
+        assert!(a.update_pressure(Some(true)));
+        assert!(a.update_requests(4., vec![]));
+        assert!(a.request_holds.is_empty());
+    }
+
+    #[test]
+    fn streaming_requests_share_interest_but_keep_separate_delivery_and_hold_deadlines() {
+        let d = Document::new_place();
+        let mut state = Streaming::new(&d);
+        state.player = Ref::new();
+        let player = state.player;
+        let request = |x| StreamRequest {
+            player,
+            position: Vec3::X * x,
+            complete: Arc::new(AtomicBool::new(false)),
+        };
+        let a = request(0.);
+        let b = request(63.);
+        let c = request(64.);
+        let mapped = rustudio_core::RefMap::default();
+        let done = |r: &StreamRequest| r.complete.load(Ordering::Relaxed);
+        assert!(state.update_requests(0., vec![a.clone()]));
+        state.finish_delivery(1, Some(1), &mapped);
+        assert!(!state.update_requests(1., vec![b.clone()]));
+        assert_eq!(state.request_holds.len(), 1);
+        state.finish_delivery(2, Some(2), &mapped);
+        assert!(done(&a) && !done(&b));
+        assert_eq!(state.requests.len(), 1);
+        assert!(state.update_requests(2., vec![c.clone()]));
+        assert_eq!(state.request_holds.len(), 2);
+        assert!(!state.update_requests(REQUEST_HOLD, Vec::new()));
+        assert!(!done(&b) && !done(&c));
+        // A call without an explicit timeout can outlive the hold.
+        assert!(!state.update_requests(REQUEST_HOLD + 1., Vec::new()));
+        assert!(!done(&b) && !done(&c));
+        b.complete.store(true, Ordering::Relaxed);
+        assert!(state.update_requests(REQUEST_HOLD + 1., Vec::new()));
+        assert!(!done(&c));
+        assert_eq!(state.request_holds.len(), 1);
+        state.finish_delivery(3, None, &mapped);
+        assert!(done(&c) && state.requests.is_empty());
+        assert!(state.update_requests(REQUEST_HOLD + 2., Vec::new()));
+        assert!(state.request_holds.is_empty());
+    }
+
+    #[test]
+    fn integrity_checks_the_occupied_cells_and_loaded_terrain() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", CFrame::new(
+            Vector3::new(96.0, 32.0, 32.0), CFrame::identity().orientation,
+        )));
+        let mut state = Streaming::new(&doc);
+        state.joined = true;
+        state.target_started = true;
+        state.integrity = 3;
+        state.min_rings = 1;
+        let mut mapped: rustudio_core::RefMap = state.part_refs()
+            .filter(|&r| r != part).map(|r| (r, Ref::new())).collect();
+        let focus = |x| Some(Bounds { center: Vec3::new(x, 32.0, 32.0), half: Vec3::ONE });
+        // At x=63 the focus ends on the face. Then its leading edge
+        // crosses into the unreplicated cell while its center stays put.
+        state.update_pause(&doc, &mapped, focus(63.0), None);
+        assert!(!state.paused);
+        state.update_pause(&doc, &mapped, focus(63.1), None);
+        assert!(state.paused);
+        state.update_pause(&doc, &mapped, focus(32.0), None);
+        assert!(!state.paused);
+        state.integrity = 2;
+        state.update_pause(&doc, &mapped, focus(32.0), None);
+        assert!(state.paused);
+        mapped.insert(part, Ref::new());
+        state.update_pause(&doc, &mapped, focus(32.0), None);
+        assert!(!state.paused);
+
+        let mut terrain = Voxels::empty();
+        terrain.fill_box([-4, 0, 0], [-1, 1, 1], rustudio_core::terrain::material_index("Rock").unwrap());
+        state.integrity = 3;
+        state.terrain = Some(terrain);
+        state.update_pause(&doc, &mapped, focus(-10.0), None);
+        assert!(state.paused);
+        state.terrain_loaded.insert([-1, 0, 0]);
+        state.update_pause(&doc, &mapped, focus(-10.0), None);
+        assert!(!state.paused);
+    }
+
+    #[test]
+    fn streaming_pause_only_spans_delivered_free_mechanisms() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = |x, anchored| InstanceBuilder::new("Part")
+            .with_property("Anchored", anchored)
+            .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(x, 32.0, 32.0), CFrame::identity().orientation));
+        let focus = d.dom.insert(ws, part(24.0, false));
+        let child = d.dom.insert(ws, part(72.0, false));
+        let support = d.dom.insert(ws, part(-24.0, true));
+        let missing = d.dom.insert(ws, part(96.0, true));
+        let mut link = |a, b| {
+            let a0 = d.dom.insert(a, InstanceBuilder::new("Attachment"));
+            let a1 = d.dom.insert(b, InstanceBuilder::new("Attachment"));
+            d.dom.insert(a, InstanceBuilder::new("RopeConstraint")
+                .with_property("Attachment0", a0).with_property("Attachment1", a1))
+        };
+        let rope = link(focus, child);
+        link(child, support);
+        let mut stream = Streaming::new(&d);
+        stream.integrity = 3;
+        stream.min_rings = 1;
+        stream.joined = true;
+        stream.target_started = true;
+        let mapped: rustudio_core::RefMap = stream.part_refs().filter(|&r| r != missing).map(|r| (r, r)).collect();
+        let initial = stream.occupied_bounds(&d, focus, None).unwrap();
+        let extent = stream.mechanism_bounds(&d, &d, &mapped, focus, initial);
+        stream.update_pause(&d, &mapped, bounds(&d, focus), Some(extent));
+        assert!(stream.paused, "the free child reaches the missing region");
+        let reverse = stream.occupied_bounds(&d, child, None).unwrap();
+        let reverse = stream.mechanism_bounds(&d, &d, &mapped, child, reverse);
+        assert_eq!(extent.cells(), reverse.cells());
+        assert_eq!(extent.cells(), ([0, 0, 0], [1, 0, 0]), "exclude fixed support");
+        // Real replica ids differ. After a teleport the delivered link is
+        // valid, but the old child position must not expand a small mechanism.
+        let mut server = Document::new_place();
+        let ws = server.workspace().unwrap();
+        let server_focus = server.dom.insert(ws, part(2080.0, false));
+        let server_child = server.dom.insert(ws, part(2088.0, false));
+        let c2s = [(focus, server_focus), (child, server_child)].into_iter().collect();
+        let moved = stream.occupied_bounds(&server, server_focus, None).unwrap();
+        let extent = stream.mechanism_bounds(&server, &d, &c2s, focus, moved);
+        assert_eq!(extent.cells(), ([32, 0, 0], [32, 0, 0]));
+        server.set_prop_live(server_child, ustr("CFrame"), Variant::CFrame(CFrame::new(
+            Vector3::new(2128.0, 32.0, 32.0), CFrame::identity().orientation,
+        )));
+        let extent = stream.mechanism_bounds(&server, &d, &c2s, focus, moved);
+        assert_eq!(extent.cells(), ([32, 0, 0], [33, 0, 0]));
+
+        d.set_prop_live(rope, ustr("Enabled"), Variant::Bool(false));
+        let extent = stream.mechanism_bounds(&d, &d, &mapped, focus, initial);
+        stream.update_pause(&d, &mapped, bounds(&d, focus), Some(extent));
+        assert!(!stream.paused, "disabling the link releases the pause");
+        d.set_prop_live(rope, ustr("Enabled"), Variant::Bool(true));
+        assert_eq!(stream.mechanism_bounds(&d, &d, &mapped, focus, initial).cells().1[0], 1);
+        d.set_prop_live(child, ustr("Anchored"), Variant::Bool(true));
+        assert_eq!(stream.mechanism_bounds(&d, &d, &mapped, focus, initial).cells().1[0], 0);
+    }
+
+    #[test]
+    fn streaming_pause_uses_rigid_assembly_cube_for_non_root_focus() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let frame = |x, y| CFrame::new(Vector3::new(x, y, 32.0), CFrame::identity().orientation);
+        let part = |x, y| InstanceBuilder::new("Part")
+            .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+            .with_property("CFrame", frame(x, y));
+        let root = d.dom.insert(ws, part(60.0, 28.0).with_property("RootPriority", 100i32));
+        let focus = d.dom.insert(ws, part(60.0, 36.0));
+        d.dom.insert(root, InstanceBuilder::new("Weld")
+            .with_property("Part0", root).with_property("Part1", focus)
+            .with_property("C0", CFrame::new(Vector3::new(0.0, 8.0, 0.0), CFrame::identity().orientation)));
+        let missing = d.dom.insert(ws, part(96.0, 32.0).with_property("Anchored", true));
+        let mut p = Physics::new(&mut d);
+        p.sync(&mut d);
+        assert_eq!(p.ownership_geometry(focus).unwrap().0, root);
+        let mut stream = Streaming::new(&d);
+        stream.integrity = 3;
+        stream.min_rings = 1;
+        stream.joined = true;
+        stream.target_started = true;
+        let mut mapped: rustudio_core::RefMap = stream.part_refs()
+            .filter(|&r| r != missing).map(|r| (r, Ref::new())).collect();
+        let focus_bounds = bounds(&d, focus);
+        // Neither part touches the next X cell. The half diagonal of the
+        // 2 x 10 x 2 union reaches it from the assembly center.
+        for physics in [Some(&p), None] {
+            let occupied = stream.occupied_bounds(&d, focus, physics).unwrap();
+            assert!((occupied.center - Vec3::new(60.0, 32.0, 32.0)).length() < 0.001);
+            assert!((occupied.half - Vec3::splat(27.0_f32.sqrt())).length() < 0.001);
+            stream.update_pause(&d, &mapped, focus_bounds, Some(occupied));
+            assert!(stream.paused);
+        }
+        mapped.insert(missing, Ref::new());
+        let occupied = stream.occupied_bounds(&d, focus, None);
+        stream.update_pause(&d, &mapped, focus_bounds, occupied);
+        assert!(!stream.paused);
+
+        // A rigid move reuses local geometry. A member resize rebuilds it.
+        d.set_prop_live(root, ustr("CFrame"), Variant::CFrame(frame(32.0, 28.0)));
+        d.set_prop_live(focus, ustr("CFrame"), Variant::CFrame(frame(32.0, 36.0)));
+        stream.changed(&d, &[RepOp::Moved(root), RepOp::Moved(focus)]);
+        assert!(stream.focus_geometry.is_some());
+        let occupied = stream.occupied_bounds(&d, focus, None).unwrap();
+        assert!((occupied.center.x - 32.0).abs() < 0.001);
+        d.set_prop_live(root, ustr("Size"), Variant::Vector3(Vector3::new(16.0, 2.0, 2.0)));
+        stream.changed(&d, &[RepOp::Prop(root, "Size".into())]);
+        assert!(stream.focus_geometry.is_none());
+        assert!(stream.occupied_bounds(&d, focus, None).unwrap().half.x > 8.0);
+    }
+
+    #[test]
+    fn streaming_pause_uses_part_for_radius_and_shape_for_singleton() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part")
+            .with_property("Shape", Enum::from_u32(0))
+            .with_property("Size", Vector3::new(2.0, 20.0, 10.0))
+            .with_property("CFrame", CFrame::new(Vector3::new(32.0, 32.0, 32.0), CFrame::identity().orientation)));
+        let mut stream = Streaming::new(&d);
+        stream.integrity = 3;
+        stream.min_rings = 1;
+        let focus = bounds(&d, part).unwrap();
+        let sphere = stream.occupied_bounds(&d, part, None).unwrap();
+        assert_eq!(sphere.half, Vec3::splat(3.0_f32.sqrt()));
+        // The union of an off-center assembly can exceed the minimum
+        // cube of the focus part even when it fits around its own center.
+        let oversized = Bounds { center: Vec3::new(96.0, 32.0, 32.0), half: Vec3::splat(65.0) };
+        assert_eq!(stream.required_area(focus, Some(oversized)), Some(([-1; 3], [1; 3])));
+        let edge = Bounds { center: Vec3::splat(1_000_000.0), half: Vec3::splat(32.0) };
+        assert_eq!(stream.required_area(edge, Some(edge)), Some(([15624; 3], [15624; 3])));
+    }
+
+    #[test]
     fn removing_a_subtree_keeps_surviving_indices() {
         for destroy in [false, true] {
             let mut doc = Document::new_place();
@@ -936,7 +1546,7 @@ mod tests {
                 doc.dom.transfer_within(folder, Ref::none());
                 state.changed(&doc, &[RepOp::Parent(folder)]);
             }
-            state.step(&doc, 1.0, Vec::new());
+            state.step(&doc, 1.0, Vec::new(), &Default::default(), None, None);
 
             assert_eq!(state.indices[&sibling], sibling_index);
             assert!(!state.indices.contains_key(&folder));
@@ -947,10 +1557,41 @@ mod tests {
             if !destroy {
                 doc.dom.transfer_within(folder, workspace);
                 state.changed(&doc, &[RepOp::Parent(folder)]);
-                state.step(&doc, 1.25, Vec::new());
+                state.step(&doc, 1.25, Vec::new(), &Default::default(), None, None);
                 assert!(state.parts.contains_key(&part));
             }
         }
+    }
+
+    #[test]
+    fn guest_pressure_cannot_clear_host_pressure_or_force_repeated_rebuilds() {
+        let mut state = Streaming::new(&Document::new_place());
+        assert!(state.update_pressure(Some(true)));
+        state.set_guest_pressure(false);
+        assert!(!state.update_pressure(None));
+        assert!(state.low_memory);
+        assert!(!state.update_pressure(Some(true)));
+
+        // A short warning still gets one interest update if its recovery
+        // was already in flight when the host checked its own memory.
+        assert!(state.update_pressure(Some(false)));
+        state.set_guest_pressure(true);
+        state.set_guest_pressure(false);
+        assert!(state.update_pressure(Some(false)));
+        assert!(state.low_memory);
+        for _ in 0..15 {
+            state.set_guest_pressure(true);
+            assert!(!state.update_pressure(None));
+            state.set_guest_pressure(false);
+            assert!(!state.update_pressure(None));
+        }
+        assert!(state.update_pressure(Some(false)));
+        assert!(!state.low_memory);
+
+        state.set_guest_pressure(true);
+        assert!(state.update_pressure(None));
+        assert!(!state.update_pressure(Some(false)));
+        assert!(state.low_memory);
     }
 
     #[test]
@@ -976,19 +1617,19 @@ mod tests {
         let mut state = Streaming::new(&doc);
         state.spawn_focus = Some(Vec3::ZERO);
         state.memory_check_at = f64::INFINITY;
-        state.step(&doc, 1.0, Vec::new());
-        state.step(&doc, 1.25, Vec::new());
+        state.step(&doc, 1.0, Vec::new(), &Default::default(), None, None);
+        state.step(&doc, 1.25, Vec::new(), &Default::default(), None, None);
         assert!(state.allowed(near) && state.allowed(target));
 
-        state.low_memory = true;
-        state.focus_dirty = true;
-        state.step(&doc, 2.0, Vec::new());
+        state.set_guest_pressure(true);
+        state.set_guest_pressure(false);
+        assert!(state.step(&doc, 1.26, Vec::new(), &Default::default(), None, None));
         assert!(state.allowed(near));
         assert!(!state.allowed(target));
 
-        state.low_memory = false;
+        assert!(state.update_pressure(Some(false)));
         state.focus_dirty = true;
-        state.step(&doc, 3.0, Vec::new());
+        state.step(&doc, 2.0, Vec::new(), &Default::default(), None, None);
         assert!(state.allowed(target));
     }
 
@@ -1039,7 +1680,7 @@ mod tests {
                 set_grid(&mut doc, &server);
                 state.changed(&doc, &[RepOp::Prop(t, "SmoothGrid".into())]);
             }
-            state.step(&doc, time, Vec::new());
+            state.step(&doc, time, Vec::new(), &Default::default(), None, None);
             let full = Voxels::decode(&server.encode_where(|k| state.terrain_loaded.contains(&k))).unwrap();
             let client = state.client_terrain().unwrap();
             assert_eq!(client.encode(), full.encode(), "step {i}: the client's grid is the loaded chunks");
@@ -1063,5 +1704,92 @@ mod tests {
         }
         assert!(writes > 10, "the road streamed in and out chunk by chunk ({writes} writes)");
         assert!(prev_full.chunk_count() < server.chunk_count(), "chunks left behind streamed out");
+    }
+
+    #[test]
+    fn streaming_radii_clamp_before_selection_and_minimum_pause() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = |x| InstanceBuilder::new("Part").with_property("CFrame", CFrame::new(
+            Vector3::new(x, 32.0, 32.0), CFrame::identity().orientation,
+        ));
+        let first = doc.dom.insert(ws, part(96.0));
+        let second = doc.dom.insert(ws, part(160.0));
+        let props = &mut doc.dom.get_by_ref_mut(ws).unwrap().properties;
+        props.insert(ustr("StreamingIntegrityMode"), Variant::Enum(Enum::from_u32(2)));
+        props.insert(ustr("StreamingMinRadius"), Variant::Int32(32));
+        props.insert(ustr("StreamingTargetRadius"), Variant::Int32(32));
+        let mut state = Streaming::new(&doc);
+        state.spawn_focus = Some(Vec3::splat(32.0));
+        state.memory_check_at = f64::INFINITY;
+        state.joined = true;
+        let mut mapped: rustudio_core::RefMap = state.part_refs()
+            .filter(|&r| r != first && r != second).map(|r| (r, Ref::new())).collect();
+        state.step(&doc, 1.0, Vec::new(), &mapped, None, None);
+        state.step(&doc, 1.25, Vec::new(), &mapped, None, None);
+        assert!(state.allowed(first) && !state.allowed(second));
+        let focus = Some(Bounds { center: Vec3::splat(32.0), half: Vec3::ONE });
+        state.update_pause(&doc, &mapped, focus, None);
+        assert!(state.paused);
+        mapped.insert(first, Ref::new());
+        state.update_pause(&doc, &mapped, focus, None);
+        assert!(!state.paused);
+
+        // Increasing the minimum beyond an already smaller target must
+        // expand both the eligible set and the required coverage.
+        doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("StreamingMinRadius"), Variant::Int32(128));
+        state.changed(&doc, &[RepOp::Prop(ws, "StreamingMinRadius".into())]);
+        state.step(&doc, 1.5, Vec::new(), &mapped, None, None);
+        assert!(state.allowed(second));
+        state.update_pause(&doc, &mapped, focus, None);
+        assert!(state.paused);
+    }
+
+    #[test]
+    fn streaming_radius_pause_accepts_exactly_the_minimum_on_either_face() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        // Three delivered regions span [-64, 128]. The next parts in both
+        // directions are still in flight. Keep the focus stationary at each
+        // boundary before moving a fraction of a stud into the next region.
+        let mut missing = Vec::new();
+        for x in [-96.0, 160.0] {
+            missing.push(doc.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", CFrame::new(
+                Vector3::new(x, 32.0, 32.0), CFrame::identity().orientation,
+            ))));
+        }
+        let mut state = Streaming::new(&doc);
+        state.joined = true;
+        state.target_started = true;
+        state.min_rings = 1;
+        let mapped = state.part_refs().filter(|r| !missing.contains(r)).map(|r| (r, Ref::new())).collect();
+        for mode in [2, 3] {
+            state.integrity = mode;
+            for (x, paused) in [(0.0, false), (-0.125, true), (64.0, false), (64.125, true), (64.0, false)] {
+                let focus = Bounds { center: Vec3::new(x, 32.0, 32.0), half: Vec3::ONE };
+                // A tall assembly makes mode 3 fall back to the radius test.
+                let tall = Bounds { half: Vec3::new(1.0, 145.0, 1.0), ..focus };
+                state.update_pause(&doc, &mapped, Some(focus), Some(tall));
+                assert_eq!(state.paused, paused, "mode {mode}, X = {x}");
+            }
+        }
+        // A normal-sized mode 3 assembly can occupy the next region
+        // exactly at the minimum radius. Check its whole extent as before.
+        let focus = Bounds { center: Vec3::new(64.0, 32.0, 32.0), half: Vec3::ONE };
+        let occupied = Bounds { center: Vec3::new(97.0, 32.0, 32.0), half: Vec3::splat(34.0) };
+        state.update_pause(&doc, &mapped, Some(focus), Some(occupied));
+        assert!(state.paused);
+    }
+
+    #[test]
+    fn streaming_radius_bounds_preserve_in_range_values() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        for name in ["StreamingMinRadius", "StreamingTargetRadius"] {
+            for (value, expected) in [(i32::MIN, 64), (64, 64), (96, 96), (i32::MAX, 2_097_088)] {
+                doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr(name), Variant::Int32(value));
+                assert_eq!(radius(&doc, ws, name, 0.0), expected as f32);
+            }
+        }
     }
 }

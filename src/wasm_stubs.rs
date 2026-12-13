@@ -495,6 +495,7 @@ pub mod cloud_ui {
                 let result: Result<SaveOutcome, String> = async {
                     let api = factory()
                         .ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
+                    rustudio_core::local_assets::validate_snapshot(&snapshot)?;
                     let mut bytes = Vec::new();
                     snapshot
                         .encode_binary_zstd(&mut bytes)
@@ -3964,6 +3965,10 @@ impl Editor {
             ui.label(egui::RichText::new("Not saved to Roblox").strong());
             ui.label(&e);
             ui.horizontal(|ui| {
+                if e == rustudio_core::local_assets::LOCAL_SAVE_WARNING && ui.button("Open Local Assets").clicked() {
+                    self.open_local_assets();
+                    close = true;
+                }
                 if ui.button("Save to File As…").clicked() {
                     save_as = true;
                 }
@@ -4399,6 +4404,7 @@ impl Editor {
     }
 
     pub fn perform_open_cloud(&mut self, place_id: u64, ver: Option<u64>, copy: bool) {
+        let copy = copy || ver.is_some();
         rustudio_account::session::set_place_context(place_id);
         let hint = self.cloud.open_hint.take().filter(|h| h.place_id == place_id);
         self.cloud.open_error = None;
@@ -4416,7 +4422,7 @@ impl Editor {
         let tx = self.cloud.open_tx.clone();
         let cancel = self.cloud.open_cancel.clone();
         self.cloud.open_jobs += 1;
-        if !copy && ver.is_none() {
+        if !copy {
             self.cloud.join = Some(crate::join_ui::JoinProgress::new(place_id));
         }
         self.info(format!("Opening place {place_id} from Roblox…"));
@@ -4492,7 +4498,7 @@ impl Editor {
                 }
             };
 
-            if !copy && ver.is_none() && origin.team_create == Some(true) && origin.universe_id != 0 {
+            if !copy && origin.team_create == Some(true) && origin.universe_id != 0 {
                 let _ = tx.send(cloud_ui::CloudOpenMsg::TeamCreateFound(origin));
                 let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
                 return;

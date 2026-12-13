@@ -736,10 +736,10 @@ mod tests {
     #[test]
     fn touch_device_dock_style_widens_panel_resize_handles() {
         let _g = LOCK.lock().unwrap();
-        let prev = rustudio_core::rustudio_settings::touch_device();
+        let _ui_mode =
+            rustudio_core::rustudio_settings::override_ui_mode_for_thread(None, Some(true));
         let style_src = egui::Style::default();
 
-        rustudio_core::rustudio_settings::set_touch_device(true);
         let touch_dock = dock_style(&style_src);
         assert!(
             touch_dock.separator.width >= 4.0,
@@ -751,7 +751,5 @@ mod tests {
             "touch dock separator interact width should be 5.0 (thin full-height strip), got {}",
             touch_dock.separator.extra_interact_width
         );
-
-        rustudio_core::rustudio_settings::set_touch_device(prev);
     }
 }

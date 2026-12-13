@@ -27,6 +27,13 @@ rustudio-account = { path = "../rustudio-account" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
 pollster = "1"
+serde = { version = "1", features = ["derive"] }
+rmp-serde = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "io-util"] }
+rcgen = "0.13"
+rand = "0.8"
 mlua = { version = "0.12", features = ["luau"] }
 libc = "0.2"
 

@@ -35,6 +35,7 @@ use templates::{Kind, Source, TemplateInfo};
 mod builtin;
 mod group_cache;
 mod mobile;
+mod recent_files;
 pub mod template_prefs;
 #[cfg(test)]
 mod studio_diff;
@@ -67,6 +68,11 @@ enum Msg {
     /// (key, name, the place file)
     CustomPlace(String, String, Result<Vec<u8>, String>),
     Done,
+}
+
+enum PreviewTarget {
+    Template(String),
+    Recent(PathBuf),
 }
 
 struct OpeningTemplate {
@@ -119,11 +125,10 @@ pub struct StartPage {
     opened_custom: Option<(String, String, Result<Vec<u8>, String>)>,
     /// Place IDs of Roblox templates already cached on disk (checked once).
     cached_templates: Option<HashSet<u64>>,
-    /// A template just opened: its preview is taken from the 3D view once
-    /// the place has loaded (key, document, when it opened).
-    tpl_capture: Option<(String, u64, Instant)>,
-    /// A preview being saved off the UI thread: (key, the picture or why not).
-    tpl_preview_rx: Option<Receiver<(String, Result<Option<PathBuf>, String>)>>,
+    /// Capture the settled viewport for this document only.
+    preview_capture: Option<(PreviewTarget, u64, Instant)>,
+    /// One background writer at a time, including refreshes of the same file.
+    preview_rx: Option<Receiver<(PreviewTarget, PathBuf)>>,
     /// Hidden templates, the person's own and the order (templates.json).
     pub tpl: TemplatePrefs,
     /// The "My Templates" tab (template_tab is then ignored).
@@ -135,7 +140,7 @@ pub struct StartPage {
     /// The last thing a template edit said (text, is an error).
     tpl_note: Option<(String, bool)>,
     /// Custom thumbnails by file.
-    tpl_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    local_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// Active primary section in the mobile Start Page.
     mobile_tab: MobileTab,
     /// Optional selected group inside the mobile Groups tab (`None` = all).
@@ -217,14 +222,14 @@ impl Default for StartPage {
             opened: None,
             opened_custom: None,
             cached_templates: None,
-            tpl_capture: None,
-            tpl_preview_rx: None,
+            preview_capture: None,
+            preview_rx: None,
             tpl: TemplatePrefs::load(),
             tpl_mine: false,
             tpl_rename: None,
             tpl_remove: None,
             tpl_note: None,
-            tpl_thumbs: HashMap::new(),
+            local_thumbs: HashMap::new(),
             mobile_tab: MobileTab::Recent,
             mobile_group: None,
             mobile_url_sheet: false,
@@ -722,43 +727,46 @@ impl Editor {
         match r.and_then(|b| rustudio_core::doc::Document::from_place_bytes(&b, name.clone())) {
             Ok(doc) => {
                 self.set_document(doc);
-                self.start.tpl_capture = Some((key, self.game.doc.id, Instant::now()));
+                self.start.preview_capture = Some((PreviewTarget::Template(key), self.game.doc.id, Instant::now()));
                 self.info(format!("New place from your {name} template"));
             }
             Err(e) => self.start.tpl_note = Some((format!("Couldn't open {name}: {e}"), true)),
         }
     }
 
-    /// Once a frame: a template opened a moment ago gets its preview, the 3D
-    /// view as drawn once the place and its assets have loaded (through the
-    /// place's saved camera, unless the person already moved it). One frame
-    /// read back, nothing rendered for it.
-    pub fn template_preview_tick(&mut self) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            return;
-        }
+    /// Read back one already-rendered frame after the place and its assets
+    /// have settled. Keep polling even if the editor is otherwise idle.
+    pub fn start_preview_tick(&mut self, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let Some(rx) = &self.start.tpl_preview_rx {
+            if let Some(rx) = &self.start.preview_rx {
                 match rx.try_recv() {
-                    Ok((key, Ok(Some(path)))) => {
+                    Ok((PreviewTarget::Template(key), path)) => {
                         self.start.tpl.set_preview(&key, path);
                         self.start_save_templates();
-                        self.start.tpl_preview_rx = None;
                     }
-                    Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.start.tpl_preview_rx = None,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Ok((PreviewTarget::Recent(file), path)) => {
+                        self.start.local_thumbs.remove(&path);
+                        if !self.ui.recent.contains(&file) {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
                 }
+                self.start.preview_rx = None;
             }
-            let Some((key, doc, at)) = self.start.tpl_capture.clone() else { return };
-            if self.game.doc.id != doc || at.elapsed().as_secs() > 120 {
-                // Closed, or Play started, or it never settled.
-                self.start.tpl_capture = None;
+            let Some((target, doc, at)) = &self.start.preview_capture else { return };
+            // File picker results can arrive before start_page_ui hides the
+            // previous page. The document ID is the authoritative close check.
+            if self.game.doc.id != *doc || self.game.play.is_some()
+                || at.elapsed().as_secs() > 120
+                || matches!(target, PreviewTarget::Recent(file) if self.game.doc.path.as_ref() != Some(file))
+            {
+                self.start.preview_capture = None;
                 return;
             }
             let settled = at.elapsed().as_secs_f32() >= 2.0
-                && self.game.play.is_none()
                 && self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()
@@ -766,16 +774,28 @@ impl Editor {
                 && !self.game.assets.busy()
                 && !self.game.textures.decoding();
             if !settled {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 return;
             }
-            self.start.tpl_capture = None;
+            let Some((target, _, _)) = self.start.preview_capture.take() else { return };
             let frame = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
             let Some((w, h, rgba)) = frame else { return };
-            let Some(id) = key.strip_prefix("c:").map(str::to_string) else { return };
             let (tx, rx) = channel();
-            self.start.tpl_preview_rx = Some(rx);
+            self.start.preview_rx = Some(rx);
+            let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send((key, template_prefs::save_preview(&id, w, h, rgba)));
+                let result = match &target {
+                    PreviewTarget::Template(key) => {
+                        let Some(id) = key.strip_prefix("c:") else { return };
+                        template_prefs::save_preview(id, w, h, rgba)
+                    }
+                    PreviewTarget::Recent(file) => recent_files::save_preview(file, w, h, rgba),
+                };
+                if let Ok(Some(path)) = result {
+                    let _ = tx.send((target, path));
+                }
+                drop(tx);
+                ctx.request_repaint();
             });
         }
     }
@@ -1058,6 +1078,7 @@ impl Editor {
                 }
                 Do::ForgetFile(p) => {
                     self.ui.recent.retain(|r| *r != p);
+                    self.start.forget_file_preview(&p);
                     crate::studio_ui::save_recent(&self.ui);
                 }
                 Do::Account => self.game.account.open = !self.game.account.open,
@@ -1614,15 +1635,7 @@ impl Editor {
                     let r = card(ui, cs, &o.name, &sub, |p, rect| {
                         icon_thumb(p, rect, icon, &o.name);
                         if is_sub_place {
-                            let b = Rect::from_min_size(rect.min + Vec2::new(6.0, 6.0), Vec2::new(72.0, 18.0));
-                            p.rect_filled(b, CornerRadius::same(3), Color32::from_black_alpha(190));
-                            p.text(
-                                b.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "Sub-place",
-                                egui::FontId::proportional(11.0),
-                                Color32::WHITE,
-                            );
+                            artwork_badge(p, rect, "Sub-place");
                         }
                     });
                     let r = r.on_hover_text(format!(
@@ -1693,9 +1706,9 @@ impl Editor {
             ui.add_space(8.0);
         }
 
-        let files = self.ui.recent.iter().filter(|p| self.matches(&p.display().to_string())).count();
-        if !(searching && files == 0) && self.fold_header(ui, "files", "Recent Files", Some(files.to_string()), touch, todo) {
-            self.start_files(ui, usize::MAX, touch, todo);
+        let files = self.matching_files();
+        if !(searching && files.is_empty()) && self.fold_header(ui, "files", "Recent Files", Some(files.len().to_string()), touch, todo) {
+            self.start_files(ui, &files, todo);
             ui.add_space(8.0);
         }
 
@@ -1911,19 +1924,19 @@ impl Editor {
 
     /// A custom template's thumbnail, loaded once.
     fn template_thumb(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<egui::TextureId> {
-        self.template_thumb_sized(ctx, path).map(|(id, _)| id)
+        self.local_thumb_sized(ctx, path).map(|(id, _)| id)
     }
 
-    /// A custom template's thumbnail texture ID and natural pixel size.
-    pub(super) fn template_thumb_sized(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<(egui::TextureId, Vec2)> {
+    /// A template or local place thumbnail and its natural pixel size.
+    pub(super) fn local_thumb_sized(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<(egui::TextureId, Vec2)> {
         self.start
-            .tpl_thumbs
+            .local_thumbs
             .entry(path.clone())
             .or_insert_with(|| {
                 let img = image::open(path).ok()?.to_rgba8();
                 let size = [img.width() as usize, img.height() as usize];
                 let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                Some(ctx.load_texture(format!("tpl_thumb_{}", path.display()), ci, egui::TextureOptions::LINEAR))
+                Some(ctx.load_texture(format!("local_thumb_{}", path.display()), ci, egui::TextureOptions::LINEAR))
             })
             .as_ref()
             .map(|t| (t.id(), t.size_vec2()))
@@ -2090,98 +2103,6 @@ impl Editor {
             egui::Popup::menu(mr).show(|ui| menu(ui, todo, &mut self.start));
         }
         resp.context_menu(|ui| menu(ui, todo, &mut self.start));
-    }
-
-    fn start_files(&mut self, ui: &mut egui::Ui, max: usize, touch: bool, todo: &mut Vec<Do>) {
-        let files: Vec<PathBuf> = self
-            .ui
-            .recent
-            .iter()
-            .filter(|p| self.matches(&p.display().to_string()))
-            // Home lists what still exists; Recent Files shows everything.
-            .filter(|p| max == usize::MAX || p.exists())
-            .take(max)
-            .cloned()
-            .collect();
-        if files.is_empty() {
-            ui.label(RichText::new("Files and folders you open show up here.").color(theme::text_dim()));
-            return;
-        }
-        let w = ui.available_width().min(900.0);
-        let row_h = if touch { 48.0 } else { 40.0 };
-        for p in files {
-            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
-            let exists = p.exists();
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::same(4), theme::hover_bg());
-            }
-            let kind = if p.is_dir() {
-                "Folder"
-            } else {
-                p.extension().and_then(|e| e.to_str()).unwrap_or("")
-            };
-            let badge = Rect::from_min_size(
-                Pos2::new(r.min.x + 8.0, r.center().y - 14.0),
-                Vec2::new(28.0, 28.0),
-            );
-            ui.painter().rect_filled(badge, CornerRadius::same(4), theme::panel_alt());
-            let tag = if p.is_dir() { "DIR".to_string() } else { kind.to_uppercase().chars().take(5).collect() };
-            ui.painter().text(
-                badge.center(),
-                egui::Align2::CENTER_CENTER,
-                tag,
-                egui::FontId::proportional(8.5),
-                theme::text(),
-            );
-            let text_x = badge.max.x + 12.0;
-            let text_max = (r.max.x - text_x - 8.0).max(40.0);
-            let name_font = egui::FontId::proportional(14.0);
-            let elided_name = elide(ui.painter(), &name, &name_font, text_max);
-            ui.painter().text(
-                Pos2::new(text_x, r.center().y - 7.0),
-                egui::Align2::LEFT_CENTER,
-                elided_name,
-                name_font,
-                if exists { theme::text() } else { theme::text_dim() },
-            );
-            let sub = if exists {
-                format!("{}  ·  {}", kind, p.parent().map(|d| d.display().to_string()).unwrap_or_default())
-            } else {
-                format!("missing  ·  {}", p.display())
-            };
-            let sub_font = egui::FontId::proportional(11.5);
-            let elided_sub = elide(ui.painter(), &sub, &sub_font, text_max);
-            ui.painter().text(
-                Pos2::new(text_x, r.center().y + 9.0),
-                egui::Align2::LEFT_CENTER,
-                elided_sub,
-                sub_font,
-                theme::text_dim(),
-            );
-            if resp.clicked() && exists {
-                if p.is_dir() {
-                    self.open_folder(p.clone(), true);
-                } else {
-                    todo.push(Do::OpenFile(Some(p.clone())));
-                }
-            }
-            resp.context_menu(|ui| {
-                if ui.add_enabled(exists, egui::Button::new("Open")).clicked() {
-                    todo.push(Do::OpenFile(Some(p.clone())));
-                    ui.close();
-                }
-                if ui.button("Copy path").clicked() {
-                    todo.push(Do::Copy(p.display().to_string()));
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Remove from Recent").clicked() {
-                    todo.push(Do::ForgetFile(p.clone()));
-                    ui.close();
-                }
-            });
-        }
     }
 
     fn start_signed_out_or_loading(&self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
@@ -2464,6 +2385,14 @@ fn paint_card(ui: &egui::Ui, r: Rect, cs: CardSize, hov: bool, title: &str, sub:
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+}
+
+fn artwork_badge(p: &egui::Painter, r: Rect, label: &str) {
+    let font = egui::FontId::proportional(11.0);
+    let text = p.layout_no_wrap(label.to_owned(), font, Color32::WHITE);
+    let b = Rect::from_min_size(r.min + Vec2::splat(6.0), Vec2::new(text.size().x + 12.0, 18.0));
+    p.rect_filled(b, CornerRadius::same(3), Color32::from_black_alpha(190));
+    p.galley(b.center() - text.size() * 0.5, text, Color32::WHITE);
 }
 
 /// What a template card carries while it's dragged: its key.

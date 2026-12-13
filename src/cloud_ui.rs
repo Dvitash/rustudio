@@ -823,7 +823,11 @@ impl CloudUi {
     ) {
         self.open_error = None;
         self.opening += 1;
-        self.join = Some(crate::join_ui::JoinProgress::new(place));
+        // A live session has no historical revision. Never silently switch
+        // to the latest place when a user is recovering an old version.
+        let progress = crate::join_ui::JoinProgress::opening(place, version, as_copy);
+        let as_copy = progress.as_copy;
+        self.join = Some(progress);
         let hint = self.open_hint.take().filter(|h| h.place_id == place);
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |a, tx| {
@@ -890,7 +894,7 @@ impl CloudUi {
                 let _ = tx.send(Msg::TeamCreateOn(Box::new(origin)));
                 return;
             }
-            origin.local_copy = as_copy && st.enabled == Some(true);
+            origin.local_copy = as_copy;
             let opened = match a.download(place, version) {
                 Ok((bytes, v)) => {
                     origin.version = v;
@@ -941,57 +945,31 @@ impl CloudUi {
                 let result = (|| {
                 let mut api = api.ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
+                rustudio_core::local_assets::validate_snapshot(&snapshot)?;
                 // Studio compresses uploaded place chunks with zstd
                 // (DFFlagStudioZstdPlaceUploadCompressionRollout).
-                let mut local_decal_count = 0usize;
-                snapshot.for_each_instance(|inst| {
-                    if rustudio_core::doc::is_a(inst.class.as_str(), "Decal")
-                        && inst.properties.iter().any(|(k, v)| {
-                            matches!(k.as_str(), "Texture" | "TextureContent")
-                                && match v {
-                                    rbx_dom_weak::types::Variant::ContentId(c) => {
-                                        c.as_str().starts_with("rbxtemp://")
-                                    }
-                                    rbx_dom_weak::types::Variant::Content(c) => c
-                                        .as_uri()
-                                        .is_some_and(|u| u.starts_with("rbxtemp://")),
-                                    rbx_dom_weak::types::Variant::String(s) => {
-                                        s.starts_with("rbxtemp://")
-                                    }
-                                    _ => false,
-                                }
-                        })
-                    {
-                        local_decal_count += 1;
+                let linked = job.origin.is_some();
+                let mut origin = match job.origin.take() {
+                    Some(origin) if origin.creator_id != 0 => origin,
+                    other => {
+                        let mut resolved = api.resolve(job.place).map_err(|err| err.0)?;
+                        if let Some(old) = other {
+                            resolved.version = old.version;
+                        }
+                        resolved.local_copy = resolved.team_create == Some(true);
+                        resolved
                     }
-                });
-                if local_decal_count > 0 {
-                    let _ = tx.send(Msg::Log(
-                        Level::Warn,
-                        format!(
-                            "{local_decal_count} Decal/Texture instance(s) reference local rbxtemp:// images that will not appear on Roblox until uploaded as Roblox image assets."
-                        ),
-                    ));
+                };
+                if origin.universe_id != job.universe || origin.place_id != job.place {
+                    return Err("The selected place belongs to a different destination".into());
                 }
-                let mut bytes = Vec::new();
-                // Consumes and drops `snapshot` (releasing the CoW `WeakDom` Arc)
-                // before any Roblox HTTP upload begins.
-                snapshot
-                    .encode_binary_zstd(&mut bytes)
-                    .map_err(|err| format!("Could not encode the place: {err}"))?;
-                let (mut origin, outcome) = if let Some(origin) = job.origin.take() {
-                    let outcome = api.save_place(&origin, &bytes, false, job.vt, overwrite)
-                        .map_err(|err| err.0)?;
-                    (origin, outcome)
+                let bytes = rustudio_core::texture_pack::publish::encode_cloud_place(snapshot, &api, &origin)?;
+                let outcome = if linked {
+                    api.save_place(&origin, &bytes, false, job.vt, overwrite).map_err(|err| err.0)?
                 } else {
-                    let mut origin = api.resolve(job.place).map_err(|err| err.0)?;
-                    if origin.universe_id != job.universe {
-                        return Err("The selected place belongs to a different universe".into());
-                    }
-                    origin.local_copy = origin.team_create == Some(true);
                     let version = api.upload_place(job.universe, job.place, &bytes, false, job.vt)
                         .map_err(|err| err.0)?;
-                    (origin, SaveOutcome::Saved { version })
+                    SaveOutcome::Saved { version }
                 };
                 if let SaveOutcome::Saved { version } = outcome {
                     if let Some(av) = avatar_type {
@@ -1209,8 +1187,8 @@ impl Editor {
                 ));
                 if origin.local_copy {
                     self.warn(format!(
-                        "This is a local copy of {}'s last saved version (Team Create is on; others may be editing it live). {} saves it to a file; File > Save to Roblox asks first",
-                        origin.experience,
+                        "Opened version {} of {} as a local copy. {} saves it to a file. File > Save to Roblox asks first.",
+                        origin.version, origin.name,
                         crate::studio_ui::shortcut_label("Ctrl+S")
                     ));
                 }
@@ -5250,7 +5228,7 @@ impl Editor {
             ui.set_max_width(460.0);
             ui.label(RichText::new("This is a local copy").strong());
             ui.label(format!(
-                "Team Create is on for {exp}: others may be editing it live. {} this copy replaces the server copy with yours (Roblox's version is checked first).",
+                "Other people may be editing {exp}. {} this copy replaces the server copy with yours after checking the current version.",
                 if vt == VersionType::Published { "Publishing" } else { "Saving" }
             ));
             ui.horizontal(|ui| {
@@ -5280,6 +5258,10 @@ impl Editor {
             ui.label(RichText::new("Not saved to Roblox").strong());
             ui.label(&e);
             ui.horizontal(|ui| {
+                if e == rustudio_core::local_assets::LOCAL_SAVE_WARNING && ui.button("Open Local Assets").clicked() {
+                    self.open_local_assets();
+                    close = true;
+                }
                 if ui.button("Save to File As…").clicked() {
                     save_as = true;
                 }
@@ -5299,6 +5281,13 @@ impl Editor {
     /// File > Experience Settings: Studio's full Game Settings dialog (`src/game_settings_ui.rs`).
     fn place_info_window(&mut self, ctx: &egui::Context) {
         self.game_settings_window(ctx);
+    }
+
+    pub(crate) fn show_version_history(&mut self, place: u64, name: String) {
+        self.cloud.open = true;
+        self.cloud.versions_of = Some((place, name));
+        self.cloud.version_input.clear();
+        self.cloud.load_versions(self.game.account.shared_client(), place);
     }
 
     fn picker_window(&mut self, ctx: &egui::Context) {
@@ -5375,13 +5364,7 @@ impl Editor {
                     let api = self.cloud.factory(client.clone());
                     self.cloud.load_page(api, src);
                 }
-                PickerDo::Versions(p, name) => {
-                    self.cloud.versions_of = Some((p, name));
-                    self.cloud.version_input.clear();
-                    if !self.cloud.versions.contains_key(&p) {
-                        self.cloud.load_versions(client.clone(), p);
-                    }
-                }
+                PickerDo::Versions(p, name) => self.show_version_history(p, name),
                 PickerDo::CloseVersions => {
                     self.cloud.versions_of = None;
                 }

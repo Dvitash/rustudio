@@ -19,6 +19,31 @@ use rustudio_core::doc::{DocKind, Document};
 use crate::icons;
 use rustudio_engine::theme;
 
+/// Studio's ExplorerNodeRow.ClassIconTint preserves hue but supplies the
+/// theme's saturation and value. Remapping the byte range directly gives
+/// the same result without an RGB -> HSV -> RGB round trip. See
+/// checks/parity/folder-icon-tint.md for the source and theme colors.
+fn folder_icon_tint(inst: &rbx_dom_weak::Instance, dark: bool) -> Option<Color32> {
+    if inst.class.as_str() != "Folder" {
+        return None;
+    }
+    let rgb = match inst.properties.get(&rustudio_core::doc::key("IconTint"))? {
+        rbx_types::Variant::Color3(c) => rustudio_core::doc::folder_icon_rgb(*c),
+        rbx_types::Variant::Color3uint8(c) => [c.r, c.g, c.b],
+        _ => return None,
+    };
+    let [r, g, b] = rgb;
+    let min = r.min(g).min(b);
+    let range = r.max(g).max(b) - min;
+    if range == 0 {
+        return None;
+    }
+    let (lo, hi) = if dark { (127., 250.) } else { (84., 231.) };
+    let scale = (hi - lo) / range as f32;
+    let [r, g, b] = rgb.map(|c| (lo + (c - min) as f32 * scale).round() as u8);
+    Some(Color32::from_rgb(r, g, b))
+}
+
 const ROW_H: f32 = 20.0;
 const TOUCH_DESKTOP_ROW_H: f32 = 26.0;
 const MOBILE_ROW_H: f32 = 34.0;
@@ -121,6 +146,8 @@ pub struct ExplorerState {
     /// Touch multi-select mode (mobile Explorer header toggle): tapping toggles
     /// rows and dragging in the left third drag-selects without scrolling.
     pub multi_select: bool,
+    /// Last painted selection strip, for touch routing before egui dispatch.
+    selection_rail: Option<(u64, egui::LayerId, Rect)>,
     drag_select: Option<DragSelect>,
     /// Touch long-press tracking on an Explorer row: `(row, started, origin, fired)`.
     long_press: Option<(Ref, Instant, Pos2, bool)>,
@@ -158,14 +185,15 @@ pub struct ExplorerState {
 }
 
 impl ExplorerState {
-    /// True when an active touch drag-select or a touch press on an Explorer
-    /// 4-dot drag grip owns `pos` so `TouchScroll` must not hijack the gesture.
-    pub fn touch_drag_owns(&self, pos: Pos2) -> bool {
-        self.drag_select.is_some()
-            || self
-                .grip_rects
-                .iter()
-                .any(|(_, r)| r.expand(6.0).contains(pos))
+    /// TouchScroll chooses on finger-down, before drag_select can be created.
+    /// Ignore old bounds when Explorer is hidden or covered by another panel.
+    pub fn touch_drag_owns(&self, ctx: &egui::Context, pos: Pos2) -> bool {
+        let on_rail = self.selection_rail.is_some_and(|(pass, layer, rail)| {
+            rail.contains(pos)
+                && pass + 1 == ctx.cumulative_pass_nr()
+                && ctx.layer_id_at(pos) == Some(layer)
+        });
+        on_rail || self.grip_rects.iter().any(|(_, r)| r.expand(6.0).contains(pos))
     }
 }
 
@@ -295,12 +323,6 @@ fn explorer_rename_edit(state: &mut ExplorerState, ui: &mut egui::Ui, r: Ref, ed
     }
 }
 
-fn has_visible_children(doc: &Document, inst: &rbx_dom_weak::Instance) -> bool {
-    inst.children().iter().any(|&r| {
-        doc.class_of(r).is_some_and(|c| rustudio_core::doc::editor_visible(c.as_str()))
-    })
-}
-
 /// Studio's sibling order: ReflectionMetadata ExplorerOrder (an int on
 /// ReflectionMetadataClass, category "Reflection", registered by
 ///), then the name A–Z (measured in an offline Studio).
@@ -320,7 +342,8 @@ fn sorted_children(doc: &Document, r: Ref) -> Vec<Ref> {
         .iter()
         .filter(|c| listed.as_ref().is_none_or(|l| l.contains(c)))
         .filter_map(|c| doc.dom.get_by_ref(*c))
-        .filter(|i| rustudio_core::doc::editor_visible(i.class.as_str()))
+        // Beta opt-ins gate creation. Existing objects must stay reachable
+        // so users can inspect and remove publish blockers such as UIBlur.
         .map(|i| (crate::studio_panels::explorer_order(i.class.as_str()), i.name.to_lowercase(), i.referent()))
         .collect();
     kids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -361,9 +384,6 @@ fn flatten(doc: &Document, st: &ExplorerState) -> (Vec<(Ref, usize)>, HashSet<Re
     let mut pending = sorted_children(doc, root);
     while let Some(r) = pending.pop() {
         let Some(inst) = doc.dom.get_by_ref(r) else { continue };
-        if !rustudio_core::doc::editor_visible(inst.class.as_str()) {
-            continue;
-        }
         pending.extend_from_slice(inst.children());
         if !query.matches(doc, inst) {
             continue;
@@ -796,7 +816,8 @@ impl Editor {
         let mut scroll = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("explorer_scroll");
-        if pointer_in_left_third || self.explorer.drag_select.is_some() || pointer_on_grip || dragging {
+        let rail_press = pointer_in_left_third || self.explorer.drag_select.is_some();
+        if rail_press || pointer_on_grip || dragging {
             scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
                 scroll_bar: true,
                 drag: egui::scroll_area::DragScroll::Never,
@@ -835,7 +856,7 @@ impl Editor {
             for i in range {
                 let (r, depth) = rows[i];
                 let top = ui.cursor().min.y;
-                self.explorer_row(ui, r, depth, row_h, &mut actions);
+                self.explorer_row(ui, r, depth, row_h, rail_press, &mut actions);
                 drawn.push((r, Rect::from_min_max(egui::pos2(ui.min_rect().min.x, top), egui::pos2(ui.max_rect().max.x, top + row_h))));
                 self.hud.explorer_rows += 1;
             }
@@ -893,11 +914,17 @@ impl Editor {
 
         // Mobile multi-select: left-third drag-select zone (no scrolling).
         let mut suppress_click = false;
+        self.explorer.selection_rail = None;
         if multi_on && !dragging {
             let rail = Rect::from_min_max(
                 out.inner_rect.min,
                 Pos2::new(out.inner_rect.min.x + out.inner_rect.width() / 3.0, out.inner_rect.max.y),
             );
+            self.explorer.selection_rail = Some((
+                ui.ctx().cumulative_pass_nr(),
+                ui.layer_id(),
+                rail.intersect(ui.clip_rect()),
+            ));
             let row_idx_at_y = |y: f32| -> Option<usize> {
                 let target_ref = drawn
                     .iter()
@@ -1056,7 +1083,7 @@ impl Editor {
         let Some(c) = cur else {
             return;
         };
-        let has_kids = self.game.doc.dom.get_by_ref(c).is_some_and(|i| has_visible_children(&self.game.doc, i));
+        let has_kids = self.game.doc.dom.get_by_ref(c).is_some_and(|i| !i.children().is_empty());
         if left {
             if self.explorer.expanded.contains(&c) {
                 self.explorer.expanded.remove(&c);
@@ -1078,19 +1105,20 @@ impl Editor {
         }
     }
 
-    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_h: f32, actions: &mut Vec<RowAction>) {
+    fn explorer_row(&mut self, ui: &mut egui::Ui, r: Ref, depth: usize, row_h: f32, rail_press: bool, actions: &mut Vec<RowAction>) {
         let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
             return;
         };
         let name = inst.name.clone();
         let class = inst.class.to_string();
+        let tint = folder_icon_tint(inst, theme::is_dark());
         let shape = self.game.doc.prop(r, "Shape").and_then(|v| match v {
             rbx_types::Variant::Enum(e) => Some(e.to_u32()),
             rbx_types::Variant::EnumItem(e) => Some(e.value),
             _ => None,
         });
         let parent = inst.parent();
-        let has_children = has_visible_children(&self.game.doc, inst);
+        let has_children = !inst.children().is_empty();
         let selected = self.selection_contains(r);
         let expanded = self.explorer.expanded.contains(&r) || self.explorer.forced_open.contains(&r);
 
@@ -1208,7 +1236,7 @@ impl Editor {
             && sg_ref.is_some_and(|sg| r == sg || self.game.doc.is_ancestor(sg, r));
         let icon_x = if mobile { x0 + 30.0 } else { x0 + 22.0 };
         let icon_rect = Rect::from_center_size(Pos2::new(icon_x, rect.center().y), Vec2::splat(16.0));
-        icons::paint_instance_icon(&painter, icon_rect, &class, shape);
+        icons::paint_instance_icon_tinted(&painter, icon_rect, &class, shape, tint);
         let text_pos = Pos2::new(if mobile { x0 + 42.0 } else { x0 + 34.0 }, rect.center().y);
         // StarterGui eye toggle (ShowDevelopmentGui): toggles edit-mode UI
         // visibility on StarterGui (Studio's UI visibility toggle and the
@@ -1583,20 +1611,18 @@ impl Editor {
                 actions.push(RowAction::StartRename(r));
             }
         }
-        if let Some(g) = mob_drag.as_ref() {
-            if g.drag_started() {
-                let refs = if selected { self.game.doc.selection.clone() } else { vec![r] };
-                g.dnd_set_drag_payload(DragRefs(refs));
-            }
-        }
-        if resp.drag_started() {
+        // In the touch desktop layout the whole row also responds to drags.
+        // A drag starting on the blue strip must never start a reparent.
+        let drag_source = mob_drag.as_ref().filter(|g| g.drag_started())
+            .or_else(|| resp.drag_started().then_some(&resp));
+        if let Some(source) = drag_source.filter(|_| !rail_press) {
             // Several selected objects drag together (Studio). Keep the current
             // selection intact when dragging an unselected row so the user can
             // drop it onto a Properties Ref field (e.g. RopeConstraint.Attachment1)
             // without switching Properties away; plugin widgets sync Selection on
             // hover/drop (plugin_host/widgets_ui.rs).
             let refs = if selected { self.game.doc.selection.clone() } else { vec![r] };
-            resp.dnd_set_drag_payload(DragRefs(refs));
+            source.dnd_set_drag_payload(DragRefs(refs));
         }
         // A Toolbox card dropped on this row: inserted into it.
         if resp.dnd_hover_payload::<crate::toolbox::ui::ToolboxDrag>().is_some() {
@@ -2101,6 +2127,100 @@ mod tests {
     use rbx_dom_weak::InstanceBuilder;
 
     #[test]
+    fn folder_icon_tint_tracks_document_edits_and_undo() {
+        use rbx_types::{Color3, Variant};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let red = doc.insert(ws, InstanceBuilder::new("Folder"));
+        let blue = doc.insert(ws, InstanceBuilder::new("Folder"));
+        let tint = |d: &Document, r, dark| folder_icon_tint(d.dom.get_by_ref(r).unwrap(), dark);
+        let key = rustudio_core::doc::key("IconTint");
+        assert_eq!(tint(&doc, red, true), None);
+        let old_icons = doc.icon_revision;
+        doc.set_props("Tint", vec![
+            (red, key, Variant::Color3(Color3::new(0.2, 0., 0.))),
+            (blue, key, Variant::Color3(Color3::new(0., 0., 1.))),
+        ], None);
+        assert_ne!(old_icons, doc.icon_revision);
+        let tinted_icons = doc.icon_revision;
+        let dark_red = Color32::from_rgb(250, 127, 127);
+        let dark_blue = Color32::from_rgb(127, 127, 250);
+        assert_eq!(tint(&doc, red, true), Some(dark_red));
+        assert_eq!(tint(&doc, blue, true), Some(dark_blue));
+        assert_eq!(tint(&doc, blue, false), Some(Color32::from_rgb(84, 84, 231)));
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(rustudio_engine::ti::bundled_fonts());
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for (r, x) in [(red, 20.0), (blue, 50.0)] {
+                let rect = Rect::from_min_size(egui::pos2(x, 20.0), Vec2::splat(16.0));
+                icons::paint_instance_icon_tinted(ui.painter(), rect, "Folder", None, tint(&doc, r, true));
+            }
+        });
+        output.textures_delta.clear();
+        let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+        for color in [dark_red, dark_blue] {
+            assert!(meshes.iter().any(|primitive| match &primitive.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == color),
+                _ => false,
+            }), "missing rendered instance color {color:?}");
+        }
+        assert!(doc.undo().is_some());
+        assert_ne!(tinted_icons, doc.icon_revision);
+        assert_eq!(tint(&doc, red, true), None);
+        assert_eq!(tint(&doc, blue, true), None);
+        assert!(doc.redo().is_some());
+        assert_eq!(tint(&doc, red, true), Some(dark_red));
+        assert_eq!(tint(&doc, blue, true), Some(dark_blue));
+    }
+
+    #[test]
+    fn folder_icon_tint_mixed_folders_keep_plain_and_explicit_colors() {
+        use rbx_types::{Color3, Variant};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let black = Color3::new(0., 0., 0.);
+        let cases = [
+            ("Plain", None, None),
+            ("Black", Some(black), None),
+            ("Gray", Some(Color3::new(0.5, 0.5, 0.5)), None),
+            ("White", Some(Color3::new(1., 1., 1.)), None),
+            ("Red", Some(Color3::new(1., 0., 0.)), Some(Color32::from_rgb(250, 127, 127))),
+            ("Blue", Some(Color3::new(0., 0., 1.)), Some(Color32::from_rgb(127, 127, 250))),
+            ("Orange", Some(Color3::new(1., 0.5, 0.)), Some(Color32::from_rgb(250, 189, 127))),
+        ];
+        for (name, color, _) in cases {
+            let mut folder = InstanceBuilder::new("Folder").with_name(name);
+            if let Some(color) = color {
+                folder.add_property("IconTint", color);
+            }
+            doc.insert(ws, folder);
+        }
+        for xml in [false, true] {
+            let bytes = doc.encode_all(xml).expect("serialize Folder.IconTint");
+            let reopened = Document::from_place_bytes(&bytes, "Tint test".into()).expect("reopen place");
+            for (name, color, tint) in cases {
+                let r = reopened.find_named(reopened.dom.root_ref(), name).expect("Folder survived save");
+                assert_eq!(reopened.prop(r, "IconTint"), Some(Variant::Color3(color.unwrap_or(black))), "xml={xml}, {name}");
+                assert_eq!(folder_icon_tint(reopened.dom.get_by_ref(r).unwrap(), true), tint, "xml={xml}, {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn existing_beta_instances_are_reachable_for_publish_cleanup() {
+        let mut doc = Document::new_place();
+        let frame = doc.insert(doc.default_parent(), InstanceBuilder::new("Frame"));
+        let blur = doc.insert(frame, InstanceBuilder::new("UIBlur"));
+        let mut st = ExplorerState::default();
+        st.expand_ancestors(&doc, blur);
+        assert!(flatten(&doc, &st).0.iter().any(|row| row.0 == blur));
+        st.filter = "UIBlur".into();
+        assert!(flatten(&doc, &st).2.contains(&blur));
+        assert!(rustudio_core::beta::check_publish(&doc).is_err());
+    }
+
+    #[test]
     fn search_keeps_the_parent_chain() {
         let mut doc = Document::new_place();
         let ws = doc.default_parent();
@@ -2233,28 +2353,72 @@ mod tests {
         assert!(contrast_ratio(dark_caret, dark_sel_bg) >= 4.5);
     }
 
-    // These tests temporarily override the same process-wide input settings.
-    static UI_MODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[test]
+    fn touch_drag_select_reserves_only_the_blue_strip() {
+        use egui::{Event, PointerButton, TouchPhase};
+        for mobile in [false, true] {
+            let _ui_mode =
+                rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(mobile), Some(true));
+            let ctx = egui::Context::default();
+            let mut harness = crate::app::Harness::test_empty();
+            harness.no_plugins = true;
+            harness.no_addons = true;
+            let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+            let ed = &mut app.ed;
+            ed.game.doc = Document::new_place();
+            ed.explorer.multi_select = true;
+            let mut scroll = crate::touch_scroll::TouchScroll::default();
+            let mut frame = |ed: &mut Editor, events| {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300., 320.))),
+                    events,
+                    ..Default::default()
+                };
+                scroll.process(&mut raw, |pos| !ed.explorer.touch_drag_owns(&ctx, pos));
+                ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| ed.explorer_ui(ui));
+                }).textures_delta.clear();
+            };
+            frame(ed, vec![]);
+            frame(ed, vec![]);
+            let pos = |i: usize| Pos2::new(48., ed.explorer.row_rects[i].1.center().y);
+            let (start, end) = (pos(1), pos(4));
+            let expected: Vec<_> = ed.explorer.row_rects[1..=4].iter().map(|r| r.0).collect();
+            let touch = |phase, pos| Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+            };
+            let button = |pressed, pos| Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            for (from, to, selection) in [(start, end, expected), (end, start, vec![])] {
+                frame(ed, vec![touch(TouchPhase::Start, from), Event::PointerMoved(from), button(true, from)]);
+                frame(ed, vec![touch(TouchPhase::Move, to), Event::PointerMoved(to)]);
+                assert!(!explorer_drag_active(&ctx), "must not reparent rows");
+                frame(ed, vec![touch(TouchPhase::End, to), button(false, to)]);
+                assert_eq!(ed.game.doc.selection, selection, "mobile UI = {mobile}");
+                assert_eq!(ed.explorer.offset, 0.);
+            }
+            // A swipe beside the strip still scrolls the list.
+            let from = Pos2::new(180., end.y);
+            let to = Pos2::new(180., start.y);
+            frame(ed, vec![touch(TouchPhase::Start, from), Event::PointerMoved(from), button(true, from)]);
+            frame(ed, vec![touch(TouchPhase::Move, to), Event::PointerMoved(to)]);
+            frame(ed, vec![touch(TouchPhase::End, to), button(false, to)]);
+            assert!(ed.explorer.offset > 0.);
+            assert!(ed.game.doc.selection.is_empty());
+            assert!(ed.explorer.touch_drag_owns(&ctx, start));
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            assert!(!ed.explorer.touch_drag_owns(&ctx, start), "hidden Explorer");
+            ed.explorer.multi_select = false;
+            frame(ed, vec![]);
+            assert!(!ed.explorer.touch_drag_owns(&ctx, start));
+        }
+    }
 
     #[test]
     fn touch_desktop_rows_match_show_rows_stride_without_bottom_gap() {
-        let _mode = UI_MODE.lock().unwrap_or_else(|e| e.into_inner());
-        struct RestoreUiMode {
-            prev_mobile: bool,
-            prev_touch: bool,
-        }
-        impl std::ops::Drop for RestoreUiMode {
-            fn drop(&mut self) {
-                rustudio_core::rustudio_settings::set_mobile_ui_session(self.prev_mobile);
-                rustudio_core::rustudio_settings::set_touch_device(self.prev_touch);
-            }
-        }
-        let _restore = RestoreUiMode {
-            prev_mobile: rustudio_core::rustudio_settings::mobile_ui(),
-            prev_touch: rustudio_core::rustudio_settings::touch_device(),
-        };
-        rustudio_core::rustudio_settings::set_mobile_ui_session(false);
-        rustudio_core::rustudio_settings::set_touch_device(true);
+        let _ui_mode =
+            rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(true));
         assert_eq!(explorer_row_h(), TOUCH_DESKTOP_ROW_H);
 
         let ctx = egui::Context::default();
@@ -2316,23 +2480,8 @@ mod tests {
 
     #[test]
     fn context_menu_items_show_hover_and_align_with_submenus() {
-        let _mode = UI_MODE.lock().unwrap_or_else(|e| e.into_inner());
-        struct RestoreUiMode {
-            prev_mobile: bool,
-            prev_touch: bool,
-        }
-        impl std::ops::Drop for RestoreUiMode {
-            fn drop(&mut self) {
-                rustudio_core::rustudio_settings::set_mobile_ui_session(self.prev_mobile);
-                rustudio_core::rustudio_settings::set_touch_device(self.prev_touch);
-            }
-        }
-        let _restore = RestoreUiMode {
-            prev_mobile: rustudio_core::rustudio_settings::mobile_ui(),
-            prev_touch: rustudio_core::rustudio_settings::touch_device(),
-        };
-        rustudio_core::rustudio_settings::set_mobile_ui_session(false);
-        rustudio_core::rustudio_settings::set_touch_device(false);
+        let _ui_mode =
+            rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(false));
 
         let ctx = egui::Context::default();
         theme::apply(&ctx);

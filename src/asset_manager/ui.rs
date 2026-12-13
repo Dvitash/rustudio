@@ -78,13 +78,13 @@ fn icon_btn(ui: &mut egui::Ui, name: &str, size: f32, active: bool, enabled: boo
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
-fn dark_popup(ui: &egui::Ui, id: &str, pos: Pos2, add: impl FnOnce(&mut egui::Ui)) {
+fn dark_popup(ui: &egui::Ui, id: &str, pos: Pos2, add: impl FnOnce(&mut egui::Ui)) -> bool {
     let frame = egui::Frame::new()
         .fill(theme::panel_dark())
         .stroke(Stroke::new(1.0, theme::divider()))
         .corner_radius(6.0)
         .inner_margin(8.0);
-    let _ = egui::Popup::new(ui.id().with(id), ui.ctx().clone(), pos, ui.layer_id())
+    egui::Popup::new(ui.id().with(id), ui.ctx().clone(), pos, ui.layer_id())
         .kind(egui::PopupKind::Menu)
         .align_alternatives(&[])
         .frame(frame)
@@ -92,7 +92,8 @@ fn dark_popup(ui: &egui::Ui, id: &str, pos: Pos2, add: impl FnOnce(&mut egui::Ui
             ui.set_style(ui.ctx().style_of(egui::Theme::Dark));
             ui.visuals_mut().override_text_color = Some(theme::text());
             add(ui);
-        });
+        })
+        .is_none_or(|popup| popup.response.clicked_elsewhere() || ui.input(|i| i.key_pressed(egui::Key::Escape)))
 }
 
 fn format_short_date(iso: &str) -> &str {
@@ -122,7 +123,7 @@ impl AssetManager {
     pub fn show(&mut self, ui: &mut egui::Ui, dctx: &DrawCtx<'_>) {
         // The experience's places load whatever the scope (one request): the
         // sidebar's Places count read 0 until Places was opened.
-        if let Some(u) = dctx.universe_id {
+        if let Some(u) = dctx.universe_id.filter(|_| self.persist.scope != Scope::Local) {
             if self.places.universe_id != u {
                 self.places.root_place_id = dctx.root_place_id.filter(|&id| id > 0);
             } else if let Some(root) = dctx.root_place_id.filter(|&id| id > 0) {
@@ -144,11 +145,11 @@ impl AssetManager {
                 let key = format!("group:{gid}");
                 self.ensure_inventory(&key, Some(gid), false);
             }
-            Scope::Experience | Scope::RecentUploads => {}
+            Scope::Local | Scope::Experience | Scope::RecentUploads => {}
         }
 
         // If user typed a numeric ID or rbxassetid:// URI, trigger a lookup.
-        if let Some(id) = super::parse_asset_id(&self.query) {
+        if let Some(id) = super::parse_asset_id(&self.query).filter(|_| self.persist.scope != Scope::Local) {
             self.lookup_asset_id(id);
         }
 
@@ -169,7 +170,7 @@ impl AssetManager {
         let mut content_top = toolbar_rect.bottom();
 
         // Active filter chips strip (only when filters are active).
-        if self.active_filter_count() > 0 && !matches!(self.persist.scope, Scope::Places) {
+        if self.active_filter_count() > 0 && self.persist.scope != Scope::Places {
             let chips_h = 28.0;
             let chips_rect = Rect::from_min_size(Pos2::new(total_rect.min.x, content_top), Vec2::new(total_rect.width(), chips_h));
             self.draw_filter_chips(ui, chips_rect);
@@ -177,7 +178,9 @@ impl AssetManager {
         }
 
         // Bottom status bar.
-        let status_h = 24.0;
+        let status_h = if self.persist.scope == Scope::Local {
+            if total_rect.width() < 540.0 { 53.0 } else { 31.0 }
+        } else { 24.0 };
         let status_rect = Rect::from_min_size(
             Pos2::new(total_rect.min.x, (total_rect.max.y - status_h).max(content_top)),
             Vec2::new(total_rect.width(), status_h),
@@ -219,7 +222,12 @@ impl AssetManager {
             Pos2::new(body_rect.min.x + sidebar_w + if show_sidebar { 1.0 } else { 0.0 }, body_rect.min.y),
             Pos2::new(body_rect.max.x - details_w, body_rect.max.y),
         );
-        self.draw_main(ui, main_rect, &visible, dctx);
+        if self.persist.scope == Scope::Local {
+            self.draw_local(ui, main_rect, status_rect);
+        } else {
+            self.draw_main(ui, main_rect, &visible, dctx);
+            self.draw_status_bar(ui, status_rect, visible.len());
+        }
 
         if show_details {
             let det_rect = Rect::from_min_max(Pos2::new(main_rect.max.x, body_rect.min.y), body_rect.max);
@@ -228,6 +236,18 @@ impl AssetManager {
                 Stroke::new(1.0, theme::divider()),
             );
             self.draw_details(ui, det_rect, &visible, dctx);
+        } else if self.persist.scope == Scope::Local && self.persist.details_open {
+            // Keep the info button usable when the dock cannot fit the drawer.
+            let mut open = true;
+            egui::Window::new("Asset Details")
+                .id(ui.id().with("local_asset_details"))
+                .open(&mut open)
+                .default_size(Vec2::new(244.0, 320.0))
+                .show(ui.ctx(), |ui| self.draw_local_details(ui, dctx));
+            if !open {
+                self.persist.details_open = false;
+                self.mark_dirty();
+            }
         }
 
         // Slide-over sidebar overlay in narrow layouts (e.g. mobile 360px drawer).
@@ -254,7 +274,6 @@ impl AssetManager {
         }
         ui.ctx().data_mut(|d| d.insert_temp(narrow_sidebar_id, narrow_sidebar_open));
 
-        self.draw_status_bar(ui, status_rect, visible.len());
 
         // Allocate the whole rect so parent scroll/dock stays clean.
         ui.allocate_rect(total_rect, Sense::hover());
@@ -297,12 +316,14 @@ impl AssetManager {
             }
         }
 
-        // Back / Forward.
-        if icon_btn(&mut child, "chevron-left", 22.0, false, !self.back.is_empty(), "Back").clicked() {
-            self.go_back();
-        }
-        if icon_btn(&mut child, "chevron-right", 22.0, false, !self.forward.is_empty(), "Forward").clicked() {
-            self.go_forward();
+        // Leave room for search and the view controls in small docks.
+        if rect.width() >= 400.0 {
+            if icon_btn(&mut child, "chevron-left", 22.0, false, !self.back.is_empty(), "Back").clicked() {
+                self.go_back();
+            }
+            if icon_btn(&mut child, "chevron-right", 22.0, false, !self.forward.is_empty(), "Forward").clicked() {
+                self.go_forward();
+            }
         }
 
         // Breadcrumbs get what the right-hand controls leave (six 24 px
@@ -333,124 +354,7 @@ impl AssetManager {
                 self.refresh_current(dctx.universe_id);
             }
 
-            // Details drawer toggle.
-            if icon_btn(ui, "info-circle", 24.0, self.persist.details_open, true, "Toggle Asset Details").clicked() {
-                self.persist.details_open = !self.persist.details_open;
-                self.mark_dirty();
-            }
-
-            // Grid / List segmented toggle.
-            let is_list = self.persist.view == ViewMode::List;
-            if icon_btn(ui, "list", 24.0, is_list, true, "List View").clicked() {
-                self.persist.view = ViewMode::List;
-                self.mark_dirty();
-            }
-            if icon_btn(ui, "layout-grid", 24.0, !is_list, true, "Grid View").clicked() {
-                self.persist.view = ViewMode::Grid;
-                self.mark_dirty();
-            }
-
-            // Sort button + popup.
-            let sort_resp = icon_btn(ui, "arrows-sort", 24.0, self.sort_popup, true, "Sort");
-            if sort_resp.clicked() {
-                self.sort_popup = !self.sort_popup;
-                self.filter_popup = false;
-            }
-            if self.sort_popup {
-                let pos = Pos2::new((sort_resp.rect.right() - 170.0).max(4.0), sort_resp.rect.bottom() + 4.0);
-                let mut close = false;
-                dark_popup(ui, "am_sort_pop", pos, |ui| {
-                    ui.set_min_width(160.0);
-                    ui.label(RichText::new("Sort By").font(bold(11.5)).color(theme::text_dim()));
-                    ui.add_space(4.0);
-                    for s in SortBy::ALL {
-                        let sel = self.persist.sort_by == s;
-                        let r = ui.selectable_label(sel, s.label());
-                        if r.clicked() {
-                            if sel {
-                                self.persist.sort_dir = self.persist.sort_dir.flip();
-                            } else {
-                                self.persist.sort_by = s;
-                            }
-                            self.mark_dirty();
-                            close = true;
-                        }
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(self.persist.sort_dir == SortDir::Asc, "↑ Ascending").clicked() {
-                            self.persist.sort_dir = SortDir::Asc;
-                            self.mark_dirty();
-                            close = true;
-                        }
-                        if ui.selectable_label(self.persist.sort_dir == SortDir::Desc, "↓ Descending").clicked() {
-                            self.persist.sort_dir = SortDir::Desc;
-                            self.mark_dirty();
-                            close = true;
-                        }
-                    });
-                });
-                if close || (ui.input(|i| i.pointer.any_click()) && !sort_resp.hovered() && !ui.ctx().is_pointer_over_egui()) {
-                    self.sort_popup = false;
-                }
-            }
-
-            // Filter button + active blue dot + popup.
-            let active_n = self.active_filter_count();
-            let filter_resp = icon_btn(ui, "filter", 24.0, self.filter_popup || active_n > 0, true, "Filter Assets");
-            if active_n > 0 {
-                ui.painter().circle_filled(
-                    Pos2::new(filter_resp.rect.right() - 4.0, filter_resp.rect.top() + 4.0),
-                    3.5,
-                    theme::select(),
-                );
-            }
-            if filter_resp.clicked() {
-                self.filter_popup = !self.filter_popup;
-                self.sort_popup = false;
-            }
-            if self.filter_popup {
-                let pos = Pos2::new((filter_resp.rect.right() - 200.0).max(4.0), filter_resp.rect.bottom() + 4.0);
-                dark_popup(ui, "am_filter_pop", pos, |ui| {
-                    ui.set_min_width(190.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Filters").font(bold(12.0)));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if active_n > 0 && ui.link(RichText::new("Clear all").size(11.5).color(LINK)).clicked() {
-                                self.persist.type_filters.clear();
-                                self.persist.ownership = OwnershipFilter::All;
-                                self.mark_dirty();
-                            }
-                        });
-                    });
-                    if matches!(self.persist.scope, Scope::MyInventory { .. } | Scope::Group { .. }) {
-                        ui.separator();
-                        ui.label(RichText::new("Source").size(11.0).color(theme::text_dim()));
-                        for own in [OwnershipFilter::All, OwnershipFilter::Creations, OwnershipFilter::Inventory] {
-                            if ui.radio(self.persist.ownership == own, own.label()).clicked() {
-                                self.persist.ownership = own;
-                                self.mark_dirty();
-                            }
-                        }
-                    }
-                    ui.separator();
-                    ui.label(RichText::new("Asset Type").size(11.0).color(theme::text_dim()));
-                    for kind in AssetKind::FILTERABLE {
-                        let mut on = self.persist.type_filters.contains(&kind);
-                        if ui.checkbox(&mut on, kind.plural()).changed() {
-                            if on {
-                                self.persist.type_filters.push(kind);
-                            } else {
-                                self.persist.type_filters.retain(|k| *k != kind);
-                            }
-                            self.mark_dirty();
-                        }
-                    }
-                });
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    self.filter_popup = false;
-                }
-            }
+            self.view_controls(ui);
 
             // Primary action pill: "New Place" in Places scope, "Import" elsewhere.
             if in_places {
@@ -522,7 +426,7 @@ impl AssetManager {
             }
 
             // Search box (takes remaining width up to 240px).
-            let search_w = ui.available_width().clamp(SEARCH_MIN_W, 240.0);
+            let search_w = ui.available_width().clamp(48.0, 240.0);
             let (sr, _) = ui.allocate_exact_size(Vec2::new(search_w, 24.0), Sense::hover());
             ui.painter().rect_filled(sr, 4.0, theme::panel_alt());
             ui.painter().rect_stroke(sr, 4.0, Stroke::new(1.0, theme::divider()), StrokeKind::Inside);
@@ -538,7 +442,7 @@ impl AssetManager {
                 edit_r,
                 egui::TextEdit::singleline(&mut self.query)
                     .frame(egui::Frame::NONE)
-                    .hint_text(RichText::new("Search or paste Asset ID...").color(theme::text_dim()).size(12.0))
+                    .hint_text(RichText::new(if self.persist.scope == Scope::Local { "Search local assets..." } else { "Search or paste Asset ID..." }).color(theme::text_dim()).size(12.0))
                     .font(FontId::proportional(12.0)),
             );
             if !self.query.is_empty() {
@@ -552,6 +456,134 @@ impl AssetManager {
         });
     }
 
+    fn view_controls(&mut self, ui: &mut egui::Ui) {
+        // Details drawer toggle.
+        if icon_btn(ui, "info-circle", 24.0, self.persist.details_open, true, "Toggle Asset Details").clicked() {
+            self.persist.details_open = !self.persist.details_open;
+            self.mark_dirty();
+        }
+
+        // Grid / List segmented toggle.
+        let is_list = self.persist.view == ViewMode::List;
+        if icon_btn(ui, "list", 24.0, is_list, true, "List View").clicked() {
+            self.persist.view = ViewMode::List;
+            self.mark_dirty();
+        }
+        if icon_btn(ui, "layout-grid", 24.0, !is_list, true, "Grid View").clicked() {
+            self.persist.view = ViewMode::Grid;
+            self.mark_dirty();
+        }
+
+        // Sort button + popup.
+        let sort_resp = icon_btn(ui, "arrows-sort", 24.0, self.sort_popup, true, "Sort");
+        if sort_resp.clicked() {
+            self.sort_popup = !self.sort_popup;
+            self.filter_popup = false;
+        }
+        if self.sort_popup {
+            let pos = Pos2::new((sort_resp.rect.right() - 170.0).max(4.0), sort_resp.rect.bottom() + 4.0);
+            let mut close = false;
+            let local = self.persist.scope == Scope::Local;
+            let (by, dir, options): (_, _, &[SortBy]) = if local {
+                (&mut self.local.sort_by, &mut self.local.sort_dir, &[SortBy::Name, SortBy::AssetType, SortBy::Uses])
+            } else {
+                (&mut self.persist.sort_by, &mut self.persist.sort_dir, &SortBy::ALL)
+            };
+            let dismiss = dark_popup(ui, "am_sort_pop", pos, |ui| {
+                ui.set_min_width(160.0);
+                ui.label(RichText::new("Sort By").font(bold(11.5)).color(theme::text_dim()));
+                ui.add_space(4.0);
+                for &s in options {
+                    let sel = *by == s;
+                    let r = ui.selectable_label(sel, s.label());
+                    if r.clicked() {
+                        if sel {
+                            *dir = dir.flip();
+                        } else {
+                            *by = s;
+                        }
+                        close = true;
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(*dir == SortDir::Asc, "↑ Ascending").clicked() {
+                        *dir = SortDir::Asc;
+                        close = true;
+                    }
+                    if ui.selectable_label(*dir == SortDir::Desc, "↓ Descending").clicked() {
+                        *dir = SortDir::Desc;
+                        close = true;
+                    }
+                });
+            });
+            if close && !local { self.mark_dirty(); }
+            if close || (dismiss && !sort_resp.clicked()) {
+                self.sort_popup = false;
+            }
+        }
+
+        // Filter button + active blue dot + popup.
+        let active_n = self.active_filter_count();
+        let filter_resp = icon_btn(ui, "filter", 24.0, self.filter_popup || active_n > 0, true, "Filter Assets");
+        if active_n > 0 {
+            ui.painter().circle_filled(
+                Pos2::new(filter_resp.rect.right() - 4.0, filter_resp.rect.top() + 4.0),
+                3.5,
+                theme::select(),
+            );
+        }
+        if filter_resp.clicked() {
+            self.filter_popup = !self.filter_popup;
+            self.sort_popup = false;
+        }
+        if self.filter_popup {
+            let pos = Pos2::new((filter_resp.rect.right() - 200.0).max(4.0), filter_resp.rect.bottom() + 4.0);
+            let dismiss = dark_popup(ui, "am_filter_pop", pos, |ui| {
+                ui.set_width(190.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Filters").font(bold(12.0)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if active_n > 0 && ui.link(RichText::new("Clear all").size(11.5).color(LINK)).clicked() {
+                            self.clear_filters();
+                        }
+                    });
+                });
+                if self.persist.scope == Scope::Local {
+                    ui.separator();
+                    self.local.draw_filters(ui);
+                    return;
+                }
+                if matches!(self.persist.scope, Scope::MyInventory { .. } | Scope::Group { .. }) {
+                    ui.separator();
+                    ui.label(RichText::new("Source").size(11.0).color(theme::text_dim()));
+                    for own in [OwnershipFilter::All, OwnershipFilter::Creations, OwnershipFilter::Inventory] {
+                        if ui.radio(self.persist.ownership == own, own.label()).clicked() {
+                            self.persist.ownership = own;
+                            self.mark_dirty();
+                        }
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("Asset Type").size(11.0).color(theme::text_dim()));
+                for kind in AssetKind::FILTERABLE {
+                    let mut on = self.persist.type_filters.contains(&kind);
+                    if ui.checkbox(&mut on, kind.plural()).changed() {
+                        if on {
+                            self.persist.type_filters.push(kind);
+                        } else {
+                            self.persist.type_filters.retain(|k| *k != kind);
+                        }
+                        self.mark_dirty();
+                    }
+                }
+            });
+            if dismiss && !filter_resp.clicked() {
+                self.filter_popup = false;
+            }
+        }
+    }
+
     fn draw_breadcrumbs(&mut self, ui: &mut egui::Ui, dctx: &DrawCtx<'_>) {
         let mut crumbs: Vec<(String, Scope)> = Vec::new();
         match &self.persist.scope {
@@ -562,6 +594,10 @@ impl AssetManager {
             Scope::Experience => {
                 crumbs.push((dctx.project_name.to_string(), Scope::Experience));
                 crumbs.push(("In Experience".into(), Scope::Experience));
+            }
+            Scope::Local => {
+                crumbs.push((dctx.project_name.to_string(), Scope::Experience));
+                crumbs.push(("Local Assets".into(), Scope::Local));
             }
             Scope::RecentUploads => {
                 crumbs.push(("Recent".into(), Scope::RecentUploads));
@@ -616,20 +652,32 @@ impl AssetManager {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
         child.spacing_mut().item_spacing.x = 6.0;
 
-        if self.persist.ownership != OwnershipFilter::All {
-            if draw_chip(&mut child, self.persist.ownership.label()).clicked() {
-                self.persist.ownership = OwnershipFilter::All;
-                self.mark_dirty();
+        if self.persist.scope == Scope::Local {
+            self.local.filters.retain(|label| !draw_chip(&mut child, label).clicked());
+        } else {
+            if self.persist.ownership != OwnershipFilter::All {
+                if draw_chip(&mut child, self.persist.ownership.label()).clicked() {
+                    self.persist.ownership = OwnershipFilter::All;
+                    self.mark_dirty();
+                }
             }
-        }
-        let kinds = self.persist.type_filters.clone();
-        for k in kinds {
-            if draw_chip(&mut child, k.plural()).clicked() {
-                self.persist.type_filters.retain(|x| *x != k);
-                self.mark_dirty();
+            let kinds = self.persist.type_filters.clone();
+            for k in kinds {
+                if draw_chip(&mut child, k.plural()).clicked() {
+                    self.persist.type_filters.retain(|x| *x != k);
+                    self.mark_dirty();
+                }
             }
         }
         if child.link(RichText::new("Clear all").size(11.5).color(LINK)).clicked() {
+            self.clear_filters();
+        }
+    }
+
+    fn clear_filters(&mut self) {
+        if self.persist.scope == Scope::Local {
+            self.local.filters.clear();
+        } else {
             self.persist.type_filters.clear();
             self.persist.ownership = OwnershipFilter::All;
             self.mark_dirty();
@@ -658,6 +706,24 @@ impl AssetManager {
 
             // --- PROJECT ---
             if sidebar_section(ui, dctx.project_name, &mut self.project_expanded) {
+                if sidebar_item(
+                    ui,
+                    "box",
+                    "In Experience",
+                    matches!(self.persist.scope, Scope::Experience),
+                    Some(self.experience_assets.len()),
+                    10.0,
+                )
+                .clicked()
+                {
+                    self.navigate(Scope::Experience);
+                }
+                let local = self.persist.scope == Scope::Local;
+                if sidebar_item(ui, "folder", "Local Assets", local, local.then_some(self.local.rows.len()), 10.0).clicked() {
+                    self.query.clear();
+                    self.navigate(Scope::Local);
+                    ui.ctx().request_repaint();
+                }
                 let places_count = if dctx.universe_id.is_some() { Some(self.places.places.len()) } else { None };
                 let places_resp = sidebar_item(
                     ui,
@@ -681,18 +747,6 @@ impl AssetManager {
                             ui.close();
                         }
                     });
-                }
-                if sidebar_item(
-                    ui,
-                    "box",
-                    "In Experience",
-                    matches!(self.persist.scope, Scope::Experience),
-                    Some(self.experience_assets.len()),
-                    10.0,
-                )
-                .clicked()
-                {
-                    self.navigate(Scope::Experience);
                 }
             }
 
@@ -945,6 +999,7 @@ impl AssetManager {
                     }
                 }
             }
+            Scope::Local => return,
             Scope::Experience => {
                 if visible.is_empty() && self.query.is_empty() && self.active_filter_count() == 0 {
                     draw_empty_state(
@@ -1054,6 +1109,10 @@ impl AssetManager {
                     });
                     ui.close();
                 }
+            }
+            if self.signed_in && dctx.universe_id.is_some() && ui.button("Review Asset Permissions...").clicked() {
+                self.actions.push(Action::ReviewPermissions);
+                ui.close();
             }
             if ui.button("Import Assets...").clicked() {
                 self.actions.push(Action::OpenImportDialog);
@@ -1565,6 +1624,10 @@ impl AssetManager {
         });
         child.separator();
 
+        if self.persist.scope == Scope::Local {
+            self.draw_local_details(&mut child, dctx);
+            return;
+        }
         let sel_id = self.selected.last().copied();
         let entry = sel_id.and_then(|id| visible.iter().find(|a| a.id == id).cloned().or_else(|| self.find_entry(id)));
 
@@ -2141,6 +2204,9 @@ impl AssetManager {
         }
 
         if start_upload {
+            if universe_id.is_some() {
+                self.log.push((false, "Upload does not change experience access. After insertion, use Review Asset Permissions in the Asset Manager menu.".into()));
+            }
             if let Some(sess) = self.session.as_ref().map(|s| s.downloader()) {
                 modal.uploading = true;
                 let gid = modal.target_group;
@@ -2154,13 +2220,13 @@ impl AssetManager {
                     #[cfg(not(target_arch = "wasm32"))]
                     self.pool.spawn(move |_| {
                         let result =
-                            super::api::upload_import_item(&sess_clone, &item_clone, gid, universe_id);
+                            super::api::upload_import_item(&sess_clone, &item_clone, gid);
                         Some(super::Msg::UploadFinished { index, result })
                     });
                     #[cfg(target_arch = "wasm32")]
                     self.pool.spawn_web(move |_| async move {
                         let result =
-                            super::api::upload_import_item_async(&sess_clone, &item_clone, gid, universe_id)
+                            super::api::upload_import_item_async(&sess_clone, &item_clone, gid)
                                 .await;
                         Some(super::Msg::UploadFinished { index, result })
                     });
@@ -2180,6 +2246,7 @@ impl AssetManager {
                     self.ensure_places(u, true);
                 }
             }
+            Scope::Local => self.local.stamp = None,
             Scope::Experience => {
                 self.experience_rev = u64::MAX;
             }
@@ -2289,7 +2356,7 @@ fn detail_row(ui: &mut egui::Ui, key: &str, val: &str) {
     });
 }
 
-fn draw_empty_state(
+pub(super) fn draw_empty_state(
     ui: &mut egui::Ui,
     icon_name: &str,
     title: &str,

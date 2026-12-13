@@ -197,6 +197,7 @@ pub fn run<A: eframe::App>(
             // (egui shows the viewport texture the frame drew: its commands
             // are submitted first)
             rustudio_render::render_thread::wait();
+            let encode = rustudio_core::bench::scope("offscreen_egui_encode");
             let mut renderer = rs.renderer.write();
             for (id, deltas) in &textures_delta.set {
                 for delta in deltas {
@@ -221,7 +222,12 @@ pub fn run<A: eframe::App>(
                 };
                 renderer.render_to_texture(&rs.device, &mut enc, &t.texture, pass, &jobs, &screen);
             }
-            rustudio_render::gpu_timing::submit_finished(&rs.device, &rs.queue, "gpu: egui (offscreen)", extra.into_iter().chain([enc.finish()]));
+            let commands = enc.finish();
+            drop(encode);
+            {
+                let _submit = rustudio_core::bench::scope("offscreen_egui_submit");
+                rustudio_render::gpu_timing::submit_finished(&rs.device, &rs.queue, "gpu: egui (offscreen)", extra.into_iter().chain([commands]));
+            }
             for id in &textures_delta.free {
                 renderer.free_texture(id);
             }
@@ -236,7 +242,10 @@ pub fn run<A: eframe::App>(
                     });
                 }
             } else {
-                // (one frame in flight at most, as a presenting window)
+                // Wall time waiting for this submission, including driver
+                // callbacks and queue contention. GPU timestamps measure a
+                // different interval and must not be added to this one.
+                let _wait = rustudio_core::bench::scope("offscreen_gpu_wait");
                 let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
             }
         } else {

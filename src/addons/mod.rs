@@ -989,6 +989,10 @@ pub fn paint_studio_ribbon_icon(
 /// exact class name first, then explicit base-family inheritance via `doc::is_a`,
 /// then optional runtime `studio_source` such as Modern or Classic Studio icons).
 pub fn resolve_class_icon(class: &str) -> Option<ClassIconOverride> {
+    resolve_instance_icon(class, false)
+}
+
+pub(crate) fn resolve_instance_icon(class: &str, tinted: bool) -> Option<ClassIconOverride> {
     let rev = ti::icon_pack_rev();
     if rev == 0 {
         return None;
@@ -1039,7 +1043,13 @@ pub fn resolve_class_icon(class: &str) -> Option<ClassIconOverride> {
     match studio_source? {
         StudioIconSource::Modern => {
             let dark = theme::is_dark();
-            let bytes = studio_icons::resolve_modern_class_icon(class, dark)?;
+            // Studio uses separate theme-specific CustomFolder artwork for
+            // non-gray tints. Keep explicit pack overrides and older installs.
+            let (class, bytes) = (tinted && class == "Folder")
+                .then(|| studio_icons::resolve_modern_class_icon("CustomFolder", dark))
+                .flatten()
+                .map(|bytes| ("CustomFolder", bytes))
+                .or_else(|| studio_icons::resolve_modern_class_icon(class, dark).map(|bytes| (class, bytes)))?;
             Some(ClassIconOverride::Bitmap {
                 rev,
                 key: format!("studio-modern:{}:{class}", if dark { "dark" } else { "light" }),

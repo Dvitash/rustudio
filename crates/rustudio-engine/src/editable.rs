@@ -39,10 +39,25 @@ pub struct Image {
     users: HashSet<(Ref, rbx_dom_weak::Ustr)>,
 }
 
+#[path = "editable_budget.rs"]
+pub(crate) mod budget;
+use budget::Budget;
 #[path = "editable_mesh.rs"]
 pub mod em;
 #[path = "editable_project.rs"]
 mod project;
+#[path = "editable_transfer.rs"]
+mod transfer;
+pub(crate) use transfer::prepare;
+#[path = "editable_cage.rs"]
+mod cage;
+#[path = "editable_target.rs"]
+mod target;
+use target::{wrap_image, wrap_inputs, wrap_source};
+pub(crate) use target::{wrap_cage, wrap_target};
+#[path = "editable_wrap.rs"]
+mod wrap;
+pub(crate) use wrap::deform;
 pub use em::Mesh;
 
 type SharedMesh = Arc<Mutex<Mesh>>;
@@ -229,7 +244,12 @@ pub fn content_of(v: &Value) -> Option<Content> {
 }
 
 pub fn content_value(lua: &Lua, c: &Content) -> mlua::Result<Value> {
-    Ok(Value::UserData(lua.create_userdata(LContent(c.clone()))?))
+    let ud = lua.create_userdata(LContent(c.clone()))?;
+    if let Some(r) = c.as_object() {
+        // As for InstanceHandle, keep the target alive while Lua holds the wrapper.
+        ud.set_user_value(inst_value(lua, r)?)?;
+    }
+    Ok(Value::UserData(ud))
 }
 
 /// Puts the `Content` global in place (over library.luau's string version)
@@ -282,7 +302,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     t.set(
         "fromObject",
-        lua.create_function(|_, args: mlua::Variadic<Value>| {
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
             if args.is_empty() {
                 return Err(rt_err("Invalid number of arguments."));
             }
@@ -298,7 +318,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         crate::cmeta::type_name(obj)
                     ))
                 })?;
-            Ok(LContent(Content::from_referent(r)))
+            content_value(lua, &Content::from_referent(r))
         })?,
     )?;
     lua.globals().set("Content", t)?;
@@ -519,8 +539,9 @@ fn new_object(lua: &Lua, class: &str) -> mlua::Result<Ref> {
     Ok(r)
 }
 
-fn add_image(lua: &Lua, img: Image) -> mlua::Result<Value> {
+fn add_image(lua: &Lua, img: Image, bytes: u64) -> mlua::Result<Value> {
     let r = new_object(lua, "EditableImage")?;
+    world(lua)?.editable_budget.register(r, bytes);
     with(|s| {
         s.next += 1;
         let n = s.next;
@@ -560,8 +581,9 @@ pub fn drop_external_image(key: Ref) {
     })
 }
 
-fn add_mesh(lua: &Lua, m: Mesh) -> mlua::Result<Value> {
+fn add_mesh(lua: &Lua, m: Mesh, bytes: u64) -> mlua::Result<Value> {
     let r = new_object(lua, "EditableMesh")?;
+    world(lua)?.editable_budget.register(r, bytes);
     with(|s| {
         s.next += 1;
         let n = s.next;
@@ -611,55 +633,77 @@ fn content_arg(args: &MultiValue, i: usize, _what: &str) -> mlua::Result<Content
     content_of(&v).ok_or_else(|| rt_err(format!("Unable to cast {} to Content", cast_type_name(&v))))
 }
 
+fn creation_option(args: &MultiValue, name: &str, key: &str) -> mlua::Result<Value> {
+    let opt = arg(args, if name.ends_with("Async") { 2 } else { 1 });
+    if opt.is_nil() {
+        return Ok(Value::Nil);
+    }
+    let Value::Table(t) = opt else {
+        return Err(rt_err(format!("Unable to cast {} to Dictionary", cast_type_name(&opt))));
+    };
+    let value = t.raw_get::<Value>(key)?;
+    if !value.is_nil() {
+        let expected = match key {
+            "Size" if v2(&value).is_none() => "Vector2",
+            "FixedSize" if !matches!(value, Value::Boolean(_)) => "bool",
+            _ => return Ok(value),
+        };
+        return Err(rt_err(format!("AssetService:{name}: {key} Val should be a {expected}")));
+    }
+    Ok(value)
+}
+
 fn asset_call(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
     match name {
         "CreateEditableMesh" => {
-            let opt = arg(args, 1);
-            if !opt.is_nil() && !matches!(opt, Value::Table(_)) {
-                return Err(rt_err(format!("Unable to cast {} to Dictionary", cast_type_name(&opt))));
-            }
-            // CreateEditableMesh always creates a resizable (FixedSize=false) mesh in Roblox.
-            one(add_mesh(lua, Mesh::default())?)
+            // Studio validates FixedSize but empty meshes are always resizable.
+            creation_option(args, name, "FixedSize")?;
+            let Some(bytes) = Budget::admit(lua, name, false, |rates| rates.resizable)? else { return one(Value::Nil) };
+            one(add_mesh(lua, Mesh::default(), bytes)?)
         }
         "CreateEditableImage" => {
-            let opt = arg(args, 1);
-            if !opt.is_nil() && !matches!(opt, Value::Table(_)) {
-                return Err(rt_err(format!("Unable to cast {} to Dictionary", cast_type_name(&opt))));
-            }
-            let raw_size = v2(&field(&opt, "Size")).unwrap_or(Vec2::splat(512.0));
-            let sx = raw_size.x.floor();
-            let sy = raw_size.y.floor();
-            if sx < 1.0 || sy < 1.0 {
+            let size = v2(&creation_option(args, name, "Size")?).unwrap_or(Vec2::splat(512.0));
+            let (w, h) = (size.x as u32, size.y as u32);
+            if w == 0 || h == 0 {
                 return Err(rt_err("AssetService:CreateEditableImage expects size.X and size.Y to be positive"));
             }
-            if sx > 1024.0 || sy > 1024.0 {
-                return Err(rt_err("AssetService:CreateEditableImage expects size.X and size.Y to be less than 1024"));
+            let max = if world(lua)?.mode == RunMode::Edit { mech::EDITABLE_IMAGE_EDIT_MAX } else { mech::EDITABLE_IMAGE_MAX };
+            if w > max || h > max {
+                return Err(rt_err(format!("AssetService:CreateEditableImage expects size.X and size.Y to be less than {max}")));
             }
-            let (w, h) = (sx as u32, sy as u32);
-            one(add_image(lua, new_image(w, h, vec![0; (w * h * 4) as usize]))?)
+            let len = w * h * 4;
+            let Some(bytes) = Budget::admit(lua, name, false, |_| len as u64)? else { return one(Value::Nil) };
+            one(add_image(lua, new_image(w, h, vec![0; len as usize]), bytes)?)
         }
         "CreateEditableMeshAsync" => {
             let c = content_arg(args, 1, name)?;
-            let opt = arg(args, 2);
-            if !opt.is_nil() && !matches!(opt, Value::Table(_)) {
-                return Err(rt_err(format!("Unable to cast {} to Dictionary", cast_type_name(&opt))));
-            }
-            let fixed = field(&opt, "FixedSize") != Value::Boolean(false);
-            let mut m = match c.value() {
-                ContentType::Object(r) => with(|s| s.meshes.get(r).map(|m| lock(m).clone()))
-                    .ok_or_else(|| rt_err("CreateEditableMeshAsync: the object is not an EditableMesh"))?,
-                ContentType::Uri(u) if u.is_empty() => return Err(rt_err("Failed to load mesh ")),
-                ContentType::Uri(u) => mesh_from_uri(u).map_err(|_| rt_err(format!("Failed to load mesh {u}")))?,
+            let fixed = creation_option(args, name, "FixedSize")? != Value::Boolean(false);
+            let (mut m, bytes) = match c.value() {
+                ContentType::Object(r) => {
+                    let source = with(|s| s.meshes.get(r).cloned())
+                        .ok_or_else(|| rt_err("CreateEditableMeshAsync: the object is not an EditableMesh"))?;
+                    let source = lock(&source);
+                    let Some(bytes) = Budget::admit(lua, name, true, |rates| rates.mesh_cost(&source, fixed))? else { return one(Value::Nil) };
+                    (source.clone(), bytes)
+                }
+                ContentType::Uri(u) if !u.is_empty() => {
+                    let m = mesh_from_uri(u).map_err(|_| rt_err(format!("Failed to load mesh {u}")))?;
+                    let Some(bytes) = Budget::admit(lua, name, false, |rates| rates.mesh_cost(&m, fixed))? else { return one(Value::Nil) };
+                    (m, bytes)
+                }
                 _ => return Err(rt_err("Failed to load mesh ")),
             };
             m.fixed = fixed;
-            one(add_mesh(lua, m)?)
+            m.fixed_in_edit = false;
+            one(add_mesh(lua, m, bytes)?)
         }
         "CreateEditableImageAsync" => {
             let c = content_arg(args, 1, name)?;
+            creation_option(args, name, "Size")?;
             let img = match c.value() {
-                ContentType::Object(r) => with(|s| s.images.get(r).map(|i| new_image(i.w, i.h, (*i.px).clone())))
-                    .ok_or_else(|| rt_err("CreateEditableImageAsync: the object is not an EditableImage"))?,
+                ContentType::Object(r) => with(|s| s.images.get(r).map(|i| Image {
+                    n: 0, w: i.w, h: i.h, px: Arc::clone(&i.px), gen: 1, users: HashSet::new(),
+                })).ok_or_else(|| rt_err("CreateEditableImageAsync: the object is not an EditableImage"))?,
                 ContentType::Uri(u) => {
                     let bytes = rustudio_core::assets::script_content_blocking(u).map_err(|e| rt_err(format!("CreateEditableImageAsync: {e}")))?;
                     let d = rustudio_core::texture::decode(&bytes).map_err(|e| rt_err(format!("CreateEditableImageAsync: {e}")))?;
@@ -667,7 +711,8 @@ fn asset_call(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<MultiVal
                 }
                 _ => return Err(rt_err("CreateEditableImageAsync: empty Content")),
             };
-            one(add_image(lua, img)?)
+            let Some(bytes) = Budget::admit(lua, name, c.as_object().is_some(), |_| img.px.len() as u64)? else { return one(Value::Nil) };
+            one(add_image(lua, img, bytes)?)
         }
         "CreateSurfaceAppearanceAsync" => {
             let maps = arg(args, 1);
@@ -825,6 +870,7 @@ fn is_aa_soft(v: &Value) -> bool {
 fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     match name {
         "Destroy" => {
+            world(lua)?.editable_budget.release(this);
             // Destroyed EditableImage shrinks to 1x1 transparent pixel in Roblox.
             with(|s| {
                 if let Some(i) = s.images.get_mut(&this) {
@@ -1406,6 +1452,24 @@ fn unbind_deformer_all_docs(deformer: Ref) {
     CAGE_DIRTY.store(!state.dirty.is_empty(), std::sync::atomic::Ordering::Release);
 }
 
+// A cage can disappear when its World is dropped without calling
+// Destroy on the WrapDeformer first. Use the reverse index for that
+// one cage rather than walking the bindings of other worlds.
+fn forget_cage(cage: Ref) {
+    if !CAGE_HAS_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut g = CAGE_DEFORMERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = g.as_mut() else { return };
+    let Some(keys) = state.by_cage.remove(&cage) else { return };
+    for key in keys {
+        state.by_deformer.remove(&key);
+        state.dirty.remove(&key);
+    }
+    CAGE_HAS_ANY.store(!state.by_cage.is_empty(), std::sync::atomic::Ordering::Release);
+    CAGE_DIRTY.store(!state.dirty.is_empty(), std::sync::atomic::Ordering::Release);
+}
+
 fn note_cage_edit(cage: Ref) {
     if !CAGE_HAS_ANY.load(std::sync::atomic::Ordering::Acquire) {
         return;
@@ -1455,34 +1519,32 @@ pub fn shown_mesh(part: Ref) -> Option<String> {
     SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&part).cloned()
 }
 
-/// Draws `part` with a snapshot of the EditableMesh `em` (mesh space,
+fn forget_shown(part: Ref, id: &str) {
+    let mut g = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = g.as_mut().filter(|map| map.get(&part).is_some_and(|s| s == id)) {
+        map.remove(&part);
+    }
+    drop(g);
+    rustudio_core::assets::unregister_generated(id);
+}
+
+/// Draws `part` with a private snapshot (mesh space,
 /// padded about `centre`, the part's own mesh's bounds centre, so it keeps
 /// the part's frame), or with its own mesh again (`em` None).
-pub fn show_mesh(lua: &Lua, part: Ref, em: Option<Ref>, centre: Vec3) -> mlua::Result<()> {
-    let id = match em {
-        Some(em) => {
-            let Some((bytes, id)) = with(|s| {
-                let mut m = lock(s.meshes.get(&em)?);
-                m.gen += 1;
-                let (b, _, _) = m.to_mesh_bytes_about(Some(centre));
-                Some((b, format!("{MESH_PREFIX}shown/{}@{}", m.n, m.gen)))
-            }) else {
-                return Ok(());
-            };
-            rustudio_core::assets::register_generated(&id, bytes);
-            Some(id)
-        }
-        None => None,
-    };
-    {
-        let mut g = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-        let map = g.get_or_insert_with(HashMap::new);
-        match id {
-            Some(id) => map.insert(part, id),
-            None => map.remove(&part),
-        };
-    }
+fn show_mesh(lua: &Lua, part: Ref, em: Option<&Mesh>, centre: Vec3) -> mlua::Result<()> {
     let mut w = world(lua)?;
+    if let Some(old) = w.editable_budget.shown.remove(&part) {
+        forget_shown(part, &old);
+    }
+    if let Some(mesh) = em {
+        let (bytes, _, _) = mesh.to_mesh_bytes_about(Some(centre));
+        let n = with(|s| { s.next += 1; s.next });
+        let id = format!("{MESH_PREFIX}shown/{n}@1");
+        rustudio_core::assets::register_generated(&id, bytes);
+        w.editable_budget.shown.insert(part, id.clone());
+        let mut g = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(HashMap::new).insert(part, id);
+    }
     w.dm().mark_prop(part, rbx_dom_weak::ustr("MeshId"));
     Ok(())
 }
@@ -2016,20 +2078,32 @@ pub fn set_color_fast(this: Ref, id: f64, rgb: [f32; 3]) -> bool {
     true
 }
 
-fn mesh_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
-    if name == "Destroy" {
-        if let Some(m) = with(|s| s.meshes.remove(&this)) {
-            let g = lock(&m);
-            if g.live {
-                if g.journal.is_empty() {
-                    drop_live(this, &g);
-                } else {
-                    // The renderer takes the last edits first (`sync_live`).
-                    drop(g);
-                    live(|l| l.dying.insert(this, m.clone()));
-                }
+fn forget_asset(r: Ref) {
+    let mesh = with(|s| {
+        if let Some(img) = s.images.remove(&r) {
+            s.image_by_n.remove(&img.n);
+        }
+        s.meshes.remove(&r)
+    });
+    if let Some(m) = mesh {
+        forget_cage(r);
+        let g = lock(&m);
+        if g.live {
+            if g.journal.is_empty() {
+                drop_live(r, &g);
+            } else {
+                // The renderer takes the last edits first (sync_live).
+                drop(g);
+                live(|l| l.dying.insert(r, m));
             }
         }
+    }
+}
+
+fn mesh_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    if name == "Destroy" {
+        world(lua)?.editable_budget.release(this);
+        forget_asset(this);
         return none();
     }
     let m = with(|s| s.meshes.get(&this).cloned()).ok_or_else(|| rt_err("the EditableMesh was destroyed"))?;

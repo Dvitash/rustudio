@@ -45,10 +45,16 @@ pub(crate) fn script_bottom_toolbar_split(avail: egui::Rect) -> (egui::Rect, egu
     } else {
         target_h
     };
-    let sep_y = (avail.max.y - toolbar_h).max(avail.min.y + 44.0);
+    // In landscape a tall IME can leave less than 44 + 32 points. Keep
+    // the clipboard actions accessible, even during keyboard animation.
+    let sep_y = (avail.max.y - toolbar_h).max(avail.min.y);
     let editor_rect = egui::Rect::from_min_max(avail.min, egui::pos2(avail.max.x, sep_y));
     let toolbar_rect = egui::Rect::from_min_max(egui::pos2(avail.min.x, sep_y), avail.max);
     (editor_rect, toolbar_rect)
+}
+
+fn clipboard_bar_fits(rect: egui::Rect) -> bool {
+    rect.min.y + 38.0 <= rect.max.y - 38.0
 }
 
 /// Tracks concurrent two-finger select + scroll in touch Text Select mode:
@@ -2572,6 +2578,13 @@ impl Editor {
         let mut jump_range: Option<std::ops::Range<usize>> = None;
         let mut jump_target: Option<analysis::GotoTarget> = None;
         let focused = ui.ctx().memory(|m| m.has_focus(editor_id));
+        // The indent/pairs handler consumes Home, End and arrows and stores
+        // the new selection before TextEdit runs. Snapshot it before dispatch.
+        let before_cursor = egui::TextEdit::load_state(ui.ctx(), editor_id)
+            .and_then(|state| state.cursor.char_range()).map(|c| c.primary.index);
+        let keyboard_navigation = focused && ui.input(|i| i.events.iter().any(|ev| {
+            matches!(ev, egui::Event::Key { pressed: true, .. })
+        }));
         let dom_focused = web_dom_mode && web_dom::is_focused();
         // Undo/redo or a script change elsewhere: follow the document.
         if ((!focused && !dom_focused) || follow_live_source) && buf.text != source {
@@ -3220,7 +3233,7 @@ impl Editor {
         };
         let mut full_avail = ui.available_rect_before_wrap();
         if ime_h > 0.0 {
-            full_avail.max.y = full_avail.max.y.min(ime_visible_bottom).max(full_avail.min.y + 40.0);
+            full_avail.max.y = full_avail.max.y.min(ime_visible_bottom).max(full_avail.min.y);
         }
         let show_desktop_touch_bar = desktop_touch_chrome && !web_dom_mode && ime_h > 0.0;
         let desktop_touch_bar_rect = if show_desktop_touch_bar {
@@ -4121,6 +4134,13 @@ impl Editor {
                         }
                     }
 
+                    if !wrap {
+                        // Multiline TextEdit can shrink to the viewport. Include
+                        // the unwrapped galley in the scrollable content bounds.
+                        ui.expand_to_include_rect(egui::Rect::from_min_size(
+                            out.galley_pos, out.galley.size() + egui::vec2(28.0, 0.0),
+                        ));
+                    }
                     let viewport_resized = (focused || resp.has_focus())
                         && buf.last_code_height > 0.0
                         && (code_rect.height() - buf.last_code_height).abs() > 20.0;
@@ -4129,6 +4149,7 @@ impl Editor {
                         caret_rect = Some(at);
                         galley_pos = Some(out.galley_pos);
                         let keep_caret_visible = resp.changed()
+                            || (keyboard_navigation && before_cursor != Some(c.primary.index))
                             || (resp.gained_focus()
                                 && !self.mobile_ui.script_touch_select
                                 && !self.mobile_ui.script_ime_suppressed)
@@ -4401,7 +4422,9 @@ impl Editor {
             && (has_selection || self.mobile_ui.script_touch_select)
             && buf.color_picker.is_none()
             && !buf.autocomplete.open
-            && code_rect.height() >= 72.0;
+            // Both positions below reserve 38 points. During a keyboard
+            // transition a shorter area would invert the clamp bounds.
+            && clipboard_bar_fits(code_rect);
         if show_touch_clipboard {
             let (bar_pos, bar_pivot) = if let Some(sb) = sel_bounds {
                 let cx = sb.center().x.clamp(code_rect.min.x + 110.0, (code_rect.max.x - 110.0).max(code_rect.min.x + 110.0));
@@ -5539,6 +5562,7 @@ impl Editor {
                 let dom_diags: Vec<web_dom::DomDiag> = all_diags
                     .iter()
                     .map(|d| web_dom::DomDiag {
+                        message: d.message.clone(),
                         line: d.line.max(1),
                         severity: if d.severity == runtime::DiagSeverity::Error {
                             "error"
@@ -5574,7 +5598,7 @@ impl Editor {
                     theme: script_theme,
                     diags: dom_diags,
                     ac_open: b.autocomplete.open && !dom_ac_items.is_empty(),
-                    ac_selected: b.autocomplete.selected,
+                    ac_selected: b.autocomplete.selected.min(dom_ac_items.len().saturating_sub(1)),
                     ac_items: dom_ac_items,
                     goto_line: goto,
                     scroll_top_line: dom_scroll_top_line,
@@ -6455,6 +6479,57 @@ mod tests {
         assert_eq!(app.ed.scripts.bufs[&script].text, "1");
         frame(&mut app, vec![press(egui::Key::Escape)]);
         assert_eq!(app.ed.ui.addon_host.editor_status_badge().unwrap().text, "NORMAL");
+    }
+
+    #[test]
+    fn script_clipboard_limits_during_keyboard_resize() {
+        let rect = |h| egui::Rect::from_min_size(egui::pos2(8.0, 16.0), egui::vec2(300.0, h));
+        assert!(!clipboard_bar_fits(rect(74.0)));
+        assert!(clipboard_bar_fits(rect(76.0)));
+        for h in [1.0, 30.0, 48.0, 72.0, 84.0] {
+            let (editor, bar) = script_bottom_toolbar_split(rect(h));
+            assert!(editor.height() >= 0.0 && bar.height() >= h.min(32.0));
+            assert_eq!(bar.max.y, rect(h).max.y);
+        }
+    }
+
+    #[test]
+    fn script_horizontal_scroll_tracks_typing_and_home() {
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let doc = &mut app.ed.game.doc;
+        let script = doc.insert(doc.workspace().unwrap(),
+            rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", ""));
+        let mut time = 0.0;
+        let mut frame = |events| {
+            time += 0.1;
+            let input = egui::RawInput {
+                time: Some(time), events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(540.0, 360.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.ed.script_tab_ui(ui, script));
+            });
+            output.textures_delta.clear();
+            output.platform_output.ime.map(|ime| ime.cursor_rect.center().x)
+        };
+        frame(vec![]);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", script))));
+        frame(vec![egui::Event::Text(format!("-- {}", "xyz".repeat(80)))]);
+        for _ in 0..5 { frame(vec![]); }
+        let end = frame(vec![]).unwrap();
+        assert!((300.0..530.0).contains(&end), "end cursor at {end}");
+        frame(vec![egui::Event::Key {
+            key: egui::Key::Home, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        for _ in 0..5 { frame(vec![]); }
+        let start = frame(vec![]).unwrap();
+        assert!((0.0..160.0).contains(&start), "start cursor at {start}");
     }
 
     #[test]

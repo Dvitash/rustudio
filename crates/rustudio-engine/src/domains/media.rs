@@ -147,6 +147,7 @@ const CLAMPS: &[(&str, &str, f32, f32)] = &[
     ("AudioTextToSpeech", "Volume", 0.0, 3.0),
     ("AudioDistortion", "Level", 0.0, 1.0),
     ("AudioPlayer", "Volume", 0.0, 10.0),
+    ("VideoFrame", "Volume", 0.0, 10.0),
     ("AudioPlayer", "PlaybackSpeed", 0.0, 20.0),
     ("AudioFilter", "Frequency", 20.0, 22000.0),
     ("AudioFilter", "Gain", -30.0, 30.0),
@@ -337,6 +338,7 @@ enum SinkKind {
 struct NodeLists {
     at: rustc_hash::FxHashMap<Ref, usize>,
     players: Vec<Ref>,
+    video_frames: Vec<Ref>,
     emitters: Vec<Ref>,
     sinks: Vec<(Ref, SinkKind)>,
 }
@@ -348,6 +350,7 @@ impl NodeLists {
             l.at.insert(*r, i);
             match c.as_str() {
                 "AudioPlayer" => l.players.push(*r),
+                "VideoFrame" => l.video_frames.push(*r),
                 "AudioEmitter" => l.emitters.push(*r),
                 "AudioDeviceOutput" => l.sinks.push((*r, SinkKind::DeviceOutput)),
                 "AudioAnalyzer" => l.sinks.push((*r, SinkKind::Analyzer)),
@@ -1193,6 +1196,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     // Studio's clamps.
     if let Some((_, _, lo, hi)) = CLAMPS.iter().find(|(c, p, _, _)| *c == class && *p == key) {
         if let Some(n) = crate::ltypes::num(value) {
+            if class == "VideoFrame" && n.is_nan() {
+                return Ok(true);
+            }
             let c = if class == "AudioPlayer" && matches!(key, "Volume" | "PlaybackSpeed") && n.is_nan() {
                 1.0
             } else {
@@ -2885,6 +2891,8 @@ fn set_access(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> 
 
 // -------------------------------------------------------------------- step
 
+const MAX_STEP_FRAMES: usize = dsp::RATE as usize / 4;
+
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     if lua.app_data_ref::<Media>().is_none() {
         return Ok(());
@@ -3047,17 +3055,17 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         let _scope = rustudio_core::bench::scope("media_sound_loads");
         sound_loads(lua)?;
     }
-    {
+    let frame_audio = {
         let _scope = rustudio_core::bench::scope("media_misc");
-        misc::step(lua, dt)?;
-    }
+        misc::prepare_videos(lua)?
+    };
 
     // Render the graph for this frame. The side that plays it (a client, or
     // a session with no peer) runs on the device's clock like Studio's mixer
     // thread (audio::graph_demand); otherwise by game time.
     let device = {
         let w = world(lua)?;
-        (w.side == Side::Client || !w.has_peer) && lists.has_output()
+        (w.side == Side::Client || !w.has_peer) && (frame_audio || lists.has_output())
     };
     let demand = if device { crate::audio::graph_demand() } else { None };
     let (drop, n) = match demand {
@@ -3067,13 +3075,14 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             let exact = dt * dsp::RATE as f64 + m.carry;
             let n = exact.floor().max(0.0);
             m.carry = exact - n;
-            (0, (n as usize).min(dsp::RATE as usize / 4))
+            (0, (n as usize).min(MAX_STEP_FRAMES))
         }
     };
     if n > 0 {
         let _scope = rustudio_core::bench::scope("media_render");
-        render(lua, &nodes, &lists, n, drop, demand.is_some())?;
+        render(lua, &nodes, &lists, n, drop, demand.is_some(), frame_audio)?;
     }
+    misc::advance_videos(lua, dt)?;
     // Players advance by exactly what was rendered, so TimePosition, Ended
     // and the audio agree.
     advance_players(lua, n as f64 / dsp::RATE as f64)?;
@@ -3303,7 +3312,7 @@ struct Ctx<'a> {
 /// Renders `n` frames of the graph. With `device`, the AudioDeviceOutputs'
 /// sum (silence when nothing plays) goes to the device minus the first `drop`
 /// frames (time it already played as silence, see audio::graph_demand).
-fn render<'a>(lua: &'a Lua, nodes: &'a [(Ref, String)], lists: &'a NodeLists, n: usize, drop: usize, device: bool) -> mlua::Result<()> {
+fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop: usize, device: bool, frame_audio: bool) -> mlua::Result<()> {
     let client = world(lua)?.side == Side::Client;
     // Writers drain at the graph's rate whether or not anything listens.
     let streams = take_writer_blocks(lua, n)?;
@@ -3314,6 +3323,11 @@ fn render<'a>(lua: &'a Lua, nodes: &'a [(Ref, String)], lists: &'a NodeLists, n:
         .filter(|(_, kind)| *kind != SinkKind::Analyzer || client)
         .collect();
     if sinks.is_empty() {
+        if device && frame_audio {
+            let mut inter = vec![0.0; (n - drop) * 2];
+            misc::mix_video_frames(lua, drop, &mut inter)?;
+            crate::audio::graph_output(&inter);
+        }
         return Ok(());
     }
     // (the map made from the wires is kept until one of them changes:
@@ -3444,11 +3458,17 @@ fn render<'a>(lua: &'a Lua, nodes: &'a [(Ref, String)], lists: &'a NodeLists, n:
         }
     }
     if side_out && (device || speakers.is_some()) {
-        let st = speakers.unwrap_or_else(|| dsp::silence(2, n));
-        let mut inter = Vec::with_capacity((n - drop.min(n)) * 2);
-        for i in drop.min(n)..n {
-            inter.push(st[0][i]);
-            inter.push(st[1][i]);
+        let mut inter = Vec::with_capacity((n - drop) * 2);
+        if let Some(st) = speakers {
+            for i in drop..n {
+                inter.push(st[0][i]);
+                inter.push(st[1][i]);
+            }
+        } else {
+            inter.resize((n - drop) * 2, 0.0);
+        }
+        if device && frame_audio {
+            misc::mix_video_frames(lua, drop, &mut inter)?;
         }
         crate::audio::graph_output(&inter);
     }

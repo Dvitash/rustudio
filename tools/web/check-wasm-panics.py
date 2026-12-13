@@ -69,7 +69,6 @@ ALLOWED_FILES = {
     "src/plugin_store/watcher.rs",
     "src/plugin_host/tests_webstream.rs",
     "crates/rustudio-core/src/android_telemetry.rs",
-    "crates/rustudio-core/src/client_flags.rs",
     "crates/rustudio-core/src/core_scripts.rs",
     "crates/rustudio-engine/src/audio.rs",
     "crates/rustudio-engine/src/domains/services_stream.rs",
@@ -83,7 +82,10 @@ ALLOWED_PREFIXES = (
 )
 
 NATIVE_FILE_CFG_RE = re.compile(r"#!\[cfg\(not\(target_arch\s*=\s*\"wasm32\"\)\)\]")
-STD_TIME_RE = re.compile(r"\bstd::time::(?:Instant|SystemTime)::now\b")
+STD_TIME_RE = re.compile(
+    r"\bstd::time::(?:Instant|SystemTime)::now\b"
+    r"|\buse\s+std::time::(?:\{[^}]*\b)?(?:Instant|SystemTime)\b"
+)
 
 
 def is_line_wasm_guarded(lines: list[str], idx: int) -> bool:

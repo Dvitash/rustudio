@@ -974,7 +974,7 @@ pub fn validate_method_args(
             let ok = match v2 {
                 Value::UserData(u) => u.borrow::<LEnumItem>().is_ok_and(|e| e.enum_type == "StepFrequency"),
                 Value::String(s) => LEnumItem::from_name("StepFrequency", &s.to_string_lossy()).is_some(),
-                Value::Integer(n) => *n >= 0 && *n <= u32::MAX as i64 && LEnumItem::from_value("StepFrequency", *n as u32).is_some(),
+                Value::Integer(n) => *n >= 0 && i64::from(*n) <= u32::MAX as i64 && LEnumItem::from_value("StepFrequency", *n as u32).is_some(),
                 Value::Number(n) => n.is_finite() && *n >= 0.0 && *n <= u32::MAX as f64 && LEnumItem::from_value("StepFrequency", n.trunc() as u32).is_some(),
                 _ => false,
             };
@@ -1174,7 +1174,7 @@ pub fn validate_method_args(
                         loose || LEnumItem::from_name(en, &s.to_string_lossy()).is_some()
                     }
                     Value::Integer(n) => {
-                        *n >= 0 && *n <= u32::MAX as i64 && LEnumItem::from_value(en, *n as u32).is_some()
+                        *n >= 0 && i64::from(*n) <= u32::MAX as i64 && LEnumItem::from_value(en, *n as u32).is_some()
                     }
                     Value::Number(n) => {
                         n.is_finite()

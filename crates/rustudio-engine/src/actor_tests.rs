@@ -219,6 +219,71 @@ fn check_output(rt: Runtime, prefix: &str, count: usize) {
 }
 
 #[test]
+fn actor_only_remote_receives_live_and_early_invocations_in_order() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let rs = d.find_child(d.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let remote = d.dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("Interact"));
+        let player = d.dom.insert(d.find_child(d.dom.root_ref(), "Players").unwrap(),
+            InstanceBuilder::new("Player").with_name("Sender"));
+        let script = actor_script(&mut d, "Match", r#"
+            local event = game.ReplicatedStorage.Interact.OnServerEvent
+            local n = 0
+            local function receive(player, index, target)
+                n += 1
+                assert(player == game.Players.Sender and target == workspace)
+                assert(index == n, tostring(index) .. " expected " .. tostring(n))
+                print("MATCH received", index)
+            end
+            event:Once(receive)
+            event:Connect(receive)
+        "#);
+        let workspace = d.workspace().unwrap();
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        let send = |n| rt.deliver_event(remote, "OnServerEvent", Some(player),
+            &[Xfer::Num(n), Xfer::Inst(remote)], &|r| (r == remote).then_some(workspace));
+        send(1.0);
+        send(2.0);
+        rt.run_script(script);
+        rt.step(1.0 / 60.0);
+        send(3.0);
+        for _ in 0..3 { rt.step(1.0 / 60.0); }
+        check_output(rt, "MATCH received", 3);
+    });
+}
+
+#[test]
+fn actor_remote_copies_tables_and_buffers_for_each_listener() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let rs = d.find_child(d.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let remote = d.dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("Test"));
+        let source = r#"
+            game.ReplicatedStorage.Test.OnServerEvent:Connect(function(t, b)
+                assert(t[1] == 42 and buffer.readu8(b, 0) == 7)
+                t[1] = 0
+                buffer.writeu8(b, 0, 0)
+                print("COPIED")
+            end)
+        "#;
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let main = d.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", source));
+        let actor = actor_script(&mut d, "Match", &source.repeat(2));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(main);
+        rt.run_script(actor);
+        rt.deliver_event(remote, "OnServerEvent", None,
+            &[Xfer::Array(Box::new([Xfer::Num(42.0)])), Xfer::Buffer(Box::new([7]))], &Some);
+        for _ in 0..3 { rt.step(1.0 / 60.0); }
+        check_output(rt, "COPIED", 3);
+    });
+}
+
+#[test]
 fn actor_parallel_datatype_matrix_matches_parent_values() {
     watchdog(|| {
         let mut d = Document::new_place();

@@ -36,6 +36,7 @@ const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
 const ACCESS_TOKEN_TTL_SEC = 3600;
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const MCP_ENDPOINT_RE = /^\/__mcp\/([a-zA-Z0-9_-]{8,64})(?:\/mcp)?\/?$/;
 const SESSION_IDLE_EVICT_MS = 15 * 60 * 1000;
 const MAX_SESSIONS_DEFAULT = 2000;
 const MAX_WS_PER_IP_DEFAULT = 16;
@@ -1098,14 +1099,16 @@ export function createMcpRelay(opts = {}) {
     return { error: "Invalid redirect_uri" };
   }
 
-  function parseSessionFromResource(resource, urlObj) {
-    const explicit = urlObj.searchParams.get("session");
-    if (explicit && SESSION_ID_RE.test(explicit)) return explicit;
-    if (typeof resource === "string") {
-      const m = /\/__mcp\/([a-zA-Z0-9_-]{8,64})(?:\/mcp)?\/?$/.exec(resource);
-      if (m) return m[1];
+  // The mobile and web panels copy the entire relay endpoint. Only the
+  // pathname identifies the session, even when the client adds a query.
+  function endpointSession(value, origin) {
+    try {
+      const url = new URL(value, origin);
+      if (url.origin !== new URL(origin).origin || url.username || url.password) return null;
+      return MCP_ENDPOINT_RE.exec(url.pathname)?.[1] ?? null;
+    } catch {
+      return null;
     }
-    return null;
   }
 
   function mintAuthCodeRedirect(pa, origin) {
@@ -1124,6 +1127,50 @@ export function createMcpRelay(opts = {}) {
     if (pa.state) redir.searchParams.set("state", pa.state);
     if (origin) redir.searchParams.set("iss", origin);
     return redir.toString();
+  }
+
+  function sendConsent(req, res, pa, status = 200, error = "", retrySession = "") {
+    const { authId, sessionId } = pa;
+    const tabConnected = Boolean(sessions.get(sessionId)?.ws);
+    const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Connect to Rustudio MCP</title>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;background:#111318;color:#e8ecf1;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box}
+  .card{background:#1a1e26;border:1px solid #2c3340;border-radius:12px;box-sizing:border-box;overflow-wrap:anywhere;max-width:440px;width:100%;padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.4)}
+  h1{font-size:1.2rem;margin:0 0 8px}
+  p{color:#a8b3c2;font-size:.92rem;line-height:1.45;margin:8px 0}
+  label{display:block;font-size:.82rem;color:#c7d0dc;margin:12px 0 4px}
+  input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #353e4e;background:#101319;color:#fff;font-family:ui-monospace,monospace;font-size:1rem}
+  input::placeholder{font-family:system-ui,sans-serif;font-size:.88rem}
+  .row{display:flex;gap:10px;margin-top:16px}
+  button{flex:1;padding:10px 14px;border-radius:8px;border:none;font-weight:600;cursor:pointer;font-size:.95rem}
+  .allow{background:#3b82f6;color:#fff}
+  .deny{background:#2b313d;color:#d1d9e6}
+  [role=alert]{color:#ffb7b7}
+  .badge{display:inline-block;background:#1f3b2c;color:#6ee7b7;padding:4px 8px;border-radius:6px;font-size:.8rem;margin:6px 0}
+</style></head><body><div class="card">
+  <h1>Connect ${escapeHtml(pa.clientName)} to Rustudio</h1>
+  <p>This client will be able to use the MCP tools you enabled in Rustudio.</p>
+  ${error ? `<p role="alert">${escapeHtml(error)}</p>` : ""}
+  ${tabConnected ? `<div class="badge" id="status">Approve in Rustudio or enter your token below.</div>` : ""}
+  <form method="POST" action="/__mcp_oauth/authorize">
+    <input type="hidden" name="auth_id" value="${escapeHtml(authId)}">
+    ${sessionId ? "" : `<label for="endpoint">Endpoint URL or session ID</label>
+    <input id="endpoint" name="session_id" required autocomplete="off" autocapitalize="none" spellcheck="false" value="${escapeHtml(retrySession)}" placeholder="MCP → General → Copy URL">`}
+    <label for="token">Bearer token</label>
+    <input id="token" name="token" type="password" autocomplete="off" placeholder="MCP → General → Copy Token">
+    <div class="row">
+      <button class="allow" type="submit" name="action" value="allow">Authorize</button>
+      <button class="deny" type="submit" name="action" value="deny" formnovalidate>Cancel</button>
+    </div>
+  </form>
+</div>
+${tabConnected ? `<script>
+setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${encodeURIComponent(authId)}');const j=await r.json();if(j.redirect){location.href=j.redirect;}}catch{}},1000);
+</script>` : ""}
+</body></html>`;
+    sendHtml(req, res, status, html);
   }
 
   async function handleOAuth(req, res, url) {
@@ -1309,7 +1356,8 @@ export function createMcpRelay(opts = {}) {
         return true;
       }
 
-      const sessionId = parseSessionFromResource(resource, url) || "";
+      const explicit = url.searchParams.get("session") || "";
+      const sessionId = SESSION_ID_RE.test(explicit) ? explicit : endpointSession(resource, origin) || "";
       logRelay(
         `oauth-authz -> 200 client=${JSON.stringify(clientInfo.clientName)} sid=${sidShort(sessionId) || "none"} hasRes=${resource ? 1 : 0} pkce=${codeChallenge ? codeChallengeMethod : "none"} ua=${shortUa(req)}`,
       );
@@ -1327,9 +1375,8 @@ export function createMcpRelay(opts = {}) {
       };
       pendingAuths.set(authId, pa);
 
-      const liveSession = sessionId ? sessions.get(sessionId) : null;
-      const tabConnected = Boolean(liveSession?.ws);
-      if (tabConnected) {
+      const liveSession = sessions.get(sessionId);
+      if (liveSession?.ws) {
         liveSession.ws.sendJson({
           type: "auth_request",
           auth_id: authId,
@@ -1338,41 +1385,7 @@ export function createMcpRelay(opts = {}) {
         });
       }
 
-      const html = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Connect to Rustudio Web MCP</title>
-<style>
-  body{font-family:system-ui,-apple-system,sans-serif;background:#111318;color:#e8ecf1;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box}
-  .card{background:#1a1e26;border:1px solid #2c3340;border-radius:12px;max-width:440px;width:100%;padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.4)}
-  h1{font-size:1.2rem;margin:0 0 8px}
-  p{color:#a8b3c2;font-size:.92rem;line-height:1.45;margin:8px 0}
-  label{display:block;font-size:.82rem;color:#c7d0dc;margin:12px 0 4px}
-  input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #353e4e;background:#101319;color:#fff;font-family:ui-monospace,monospace;font-size:.9rem}
-  .row{display:flex;gap:10px;margin-top:16px}
-  button{flex:1;padding:10px 14px;border-radius:8px;border:none;font-weight:600;cursor:pointer;font-size:.95rem}
-  .allow{background:#3b82f6;color:#fff}
-  .deny{background:#2b313d;color:#d1d9e6}
-  .badge{display:inline-block;background:#1f3b2c;color:#6ee7b7;padding:4px 8px;border-radius:6px;font-size:.8rem;margin:6px 0}
-</style></head><body><div class="card">
-  <h1>Connect ${escapeHtml(clientInfo.clientName)} to Rustudio Web</h1>
-  <p>This grants the AI client permission to call enabled MCP tools in your open Rustudio Web tab.</p>
-  ${tabConnected ? `<div class="badge" id="status">Waiting for approval in your Rustudio Web tab…</div>` : ""}
-  <form method="POST" action="/__mcp_oauth/authorize">
-    <input type="hidden" name="auth_id" value="${escapeHtml(authId)}">
-    ${sessionId ? `<input type="hidden" name="session_id" value="${escapeHtml(sessionId)}">` : `<label>Session ID (from Rustudio Web MCP panel)</label><input name="session_id" required placeholder="e.g. a1b2c3d4e5f67890">`}
-    <label>MCP Token (shown in Rustudio Web → MCP → Settings)</label>
-    <input name="token" type="password" autocomplete="off" placeholder="Paste token to approve from here">
-    <div class="row">
-      <button class="allow" type="submit" name="action" value="allow">Authorize</button>
-      <button class="deny" type="submit" name="action" value="deny">Cancel</button>
-    </div>
-  </form>
-</div>
-${tabConnected ? `<script>
-setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${encodeURIComponent(authId)}');const j=await r.json();if(j.redirect){location.href=j.redirect;}}catch{}},1000);
-</script>` : ""}
-</body></html>`;
-      sendHtml(req, res, 200, html);
+      sendConsent(req, res, pa);
       return true;
     }
 
@@ -1401,14 +1414,18 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         return true;
       }
 
-      const sid = pa.sessionId || formSession;
-      const session = sid ? sessions.get(sid) : null;
+      // A form submission cannot override a client-specified session.
+      const sid = pa.sessionId || (SESSION_ID_RE.test(formSession) ? formSession : endpointSession(formSession, origin));
+      const session = sessions.get(sid);
       if (!session) {
-        sendHtml(req, res, 404, "<h1>Session not found</h1><p>Make sure Rustudio Web is open with MCP enabled.</p>");
+        sendConsent(req, res, pa, 404, pa.sessionId
+          ? "Session not found. Reopen Rustudio with MCP enabled and retry. If the URL changed, use Copy URL to update your client and reconnect."
+          : "Session not found. In Rustudio, open MCP → General, check that the relay is connected and use Copy URL for the first field.");
         return true;
       }
-      if (session.requireToken && !timingSafeEqualStr(token, session.token)) {
-        sendHtml(req, res, 403, "<h1>Wrong MCP token</h1><p>Copy the token from Rustudio Web → MCP → Settings and try again.</p>");
+      if (session.requireToken && (!token || !timingSafeEqualStr(token, session.token))) {
+        // Keep the resolved ID for a retry without reflecting either submitted field.
+        sendConsent(req, res, pa, 403, "Wrong bearer token. Use Copy Token in MCP → General and try again.", session.id);
         return true;
       }
 
@@ -1581,7 +1598,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
       return true;
     }
 
-    const match = /^\/__mcp\/([a-zA-Z0-9_-]{8,64})(?:\/mcp)?\/?$/.exec(pathname);
+    const match = MCP_ENDPOINT_RE.exec(pathname);
     if (!match) {
       if (pathname === "/__mcp" || pathname.startsWith("/__mcp/")) {
         logRelay(`mcp-unhandled ${req.method} ${redactPath(pathname)} ua=${shortUa(req)}`);
@@ -1773,6 +1790,24 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
     return true;
   }
 
+  // Shared by the standalone listener and the embedded web server.
+  async function serveHttp(req, res) {
+    try {
+      if (!(await handleHttp(req, res)) && !res.headersSent) {
+        res.writeHead(404, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": req.headers.origin || "*",
+        });
+        res.end(req.method === "HEAD" ? undefined : "Not found");
+      }
+    } catch (err) {
+      if (res.headersSent) return res.destroy();
+      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(`MCP relay error: ${err?.message || err}`);
+    }
+  }
+
   function close() {
     relayClosed = true;
     clearInterval(pingInterval);
@@ -1783,7 +1818,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
     sessions.clear();
   }
 
-  return { handleHttp, handleUpgrade, close, flushStateSync, _sessions: sessions };
+  return { handleHttp, serveHttp, handleUpgrade, close, flushStateSync, _sessions: sessions };
 }
 
 /**

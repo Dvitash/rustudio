@@ -28,6 +28,11 @@ use rbx_dom_weak::ustr;
 use crate::runtime::domains::anim::anim_tracks;
 use crate::runtime::{RepOp, Side};
 
+#[path = "anim_parameters.rs"]
+mod parameters;
+pub use parameters::GraphParams;
+pub(crate) use parameters::{GraphUpdates, Parameter};
+
 /// Animator slots (AnimationId0..15 in the API dump).
 pub const SLOTS: usize = 16;
 
@@ -35,6 +40,7 @@ pub const SLOTS: usize = 16;
 /// is only sent with a change).
 #[derive(Clone, PartialEq, Debug, Default)]
 struct Snap {
+    graph: GraphParams,
     id: String,
     playing: bool,
     speed: f32,
@@ -64,13 +70,19 @@ struct Mirrored {
 /// Server side: local tracks mirrored from the owning client's character Animator.
 #[derive(Default)]
 struct ClientMirrored {
-    by_animator: HashMap<Ref, HashMap<Ref, (Value, Snap)>>,
+    by_animator: HashMap<Ref, ClientTracks>,
     helper: Option<Function>,
+}
+
+#[derive(Default)]
+struct ClientTracks {
+    slots: HashMap<Ref, (Value, Snap)>,
+    rate: parameters::GraphRate,
 }
 
 /// One client-played track snapshot carried from Client -> Server for the local
 /// player's character Animator.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClientTrackSnap {
     pub track: Ref,
     pub id: String,
@@ -82,10 +94,12 @@ pub struct ClientTrackSnap {
     pub looped: bool,
     pub priority: u16,
     pub play_gen: u32,
+    #[serde(default, skip_serializing_if = "GraphParams::is_empty")]
+    pub graph: GraphParams,
 }
 
 pub fn is_slot_prop(name: &str) -> Option<usize> {
-    for p in ["AnimationId", "AnimTrackMetadata", "AnimTrackPlayState", "AnimTrackWeight"] {
+    for p in ["AnimationId", "AnimTrackMetadata", "AnimTrackPlayState", "AnimTrackWeight", "AnimTrackGraph"] {
         if let Some(n) = name.strip_prefix(p) {
             return n.parse::<usize>().ok().filter(|i| *i < SLOTS);
         }
@@ -166,6 +180,7 @@ pub fn publish(lua: &Lua) {
         return;
     }
     let now = w.time;
+    let classic = !w.authority.server;
     drop(w);
     let reps = anim_tracks::replicated_state(lua);
     if reps.is_empty() && lua.app_data_ref::<Published>().is_none_or(|p| p.slots.is_empty()) {
@@ -202,6 +217,11 @@ pub fn publish(lua: &Lua) {
                 .and_then(|a| rustudio_render::scene::content_string(w.d().prop(a, "AnimationId")))
                 .unwrap_or_default();
             let snap = Snap {
+                graph: if classic && t.playable_graph {
+                    anim_tracks::graph_snapshot(lua, t.track, &id, now)
+                } else {
+                    GraphParams::default()
+                },
                 id,
                 playing: t.playing,
                 speed: t.speed as f32,
@@ -226,6 +246,27 @@ pub fn publish(lua: &Lua) {
             let new = fresh[i].as_ref().map(|s| (s.0, &s.1, s.3));
             if old == new {
                 continue;
+            }
+            let before = old.map(|(_, s, _)| &s.graph);
+            let after = new.map(|(_, s, _)| &s.graph);
+            if (before.is_some_and(|p| !p.is_empty()) || after.is_some_and(|p| !p.is_empty()))
+                && (before != after || old.map(|s| s.0) != new.map(|s| s.0))
+            {
+                // A separate property never updates an observer's clock.
+                // Include the content ID to reject a stale slot on reuse.
+                let payload = new.filter(|(_, s, _)| !s.graph.is_empty())
+                    .and_then(|(_, s, _)| serde_json::to_vec(&(&s.id, &s.graph)).ok())
+                    .unwrap_or_default();
+                writes.push((owner, format!("AnimTrackGraph{i}"), Variant::BinaryString(payload.into())));
+                if let (Some((t, a, origin)), Some((u, b, other))) = (old, new) {
+                    if t == u && origin == other && a.id == b.id && a.playing == b.playing
+                        && a.speed == b.speed && a.target == b.target && a.fade == b.fade
+                        && a.looped == b.looped && a.priority == b.priority && a.play_gen == b.play_gen
+                    {
+                        slots[i] = Some((u, b.clone(), other));
+                        continue;
+                    }
+                }
             }
             match &fresh[i] {
                 Some((track, snap, time, origin)) => {
@@ -370,8 +411,16 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
         let ps = bytes(prop("AnimTrackPlayState"));
         let wt = bytes(prop("AnimTrackWeight"));
         let md = bytes(prop("AnimTrackMetadata"));
+        let graph = match prop("AnimTrackGraph") {
+            Some(Variant::BinaryString(blob)) if !w.authority.server => {
+                serde_json::from_slice::<(String, GraphParams)>(blob.as_ref()).ok()
+                    .filter(|(asset, _)| asset == &id).map(|(_, graph)| graph).unwrap_or_default()
+            }
+            _ => GraphParams::default(),
+        };
         (
             Snap {
+                graph,
                 id,
                 playing: ps.get(12).is_some_and(|b| *b != 0),
                 speed: f32_at(&ps, 8),
@@ -417,6 +466,7 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
             (t, None)
         }
     };
+    apply_parameters(lua, &track, &snap, prev.as_ref())?;
     let prev_playing = prev.as_ref().is_some_and(|p| p.playing);
     if let Some(p) = &prev {
         if p.looped != snap.looped || p.priority != snap.priority {
@@ -552,6 +602,7 @@ pub fn owner_updates(lua: &Lua, animators: &std::collections::HashSet<Ref>, sent
     for t in reps.iter().filter(|t| animators.contains(&t.owner) && !made.contains(&t.track)) {
         let Some(id) = t.anim.and_then(|a| rustudio_core::doc::content_string(w.d().prop(a, "AnimationId"))) else { continue };
         let snap = Snap {
+            graph: GraphParams::default(),
             id: id.clone(),
             playing: t.playing,
             speed: t.speed as f32,
@@ -707,6 +758,67 @@ mod tests {
     use crate::runtime::{LInst, RunMode, Runtime, World};
     use mlua::{FromLua, Table};
 
+    #[test]
+    fn late_graph_overrides_are_checked_before_the_first_pose() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Edit));
+        rt.bind_globals().unwrap();
+        let apply = rt.lua.create_function(|lua, (me, id): (Value, String)| {
+            anim_tracks::mark_mirrored(lua, &me);
+            let mut p = GraphParams::default();
+            p.set("Rate", Parameter::Number(2.0));
+            p.set("Reverse", Parameter::Number(2.0));
+            p.set("Unknown", Parameter::Bool(true));
+            anim_tracks::receive_graph(lua, &me, &id, &p, None)
+        }).unwrap();
+        let f = rt.lua.load(r#"
+            local defer, apply = ...
+            local m = Instance.new("Model", workspace)
+            local animator = Instance.new("Animator", Instance.new("AnimationController", m))
+            local root, limb = Instance.new("Part", m), Instance.new("Part", m)
+            root.Name = "Root"; limb.Name = "Limb"
+            local motor = Instance.new("Motor6D", root)
+            motor.Part0 = root; motor.Part1 = limb
+            local provider = game:GetService("AnimationClipProvider")
+            local seq = Instance.new("KeyframeSequence")
+            for i = 0, 1 do
+                local k = Instance.new("Keyframe", seq); k.Time = i
+                local p = Instance.new("Pose", k); p.Name = "Root"
+                local q = Instance.new("Pose", p); q.Name = "Limb"
+                q.CFrame = CFrame.new(4 * i, 0, 0)
+            end
+            local a = Instance.new("Animation")
+            a.AnimationId = provider:RegisterAnimationClip(seq)
+            local plain = animator:LoadAnimation(a)
+            apply(plain, a.AnimationId)
+            assert(plain:GetParameter("Rate") == nil)
+            local g = Instance.new("AnimationGraphDefinition")
+            g:SetAttribute("Rate", 1); g:SetAttribute("Reverse", false)
+            local output = Instance.new("AnimationNodeDefinition", g)
+            output.NodeType = Enum.AnimationNodeType.GraphOutput
+            local source = Instance.new("AnimationNodeDefinition", g)
+            source.NodeType = Enum.AnimationNodeType.ClipNode
+            source:SetAttribute("AnimationId", a.AnimationId)
+            source:SetAttribute("Speed", "param::Rate")
+            local wire = Instance.new("ObjectValue", output); wire.Name = "Pose"; wire.Value = source
+            a.AnimationId = provider:RegisterAnimationClip(g)
+            local t = animator:LoadAnimation(a)
+            apply(t, "rbxtemp://clip/999")
+            assert(t:GetParameter("Rate") == 1)
+            defer(t, a.AnimationId)
+            apply(t, a.AnimationId)
+            t:Play(0)
+            animator:StepAnimations(0.25)
+            assert(t:GetParameter("Rate") == 2)
+            assert(t:GetParameter("Reverse") == false and t:GetParameter("Unknown") == nil)
+            assert(math.abs(motor.Transform.X - 2) < 0.0001, tostring(motor.Transform.X))
+        "#).into_function().unwrap();
+        let thread = rt.lua.create_thread(f).unwrap();
+        crate::runtime::security::set(&thread, crate::runtime::security::PLUGIN_IDENT);
+        let defer = rt.lua.create_function(anim_tracks::defer_registered_clip).unwrap();
+        thread.resume::<()>((defer, apply)).unwrap();
+    }
+
     /// The owner's Play goes out with its priority and looped bits, its
     /// Stop as a Stop; another client's Animator runs the same animation
     /// from those updates and stops it again.
@@ -795,6 +907,11 @@ pub fn collect_client_tracks(lua: &Lua, animator: Ref) -> Vec<ClientTrackSnap> {
             continue;
         }
         out.push(ClientTrackSnap {
+            graph: if t.playable_graph && !w.authority.server {
+                anim_tracks::graph_snapshot(lua, t.track, &id, w.time)
+            } else {
+                GraphParams::default()
+            },
             track: t.track,
             id,
             playing: t.playing,
@@ -825,7 +942,7 @@ pub fn sync_from_client(lua: &Lua, server_animator: Ref, from_player: Ref, track
     if tracks.is_empty()
         && lua
             .app_data_ref::<ClientMirrored>()
-            .is_none_or(|m| m.by_animator.get(&server_animator).is_none_or(|s| s.is_empty()))
+            .is_none_or(|m| !m.by_animator.contains_key(&server_animator))
     {
         return;
     }
@@ -847,6 +964,13 @@ pub fn sync_from_client(lua: &Lua, server_animator: Ref, from_player: Ref, track
     }
 }
 
+fn apply_parameters(lua: &Lua, track: &Value, snap: &Snap, prev: Option<&Snap>) -> mlua::Result<()> {
+    if !snap.graph.is_empty() && prev.is_none_or(|p| p.graph != snap.graph) {
+        anim_tracks::receive_graph(lua, track, &snap.id, &snap.graph, prev.map(|p| &p.graph))?;
+    }
+    Ok(())
+}
+
 fn sync_from_client_inner(
     lua: &Lua,
     helper: &Function,
@@ -855,7 +979,7 @@ fn sync_from_client_inner(
     tracks: &[ClientTrackSnap],
 ) -> mlua::Result<()> {
     let me = crate::runtime::inst_value(lua, server_animator)?;
-    let mut existing = lua
+    let ClientTracks { slots: mut existing, mut rate } = lua
         .app_data_mut::<ClientMirrored>()
         .and_then(|mut m| m.by_animator.remove(&server_animator))
         .unwrap_or_default();
@@ -864,7 +988,8 @@ fn sync_from_client_inner(
         helper.call((op, me.clone(), track.clone(), s.id.clone(), s.looped, s.priority, s.fade, s.target, s.speed, time))
     };
     for ct in tracks {
-        let snap = Snap {
+        let mut snap = Snap {
+            graph: ct.graph.clone(),
             id: ct.id.clone(),
             playing: ct.playing,
             speed: ct.speed,
@@ -887,6 +1012,13 @@ fn sync_from_client_inner(
                 (t, None)
             }
         };
+        if !snap.graph.is_empty() && prev.as_ref().is_none_or(|p| p.graph != snap.graph) {
+            let w = crate::runtime::world(lua)?;
+            if w.authority.server || !rate.allow(w.time) {
+                snap.graph = prev.as_ref().map(|p| p.graph.clone()).unwrap_or_default();
+            }
+        }
+        apply_parameters(lua, &track, &snap, prev.as_ref())?;
         let prev_playing = prev.as_ref().is_some_and(|p| p.playing);
         if let Some(p) = &prev {
             if p.looped != snap.looped || p.priority != snap.priority {
@@ -925,7 +1057,7 @@ fn sync_from_client_inner(
     }
     if !next.is_empty() {
         if let Some(mut m) = lua.app_data_mut::<ClientMirrored>() {
-            m.by_animator.insert(server_animator, next);
+            m.by_animator.insert(server_animator, ClientTracks { slots: next, rate });
         }
     }
     Ok(())

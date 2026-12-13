@@ -473,6 +473,7 @@ enum PlaceChoice {
 }
 
 enum Action {
+    LocalAssets,
     Close,
     Back,
     Refresh,
@@ -637,6 +638,9 @@ impl Editor {
                 if let Some(error) = picker.error.as_deref().or(target_error) {
                     ui.add_space(8.0);
                     ui.label(RichText::new(error).color(theme::error()));
+                    if error == rustudio_core::local_assets::LOCAL_SAVE_WARNING && ui.button("Open Local Assets").clicked() {
+                        action = Some(Action::LocalAssets);
+                    }
                 }
                 ui.add_space(10.0);
                 divider(ui);
@@ -666,9 +670,14 @@ impl Editor {
         }
         let action = created_target.map(Action::Submit).or(modal.inner);
         match (action, client) {
+            (Some(Action::LocalAssets), _) => {
+                self.close_cloud_upload();
+                self.open_local_assets();
+                return;
+            }
             (Some(Action::SignIn), _) => picker.show_sign_in = true,
             (Some(action), Some(client)) => match action {
-                Action::Close | Action::SignIn => {}
+                Action::LocalAssets | Action::Close | Action::SignIn => {}
                 Action::Refresh => {
                     if matches!(picker.page, Page::Experiences) && picker.group_worker.is_none() {
                         picker.groups = None;

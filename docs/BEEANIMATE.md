@@ -14,6 +14,28 @@ Click **Local** or **World** to switch axes, or press **Ctrl+L** over the viewpo
 
 Hold **Shift** while dragging a Move arrow or Rotate ring for unsnapped movement at one-tenth speed. The readout shows **0.1×**. Release Shift to resume normal speed and snapping from the adjusted pose. You can switch repeatedly within one drag and undo it in one step.
 
+## Clip shortcuts
+
+Point at the clip timeline or rig viewport. On Apple keyboards, use **Option** for **Alt** and **Command** for **Ctrl**. For touch or a shortcut reserved by the operating system, open the timeline gear and choose **Clip shortcuts**. The same commands are available in Legacy Clip Editor.
+
+| Keys | Action |
+| --- | --- |
+| **Alt+R** | Reset rotation, keeping position |
+| **Alt+G** | Reset position, keeping rotation |
+| **Alt+Shift+R** | Reset both |
+| **K** | Insert keys on selected tracks at the playhead |
+| **Shift+K** | Select all keys at the playhead |
+| **H** / **L** / **B** | Set selected keys to Hold (Constant), Linear or Smooth (Cubic) |
+| **Space** / **Shift+Space** | Play forward or backward, press again to pause |
+| **Shift+P** | Toggle looping |
+| **Left** / **Right** | Step one frame |
+| **Shift+Left** / **Shift+Right** | Jump to the previous or next key |
+| **Home** / **End** | Jump to the start or end |
+
+Pause before keying, resetting a pose or changing interpolation. In the viewport, a reset edits selected joints at the playhead. On the timeline, it edits selected keys, including individual axes. With no keys selected, it uses the selected tracks at the playhead. Undo reverses the entire reset in one step. Outside the clip, **Alt+G** keeps its usual Show Grid binding.
+
+New keys inherit the preceding key’s outgoing interpolation on each channel. Before the first key, they inherit that first key’s settings. For example, pressing **K** between a Constant key and a Cubic key records the held value and keeps it Constant. Editing an existing key keeps its interpolation and tangents.
+
 ## Scene and Clip
 
 - Click **Scene** below the joint list to see all tracks. Click **Clip** to return. **Scene** shows rig summaries, camera, camera effects and property tracks. Drag on the ruler to scrub. Play or Space advances all rigs on the same clock. Shorter clips hold their last pose. Set a longer duration beside the time display when you want to key beyond the last diamond.

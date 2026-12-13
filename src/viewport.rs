@@ -18,6 +18,19 @@ pub const AXIS_COLORS: [Color32; 3] = [
     Color32::from_rgb(98, 204, 92),
     Color32::from_rgb(66, 136, 240),
 ];
+pub(crate) fn gizmo_size() -> f32 {
+    crate::studio_settings::gizmo_factor("GizmoSizePercent")
+}
+
+pub(crate) fn gizmo_thickness() -> f32 {
+    crate::studio_settings::gizmo_factor("GizmoThicknessPercent")
+}
+
+pub(crate) fn gizmo_color(axis: usize) -> Color32 {
+    let prop = ["GizmoXColor", "GizmoYColor", "GizmoZColor"][axis];
+    crate::studio_settings::color("Studio", prop, AXIS_COLORS[axis])
+}
+
 const HOVER_COLOR: Color32 = Color32::from_rgb(255, 214, 92);
 
 fn selection_sig(sel: &[Ref]) -> (usize, u64) {
@@ -66,6 +79,7 @@ pub struct GizmoDrag {
     start_ring_angle: f32,
     center_px: Pos2,
     parts: Vec<(Ref, Xform, Vec3)>,
+    single_truss: bool,
     /// Selected Attachments the drag turns too: (ref, world frame at the
     /// press, its parent's frame) — the parent turns a dragged world frame
     /// back into the attachment's local CFrame.
@@ -191,7 +205,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 /// arrowhead extending past `b`). Rejects points behind `a` so arrows never
 /// bleed inward into the part's center free-drag zone, uses a tight perpendicular
 /// radius on the 6 px shaft, and keeps a generous grab radius on the arrowhead.
-fn move_handle_hit(a: Pos2, b: Pos2, p: Pos2, shaft_hit_px: f32, head_hit_px: f32) -> Option<f32> {
+fn move_handle_hit(a: Pos2, b: Pos2, p: Pos2, head_length: f32, shaft_hit_px: f32, head_hit_px: f32) -> Option<f32> {
     let ab = b - a;
     let len = ab.length();
     if len < 1e-3 {
@@ -203,7 +217,7 @@ fn move_handle_hit(a: Pos2, b: Pos2, p: Pos2, shaft_hit_px: f32, head_hit_px: f3
     if along < 0.0 {
         return None;
     }
-    let head_tip = b + dir * 24.0;
+    let head_tip = b + dir * head_length;
     let head_d = dist_to_segment(p, b, head_tip);
     if head_d < head_hit_px {
         let perp = (rel - dir * along).length();
@@ -486,6 +500,7 @@ pub(crate) struct VisibleAttachments {
 
 #[derive(PartialEq)]
 struct HoverKey {
+    mesh_generation: u64,
     doc: u64,
     journal: u64,
     rect: Rect,
@@ -522,6 +537,50 @@ pub(crate) fn ray_scene_part(
     ray: &rustudio_core::math::Ray,
     sp: &rustudio_render::scene::ScenePart,
 ) -> Option<(f32, Vec3)> {
+    ray_scene_part_for_pick(doc, ray, sp, None)
+}
+
+/// Keep disk reads, decompression and BVH construction off the desktop UI
+/// thread while the mouse moves. Pending requests share a single bounded
+/// worker. Until a tree is ready use the usual unloaded-mesh box for hover.
+/// Clicks and draggers still resolve the exact surface synchronously.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn hover_mesh(id: &str, ctx: &egui::Context) -> Option<std::sync::Arc<rustudio_core::mesh_bvh::MeshBvh>> {
+    use rustudio_core::mesh_bvh;
+    use std::sync::{mpsc, Mutex, OnceLock};
+    if let Some(tree) = mesh_bvh::cached(id) {
+        return Some(tree);
+    }
+    type Request = (String, egui::Context);
+    static WORKER: OnceLock<mpsc::SyncSender<Request>> = OnceLock::new();
+    static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Request>(16);
+        let _ = std::thread::Builder::new().name("mesh-hover".into()).spawn(move || {
+            for (id, ctx) in rx {
+                let ready = mesh_bvh::for_mesh(&id).is_some();
+                PENDING.lock().unwrap().retain(|item| *item != id);
+                if ready {
+                    rustudio_core::assets::bump_mesh_generation();
+                    ctx.request_repaint();
+                }
+            }
+        });
+        tx
+    });
+    let mut pending = PENDING.lock().unwrap();
+    if !pending.iter().any(|item| item == id) && worker.try_send((id.to_owned(), ctx.clone())).is_ok() {
+        pending.push(id.to_owned());
+    }
+    None
+}
+
+fn ray_scene_part_for_pick(
+    doc: &rustudio_core::doc::Document,
+    ray: &rustudio_core::math::Ray,
+    sp: &rustudio_render::scene::ScenePart,
+    _hover: Option<&egui::Context>,
+) -> Option<(f32, Vec3)> {
     let Some(class) = doc.class_of(sp.r) else {
         return enter_obb_normal(ray, &sp.xf, sp.size);
     };
@@ -535,10 +594,23 @@ pub(crate) fn ray_scene_part(
             .mesh_asset
             .as_ref()
             .filter(|a| !a.id.is_empty())
-            .and_then(|a| rustudio_core::mesh_bvh::for_mesh(&a.id))
+            .and_then(|a| {
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                if let Some(ctx) = _hover {
+                    return hover_mesh(&a.id, ctx);
+                }
+                rustudio_core::mesh_bvh::for_mesh(&a.id)
+            })
         {
             let inv = gxf.rot.transpose();
-            let size = sp.size.max(Vec3::splat(1e-4));
+            // Match the renderer's Size / InitialSize scaling of mesh units.
+            let mut size = sp.size;
+            if sp.mesh_asset.as_ref().is_some_and(|a| a.fit_to_part) {
+                if let Some(initial) = rustudio_render::skin::initial_size_of(doc, sp.r) {
+                    size *= bvh.extent / initial;
+                }
+            }
+            let size = size.max(Vec3::splat(1e-4));
             let o = (inv * (ray.origin - gxf.pos)) / size;
             let dl = (inv * ray.dir) / size;
             let (t, n) = bvh.ray_normal(o, dl)?;
@@ -660,19 +732,23 @@ impl Editor {
     }
 
     pub fn pick(&self, rect: Rect, p: Pos2, raw: bool) -> Option<Ref> {
+        self.pick_impl(rect, p, raw, false, None)
+    }
+
+    fn pick_impl(&self, rect: Rect, p: Pos2, raw: bool, lock_tool: bool, hover: Option<&egui::Context>) -> Option<Ref> {
         let _p = rustudio_core::bench::scope("viewport_pick");
         let ray = self.game.cam.ray(rect, p);
-        let adorn = self.pick_adorn(&ray, |_| true);
+        let adorn = if lock_tool { None } else { self.pick_adorn(&ray, |_| true) };
         let mut best: Option<(f32, Ref)> = None;
         // Studio DraggerSchemaCore.getMouseTarget: Workspace:Raycast with
         // BruteForceAllSlow = true and CollisionGroup = "StudioSelectable"
         // hits every unlocked BasePart regardless of Transparency or CanCollide
         // (parts containing the camera are skipped by `ray_part` / `enter_obb`).
         self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
-            if sp.locked {
+            if sp.locked && !lock_tool {
                 return max_t;
             }
-            if let Some((t, _)) = self.ray_part(&ray, sp) {
+            if let Some((t, _)) = ray_scene_part_for_pick(&self.game.doc, &ray, sp, hover) {
                 if t < max_t && best.is_none_or(|(bt, _)| t < bt) {
                     best = Some((t, sp.r));
                     return t;
@@ -717,20 +793,7 @@ impl Editor {
     /// locked parts (such as the Baseplate) can be hovered and unlocked.
     /// Holding Alt (`raw = true`) targets an individual part inside a Model.
     pub fn pick_lock_target(&self, rect: Rect, p: Pos2, raw: bool) -> Option<Ref> {
-        let _p = rustudio_core::bench::scope("viewport_pick_lock");
-        let ray = self.game.cam.ray(rect, p);
-        let mut best: Option<(f32, Ref)> = None;
-        self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
-            if let Some((t, _)) = self.ray_part(&ray, sp) {
-                if t < max_t && best.is_none_or(|(bt, _)| t < bt) {
-                    best = Some((t, sp.r));
-                    return t;
-                }
-            }
-            max_t
-        });
-        let r = best?.1;
-        Some(if raw { r } else { self.selection_target(r) })
+        self.pick_impl(rect, p, raw, true, None)
     }
 
     /// All `BasePart` referents affected when locking/unlocking `target`
@@ -780,9 +843,10 @@ impl Editor {
         Some(next_locked)
     }
 
-    fn hover_pick(&mut self, rect: Rect, point: Pos2, raw: bool) -> Option<Ref> {
+    fn hover_pick(&mut self, ctx: &egui::Context, rect: Rect, point: Pos2, raw: bool) -> Option<Ref> {
         let lock_tool = self.tool == Tool::Lock;
         let key = HoverKey {
+            mesh_generation: rustudio_core::assets::mesh_generation(),
             doc: self.game.doc.id,
             journal: self.game.doc.journal_end(),
             rect,
@@ -795,11 +859,7 @@ impl Editor {
             draw_constraints_on_top: self.draw_constraints_on_top,
         };
         if self.game.is_playing() || self.hover_pick.key.as_ref() != Some(&key) {
-            let hit = if lock_tool {
-                self.pick_lock_target(rect, point, raw)
-            } else {
-                self.pick(rect, point, raw)
-            };
+            let hit = self.pick_impl(rect, point, raw, lock_tool, Some(ctx));
             self.hover_pick = HoverPick { key: Some(key), hit };
         }
         self.hover_pick.hit
@@ -927,7 +987,7 @@ impl Editor {
         let cam_fwd = self.game.cam.forward();
         let origin_rel = (origin.as_dvec3() - cam_pos_d).as_vec3();
         let depth_of = |pt_rel: Vec3| pt_rel.dot(cam_fwd);
-        let wpp = self.game.cam.world_per_px(rect, origin);
+        let wpp = self.game.cam.world_per_px(rect, origin) * gizmo_size();
         let bbox_move = tool == Tool::Move
             && crate::studio_settings::flag("Studio", "Use Bounding Box Move Handles", false);
         for axis in 0..3 {
@@ -1004,6 +1064,8 @@ impl Editor {
         let touch = cfg!(any(target_os = "android", target_os = "ios"))
             || rustudio_core::rustudio_settings::mobile_ui()
             || rustudio_core::rustudio_settings::touch_device();
+        let size = gizmo_size();
+        let thickness = gizmo_thickness();
         let hit_px = if touch {
             mech::GIZMO_HIT_PX.max(43.2)
         } else {
@@ -1012,7 +1074,7 @@ impl Editor {
         // Center free-drag deadzone: clicking near the pivot/middle of a
         // selected part takes precedence for free-dragging instead of grabbing
         // foreshortened Move arrows or edge-on Rotate rings.
-        let center_deadzone = if touch { 28.0 } else { 22.0 };
+        let center_deadzone = if touch { 28.0 } else { 22.0 } * size.min(1.0);
         let in_center_zone = self.has_selected_parts()
             && self
                 .gizmo_frame()
@@ -1035,15 +1097,15 @@ impl Editor {
             let (d, direct) = match h.tool {
                 Tool::Scale => {
                     let raw = (pts[1] - p).length();
-                    let dist = raw - scale_bonus;
-                    (if dist < hit_px { Some(dist) } else { None }, raw <= 15.0)
+                    let dist = raw - scale_bonus - 14.0 * (size - 1.0);
+                    (if dist < hit_px { Some(dist) } else { None }, raw <= 15.0 * size)
                 }
                 Tool::Move => {
                     if in_center_zone {
                         (None, false)
                     } else {
-                        let hit = move_handle_hit(pts[0], pts[1], p, shaft_hit_px, hit_px);
-                        let direct = move_handle_hit(pts[0], pts[1], p, 6.0, 14.0).is_some();
+                        let hit = move_handle_hit(pts[0], pts[1], p, 24.0 * size, shaft_hit_px * thickness.max(1.0), hit_px.max(14.0 * size));
+                        let direct = move_handle_hit(pts[0], pts[1], p, 24.0 * size, 6.0 * thickness, 14.0 * size).is_some();
                         (hit, direct)
                     }
                 }
@@ -1055,7 +1117,7 @@ impl Editor {
                             .windows(2)
                             .map(|w| dist_to_segment(p, w[0], w[1]))
                             .fold(f32::MAX, f32::min);
-                        (if dist < hit_px { Some(dist) } else { None }, dist <= 6.0)
+                        (if dist < hit_px { Some(dist) } else { None }, dist <= 6.0 * thickness)
                     }
                 }
                 _ => {
@@ -1102,7 +1164,7 @@ impl Editor {
             let hit = (ray.origin - origin) + ray.dir * t;
             hit.dot(v).atan2(hit.dot(u))
         } else {
-            let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+            let radius = mech::GIZMO_RING_PX * gizmo_size() * self.game.cam.world_per_px(rect, origin);
             let origin_rel = (origin.as_dvec3() - self.game.cam.pos_d()).as_vec3();
             (0..96)
                 .filter_map(|i| {
@@ -1202,6 +1264,7 @@ impl Editor {
             turned: 0.0,
             start_ring_angle,
             center_px,
+            single_truss: parts.len() == 1 && self.game.doc.class_of(parts[0].0).is_some_and(|c| c == "TrussPart"),
             parts,
             attachments,
             amount: 0.0,
@@ -1401,11 +1464,8 @@ impl Editor {
             Tool::Scale => {
                 let Some(t) = ray1.closest_on_line(origin, dir1) else { return };
                 let raw_delta = t - drag.start_param;
-                if let Some(extent) = drag_scale_extent_for(drag, h1.axis, dir1, uniform) {
-                    crate::part_drag::snap_scale_delta(extent, raw_delta, move_inc, false)
-                } else {
-                    snap(raw_delta, move_inc)
-                }
+                let limits = scale_delta_limits(drag, h1.axis, dir1, uniform);
+                crate::part_drag::snap_scale_delta_from(limits, raw_delta, move_inc, symmetric, 0.0)
             }
             Tool::Rotate => {
                 let a = (p1.y - center_px.y).atan2(p1.x - center_px.x);
@@ -1421,11 +1481,7 @@ impl Editor {
             }
             Tool::Select | Tool::None | Tool::Transform | Tool::Lock => return,
         };
-        let ext2 = if h2.tool == Tool::Scale {
-            drag_scale_extent_for(drag, h2.axis, dir2, uniform)
-        } else {
-            None
-        };
+        let limits2 = (h2.tool == Tool::Scale).then(|| scale_delta_limits(drag, h2.axis, dir2, uniform));
         let Some(ex) = drag.extra.as_mut() else { return };
         let wanted2 = match h2.tool {
             Tool::Move => {
@@ -1435,11 +1491,7 @@ impl Editor {
             Tool::Scale => {
                 let Some(t) = ray2.closest_on_line(origin, dir2) else { return };
                 let raw_delta = t - ex.start_param;
-                if let Some(extent) = ext2 {
-                    crate::part_drag::snap_scale_delta(extent, raw_delta, move_inc, false)
-                } else {
-                    snap(raw_delta, move_inc)
-                }
+                crate::part_drag::snap_scale_delta_from(limits2.unwrap(), raw_delta, move_inc, symmetric, 0.0)
             }
             Tool::Rotate => {
                 let a = (p2.y - center_px.y).atan2(p2.x - center_px.x);
@@ -1600,13 +1652,9 @@ impl Editor {
 
         let ps_snap = ps.clone();
         let raw_factor = (cur_dist / ps_snap.start_dist).clamp(0.05, 25.0);
-        let min_dim = ps_snap
-            .parts
-            .iter()
-            .map(|(_, _, s)| s.min_element())
-            .fold(f32::INFINITY, f32::min)
-            .max(1e-6);
-        let min_factor = rustudio_core::mech::MIN_PART_SIZE / min_dim;
+        let truss = ps_snap.parts.len() == 1
+            && self.game.doc.class_of(ps_snap.parts[0].0).is_some_and(|c| c == "TrussPart");
+        let (min_factor, max_factor) = uniform_scale_limits(&ps_snap.parts, truss);
         let move_inc = if self.game.snap_move && !no_snap && self.game.move_inc > 0.0 {
             self.game.move_inc
         } else {
@@ -1614,12 +1662,13 @@ impl Editor {
         };
         let wanted_factor = if move_inc > 0.0 {
             let raw_half = ps_snap.base_extent * (raw_factor - 1.0) * 0.5;
-            let snapped_half =
-                crate::part_drag::snap_scale_delta(ps_snap.base_extent, raw_half, move_inc, true);
-            ((ps_snap.base_extent + 2.0 * snapped_half) / ps_snap.base_extent).max(min_factor)
+            let extent = ps_snap.base_extent;
+            let limits = (extent * min_factor - extent, extent * max_factor - extent);
+            let snapped_half = crate::part_drag::snap_scale_delta_from(limits, raw_half, move_inc, true, 0.0);
+            (extent + 2.0 * snapped_half) / extent
         } else {
-            raw_factor.max(min_factor)
-        };
+            raw_factor
+        }.clamp(min_factor, max_factor);
         let make = |f: f32| pinch_scale_updates(&ps_snap.parts, ps_snap.origin, f);
         let factor = if self.collisions {
             let eps = (mech::COLLISION_EPS / ps_snap.base_extent.max(1.0)).max(1e-4);
@@ -1806,24 +1855,10 @@ impl Editor {
             Tool::Scale => {
                 let t = scale_t.unwrap();
                 let raw_delta = t - drag.start_param;
-                let min_d = min_scale_delta(drag, h.axis, dir, symmetric, uniform);
-                let clamp_min = |v: f32| min_d.map_or(v, |m| v.max(m));
-                let grid_val = if let Some(extent) = drag_scale_extent(drag, dir, uniform) {
-                    clamp_min(crate::part_drag::snap_scale_delta_from(
-                        extent,
-                        raw_delta,
-                        move_inc,
-                        symmetric,
-                        drag.snap_origin,
-                    ))
-                } else {
-                    let gv = if move_inc > 0.0 {
-                        drag.snap_origin + snap(raw_delta - drag.snap_origin, move_inc)
-                    } else {
-                        raw_delta
-                    };
-                    clamp_min(gv)
-                };
+                let limits = scale_delta_limits(drag, h.axis, dir, uniform);
+                let grid_val = crate::part_drag::snap_scale_delta_from(
+                    limits, raw_delta, move_inc, symmetric, drag.snap_origin,
+                );
                 if part_snap_on {
                     let grid_err = (move_inc > 0.0).then(|| (grid_val - raw_delta).abs());
                     if let Some(snap_d) = drag.soft_snapper.update_current_snap(
@@ -1834,12 +1869,12 @@ impl Editor {
                         cam_fwd,
                         cam_fov,
                     ) {
-                        let clamped = clamp_min(snap_d);
-                        // Never rebase `snap_origin` to a MIN_PART_SIZE-clamped value
-                        // (e.g. -extent + 0.001), which would poison all subsequent
-                        // grid steps with `.001` residue when pulling back out.
-                        if min_d.is_none_or(|m| snap_d >= m + 1e-4) {
-                            drag.snap_origin = clamped;
+                        let mult = if symmetric { 2.0 } else { 1.0 };
+                        let (min, max) = (limits.0 / mult, limits.1 / mult);
+                        let clamped = snap_d.clamp(min, max);
+                        // A size limit is not a new origin for subsequent grid steps.
+                        if snap_d >= min + 1e-4 && snap_d <= max - 1e-4 {
+                            drag.snap_origin = snap_d;
                         }
                         clamped
                     } else {
@@ -2711,7 +2746,7 @@ impl Editor {
                 .filter(|p| self.tool == Tool::Lock || self.weld_place.is_some() || self.screen_gui_at(*p).is_none())
                 .and_then(|p| {
                     if self.weld_place.is_some() {
-                        self.hover_pick(rect, p, true).filter(|&r| {
+                        self.hover_pick(&ctx, rect, p, true).filter(|&r| {
                             self.game
                                 .doc
                                 .class_of(r)
@@ -2719,7 +2754,7 @@ impl Editor {
                                 .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
                         })
                     } else {
-                        self.hover_pick(rect, p, alt)
+                        self.hover_pick(&ctx, rect, p, alt)
                     }
                 })
         } else {
@@ -2754,10 +2789,10 @@ impl Editor {
             // Render at the real viewport's physical size (respecting user
             // Performance resolution, bypassing any device/test size override).
             let previous = self.game.view_render_size.take();
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started);
+            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
             self.game.view_render_size = previous;
         } else {
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started);
+            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
         }
         self.hud.viewport_drawn |= self.game.viewport_drawn;
         self.hud.viewport_layer = Some(resp.layer_id);
@@ -2955,8 +2990,13 @@ impl Editor {
 
         // Modular native plugins that own viewport picking/draggers (such as
         // the Animation Editor) get the left button before normal Studio tools.
+        // Alt normally bypasses plugin picking. Let a keyboard-only pose
+        // reset reach the rig without changing Alt-click selection.
         let native_plugin_dragging = !in_game
-            && !alt
+            && (!alt || (resp.hovered()
+                && !ctx.input(|i| i.pointer.any_down())
+                && crate::anim_editor::shortcuts::reset_pressed(&ctx)
+                && self.anim_editor_active()))
             && !modal_pick
             && self.native_plugins_viewport_ui(&ctx, &painter, rect, &plugin_resp);
         let native_plugin_blocked = native_plugin_dragging || (!in_game && !alt && plugin_owns_viewport);
@@ -4391,6 +4431,8 @@ impl Editor {
                 d.handle == h || d.extra.as_ref().is_some_and(|e| e.handle == h)
             })
         };
+        let size = gizmo_size();
+        let thickness = gizmo_thickness();
         for (h, pts) in handles.iter().filter(|_| !self.clean_view) {
             if !dual_drag_active
                 && (moving.is_some_and(|(mh, ..)| mh != *h) || rotating.is_some_and(|(rh, ..)| rh != *h))
@@ -4409,22 +4451,22 @@ impl Editor {
             let c = if active {
                 active_dragger_color
             } else {
-                AXIS_COLORS[h.axis]
+                gizmo_color(h.axis)
             };
             match h.tool {
                 Tool::Move => {
-                    painter.line_segment([pts[0], pts[1]], Stroke::new(6.0, c));
+                    painter.line_segment([pts[0], pts[1]], Stroke::new(6.0 * thickness, c));
                     let d = (pts[1] - pts[0]).normalized();
                     let n = Vec2::new(-d.y, d.x);
                     painter.add(egui::Shape::convex_polygon(
-                        vec![pts[1] + d * 24.0, pts[1] + n * 12.0, pts[1] - n * 12.0],
+                        vec![pts[1] + d * (24.0 * size), pts[1] + n * (12.0 * size), pts[1] - n * (12.0 * size)],
                         c,
                         Stroke::NONE,
                     ));
                 }
                 Tool::Scale => {
-                    painter.line_segment([pts[0], pts[1]], Stroke::new(4.0, c));
-                    painter.circle_filled(pts[1], 14.0, c);
+                    painter.line_segment([pts[0], pts[1]], Stroke::new(4.0 * thickness, c));
+                    painter.circle_filled(pts[1], 14.0 * size, c);
                 }
                 Tool::Rotate => {
                     let matched_rot = [rotating, rotating_extra]
@@ -4458,7 +4500,7 @@ impl Editor {
                     }
                     painter.add(egui::Shape::line(
                         pts.clone(),
-                        Stroke::new(if active || matched_rot.is_some() { 6.5 } else { 5.0 }, c),
+                        Stroke::new(thickness * if active || matched_rot.is_some() { 6.5 } else { 5.0 }, c),
                     ));
                 }
                 Tool::Select | Tool::None | Tool::Transform | Tool::Lock => {}
@@ -4490,7 +4532,7 @@ impl Editor {
                     continue;
                 }
                 let (rh, origin, axes, start_angle, amount_deg) = rot_info;
-                let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+                let radius = mech::GIZMO_RING_PX * gizmo_size() * self.game.cam.world_per_px(rect, origin);
                 let u = axes.col((rh.axis + 1) % 3);
                 let v = axes.col((rh.axis + 2) % 3);
                 let cur_angle = start_angle + amount_deg.to_radians();
@@ -4693,7 +4735,7 @@ impl Editor {
         let Some((minor_deg, major_deg)) = rotate_tick_step(inc_deg) else {
             return;
         };
-        let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+        let radius = mech::GIZMO_RING_PX * gizmo_size() * self.game.cam.world_per_px(rect, origin);
         let u = axes.col((axis + 1) % 3);
         let v = axes.col((axis + 2) % 3);
         let count = (360.0 / minor_deg).round().max(1.0) as usize;
@@ -4748,7 +4790,7 @@ impl Editor {
         inc_deg: f32,
         color: Color32,
     ) {
-        let radius = mech::GIZMO_RING_PX * self.game.cam.world_per_px(rect, origin);
+        let radius = mech::GIZMO_RING_PX * gizmo_size() * self.game.cam.world_per_px(rect, origin);
         let u = axes.col((axis + 1) % 3);
         let v = axes.col((axis + 2) % 3);
         let p = painter.with_clip_rect(rect);
@@ -6234,31 +6276,39 @@ fn gizmo_attachment_updates(drag: &GizmoDrag, dir: Vec3, d: f32) -> Vec<(Ref, Xf
     }
 }
 
-fn drag_scale_extent(drag: &GizmoDrag, dir: Vec3, uniform: bool) -> Option<f32> {
-    drag_scale_extent_for(drag, drag.handle.axis, dir, uniform)
+/// ScaleDragger.ExtrudeHandlesImplementation.getMinMaxSizes limits the
+/// affected dimensions of individual parts, even for a very wide selection.
+fn scale_size_limits(single_truss: bool) -> (f32, f32) {
+    if single_truss {
+        (mech::TRUSS_WIDTH, mech::MAX_TRUSS_SIZE)
+    } else {
+        (mech::MIN_PART_SIZE, mech::MAX_PART_SIZE)
+    }
 }
 
-/// Minimum handle delta (<= 0) along `dir` before hitting `MIN_PART_SIZE`.
-fn min_scale_delta(
-    drag: &GizmoDrag,
-    axis: usize,
-    dir: Vec3,
-    symmetric: bool,
-    uniform: bool,
-) -> Option<f32> {
-    let extent = drag_scale_extent_for(drag, axis, dir, uniform)?;
-    let mult = if symmetric { 2.0 } else { 1.0 };
-    let min_extent = if uniform || drag.parts.len() > 1 {
-        let min_dim = drag
-            .parts
-            .iter()
-            .map(|(_, _, s)| s.min_element())
-            .fold(f32::INFINITY, f32::min);
-        extent * (rustudio_core::mech::MIN_PART_SIZE / min_dim.max(1e-6))
-    } else {
-        rustudio_core::mech::MIN_PART_SIZE
+fn uniform_scale_limits(parts: &[(Ref, Xform, Vec3)], single_truss: bool) -> (f32, f32) {
+    let (min, max) = scale_size_limits(single_truss);
+    let (mut smallest, mut largest) = (f32::INFINITY, 0.0_f32);
+    for (_, _, size) in parts {
+        smallest = smallest.min(size.min_element());
+        largest = largest.max(size.max_element());
+    }
+    // The starting size is always allowed, including a short scripted truss.
+    ((min / smallest.max(1e-6)).min(1.0), (max / largest.max(1e-6)).max(1.0))
+}
+
+/// Allowed change in total length. A centered handle travels half this far.
+fn scale_delta_limits(drag: &GizmoDrag, axis: usize, dir: Vec3, uniform: bool) -> (f32, f32) {
+    let Some(extent) = drag_scale_extent_for(drag, axis, dir, uniform) else {
+        return (f32::NEG_INFINITY, f32::INFINITY);
     };
-    Some(-((extent - min_extent).max(0.0)) / mult)
+    if uniform || drag.parts.len() > 1 {
+        let (min, max) = uniform_scale_limits(&drag.parts, drag.single_truss);
+        (extent * min - extent, extent * max - extent)
+    } else {
+        let (min, max) = scale_size_limits(drag.single_truss);
+        ((min - extent).min(0.0), (max - extent).max(0.0))
+    }
 }
 
 /// Formats a Move/Scale dragger distance readout to 3 decimal places without `-0`.
@@ -6295,12 +6345,8 @@ fn drag_scale_extent_for(drag: &GizmoDrag, axis: usize, dir: Vec3, uniform: bool
 
 /// Uniform pinch-to-scale updates for selected part(s) about `origin`.
 fn pinch_scale_updates(parts: &[(Ref, Xform, Vec3)], origin: Vec3, factor: f32) -> Vec<(Ref, Xform, Vec3)> {
-    let min_dim = parts
-        .iter()
-        .map(|(_, _, s)| s.min_element())
-        .fold(f32::INFINITY, f32::min)
-        .max(1e-6);
-    let f = factor.max(rustudio_core::mech::MIN_PART_SIZE / min_dim);
+    let (min, max) = uniform_scale_limits(parts, false);
+    let f = factor.clamp(min, max);
     parts
         .iter()
         .map(|(r, xf, size)| {
@@ -6310,7 +6356,7 @@ fn pinch_scale_updates(parts: &[(Ref, Xform, Vec3)], origin: Vec3, factor: f32) 
                     pos: origin + (xf.pos - origin) * f,
                     rot: xf.rot,
                 },
-                (*size * f).max(Vec3::splat(rustudio_core::mech::MIN_PART_SIZE)),
+                mech::clamp_part_size(*size * f, false),
             )
         })
         .collect()
@@ -6367,15 +6413,11 @@ fn gizmo_updates_pair(
                     .unwrap_or(0);
                 let along = xf.rot.col(k) * xf.rot.col(k).dot(axis_vec).signum();
                 let raw_new = size[k] + d_pos + d_neg;
-                let (new_len, eff_pos, eff_neg) = if raw_new >= rustudio_core::mech::MIN_PART_SIZE {
-                    (raw_new, d_pos, d_neg)
-                } else {
-                    let excess = rustudio_core::mech::MIN_PART_SIZE - raw_new;
-                    (rustudio_core::mech::MIN_PART_SIZE, d_pos + excess * 0.5, d_neg + excess * 0.5)
-                };
+                let (min, max) = scale_size_limits(drag.single_truss);
                 let mut new_size = size;
-                new_size[k] = new_len;
-                let center_shift = along * ((eff_pos - eff_neg) * 0.5);
+                new_size[k] = raw_new.clamp(min.min(size[k]), max.max(size[k]));
+                // Split any excess equally between the two moving faces.
+                let center_shift = along * ((d_pos - d_neg) * 0.5);
                 vec![(r, Xform { pos: xf.pos + center_shift, rot: xf.rot }, new_size)]
             } else {
                 // Two Scale handles on different axes (e.g. blue + green):
@@ -6406,14 +6448,13 @@ fn gizmo_updates_pair(
                     hi[a] = hi[a].max(c + e);
                 }
             }
-            let min_dim = drag.parts.iter().map(|(_, _, s)| s.min_element()).fold(f32::INFINITY, f32::min);
-            let min_f = rustudio_core::mech::MIN_PART_SIZE / min_dim.max(1e-6);
+            let (min_f, max_f) = uniform_scale_limits(&drag.parts, drag.single_truss);
             let old_centre = drag.origin + drag.axes * ((lo + hi) * 0.5);
             if h1.axis == h2.axis {
                 let a = h1.axis;
                 let extent = (hi[a] - lo[a]).max(1e-6);
                 let (d_pos, d_neg) = if h1.sign >= 0.0 { (d1, d2) } else { (d2, d1) };
-                let f = ((extent + d_pos + d_neg) / extent).max(min_f);
+                let f = ((extent + d_pos + d_neg) / extent).clamp(min_f, max_f);
                 let actual_delta = extent * (f - 1.0);
                 let raw_delta = d_pos + d_neg;
                 let scale_shift = if raw_delta.abs() > 1e-5 {
@@ -6429,9 +6470,9 @@ fn gizmo_updates_pair(
             } else {
                 let ext1 = (hi[h1.axis] - lo[h1.axis]).max(1e-6);
                 let ext2 = (hi[h2.axis] - lo[h2.axis]).max(1e-6);
-                let f1 = ((ext1 + d1) / ext1).max(min_f);
-                let f2 = ((ext2 + d2) / ext2).max(min_f);
-                let f = (f1 * f2).sqrt().max(min_f);
+                let f1 = ((ext1 + d1) / ext1).clamp(min_f, max_f);
+                let f2 = ((ext2 + d2) / ext2).clamp(min_f, max_f);
+                let f = (f1 * f2).sqrt().clamp(min_f, max_f);
                 let anchor = old_centre
                     - dir1 * (ext1 * 0.5)
                     - dir2 * (ext2 * 0.5);
@@ -6513,9 +6554,9 @@ fn gizmo_updates(drag: &GizmoDrag, dir: Vec3, d: f32, symmetric: bool, uniform: 
             }
             let a = h.axis;
             let extent = (hi[a] - lo[a]).max(1e-6);
-            let min_dim = drag.parts.iter().map(|(_, _, s)| s.min_element()).fold(f32::INFINITY, f32::min);
+            let (min_f, max_f) = uniform_scale_limits(&drag.parts, drag.single_truss);
             let f = ((extent + d * if symmetric { 2.0 } else { 1.0 }) / extent)
-                .max(rustudio_core::mech::MIN_PART_SIZE / min_dim.max(1e-6));
+                .clamp(min_f, max_f);
             let centre = drag.origin + drag.axes * ((lo + hi) * 0.5);
             let anchor = if symmetric { centre } else { centre - dir * (extent * 0.5) };
             for (r, xf, size) in &drag.parts {
@@ -7544,6 +7585,7 @@ pub(crate) mod gizmo_tests {
             turned: 0.0,
             start_ring_angle: 0.0,
             center_px: Pos2::ZERO,
+            single_truss: false,
             parts: Vec::new(),
             attachments,
             amount: 0.0,
@@ -7624,7 +7666,7 @@ pub(crate) mod gizmo_tests {
             Vec3::new(4.0, 1.2, 2.0),
         )];
         let dir = Vec3::Y;
-        let extent = drag_scale_extent(&scale_drag, dir, false).unwrap();
+        let extent = drag_scale_extent_for(&scale_drag, 1, dir, false).unwrap();
         assert_eq!(extent, 1.2);
         // Studio ExtrudeHandles snaps the delta in 0.25 steps: 1.2 - 0.75 = 0.45.
         let d_down = crate::part_drag::snap_scale_delta(extent, -0.75, 0.25, false);
@@ -7645,7 +7687,7 @@ pub(crate) mod gizmo_tests {
             Xform { pos: Vec3::new(5.0, 0.6, 0.0), rot: Mat3::IDENTITY },
             Vec3::new(2.0, 1.2, 2.0),
         ));
-        let m_ext = drag_scale_extent(&multi_drag, dir, false).unwrap();
+        let m_ext = drag_scale_extent_for(&multi_drag, 1, dir, false).unwrap();
         assert!((m_ext - 1.2).abs() < 1e-5);
         let d_multi = crate::part_drag::snap_scale_delta(m_ext, 1.50, 0.25, false);
         let u_multi = gizmo_updates(&multi_drag, dir, d_multi, false, false);
@@ -7792,6 +7834,46 @@ pub(crate) mod gizmo_tests {
         ed.update_drag_with_modifiers(rect, p_far, false, false, false);
         let (s_rel, _) = part_size_pos(ed, r);
         assert!((s_rel - s_clamped).length() < 1e-3, "releasing Alt with collisions reset size: {s_rel:?} vs {s_clamped:?}");
+    }
+
+    #[test]
+    fn custom_transform_gizmos_follow_settings() {
+        // Isolate global settings from other viewport tests running in parallel.
+        const CHILD: &str = "RUSTUDIO_TEST_CUSTOM_GIZMOS";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("custom_transform_gizmos_follow_settings")
+                .env(CHILD, "1")
+                .env_remove("RUSTUDIO_STUDIO_SETTINGS")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        use crate::studio_settings::{set, Val};
+        let (mut app, _, rect) = scale_test_editor(Vec3::splat(2.0), Vec3::Y * 4.0);
+        let ed = &mut app.ed;
+        assert_eq!(gizmo_size(), 1.0);
+        assert_eq!(gizmo_thickness(), 1.0);
+        assert_eq!([gizmo_color(0), gizmo_color(1), gizmo_color(2)], AXIS_COLORS);
+        set("Studio", "GizmoXColor", Val::Color([1.0, 0.0, 1.0]));
+        assert_eq!(gizmo_color(0), Color32::from_rgb(255, 0, 255));
+        assert_eq!(gizmo_color(1), AXIS_COLORS[1]);
+        set("Studio", "GizmoThicknessPercent", Val::Num(150.0));
+        assert_eq!(gizmo_thickness(), 1.5);
+        for tool in [Tool::Move, Tool::Scale, Tool::Rotate] {
+            ed.tool = tool;
+            let axis = if tool == Tool::Rotate { 2 } else { 0 };
+            let points = |size| {
+                set("Studio", "GizmoSizePercent", Val::Num(size));
+                ed.handles(rect).into_iter().find(|(h, _)| h.axis == axis && h.sign > 0.0).unwrap()
+            };
+            let (_, normal) = points(100.0);
+            let (handle, big) = points(200.0);
+            let span = |pts: &[Pos2]| (pts[0] - pts[1]).length();
+            assert!((span(&big) / span(&normal) - 2.0).abs() < 0.01);
+            let tip = if tool == Tool::Move { big[1] + Vec2::X * 47.0 } else { big[1] };
+            assert_eq!(ed.handle_at(rect, &[(handle, big)], tip), Some(handle));
+        }
     }
 
     #[test]
@@ -8027,6 +8109,35 @@ pub(crate) mod gizmo_tests {
     }
 
     #[test]
+    fn mesh_pick_uses_the_rendered_initial_size_and_hover_cache() {
+        use rbx_dom_weak::types::{ContentId, Vector3};
+        let (mut app, _, _) = scale_test_editor(Vec3::ONE, Vec3::splat(100.0));
+        let game = &mut app.ed.game;
+        let id = "rbxtemp://rustudio/test/mesh-pick-initial-size";
+        rustudio_core::assets::register_generated(id,
+            b"version 1.01\n1\n[0,1,0][0,0,1][0,0,0][2,1,0][0,0,1][1,0,0][0,3,1][0,0,1][0,1,0]".to_vec());
+        let r = game.doc.insert(
+            game.doc.workspace().unwrap(),
+            rbx_dom_weak::InstanceBuilder::new("MeshPart")
+                .with_property("MeshId", ContentId::from(id))
+                .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                .with_property("InitialSize", Vector3::new(4.0, 4.0, 4.0)),
+        );
+        game.scene.sync(&mut game.doc);
+        let sp = game.scene.get(r).unwrap();
+        let ray = |x| rustudio_core::math::Ray {
+            origin: sp.xf.pos + Vec3::new(x, -0.5, 5.0), dir: -Vec3::Z,
+        };
+        // The mesh spans [-1,1] along X, the nominal part spans [-2,2].
+        let ctx = egui::Context::default();
+        assert!(ray_scene_part_for_pick(&game.doc, &ray(-1.5), sp, Some(&ctx)).is_some());
+        assert!(ray_scene_part(&game.doc, &ray(-1.5), sp).is_none());
+        assert!(ray_scene_part(&game.doc, &ray(-0.5), sp).is_some());
+        assert!(ray_scene_part_for_pick(&game.doc, &ray(-1.5), sp, Some(&ctx)).is_none());
+        rustudio_core::assets::unregister_generated(id);
+    }
+
+    #[test]
     fn lock_tool_picks_toggles_and_restores_previous_tool() {
         let pos = Vec3::new(0.0, 2.0, 0.0);
         let (mut app, part, rect) = scale_test_editor(Vec3::new(4.0, 4.0, 4.0), pos);
@@ -8180,6 +8291,10 @@ pub(crate) mod gizmo_tests {
         let out = gizmo_updates_pair(&d, h_neg_z, -10.0, -10.0, false, false);
         assert!((out[0].2.z - rustudio_core::mech::MIN_PART_SIZE).abs() < 1e-4);
 
+        let out = gizmo_updates_pair(&d, h_neg_z, 1500.0, 1500.0, false, false);
+        assert_eq!(out[0].2.z, 2048.0);
+        assert_eq!(out[0].1.pos, Vec3::ZERO);
+
         // 4) Two orthogonal scale handles (+Z blue and +Y green) simultaneously.
         let h_pos_y = Handle { tool: Tool::Scale, axis: 1, sign: 1.0 };
         let out = gizmo_updates_pair(&d, h_pos_y, 4.0, 2.0, false, false);
@@ -8263,6 +8378,52 @@ pub(crate) mod gizmo_tests {
     }
 
     #[test]
+    fn scale_drag_caps_readout_and_keeps_the_opposite_face_fixed() {
+        let start = Vec3::new(2045.0, 2.0, 2.0);
+        let pos = Vec3::new(-1022.5, 4.0, 0.0);
+        let (mut app, r, rect) = scale_test_editor(start, pos);
+        let ed = &mut app.ed;
+        ed.game.move_inc = 2.0;
+        let face = Vec3::new(0.0, 4.0, 0.0);
+        let p0 = ed.game.cam.project(rect, face).unwrap();
+        let past = ed.game.cam.project(rect, face + Vec3::X * 9.0).unwrap();
+        ed.start_drag(rect, Handle { tool: Tool::Scale, axis: 0, sign: 1.0 }, p0);
+        ed.update_drag_with_modifiers(rect, past, false, false, false);
+        assert_eq!(ed.drag.as_ref().unwrap().amount, 2.0);
+        assert_eq!(part_size_pos(ed, r).0.x, 2047.0);
+        ed.update_drag_with_modifiers(rect, past, false, false, true);
+        assert_eq!(ed.drag.as_ref().unwrap().amount, 3.0);
+        let (size, center) = part_size_pos(ed, r);
+        assert_eq!(size.x, 2048.0);
+        assert_eq!(center.x - size.x * 0.5, -2045.0);
+        ed.finish_drag();
+        ed.game.doc.undo().unwrap();
+        assert_eq!(part_size_pos(ed, r), (start, pos));
+        ed.game.doc.redo().unwrap();
+        assert_eq!(part_size_pos(ed, r), (size, center));
+    }
+
+    #[test]
+    fn scale_limits_use_individual_dimensions_and_preserve_group_spacing() {
+        let h = Handle { tool: Tool::Scale, axis: 0, sign: 1.0 };
+        let mut d = drag(h, Vec3::ZERO, Mat3::IDENTITY, Vec::new());
+        let part = |x, y| (Ref::none(), Xform { pos: Vec3::X * x, rot: Mat3::IDENTITY }, Vec3::new(4., y, 2.));
+        d.parts = vec![part(-1500., 1024.), part(1500., 8.)];
+        let limits = scale_delta_limits(&d, 0, Vec3::X, false);
+        assert_eq!(limits.1, 3004.);
+        let delta = crate::part_drag::snap_scale_delta_from(limits, 8000., 0., true, 0.);
+        assert_eq!(delta, 1502.);
+        let updates = gizmo_updates(&d, Vec3::X, delta, true, false);
+        assert_eq!(updates[0].2, Vec3::new(8., 2048., 4.));
+        assert_eq!(updates[1].2, Vec3::new(8., 16., 4.));
+        assert_eq!(updates[1].1.pos.x - updates[0].1.pos.x, 6000.);
+        assert_eq!(pinch_scale_updates(&d.parts, Vec3::ZERO, 10.)[0].2, updates[0].2);
+        d.parts = vec![part(0., 2.)];
+        d.single_truss = true;
+        assert_eq!(scale_delta_limits(&d, 0, Vec3::X, false), (-2., 508.));
+    }
+
+    #[test]
     fn scale_drag_measurement_tracks_and_clamps_to_min_part_size() {
         assert_eq!(format_dragger_distance(2.5), "2.5");
         assert_eq!(format_dragger_distance(-0.0001), "0");
@@ -8284,7 +8445,7 @@ pub(crate) mod gizmo_tests {
         assert!((grow_amount - 2.5).abs() < 0.05, "expected ~2.5, got {grow_amount}");
 
         // Dragging well past the opposite face clamps both the part size and
-        // the readout amount to -(4.0 - MIN_PART_SIZE) = -3.95.
+        // the readout amount to -(4.0 - MIN_PART_SIZE) = -3.999.
         ed.update_drag_with_modifiers(rect, p_past_min, false, false, false);
         let clamped_amount = ed.drag.as_ref().unwrap().amount;
         let expected_min = -(orig_size.x - rustudio_core::mech::MIN_PART_SIZE);

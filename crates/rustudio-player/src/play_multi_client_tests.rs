@@ -677,6 +677,97 @@ fn multi_client_network_ownership_isolation() {
 }
 
 #[test]
+fn multi_client_graph_parameters_follow_the_owning_track_without_replay() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+    let register = r#"
+        local provider = game:GetService("AnimationClipProvider")
+        local clip = Instance.new("KeyframeSequence")
+        clip.Loop = true
+        for _, t in {0, 1} do
+            local key = Instance.new("Keyframe", clip)
+            key.Time = t
+        end
+        local g = Instance.new("AnimationGraphDefinition")
+        g.Loop = true
+        g:SetAttribute("Rate", 1)
+        g:SetAttribute("Backwards", false)
+        local output = Instance.new("AnimationNodeDefinition", g)
+        output.NodeType = Enum.AnimationNodeType.GraphOutput
+        local source = Instance.new("AnimationNodeDefinition", g)
+        source.NodeType = Enum.AnimationNodeType.ClipNode
+        source:SetAttribute("AnimationId", provider:RegisterAnimationClip(clip))
+        source:SetAttribute("Speed", "param::Rate")
+        source:SetAttribute("Reverse", "param::Backwards")
+        local pin = Instance.new("ObjectValue", output)
+        pin.Name = "Pose"
+        pin.Value = source
+        _G.id = provider:RegisterAnimationClip(g)
+        _G.animator = workspace.Player2.Humanoid:FindFirstChildOfClass("Animator")
+        _G.plays = 0
+        _G.animator.AnimationPlayed:Connect(function(t)
+            if t.Animation.AnimationId == _G.id then _G.plays += 1 end
+        end)
+    "#;
+    assert_eq!(game.run_luau(Side::Server, register), None);
+    for i in 0..2 {
+        assert_eq!(game.run_luau_client(i, register), None);
+    }
+    assert_eq!(game.run_luau_client(1, r#"
+        local a = Instance.new("Animation")
+        a.AnimationId = _G.id
+        _G.track = _G.animator:LoadAnimation(a)
+        _G.track:SetParameter("Rate", 2)
+        _G.track:Play(0)
+    "#), None);
+    let snapshot = r#"(function()
+        local n, t = 0, nil
+        for _, track in _G.animator:GetPlayingAnimationTracks() do
+            if track.Animation.AnimationId == _G.id then n += 1; t = track end
+        end
+        if not t then return "missing" end
+        return string.format("%d,%d,%s,%s", n, _G.plays, tostring(t:GetParameter("Rate")),
+            tostring(t:GetParameter("Backwards")))
+    end)()"#;
+    for expected in ["1,1,2,false", "1,1,4,true"] {
+        tick(&mut game, 12);
+        assert_eq!(eval_server(&mut game, snapshot), expected);
+        for i in 0..2 {
+            assert_eq!(eval_client(&mut game, i, snapshot), expected);
+        }
+        if expected.ends_with("false") {
+            assert_eq!(game.run_luau_client(1, r#"
+                _G.track:SetParameter("Rate", 3)
+                _G.track:SetParameter("Rate", 4)
+                _G.track:SetParameter("Backwards", true)
+            "#), None);
+        }
+    }
+    // Join with no new writes from the owner. The current graph values
+    // arrive with the existing slot in the initial replica.
+    // Register the VM-local test assets before add_play_client delivers
+    // the initial slots. A temporary ID cannot be fetched from a server.
+    struct RegisterAssets(&'static str);
+    impl crate::game::GameHost for RegisterAssets {
+        fn load_plugins(&mut self, runtime: &rustudio_engine::runtime::Runtime) {
+            let env = rustudio_engine::globals_parity::harness_env(&runtime.lua).unwrap();
+            runtime.lua.load(self.0).set_environment(env).exec().unwrap();
+        }
+    }
+    let late = game.add_play_client(&mut RegisterAssets(register)).unwrap();
+    tick(&mut game, 12);
+    assert_eq!(eval_client(&mut game, late, snapshot), "1,1,4,true");
+    assert_eq!(game.run_luau_client(1, "_G.track:Stop(0)"), None);
+    tick(&mut game, 8);
+    assert_eq!(eval_server(&mut game, snapshot), "missing");
+    assert_eq!(eval_client(&mut game, 0, snapshot), "missing");
+    assert_eq!(eval_client(&mut game, late, snapshot), "missing");
+    game.stop_play(&mut ());
+}
+
+#[test]
 fn multi_client_animations_replicate_to_other_clients_without_echo() {
     let mut game = Game::new(None);
     game.fixed_dt = Some(1.0 / 60.0);
@@ -2184,4 +2275,290 @@ fn multi_client_owner_props_and_gui_reset_are_per_client() {
         ),
         None
     );
+}
+
+/// An owner must be able to drive the shared body without first reading
+/// GetNetworkOwner. Both clients see that motion, even when the owner is
+/// the background client and writes via a welded child.
+#[test]
+fn automatic_network_ownership_drives_loose_assemblies() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        workspace.Gravity = 0
+        for i, x in {0, 12} do
+            local root = game.Players["Player"..i].Character.HumanoidRootPart
+            root.Anchored = true
+            root.CFrame = CFrame.new(x, 20, 0)
+        end
+        for i, name in {"Box", "Child", "Far", "Pinned", "Driven"} do
+            local part = Instance.new("Part")
+            part.Name = name
+            part.Size = Vector3.one
+            part.CanCollide = false
+            part.Position = Vector3.new(({2, 3, 100, 1, -2})[i], 20, 2)
+            part.Parent = workspace
+        end
+        workspace.Box.RootPriority = 100
+        local weld = Instance.new("WeldConstraint")
+        weld.Part0, weld.Part1 = workspace.Box, workspace.Child
+        weld.Parent = workspace.Box
+        workspace.Pinned:SetNetworkOwner(nil)
+    "#), None);
+    tick(&mut game, 60);
+    assert_eq!(game.run_luau_client(0, r#"
+        local force = Instance.new("BodyForce")
+        force.Force = Vector3.new(10 * workspace.Driven.AssemblyMass, 0, 0)
+        force.Parent = workspace.Driven
+        workspace.Child.AssemblyLinearVelocity = Vector3.new(6,0,0)
+        workspace.Pinned.AssemblyLinearVelocity = Vector3.new(100,0,0)
+        workspace.Far.AssemblyLinearVelocity = Vector3.new(100,0,0)
+    "#), None);
+    assert_eq!(game.run_luau_client(1, r#"
+        workspace.Box.AssemblyLinearVelocity = Vector3.new(-100,0,0)
+        workspace.Box.CFrame = CFrame.new(500,20,0)
+        workspace.Box.AssemblyAngularVelocity = Vector3.new(0,100,0)
+    "#), None);
+    tick(&mut game, 5);
+    let x = |game: &mut Game| eval_server(game, "workspace.Box.Position.X").parse::<f32>().unwrap();
+    let moved = x(&mut game);
+    assert!((2.2..3.0).contains(&moved), "owner velocity via weld, x={moved}");
+    assert_eq!(eval_server(&mut game, "workspace.Child:GetNetworkOwner().Name"), "Player1");
+    assert_eq!(eval_server(&mut game, "workspace.Box:GetNetworkOwnershipAuto()"), "true");
+    assert_eq!(eval_server(&mut game, "workspace.Driven.AssemblyLinearVelocity.X > 0.4"), "true");
+    assert_eq!(eval_server(&mut game, "workspace.Driven:FindFirstChildOfClass('BodyForce')"), "nil");
+    assert_eq!(eval_server(&mut game, "workspace.Pinned.Position.X"), "1");
+    assert_eq!(eval_server(&mut game, "workspace.Far.Position.X"), "100");
+
+    // Cross the boundary. The old client must immediately lose its rights.
+    assert_eq!(game.run_luau(Side::Server, r#"
+        workspace.Box.AssemblyLinearVelocity = Vector3.zero
+        workspace.Box.CFrame = CFrame.new(10,20,2)
+    "#), None);
+    tick(&mut game, 4);
+    assert_eq!(eval_server(&mut game, "workspace.Box:GetNetworkOwner().Name"), "Player2");
+    assert_eq!(eval_server(&mut game, "workspace.Box.AssemblyAngularVelocity.Magnitude < 0.01"), "true");
+    assert_eq!(game.run_luau_client(0, "workspace.Box.CFrame = CFrame.new(-400,20,0)"), None);
+    assert_eq!(game.run_luau_client(1, "workspace.Box.CFrame = CFrame.new(11,20,2)"), None);
+    tick(&mut game, 4);
+    assert!((x(&mut game) - 11.0).abs() < 0.01);
+    let other_x: f32 = eval_client(&mut game, 0, "workspace.Box.Position.X").parse().unwrap();
+    assert!((other_x - 11.0).abs() < 0.01, "replicated x={other_x}");
+
+    assert_eq!(game.run_luau(Side::Server, "workspace.Child:SetNetworkOwner(nil)"), None);
+    tick(&mut game, 2);
+    assert_eq!(eval_server(&mut game, "workspace.Box:GetNetworkOwner()"), "nil");
+    assert_eq!(eval_server(&mut game, "workspace.Box:GetNetworkOwnershipAuto()"), "false");
+    assert_eq!(game.run_luau(Side::Server, "workspace.Box:SetNetworkOwnershipAuto()"), None);
+    tick(&mut game, 2);
+    assert_eq!(eval_server(&mut game, "workspace.Child:GetNetworkOwner().Name"), "Player2");
+
+    assert_eq!(game.run_luau(Side::Server, "workspace.Child.Anchored = true"), None);
+    tick(&mut game, 2);
+    assert_eq!(eval_server(&mut game, "(workspace.Box:CanSetNetworkOwnership())"), "false");
+    assert_eq!(game.run_luau(Side::Server, "workspace.Child.Anchored = false"), None);
+    tick(&mut game, 2);
+    assert_eq!(eval_server(&mut game, "workspace.Box:GetNetworkOwner().Name"), "Player2");
+    assert!(game.remove_play_client(1, &mut ()));
+    assert_eq!(eval_server(&mut game, "workspace.Box:GetNetworkOwner()"), "nil");
+}
+
+#[test]
+fn network_ownership_server_steps_during_rapid_transfer_and_disconnect() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        workspace.Gravity = 0
+        for i, x in {0, 15} do
+            local root = game.Players["Player"..i].Character.HumanoidRootPart
+            root.Anchored = true
+            root.CFrame = CFrame.new(x, 20, 0)
+        end
+        local box = Instance.new("Part")
+        box.Name = "Moving"
+        box.Size = Vector3.one
+        box.CanCollide = false
+        box.CFrame = CFrame.new(1, 20, 0)
+        box.Parent = workspace
+    "#), None);
+    let owner = |game: &mut Game| eval_server(game, "workspace.Moving:GetNetworkOwner()");
+    let x = |game: &mut Game| eval_server(game, "workspace.Moving.Position.X").parse::<f32>().unwrap();
+    tick(&mut game, 2);
+    assert_eq!(owner(&mut game), "Player1");
+    // Player1 immediately loses its region. Player2 is in range but
+    // must wait through a new server-owned interval.
+    assert_eq!(game.run_luau(Side::Server, r#"
+        workspace.Moving.CFrame = CFrame.new(14,20,0)
+        workspace.Moving.AssemblyLinearVelocity = Vector3.new(3,0,0)
+    "#), None);
+    tick(&mut game, 3);
+    assert_eq!(owner(&mut game), "nil");
+    assert!(x(&mut game) > 14.05);
+    tick(&mut game, 6);
+    assert_eq!(owner(&mut game), "Player2");
+
+    // Leave Player1 in range to take over the still-moving body.
+    assert_eq!(game.run_luau(Side::Server,
+        "game.Players.Player1.Character.HumanoidRootPart.CFrame = CFrame.new(16,20,0)"
+    ), None);
+    assert!(game.remove_play_client(1, &mut ()));
+    let before = x(&mut game);
+    tick(&mut game, 3);
+    assert_eq!(owner(&mut game), "nil");
+    assert!(x(&mut game) > before + 0.05);
+    tick(&mut game, 6);
+    assert_eq!(owner(&mut game), "Player1");
+}
+
+#[test]
+fn network_ownership_uses_one_free_mechanism_and_stops_at_ground() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        workspace.Gravity = 0
+        for i,x in {0, 8} do
+            local root = game.Players["Player"..i].Character.HumanoidRootPart
+            root.Anchored = true
+            root.CFrame = CFrame.new(x, 20, 0)
+        end
+        local function part(name, x)
+            local p = Instance.new("Part")
+            p.Size = Vector3.one
+            p.CanCollide = false
+            p.Position = Vector3.new(x, 20, 2)
+            p.Name = name
+            p.Parent = workspace
+            return p
+        end
+        local function connect(a, b, class)
+            local joint = Instance.new(class)
+            joint.Attachment0 = Instance.new("Attachment", a)
+            joint.Attachment1 = Instance.new("Attachment", b)
+            joint.Parent = a
+            return joint
+        end
+        local a, b = part("Cab", 1), part("Trailer", 7)
+        a.RootPriority = 10
+        local rope = connect(a, b, "RopeConstraint")
+        rope.Length = 30
+        -- This connector remains after the rope is disabled. The first
+        -- player must not gain mover rights on the second player's part.
+        local oneWay = connect(a, b, "LineForce")
+        oneWay.Magnitude = 0
+        oneWay.ReactionForceEnabled = false
+        assert(a.AssemblyRootPart ~= b.AssemblyRootPart)
+        b:SetNetworkOwner(game.Players.Player2)
+        assert(a:GetNetworkOwner() == game.Players.Player2)
+        assert(not a:GetNetworkOwnershipAuto())
+        a:SetNetworkOwner(nil)
+        assert(not b:GetNetworkOwnershipAuto() and b:GetNetworkOwner() == nil)
+        b:SetNetworkOwnershipAuto()
+        assert(a:GetNetworkOwnershipAuto())
+
+        local support = part("Support", 4)
+        support.Anchored = true
+        local arm1, arm2 = part("Arm1", 1), part("Arm2", 7)
+        connect(support, arm1, "HingeConstraint")
+        connect(support, arm2, "HingeConstraint")
+        assert(not support:CanSetNetworkOwnership())
+        assert(arm1:CanSetNetworkOwnership() and arm2:CanSetNetworkOwnership())
+        arm1:SetNetworkOwner(game.Players.Player2)
+        assert(arm2:GetNetworkOwnershipAuto())
+        local weld = Instance.new("WeldConstraint")
+        weld.Part0, weld.Part1, weld.Parent = support, arm2, support
+        assert(not arm2:CanSetNetworkOwnership())
+    "#), None);
+    tick(&mut game, 50);
+    assert_eq!(eval_server(&mut game, "workspace.Trailer:GetNetworkOwner().Name"), "Player1");
+    assert_eq!(eval_server(&mut game, "workspace.Cab:GetNetworkOwner().Name"), "Player1");
+    assert_eq!(eval_server(&mut game, "workspace.Arm1:GetNetworkOwner().Name"), "Player2");
+    assert_eq!(game.run_luau_client(1, r#"
+        workspace.Trailer.AssemblyLinearVelocity = Vector3.new(-100, 0, 0)
+    "#), None);
+    assert_eq!(game.run_luau_client(0, r#"
+        local force = Instance.new("BodyForce")
+        force.Force = Vector3.new(10 * workspace.Trailer.AssemblyMass, 0, 0)
+        force.Parent = workspace.Trailer
+    "#), None);
+    tick(&mut game, 5);
+    assert_eq!(eval_server(&mut game, "workspace.Trailer.AssemblyLinearVelocity.X > 0.4"), "true");
+    assert_eq!(game.run_luau(Side::Server, r#"
+        workspace.Cab.RopeConstraint.Enabled = false
+        workspace.Trailer.AssemblyLinearVelocity = Vector3.zero
+    "#), None);
+    tick(&mut game, 10);
+    assert_eq!(eval_server(&mut game, "workspace.Trailer:GetNetworkOwner().Name"), "Player2");
+    assert_eq!(eval_server(&mut game, "workspace.Cab:GetNetworkOwner().Name"), "Player1");
+    assert_eq!(eval_server(&mut game, "workspace.Trailer.AssemblyLinearVelocity.Magnitude < 0.01"), "true");
+    assert_eq!(game.run_luau(Side::Server, r#"
+        workspace.Cab.RopeConstraint.Enabled = true
+        workspace.Trailer.RootPriority = 20
+    "#), None);
+    tick(&mut game, 10);
+    assert_eq!(eval_server(&mut game, "workspace.Cab:GetNetworkOwner().Name"), "Player2");
+}
+
+#[test]
+fn multi_client_spinning_part_reports_motion_without_contact_listeners() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        workspace.Gravity = 0
+        local p = Instance.new("Part")
+        p.Name = "Spinner"
+        p.Size = Vector3.new(4,4,4)
+        p.Position = Vector3.new(0,80,20)
+        p.CanCollide = false
+        p.Parent = workspace
+        p:SetNetworkOwner(nil)
+        local motor = Instance.new("BodyAngularVelocity", p)
+        motor.AngularVelocity = Vector3.new(0,2,0)
+        motor.MaxTorque = Vector3.one * 1e5
+        motor.P = 500
+    "#), None);
+    tick(&mut game, 32);
+    let spinning = "workspace.Spinner.AssemblyAngularVelocity.Y";
+    let at_point = "workspace.Spinner:GetVelocityAtPosition(workspace.Spinner.Position + Vector3.xAxis).Z";
+    for (expr, expected) in [(spinning, 2.0), (at_point, -2.0)] {
+        let host = eval_server(&mut game, expr).parse::<f32>().unwrap();
+        assert!((host - expected).abs() < 0.01, "{expr} on host: {host}");
+        for slot in 0..2 {
+            let measured = eval_client(&mut game, slot, expr).parse::<f32>().unwrap();
+            assert!((host - measured).abs() < 0.01, "{expr} on slot {slot}: {measured}");
+        }
+    }
+    assert_eq!(game.run_luau(Side::Server, "workspace.Spinner.Anchored = true"), None);
+    tick(&mut game, 4);
+    for slot in 0..2 {
+        assert_eq!(eval_client(&mut game, slot, spinning), "0");
+    }
+}
+
+#[test]
+fn multi_client_disconnect_and_stop_retire_solver_mirrors() {
+    use rustudio_physics::physics::live;
+
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 10);
+    let ids = [0, 1].map(|slot| {
+        game.play.as_ref().unwrap().client_doc(slot, &game.doc).unwrap().id
+    });
+    let published = |id| live::with_stats(id, |_| ()).is_some();
+    assert!(ids.iter().all(|&id| published(id)));
+    assert!(game.remove_play_client(0, &mut ()));
+    assert!(!published(ids[0]));
+    assert!(published(ids[1]));
+    tick(&mut game, 2);
+    game.stop_play_now(&mut ());
+    assert!(!published(ids[1]));
 }

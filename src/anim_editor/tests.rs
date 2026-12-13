@@ -446,6 +446,7 @@ fn headless_ui_renders_all_floating_windows_dialogs_menus_and_toasts() {
         ActiveDialog::ImportFromRoblox {
             asset_id_text: "123456".to_string(),
             error: None,
+            loading: false,
         },
         ActiveDialog::PublishToRoblox(crate::anim_editor::state::PublishToRobloxState {
             title: "Walk".to_string(),
@@ -566,19 +567,7 @@ fn keyboard_shortcuts_play_undo_redo_tool_and_space_toggle() {
     // First frame to register layout
     let _ = run_panel_frame(&ctx, default_raw_input(), &mut state, false, 1.0 / 60.0);
 
-    let key_input = |key: Key, modifiers: Modifiers| -> RawInput {
-        let mut raw = default_raw_input();
-        raw.events.push(Event::PointerMoved(Pos2::new(600.0, 200.0)));
-        raw.events.push(Event::ModifiersChanged(modifiers));
-        raw.events.push(Event::Key {
-            key,
-            physical_key: Some(key),
-            pressed: true,
-            repeat: false,
-            modifiers,
-        });
-        raw
-    };
+    let key_input = clip_key;
 
     // Space: Pause -> Play -> Pause
     assert_eq!(state.playback.play_state, PlayState::Pause);
@@ -3268,4 +3257,843 @@ fn viewport_dragger_shift_precision_preserves_pose_through_snap_transitions() {
             assert!(reset.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5));
         }
     }
+}
+
+#[test]
+fn clip_editor_plus_imports_animation_from_roblox_id_and_handles_errors_and_cancel() {
+    use crate::anim_editor::model::AnimationPriority;
+    use crate::bee_animate::BeeAnimatePlugin;
+    use crate::plugin_host::native::{NativeHostCtx, NativePlugin};
+    use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Vector3};
+    use rustudio_core::assets::AssetRef;
+
+    // 1. Create and cache a valid KeyframeSequence .rbxm under a synthetic asset ID.
+    let mut src = Document::new_place();
+    let sroot = src.dom.root_ref();
+    let kfs_ref = src.dom.insert(
+        sroot,
+        InstanceBuilder::new("KeyframeSequence")
+            .with_name("SprintClip")
+            .with_property("Loop", Variant::Bool(true))
+            .with_property("Priority", Variant::Enum(Enum::from_u32(2)))
+            .with_child(
+                InstanceBuilder::new("Keyframe")
+                    .with_name("Start")
+                    .with_property("Time", Variant::Float32(0.0))
+                    .with_child(
+                        InstanceBuilder::new("Pose")
+                            .with_name("Head")
+                            .with_property("Weight", Variant::Float32(1.0))
+                            .with_property("CFrame", Variant::CFrame(CFrame::identity())),
+                    ),
+            )
+            .with_child(
+                InstanceBuilder::new("Keyframe")
+                    .with_name("Mid")
+                    .with_property("Time", Variant::Float32(0.5))
+                    .with_child(
+                        InstanceBuilder::new("Pose")
+                            .with_name("Head")
+                            .with_property("Weight", Variant::Float32(1.0))
+                            .with_property(
+                                "CFrame",
+                                Variant::CFrame(CFrame::new(
+                                    Vector3::new(0.0, 2.0, 0.0),
+                                    Matrix3::identity(),
+                                )),
+                            ),
+                    ),
+            ),
+    );
+    let anim_bytes = src.encode(&[kfs_ref], false).expect("encode anim rbxm");
+
+    // Non-animation model bytes (Part) for negative test.
+    let mut bad_src = Document::new_place();
+    let broot = bad_src.dom.root_ref();
+    let part_ref = bad_src.dom.insert(broot, InstanceBuilder::new("Part").with_name("NotAnAnim"));
+    let bad_bytes = bad_src.encode(&[part_ref], false).expect("encode part rbxm");
+
+    const GOOD_ID: u64 = 9_876_543_210_991;
+    const BAD_ID: u64 = 9_876_543_210_992;
+    struct Cleanup(Vec<std::path::PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let good_path = rustudio_core::assets::cache_path(AssetRef { id: GOOD_ID, version: None });
+    let bad_path = rustudio_core::assets::cache_path(AssetRef { id: BAD_ID, version: None });
+    if let Some(p) = good_path.parent() {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    std::fs::write(&good_path, &anim_bytes).unwrap();
+    std::fs::write(&bad_path, &bad_bytes).unwrap();
+    let _cleanup = Cleanup(vec![good_path, bad_path]);
+
+    let (mut doc, rig_ref) = build_r15_rig_document();
+    doc.selection = vec![rig_ref];
+    let mut cam = Camera::default();
+    let mut bee = BeeAnimatePlugin::default();
+    let mut requests = Vec::new();
+    {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.tick(&mut ctx, true);
+    }
+
+    // Trigger Import from Roblox via the real worker path and poll until loaded.
+    bee.inner.state.active_dialog = ActiveDialog::ImportFromRoblox {
+        asset_id_text: format!("rbxassetid://{GOOD_ID}"),
+        error: None,
+        loading: true,
+    };
+    let tx = {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.inner.handle_dialog_outcome_for_test(
+            crate::anim_editor::ui_dialogs::DialogOutcome::ImportFromRoblox(GOOD_ID),
+            &mut ctx,
+        );
+    };
+    let _ = tx;
+
+    for _ in 0..100 {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.tick(&mut ctx, true);
+        if matches!(bee.inner.state.active_dialog, ActiveDialog::None) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        matches!(bee.inner.state.active_dialog, ActiveDialog::None),
+        "dialog should close on successful import: {:?}",
+        bee.inner.state.active_dialog
+    );
+    let data = bee
+        .inner
+        .state
+        .animation_data
+        .as_ref()
+        .expect("imported animation data");
+    assert_eq!(data.metadata.name, "SprintClip");
+    assert!(data.metadata.looping);
+    assert_eq!(data.metadata.priority, AnimationPriority::Action);
+    let head = data
+        .instances
+        .get("Root")
+        .and_then(|r| r.tracks.get("Head"))
+        .expect("Head track must be imported");
+    assert_eq!(head.keyframes.len(), 2);
+
+    // 2. Non-animation asset keeps dialog open with inline error and preserves loaded clip.
+    bee.inner.state.active_dialog = ActiveDialog::ImportFromRoblox {
+        asset_id_text: BAD_ID.to_string(),
+        error: None,
+        loading: true,
+    };
+    {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.inner.handle_dialog_outcome_for_test(
+            crate::anim_editor::ui_dialogs::DialogOutcome::ImportFromRoblox(BAD_ID),
+            &mut ctx,
+        );
+    }
+    for _ in 0..100 {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.tick(&mut ctx, true);
+        if matches!(
+            bee.inner.state.active_dialog,
+            ActiveDialog::ImportFromRoblox { loading: false, .. }
+        ) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    match &bee.inner.state.active_dialog {
+        ActiveDialog::ImportFromRoblox { error, loading, .. } => {
+            assert!(!loading);
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains("not a valid animation")),
+                "expected invalid animation error, got {error:?}"
+            );
+        }
+        other => panic!("expected ImportFromRoblox error dialog, got {other:?}"),
+    }
+    assert_eq!(
+        bee.inner.state.animation_data.as_ref().unwrap().metadata.name,
+        "SprintClip"
+    );
+
+    // 3. Cancelled import ignores late worker reply.
+    bee.inner.state.active_dialog = ActiveDialog::None;
+    {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.inner.handle_dialog_outcome_for_test(
+            crate::anim_editor::ui_dialogs::DialogOutcome::ImportFromRoblox(BAD_ID),
+            &mut ctx,
+        );
+    }
+    for _ in 0..20 {
+        let mut ctx = NativeHostCtx {
+            doc: &mut doc,
+            cam: &mut cam,
+            is_playing: false,
+            play_side: None,
+            interactive: true,
+            requests: &mut requests,
+        };
+        bee.tick(&mut ctx, true);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(matches!(bee.inner.state.active_dialog, ActiveDialog::None));
+    assert_eq!(
+        bee.inner.state.animation_data.as_ref().unwrap().metadata.name,
+        "SprintClip"
+    );
+}
+
+fn clip_key(key: Key, modifiers: Modifiers) -> RawInput {
+    let mut input = default_raw_input();
+    input
+        .events
+        .push(Event::PointerMoved(Pos2::new(600., 200.)));
+    for pressed in [true, false] {
+        input.events.push(Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        });
+    }
+    input
+}
+
+#[test]
+fn clip_insert_samples_held_values_and_inherits_per_channel() {
+    use KeyInterpolationMode::{Constant, Cubic, Linear};
+    let (_, _, mut state) = make_populated_state();
+    ops::promote_to_curves(&mut state);
+    let head = vec!["Head".to_string()];
+    let y = vec!["Head".into(), "Position".into(), "Y".into()];
+    let z = vec!["Head".into(), "Position".into(), "Z".into()];
+    let anim = state.animation_data.as_mut().unwrap();
+    let track = anim.get_track_mut("Root", &y).unwrap();
+    let first = track.data.get_mut(&0).unwrap();
+    first.interpolation_mode = Some(Constant);
+    first.right_slope = Some(0.4);
+    track.data.get_mut(&2400).unwrap().interpolation_mode = Some(Cubic);
+    anim.get_track_mut("Root", &z)
+        .unwrap()
+        .data
+        .get_mut(&0)
+        .unwrap()
+        .interpolation_mode = Some(Linear);
+    let before = state.history.past.len();
+    let paths = [head, y.clone()];
+    assert!(ops::insert_keys(&mut state, "Root", &paths, 1200));
+    assert!(!ops::insert_keys(&mut state, "Root", &paths, 1200));
+    assert_eq!(state.history.past.len(), before + 1);
+    let anim = state.animation_data.as_ref().unwrap();
+    let key = anim.get_track("Root", &y).unwrap().data[&1200];
+    assert_eq!(key.value, KeyframeValue::Number(0.0));
+    assert_eq!(key.interpolation_mode, Some(Constant));
+    assert_eq!(key.right_slope, None);
+    assert_eq!(
+        anim.get_track("Root", &z).unwrap().data[&1200].interpolation_mode,
+        Some(Linear)
+    );
+    // Numeric fields, gizmos and pose tools write through value_changed.
+    for tick in [800, 800, 0] {
+        ops::value_changed(
+            &mut state,
+            "Root",
+            &y,
+            TrackType::Number,
+            tick,
+            KeyframeValue::Number(1.5),
+            false,
+        );
+    }
+    let leaf = state
+        .animation_data
+        .as_ref()
+        .unwrap()
+        .get_track("Root", &y)
+        .unwrap();
+    assert_eq!(leaf.data[&800].interpolation_mode, Some(Constant));
+    assert_eq!(leaf.data[&0].right_slope, Some(0.4));
+    assert_eq!(leaf.data[&2400].interpolation_mode, Some(Cubic));
+    assert!(history::undo(&mut state));
+    for path in [z, y] {
+        assert!(!state
+            .animation_data
+            .as_ref()
+            .unwrap()
+            .get_track("Root", &path)
+            .unwrap()
+            .data
+            .contains_key(&1200));
+    }
+}
+
+#[test]
+fn clip_held_joint_keeps_constant_on_first_key_of_unused_axis() {
+    let (_, _, mut state) = make_populated_state();
+    ops::promote_to_curves(&mut state);
+    let head = vec!["Head".into()];
+    let x = vec!["Head".into(), "Position".into(), "X".into()];
+    let anim = state.animation_data.as_mut().unwrap();
+    assert!(anim.get_track("Root", &x).unwrap().data.is_empty());
+    let track = anim.get_track_mut("Root", &head).unwrap();
+    track.traverse_leaves_mut(&mut head.clone(), &mut |_, leaf| {
+        for key in leaf.data.values_mut() {
+            key.interpolation_mode = Some(KeyInterpolationMode::Constant);
+        }
+    });
+    state.selected_tracks = vec![head.clone()];
+    state.playback.playhead = 800;
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(clip_key(Key::K, Modifiers::NONE), |ui| {
+        super::shortcuts::virtual_input(&ctx);
+        assert!(super::shortcuts::panel(ui, Rect::NOTHING, &mut state));
+    });
+    output.textures_delta.clear();
+    let track = state
+        .animation_data
+        .as_ref()
+        .unwrap()
+        .get_track("Root", &head)
+        .unwrap();
+    let info = super::ui_dopesheet::collect_track_components_info(track, 0, 2400);
+    assert!(info[&800].complete);
+    assert_eq!(
+        info[&800].interpolation_mode,
+        Some(KeyInterpolationMode::Constant)
+    );
+}
+
+#[test]
+fn clip_insert_before_first_and_after_last_uses_boundary_settings() {
+    use super::model::{Keyframe, Track};
+    let mut curve = Track::new_curve(TrackType::Angle);
+    for (tick, mode) in [
+        (50, KeyInterpolationMode::Constant),
+        (100, KeyInterpolationMode::Linear),
+    ] {
+        let mut key = Keyframe::new_curve(KeyframeValue::Angle(tick as f32));
+        key.interpolation_mode = Some(mode);
+        curve.add_keyframe(tick, key);
+    }
+    super::curves::split_track(&mut curve, 25);
+    super::curves::split_track(&mut curve, 125);
+    assert_eq!(curve.data[&25], curve.data[&50]);
+    assert_eq!(curve.data[&125], curve.data[&100]);
+}
+
+#[test]
+fn clip_pose_resets_are_independent_and_inherit_pose_easing() {
+    use super::model::{EasingDirection, EasingStyle};
+    let (_, _, mut state) = make_populated_state();
+    let head = vec!["Head".to_string()];
+    let key = state
+        .animation_data
+        .as_mut()
+        .unwrap()
+        .get_track_mut("Root", &head)
+        .unwrap()
+        .data
+        .get_mut(&2400)
+        .unwrap();
+    key.easing_style = Some(EasingStyle::Constant);
+    key.easing_direction = Some(EasingDirection::Out);
+    let initial = key.value.as_cframe().unwrap();
+    state.selected_tracks = vec![head.clone(), vec!["LowerTorso".into()]];
+    state.playback.playhead = 3200;
+    selection::select_keyframe(&mut state, "Root", &head, 4800, false);
+    let ctx = egui::Context::default();
+    for (key, mods, expected) in [
+        (
+            Key::R,
+            Modifiers::ALT,
+            Xform {
+                pos: initial.pos,
+                ..ID_XF
+            },
+        ),
+        (
+            Key::G,
+            Modifiers::ALT,
+            Xform {
+                rot: initial.rot,
+                ..ID_XF
+            },
+        ),
+        (Key::R, Modifiers::ALT | Modifiers::SHIFT, ID_XF),
+    ] {
+        let mut output = ctx.run_ui(clip_key(key, mods), |_| {
+            assert!(super::shortcuts::handle(&ctx, &mut state, false));
+            assert!(!super::shortcuts::handle(&ctx, &mut state, true));
+        });
+        output.textures_delta.clear();
+        let anim = state.animation_data.as_ref().unwrap();
+        let track = anim.get_track("Root", &head).unwrap();
+        let inserted = track.data[&3200];
+        approx_xform(inserted.value.as_cframe().unwrap(), expected, 1e-5);
+        assert_eq!(inserted.easing_style, Some(EasingStyle::Constant));
+        assert_eq!(inserted.easing_direction, Some(EasingDirection::Out));
+        assert_eq!(state.viewport_dragger.tool, ToolMode::Rotate);
+        assert!(history::undo(&mut state));
+        for path in &state.selected_tracks {
+            assert!(!state
+                .animation_data
+                .as_ref()
+                .unwrap()
+                .get_track("Root", path)
+                .unwrap()
+                .data
+                .contains_key(&3200));
+        }
+    }
+}
+
+#[test]
+fn clip_channel_reset_is_scoped_to_selected_axes_and_times() {
+    for kind in [TrackType::EulerAngles, TrackType::Quaternion] {
+        let (_, _, mut state) = make_populated_state();
+        state.settings.default_rotation_type = kind;
+        ops::promote_to_curves(&mut state);
+        let head = vec!["Head".to_owned()];
+        let eval = |state: &EditorState, t| {
+            super::curves::evaluate_cframe_track(
+                state
+                    .animation_data
+                    .as_ref()
+                    .unwrap()
+                    .get_track("Root", &head)
+                    .unwrap(),
+                t,
+            )
+            .unwrap()
+        };
+        let before = eval(&state, 2400);
+        let last = eval(&state, 4800);
+        selection::select_keyframe(&mut state, "Root", &head, 2400, false);
+        assert!(ops::reset_transforms(
+            &mut state,
+            ops::Reset::Rotation,
+            true
+        ));
+        approx_xform(
+            eval(&state, 2400),
+            Xform {
+                pos: before.pos,
+                ..ID_XF
+            },
+            1e-5,
+        );
+        approx_xform(eval(&state, 4800), last, 1e-5);
+        let y = vec!["Head".into(), "Position".into(), "Y".into()];
+        selection::select_keyframe(&mut state, "Root", &y, 4800, false);
+        assert!(!ops::reset_transforms(
+            &mut state,
+            ops::Reset::Rotation,
+            true
+        ));
+        assert!(ops::reset_transforms(
+            &mut state,
+            ops::Reset::Position,
+            true
+        ));
+        approx_xform(
+            eval(&state, 4800),
+            Xform {
+                pos: Vec3::new(0., 0., last.pos.z),
+                ..last
+            },
+            1e-5,
+        );
+    }
+}
+
+#[test]
+fn clip_shortcuts_use_exact_modifiers_and_respect_input_ownership() {
+    let (_, _, mut state) = make_populated_state();
+    let ctx = egui::Context::default();
+    let press = |s: &mut EditorState, k, m| run_panel_frame(&ctx, clip_key(k, m), s, false, 0.).0;
+    let _ = run_panel_frame(&ctx, default_raw_input(), &mut state, false, 0.);
+    let head = vec!["Head".to_owned()];
+    selection::select_keyframe(&mut state, "Root", &head, 2400, false);
+    let initial = state.history.past.len();
+    press(&mut state, Key::R, Modifiers::SHIFT);
+    press(&mut state, Key::R, Modifiers::ALT | Modifiers::CTRL);
+    state.read_only = true;
+    press(&mut state, Key::R, Modifiers::ALT);
+    press(&mut state, Key::H, Modifiers::NONE);
+    state.read_only = false;
+    state.active_dialog = ActiveDialog::PromoteToCurves;
+    press(&mut state, Key::G, Modifiers::ALT);
+    state.active_dialog = ActiveDialog::None;
+    let mut output = ctx.run_ui(clip_key(Key::G, Modifiers::ALT), |ui| {
+        ui.text_edit_singleline(&mut String::new()).request_focus();
+        assert!(!super::shortcuts::handle(&ctx, &mut state, true));
+    });
+    output.textures_delta.clear();
+    assert_eq!(state.history.past.len(), initial);
+    assert_eq!(state.viewport_dragger.tool, ToolMode::Rotate);
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(clip_key(Key::R, Modifiers::ALT), |_| {
+        assert!(super::shortcuts::handle(&ctx, &mut state, true));
+    });
+    output.textures_delta.clear();
+    assert_eq!(state.history.past.len(), initial + 1);
+    let pose = state
+        .animation_data
+        .as_ref()
+        .unwrap()
+        .get_track("Root", &head)
+        .unwrap()
+        .data[&2400]
+        .value
+        .as_cframe()
+        .unwrap();
+    approx_xform(
+        pose,
+        Xform {
+            pos: Vec3::Y * 0.25,
+            ..ID_XF
+        },
+        1e-5,
+    );
+}
+
+#[test]
+fn clip_transport_and_interpolation_shortcuts() {
+    let (_, _, mut state) = make_populated_state();
+    let ctx = egui::Context::default();
+    let press = |s: &mut EditorState, k, m| {
+        run_panel_frame(&ctx, clip_key(k, m), s, false, 0.);
+    };
+    let _ = run_panel_frame(&ctx, default_raw_input(), &mut state, false, 0.);
+    press(&mut state, Key::Space, Modifiers::SHIFT);
+    assert_eq!(state.playback.play_state, PlayState::Reverse);
+    assert_eq!(state.playback.playhead, 4800);
+    press(&mut state, Key::Space, Modifiers::SHIFT);
+    assert_eq!(state.playback.play_state, PlayState::Pause);
+    let looping = state.animation_data.as_ref().unwrap().metadata.looping;
+    press(&mut state, Key::P, Modifiers::SHIFT);
+    assert_ne!(
+        state.animation_data.as_ref().unwrap().metadata.looping,
+        looping
+    );
+    ops::promote_to_curves(&mut state);
+    press(&mut state, Key::K, Modifiers::SHIFT);
+    let path = vec!["Head".into(), "Position".into(), "Y".into()];
+    for (key, mode) in [
+        (Key::H, KeyInterpolationMode::Constant),
+        (Key::L, KeyInterpolationMode::Linear),
+        (Key::B, KeyInterpolationMode::Cubic),
+    ] {
+        press(&mut state, key, Modifiers::NONE);
+        let track = state
+            .animation_data
+            .as_ref()
+            .unwrap()
+            .get_track("Root", &path)
+            .unwrap();
+        assert_eq!(track.data[&4800].interpolation_mode, Some(mode));
+    }
+    press(&mut state, Key::L, Modifiers::COMMAND | Modifiers::MAC_CMD);
+    assert!(state.viewport_dragger.world_space);
+}
+
+#[test]
+fn clip_key_shortcut_can_start_a_track_and_ignores_repeats() {
+    let (_, _, mut state) = make_populated_state();
+    ops::promote_to_curves(&mut state);
+    let hand = vec!["LeftHand".to_owned()];
+    state.selected_tracks = vec![hand.clone()];
+    state.playback.playhead = 800;
+    let ctx = egui::Context::default();
+    let mut input = clip_key(Key::K, Modifiers::NONE);
+    input.events.pop(); // Hold K while the playhead moves.
+    let mut output = ctx.run_ui(input.clone(), |_| {
+        assert!(super::shortcuts::handle(&ctx, &mut state, false));
+    });
+    output.textures_delta.clear();
+    state.playback.playhead = 1600;
+    let mut output = ctx.run_ui(input, |_| {
+        assert!(!super::shortcuts::handle(&ctx, &mut state, false));
+    });
+    output.textures_delta.clear();
+    let track = state
+        .animation_data
+        .as_ref()
+        .unwrap()
+        .get_track("Root", &hand)
+        .unwrap();
+    track.traverse_leaves(&mut hand.clone(), &mut |_, leaf| {
+        assert_eq!(leaf.keyframes, [0, 800]);
+    });
+    assert!(history::undo(&mut state));
+    assert!(state
+        .animation_data
+        .as_ref()
+        .unwrap()
+        .get_track("Root", &hand)
+        .is_none());
+}
+
+#[test]
+fn r6_weighted_root_pose_does_not_rotate_rig_off_axis() {
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("R6 Curved Sword"));
+    doc.insert(
+        model,
+        InstanceBuilder::new("Humanoid")
+            .with_name("Humanoid")
+            .with_property("RigType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0))),
+    );
+
+    let hrp_base = Xform {
+        pos: Vec3::new(0.0, 12.0, 0.0),
+        rot: Mat3::IDENTITY,
+    };
+    let hrp = doc.insert(
+        model,
+        InstanceBuilder::new("Part")
+            .with_name("HumanoidRootPart")
+            .with_property("Anchored", Variant::Bool(true))
+            .with_property("CFrame", Variant::CFrame(hrp_base.to_cframe())),
+    );
+    let torso = doc.insert(
+        model,
+        InstanceBuilder::new("Part")
+            .with_name("Torso")
+            .with_property("CFrame", Variant::CFrame(hrp_base.to_cframe())),
+    );
+    let rarm = doc.insert(
+        model,
+        InstanceBuilder::new("Part")
+            .with_name("Right Arm")
+            .with_property(
+                "CFrame",
+                Variant::CFrame(
+                    Xform {
+                        pos: Vec3::new(1.5, 12.0, 0.0),
+                        rot: Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+            ),
+    );
+    let handle = doc.insert(
+        model,
+        InstanceBuilder::new("Part")
+            .with_name("HandleCurved")
+            .with_property(
+                "CFrame",
+                Variant::CFrame(
+                    Xform {
+                        pos: Vec3::new(1.2, 11.2, 0.0),
+                        rot: Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+            ),
+    );
+    doc.set_prop_live(model, rbx_dom_weak::ustr("PrimaryPart"), Variant::Ref(hrp));
+
+    // Standard R6 RootJoint C0/C1 orientation: (-X, +Z, +Y) maps joint Z -> world +Y.
+    let r6_root_rot = Mat3::from_cols(Vec3::NEG_X, Vec3::Z, Vec3::Y);
+    let root_c = Xform {
+        pos: Vec3::ZERO,
+        rot: r6_root_rot,
+    };
+    doc.insert(
+        hrp,
+        InstanceBuilder::new("Motor6D")
+            .with_name("RootJoint")
+            .with_property("Part0", Variant::Ref(hrp))
+            .with_property("Part1", Variant::Ref(torso))
+            .with_property("C0", Variant::CFrame(root_c.to_cframe()))
+            .with_property("C1", Variant::CFrame(root_c.to_cframe())),
+    );
+
+    let r6_right_rot = Mat3::from_cols(Vec3::NEG_Z, Vec3::Y, Vec3::X);
+    doc.insert(
+        torso,
+        InstanceBuilder::new("Motor6D")
+            .with_name("Right Shoulder")
+            .with_property("Part0", Variant::Ref(torso))
+            .with_property("Part1", Variant::Ref(rarm))
+            .with_property(
+                "C0",
+                Variant::CFrame(
+                    Xform {
+                        pos: Vec3::new(1.0, 0.5, 0.0),
+                        rot: r6_right_rot,
+                    }
+                    .to_cframe(),
+                ),
+            )
+            .with_property(
+                "C1",
+                Variant::CFrame(
+                    Xform {
+                        pos: Vec3::new(-0.5, 0.5, 0.0),
+                        rot: r6_right_rot,
+                    }
+                    .to_cframe(),
+                ),
+            ),
+    );
+    doc.insert(
+        rarm,
+        InstanceBuilder::new("Motor6D")
+            .with_name("HandleCurved")
+            .with_property("Part0", Variant::Ref(rarm))
+            .with_property("Part1", Variant::Ref(handle))
+            .with_property(
+                "C0",
+                Variant::CFrame(
+                    Xform {
+                        pos: Vec3::new(-0.3, -0.8, 0.0),
+                        rot: Mat3::IDENTITY,
+                    }
+                    .to_cframe(),
+                ),
+            )
+            .with_property("C1", Variant::CFrame(ID_XF.to_cframe())),
+    );
+
+    // KeyframeSequence with a Blender/Moon-style weighted 90° X root Pose on HumanoidRootPart,
+    // plus horizontal forward Torso motion (-Y in RootJoint space -> -Z in world space) and
+    // Y-axis yaw (+Z rotation in RootJoint space -> +Y rotation in world space).
+    let root_pose_cf = Xform {
+        pos: Vec3::new(0.0, -3.0, 3.0),
+        rot: Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2),
+    };
+    let torso_pose_cf = Xform {
+        pos: Vec3::new(0.0, -5.0, 0.0),
+        rot: Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2),
+    };
+    let kfs = doc.insert(
+        ws,
+        InstanceBuilder::new("KeyframeSequence")
+            .with_name("ExecCurveSword")
+            .with_child(
+                InstanceBuilder::new("Keyframe")
+                    .with_name("Keyframe")
+                    .with_property("Time", Variant::Float32(0.0))
+                    .with_child(
+                        InstanceBuilder::new("Pose")
+                            .with_name("HumanoidRootPart")
+                            .with_property("Weight", Variant::Float32(1.0))
+                            .with_property("CFrame", Variant::CFrame(root_pose_cf.to_cframe()))
+                            .with_child(
+                                InstanceBuilder::new("Pose")
+                                    .with_name("Torso")
+                                    .with_property("Weight", Variant::Float32(1.0))
+                                    .with_property("CFrame", Variant::CFrame(torso_pose_cf.to_cframe()))
+                                    .with_child(
+                                        InstanceBuilder::new("Pose")
+                                            .with_name("Right Arm")
+                                            .with_property("Weight", Variant::Float32(1.0))
+                                            .with_property("CFrame", Variant::CFrame(ID_XF.to_cframe()))
+                                            .with_child(
+                                                InstanceBuilder::new("Pose")
+                                                    .with_name("HandleCurved")
+                                                    .with_property("Weight", Variant::Float32(1.0))
+                                                    .with_property("CFrame", Variant::CFrame(ID_XF.to_cframe())),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            ),
+    );
+
+    let rig_cache = rig::build_rig_cache(&doc, model);
+    let data = serialization::from_keyframe_sequence(&doc, kfs, 30)
+        .expect("from_keyframe_sequence should succeed");
+
+    rig::step_rig_animation(&mut doc, &rig_cache, &data, 0);
+
+    // HumanoidRootPart stays fixed at base_root (upright, not pitched 90° onto its back).
+    let hrp_xf = doc::xform_of(&doc, hrp).unwrap();
+    approx_xform(hrp_xf, hrp_base, 1e-4);
+
+    // Torso moves horizontally to (0, 12, -5) and stays upright (up = +Y), turned 90° around Y.
+    let torso_xf = doc::xform_of(&doc, torso).unwrap();
+    assert!(
+        (torso_xf.pos - Vec3::new(0.0, 12.0, -5.0)).length() < 1e-3,
+        "Torso should move horizontally across ground, got {:?}",
+        torso_xf.pos
+    );
+    assert!(
+        (torso_xf.rot.y_axis - Vec3::Y).length() < 1e-3,
+        "Torso must remain upright (+Y), got {:?}",
+        torso_xf.rot.y_axis
+    );
+
+    // HandleCurved follows upright Right Arm / Torso without 90° X tilt.
+    let handle_xf = doc::xform_of(&doc, handle).unwrap();
+    assert!(
+        (handle_xf.rot.y_axis - Vec3::Y).length() < 1e-3,
+        "HandleCurved must stay aligned with upright rig, got {:?}",
+        handle_xf.rot.y_axis
+    );
+
+    // BeeAnimate's read-only world sampler (onion skin, motion paths, props) must match too.
+    let mut state = EditorState::default();
+    state.rig_cache = rig_cache;
+    state.animation_data = Some(data);
+    let sampled = crate::bee_animate::extras::sample_rig_world_at(&state, &doc, 0);
+    approx_xform(sampled["HumanoidRootPart"], hrp_base, 1e-4);
+    approx_xform(sampled["Torso"], torso_xf, 1e-4);
+    approx_xform(sampled["HandleCurved"], handle_xf, 1e-4);
 }

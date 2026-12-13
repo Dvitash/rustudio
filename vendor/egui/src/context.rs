@@ -458,6 +458,14 @@ impl ContextImpl {
 
         if is_outermost_viewport && let Some(new_zoom_factor) = self.new_zoom_factor.take() {
             let ratio = self.memory.options.zoom_factor / new_zoom_factor;
+            // Rustudio on Retina: keeping glyphs for every previous UI scale can
+            // wrap the atlas mid-pass, reusing texels already referenced by the
+            // toolbar. Start a fresh generation before laying out the new scale.
+            // update_fonts_mut retains the registered fonts and uploads a full atlas.
+            #[cfg(target_os = "ios")]
+            if ratio != 1.0 {
+                self.fonts = None;
+            }
             self.memory.options.zoom_factor = new_zoom_factor;
 
             let input = &viewport.input;

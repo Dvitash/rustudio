@@ -1685,6 +1685,43 @@ fn base64_data(bytes:&[u8])->String {
         out.push(if c.len()>2{ALPHABET[d&63] as char}else{'='});
     }out
 }
+/// One geometry-only model per local MeshPart source. Never bake the
+/// instance's transform, Size or TextureID into its shared mesh.
+pub(crate) fn local_mesh_glb(m: &mesh::MeshData) -> Result<Vec<u8>, String> {
+    // Upload::prepare only passes single-level static geometry here.
+    debug_assert!(m.skin.is_none());
+    let count = m.positions.len();
+    if count == 0 || count % 3 != 0 || m.normals.len() != count || m.uvs.len() != count
+        || m.positions.iter().any(|p| !p.is_finite())
+        || m.normals.iter().any(|n| n.try_normalize().is_none())
+        || m.uvs.iter().any(|uv| !uv.is_finite())
+        || (!m.colors.is_empty() && (m.colors.len() != count || m.colors.iter().any(|c| !c.is_finite())))
+    {
+        return Err("Mesh has invalid positions, normals, colors or texture coordinates.".into());
+    }
+    let mut writer = GltfWriter::default();
+    let unit = DEFAULT_METERS_PER_STUD;
+    let v = Some(34962);
+    let position = writer.floats(m.positions.iter().flat_map(|p| (*p * unit).to_array()), "VEC3", count, v,
+        Some(((m.min * unit).to_array(), (m.max * unit).to_array())));
+    let normal = writer.floats(m.normals.iter().flat_map(|n| n.normalize().to_array()), "VEC3", count, v, None);
+    let uv = writer.floats(m.uvs.iter().flat_map(|uv| uv.to_array()), "VEC2", count, v, None);
+    let mut attributes = json!({"POSITION":position, "NORMAL":normal, "TEXCOORD_0":uv});
+    if !m.colors.is_empty() {
+        let rgba = m.colors.iter().flat_map(|c| [srgb_linear(c.x), srgb_linear(c.y), srgb_linear(c.z), c.w]);
+        attributes["COLOR_0"] = json!(writer.floats(rgba, "VEC4", count, v, None));
+    }
+    // Keep the parser's triangle order, including UV and normal seams.
+    let indices: Vec<_> = (0..count as u32).flat_map(u32::to_le_bytes).collect();
+    let index = writer.accessor(&indices, 5125, "SCALAR", count, Some(34963), None);
+    writer.meshes.push(json!({"primitives":[{"attributes":attributes, "indices":index, "mode":4}]}));
+    writer.nodes.push(json!({"name":"Mesh", "mesh":0}));
+    writer.roots.push(0);
+    let (mut json, bin) = writer.finish(vec![], vec![], false);
+    json.as_object_mut().unwrap().remove("materials");
+    glb_bytes(serde_json::to_vec(&json).map_err(|e| e.to_string())?, bin)
+}
+
 fn glb_lengths(json:usize,bin:usize)->Result<(u32,u32,u32),String>{
     let align=|n:usize|n.checked_add(3).map(|v|v&!3).and_then(|v|u32::try_from(v).ok()).ok_or_else(||"GLB chunk exceeds 4 GiB".to_string());
     let j=align(json)?;let b=align(bin)?;

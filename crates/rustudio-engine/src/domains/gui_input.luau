@@ -3595,7 +3595,17 @@ local function set_state(a, v)
     end
     fire(a, "StateChanged", v)
 end
+-- A replay reads the recorded state without firing another input edge.
+-- An action first pressed after this frame has no entry yet.
+local replay_actions
+__rs_ias_replay = function(states) replay_actions = states end
 methods["InputAction.GetState"] = function(a)
+    if replay_actions then
+        local state = replay_actions[a]
+        if state ~= nil then return state end
+        local player = local_player()
+        if player and a:IsDescendantOf(player) then return zero_of(a.Type) end
+    end
     local r = action_press[a]
     local c = a.Parent
     while c ~= nil and not isa(c, "InputContext") do c = c.Parent end
@@ -3608,6 +3618,7 @@ end
 -- out; the server's copy of one takes the client's state, in (firing its
 -- Pressed / Released / StateChanged on a change: estimate).
 __rs_ias_owned_states = function()
+    if game == nil then refresh_game() end
     local lp = game:GetService("Players").LocalPlayer
     local out = {}
     if lp == nil then return out end
@@ -3619,6 +3630,7 @@ __rs_ias_owned_states = function()
     return out
 end
 __rs_ias_set_remote_state = function(a, v)
+    if game == nil then refresh_game() end
     if a.Parent == nil or not a:IsDescendantOf(game:GetService("Players")) then return end
     set_state(a, v)
 end
@@ -5217,7 +5229,75 @@ local function step_prompts()
         end
     end
 end
--- The server hears the client's prompt input (gui_input.rs engine_message).
+-- The server uses the character's primary part, or the part with the largest
+-- horizontal world bounds. A Model holding a prompt needs an explicit primary
+-- part. Neither side of this distance measurement includes a pivot offset.
+function M.server_prompt_distance(p, player)
+    local char = player.Character
+    if not char then return end
+    local root = char.PrimaryPart
+    if not root or not root:IsDescendantOf(char) then
+        root = nil
+        local best = -1
+        for _, part in char:GetDescendants() do
+            if part:IsA("BasePart") then
+                local cf, size = part.CFrame, part.Size
+                local bounds = cf.RightVector:Abs() * size.X + cf.UpVector:Abs() * size.Y + cf.LookVector:Abs() * size.Z
+                local area = bounds.X * bounds.Z
+                if area > best then best, root = area, part end
+            end
+        end
+    end
+    if not root then return end
+    local holder = p.Parent
+    local pos
+    if isa(holder, "Model") then
+        local part = holder.PrimaryPart
+        if part then pos = part.Position end
+    elseif isa(holder, "BasePart") then
+        pos = holder.Position
+    elseif isa(holder, "Attachment") then
+        pos = holder.WorldPosition
+    end
+    if pos then return (pos - root.Position).Magnitude end
+end
+
+-- Studio 0.750's replicated actions have different gates. In particular
+-- HoldEnded can precede Triggered in the same packet, so it leaves the
+-- deadline available to the second event. See checks/parity/proximity-prompt.md.
+M.server_holds = {}
+function M.accept_prompt(p, player, kind)
+    if kind == "TriggerEnded" then return true end
+    local improved, timed, check_enabled, scale, grace = M.prompt_rules()
+    if kind == "Triggered" and not improved then
+        local distance = M.server_prompt_distance(p, player)
+        return distance and distance <= 2 * p.MaxActivationDistance
+    end
+    if kind ~= "Triggered" and not timed then return true end
+    local deadlines = M.server_holds[player]
+    if kind ~= "PromptButtonHoldEnded" then
+        local distance = M.server_prompt_distance(p, player)
+        local limit = f32(f32(scale * p.MaxActivationDistance) / 1000)
+        if not distance or not (distance <= limit) or not p:IsDescendantOf(game) then return false end
+        if check_enabled and not p.Enabled then return false end
+        if kind == "PromptButtonHoldBegan" then
+            if not deadlines then
+                deadlines = {}
+                M.server_holds[player] = deadlines
+            end
+            deadlines[p] = G.time() + p.HoldDuration
+            return true
+        end
+        if not timed or p.HoldDuration == 0 then return true end
+    end
+    local deadline = deadlines and deadlines[p]
+    if not deadline then return false end
+    local delta = G.time() - deadline
+    local earliest = if kind == "Triggered" then -grace else -p.HoldDuration
+    return earliest < delta and delta < grace
+end
+
+-- The transport supplies the sending Player (gui_input.rs engine_message).
 function M.remote_in(p, player, kind, ...)
     if kind == "SetDialogInUse" and typeof(p) == "Instance" and p:IsA("Dialog") then
         local on = ...
@@ -5227,10 +5307,10 @@ function M.remote_in(p, player, kind, ...)
         p.InUse = on == true
         return
     end
-    if typeof(p) ~= "Instance" or not p:IsA("ProximityPrompt") then return end
+    if not isa(p, "ProximityPrompt") or not isa(player, "Player") or select("#", ...) ~= 0 then return end
     local svc_ev = ({ Triggered = "PromptTriggered", TriggerEnded = "PromptTriggerEnded",
         PromptButtonHoldBegan = "PromptButtonHoldBegan", PromptButtonHoldEnded = "PromptButtonHoldEnded" })[kind]
-    if svc_ev then both(p, kind, svc_ev, player) end
+    if svc_ev and M.accept_prompt(p, player, kind) then both(p, kind, svc_ev, player) end
 end
 
 ---------------------------------------------------------------------- step
@@ -5241,6 +5321,10 @@ local drop_gone = G.drop_gone
 local function prune()
     for _, set_ in tracked do drop_gone(set_) end
     drop_gone(shown_prompts, holds, dialog_set, playing_fx, tweening)
+    if next(M.server_holds) then
+        drop_gone(M.server_holds)
+        for _, deadlines in M.server_holds do drop_gone(deadlines) end
+    end
     if hover_a and not pcall(function() return hover_a.Parent end) then hover_a = nil end
     if press and not pcall(function() return press.a.Parent end) then press = nil end
     if focused and not pcall(function() return focused.Parent end) then focused = nil G.set_focus(nil) end

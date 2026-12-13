@@ -482,6 +482,21 @@ pub mod audio_scene {
         })
     }
 
+    pub fn listener_frame(
+        d: &Document,
+        cam: Vec3,
+        right: Vec3,
+        listener: Option<(u32, Option<Xform>, Option<Ref>)>,
+    ) -> (Vec3, Vec3) {
+        match listener {
+            Some((1, Some(cf), _)) => (cf.pos, cf.rot.x_axis),
+            Some((mode, _, Some(part))) if mode == 2 || mode == 3 => world(d, part, 0)
+                .map(|x| (x.pos, if mode == 3 { x.rot.x_axis } else { right }))
+                .unwrap_or((cam, right)),
+            _ => (cam, right),
+        }
+    }
+
     pub fn settings(
         d: &Document,
         r: Ref,
@@ -489,13 +504,7 @@ pub mod audio_scene {
         right: Vec3,
         listener: Option<(u32, Option<Xform>, Option<Ref>)>,
     ) -> (Vec<(u64, Settings)>, Settings) {
-        let (cam, right) = match listener {
-            Some((1, Some(cf), _)) => (cf.pos, cf.rot.x_axis),
-            Some((mode, _, Some(part))) if mode == 2 || mode == 3 => world(d, part, 0)
-                .map(|x| (x.pos, if mode == 3 { x.rot.x_axis } else { right }))
-                .unwrap_or((cam, right)),
-            _ => (cam, right),
-        };
+        let (cam, right) = listener_frame(d, cam, right, listener);
         let mut groups = Vec::new();
         let mut group = match d.prop(r, "SoundGroup") {
             Some(Variant::Ref(g)) => g,

@@ -758,6 +758,7 @@ pub enum ActiveDialog {
     ImportFromRoblox {
         asset_id_text: String,
         error: Option<String>,
+        loading: bool,
     },
     PublishToRoblox(PublishToRobloxState),
     InProgress {
@@ -833,6 +834,7 @@ pub struct IkState {
     pub mode: IkMode,
     pub show_tree: bool,
     pub pinned_parts: HashSet<String>,
+    pub r6_hand_targets: bool,
     pub opened_timestamp: Option<f64>,
     pub is_selecting_target: bool,
 }
@@ -844,6 +846,7 @@ impl Default for IkState {
             mode: IkMode::FullBody,
             show_tree: false,
             pinned_parts: HashSet::new(),
+            r6_hand_targets: false,
             opened_timestamp: None,
             is_selecting_target: false,
         }
@@ -1032,6 +1035,7 @@ pub struct PlaceAnimEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct RigCache {
+    pub(crate) ik: super::ik::PhysicalRig,
     pub root_ref: Option<Ref>,
     pub root_name: String,
     pub root_part_ref: Option<Ref>,

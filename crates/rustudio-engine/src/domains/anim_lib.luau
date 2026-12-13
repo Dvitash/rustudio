@@ -618,7 +618,12 @@ function ACP.GetAnimationClipAsync(self, id)
     end
     if ok and model then
         local c = if model:IsA("AnimationClip") then model else model:FindFirstChildWhichIsA("AnimationClip", true)
-        if c then c.Parent = nil; return c end
+        if c then
+            c.Parent = nil
+            if c ~= model then model:Destroy() end
+            return c
+        end
+        model:Destroy()
     end
     error(fail, 0)
 end
@@ -647,7 +652,22 @@ function ACP.GetAnimationsAsync(self, user)
     end)
 end
 ACP.GetAnimations = ACP.GetAnimationsAsync
-local KSP = { GetAnimationsAsync = ACP.GetAnimationsAsync, GetAnimations = ACP.GetAnimationsAsync }
+local KSP = {
+    GetAnimationsAsync = ACP.GetAnimationsAsync,
+    GetAnimations = ACP.GetAnimationsAsync,
+    GetKeyframeSequenceAsync = ACP.GetAnimationClipAsync,
+    GetKeyframeSequence = ACP.GetAnimationClipAsync,
+    GetKeyframeSequenceById = function(self, assetId, _useCache)
+        if assetId == nil then error("Argument 1 missing or nil", 0) end
+        local n = if type(assetId) == "number" then assetId
+            elseif type(assetId) == "string" then tonumber(assetId)
+            else nil
+        if not n or n ~= n then
+            error("Unable to cast " .. cast_name(assetId) .. " to int64", 0)
+        end
+        return ACP.GetAnimationClipAsync(self, "rbxassetid://" .. tostring(math.floor(n)))
+    end,
+}
 ------------------------------------------------------------- Animator
 local ANIM = {}
 -- The track for an AnimationId among the tracks this Animator has played
@@ -677,8 +697,26 @@ local TRACK = {}
 function TRACK.GetParameter(self, key)
     if key == nil then error("Argument 1 missing or nil", 0) end
     local p = params[self]
-    if not p then return nil end
-    return p[tostring(key)]
+    key = tostring(key)
+    if p and p[key] ~= nil then return p[key] end
+    local defaults = __rs_anim_graph(self)
+    return defaults and defaults[key]
+end
+-- A track can receive parameters before the asynchronous asset load
+-- tells us which keys and types are valid. Reconcile once, before the
+-- first seek. Never change the defaults shared by tracks of one asset.
+local function resolveParameters(self)
+    local defaults = __rs_anim_graph(self)
+    local p = params[self]
+    if not defaults or not p then return end
+    for key, value in p do
+        if typeof(defaults[key]) == typeof(value) then
+            __rs_anim_graph(self, key, value)
+        else
+            p[key] = nil
+            warn("AnimationTrack:SetParameter('" .. key .. "') is not a valid graph parameter (unknown name or incompatible type), ignoring")
+        end
+    end
 end
 function TRACK.SetParameter(self, key, ...)
     if key == nil then error("Argument 1 missing or nil", 0) end
@@ -692,9 +730,21 @@ function TRACK.SetParameter(self, key, ...)
     then
         value = 0
     end
-    p[tostring(key)] = value
+    key = tostring(key)
+    local defaults = __rs_anim_graph(self, nil, resolveParameters)
+    if defaults then
+        if typeof(defaults[key]) ~= typeof(value) then
+            warn("AnimationTrack:SetParameter('" .. key .. "') is not a valid graph parameter (unknown name or incompatible type), ignoring")
+            return
+        end
+        __rs_anim_graph(self, key, value)
+    end
+    p[key] = value
 end
-function TRACK.GetParameterDefaults() return {} end
+function TRACK.GetParameterDefaults(self)
+    local defaults = __rs_anim_graph(self)
+    return defaults and table.clone(defaults) or {}
+end
 function TRACK.GetTargetNames() error("AnimationTrack:GetTargetNames is not available yet!", 0) end
 function TRACK.GetTargetInstance() error("AnimationTrack:GetTargetInstance is not available yet!", 0) end
 function TRACK.SetTargetInstance() error("AnimationTrack:SetTargetInstance is not available yet!", 0) end
@@ -703,19 +753,47 @@ function TRACK.SetTargetInstance() error("AnimationTrack:SetTargetInstance is no
 -- Input pins are an ordered list (duplicates allowed); every call fires
 -- InputPinsChanged, even one that changed nothing.
 local pins = setmetatable({}, { __mode = "k" })
-local function pin_list(self) local l = pins[self]; if not l then l = {}; pins[self] = l end; return l end
+local function pin_list(self)
+    if pins[self] then return pins[self] end
+    local list = {}
+    pins[self] = list
+    -- Studio 0.750 InputPinData. Limits apply when
+    -- deserializing the property, not when editing pins in memory.
+    local ok, data = pcall(function() return self.InputPinData end)
+    if not ok or type(data) ~= "string" or #data < 8 then return list end
+    local version, count, pos = string.unpack("<I4I4", data)
+    if version ~= 1 or count > 128 then return list end
+    for i = 1, count do
+        if pos + 3 > #data then break end
+        local length = string.unpack("<I4", data, pos)
+        pos += 4
+        if length > 32 or pos + length - 1 > #data then break end
+        list[i] = string.sub(data, pos, pos + length - 1)
+        pos += length
+    end
+    return list
+end
+local function write_pins(self, list)
+    -- Studio writes the same layout, including duplicate names.
+    local parts = {string.pack("<I4I4", 1, #list)}
+    for _, name in list do table.insert(parts, string.pack("<I4", #name) .. name) end
+    pins[self] = list
+    setbin(self, "InputPinData", table.concat(parts))
+    fire(self, "InputPinsChanged")
+end
 local NODE = {}
 function NODE.AddInputPin(self, pin)
     if pin == nil then error("Argument 1 missing or nil", 0) end
-    table.insert(pin_list(self), tostring(pin))
-    fire(self, "InputPinsChanged")
+    local l = pin_list(self)
+    table.insert(l, tostring(pin))
+    write_pins(self, l)
 end
 function NODE.RemoveInputPin(self, pin)
     if pin == nil then error("Argument 1 missing or nil", 0) end
     local l = pin_list(self)
     local i = table.find(l, tostring(pin))
     if i then table.remove(l, i) end
-    fire(self, "InputPinsChanged")
+    write_pins(self, l)
 end
 function NODE.GetOrderedInputPinNames(self) return table.clone(pin_list(self)) end
 function NODE.SetOrderedInputPinNames(self, list)
@@ -727,8 +805,7 @@ function NODE.SetOrderedInputPinNames(self, list)
         if type(v) ~= "string" then return end
         table.insert(l, v)
     end
-    pins[self] = l
-    fire(self, "InputPinsChanged")
+    write_pins(self, l)
 end
 ---------------------------------------------------------- AnimationRigData
 -- LoadFromModel: false for anything but a Model, and for a Model whose
@@ -1188,8 +1265,11 @@ end
 
 -- Yielding members go straight into __rs_lua_methods (anim.rs LUA_METHODS),
 -- dispatched here by class.
-local YIELDING = { "PlayEmote", "PlayEmoteAndGetAnimTrackById", "PlayEmoteAsync", "ApplyAvatarRulesAsync", "GetAnimationClipAsync",
-    "GetAnimations", "GetAnimationsAsync" }
+local YIELDING = {
+    "PlayEmote", "PlayEmoteAndGetAnimTrackById", "PlayEmoteAsync", "ApplyAvatarRulesAsync",
+    "GetAnimationClipAsync", "GetKeyframeSequenceAsync", "GetKeyframeSequence", "GetKeyframeSequenceById",
+    "GetAnimations", "GetAnimationsAsync",
+}
 for _, name in YIELDING do
     local prev = __rs_lua_methods[name]
     __rs_lua_methods[name] = function(self, ...)

@@ -393,6 +393,8 @@ fn studio_engine_feature(feature: &str) -> bool {
             | "AddPeoplePageLayoutSettings"
             | "CoreScriptGalleryRetrieval"
             | "InGameMenuStateStorageKey"
+            // Measured in Edit on Studio 0.750 (checks/parity/folder-icon-tint.md).
+            | "FolderIconTint"
     )
 }
 

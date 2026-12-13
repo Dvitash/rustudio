@@ -113,14 +113,23 @@ pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) ->
         // Studio returns at once and opens its Asset Configuration window
         // for the selection (nothing with an empty selection).
         ("Plugin", "SaveSelectedToRoblox") => (|| {
-            let first = {
+            let snap = {
                 let w = world(lua)?;
                 let d = w.d();
                 let root = d.dom.root_ref();
-                d.selection.iter().copied().find(|r| d.is_ancestor(root, *r)).and_then(|r| d.dom.get_by_ref(r).map(|i| i.name.clone()))
+                let sel: Vec<Ref> = d.selection.iter().copied().filter(|r| d.is_ancestor(root, *r)).collect();
+                sel.first()
+                    .and_then(|r| d.dom.get_by_ref(*r).map(|i| i.name.clone()))
+                    .map(|name| {
+                        let kind = crate::save_to_roblox::infer_kind(d, &sel);
+                        let bytes = crate::save_to_roblox::encode_selection_for_upload(d, &sel, kind)
+                            .map(|(b, _)| b)
+                            .unwrap_or_default();
+                        (name, kind, bytes)
+                    })
             };
-            if let Some(name) = first {
-                prompts::open(PromptKind::SaveToRoblox { name });
+            if let Some((name, kind, bytes)) = snap {
+                prompts::open(PromptKind::SaveToRoblox { name, kind, bytes });
             }
             ret0()
         })(),

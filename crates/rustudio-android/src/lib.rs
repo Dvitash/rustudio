@@ -51,6 +51,17 @@ pub fn android_main(app: AndroidApp) {
         );
     }
 
+    // On Android 11 the x86 ARM translator aborts in vkGetPhysicalDeviceProperties2
+    // on VkPhysicalDeviceSubgroupSizeControlProperties (1000225000), before
+    // wgpu can return an error. Select GLES in the guest before any GPU probe.
+    #[cfg(target_arch = "arm")]
+    if std::env::var_os("WGPU_BACKEND").is_none()
+        && rustudio_core::android_ffi::primary_abi().starts_with("x86")
+    {
+        // SAFETY: still on the startup thread, before spawning workers as above.
+        unsafe { std::env::set_var("WGPU_BACKEND", "gl") };
+    }
+
     // Initialize diagnostics first so `DiagnosticLogger` owns the global logger
     // and tees every record to Android `logcat`, `Android/data/.../files/Logs/`,
     // and early-release auto-telemetry.

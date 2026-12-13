@@ -1122,6 +1122,7 @@ pub fn build_rig_cache(doc: &Document, root_model: Ref) -> RigCache {
     sort_anim_saves_latest(&mut cache.legacy_anim_saves);
     cache.compatible_place_anims = list_compatible_place_anims(doc, &cache);
 
+    cache.ik = super::ik::PhysicalRig::discover(doc, &cache);
     cache.validation_issues = validate_rig(doc, root_model);
     cache
 }
@@ -1323,6 +1324,19 @@ fn solve_edit_mode_fk(
     }
 }
 
+/// Preview a physical drag without changing tracks, joint instances or history.
+/// Untouched branches keep their current local transforms.
+pub(super) fn preview_ik(doc: &mut Document, rig: &RigCache, solved: &[(String, Xform)]) {
+    let Some(root) = rig.root_part_ref.and_then(|r| rustudio_core::doc::xform_of(doc, r)) else {
+        return;
+    };
+    let mut transforms: HashMap<_, _> = rig.joints_by_part.iter()
+        .map(|(name, joint)| (name.clone(), cframe_prop(doc, joint.joint_ref, "Transform")))
+        .collect();
+    transforms.extend(solved.iter().cloned());
+    solve_edit_mode_fk(doc, rig, root, &transforms);
+}
+
 /// Evaluates `data` at `tick`, writes `Motor6D.Transform`,
 /// `AnimationConstraint.Transform`, `Bone.Transform` (scaling translation by
 /// `rig.rig_scale`), and `FaceControls` FACS weights directly into `doc.dom`
@@ -1335,24 +1349,13 @@ pub fn step_rig_animation(doc: &mut Document, rig: &RigCache, data: &AnimationDa
     };
     let root_tracks = data.instances.get("Root").map(|inst| &inst.tracks);
 
-    // Optional root motion on root_part.
-    let base_root = rig.root_cframe.unwrap_or(IDENTITY_XFORM);
-    let root_world = if let (Some(root_name), Some(tracks)) = (&rig.root_part_name, root_tracks) {
-        if let Some(root_track) = tracks.get(root_name) {
-            if let Some(mut delta) =
-                evaluate_track_value(root_track, tick).and_then(|v| v.as_cframe())
-            {
-                delta.pos *= scale;
-                cf_mul(&base_root, &delta)
-            } else {
-                base_root
-            }
-        } else {
-            base_root
-        }
-    } else {
-        base_root
-    };
+    // Match Roblox Studio's Animator / AnimationClipEditor: the rig's root
+    // BasePart (e.g. HumanoidRootPart) has no parent joint and stays anchored
+    // at its base CFrame; only joints (Motor6D, AnimationConstraint, Bone) are
+    // posed. Exporters (Blender, Moon Animator, Eclipse) often emit a root
+    // Pose with Weight = 1 and a non-identity CFrame (e.g. 90° X Z-up-to-Y-up),
+    // which Studio ignores when stepping the rig.
+    let root_world = rig.root_cframe.unwrap_or(IDENTITY_XFORM);
 
     // Evaluate and write joint / bone transforms.
     let mut evaluated_transforms: HashMap<String, Xform> = HashMap::new();
