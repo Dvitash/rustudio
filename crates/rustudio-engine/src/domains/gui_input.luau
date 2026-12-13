@@ -2928,10 +2928,11 @@ local function drop_link(c, cand, released)
         for cls in map do table.insert(released, { host, cls }) end
     end
 end
+-- (A rule's first check counts as a change from "": a rule entering the
+-- DataModel with a bad selector fires Changed, REE style_selector_errors.)
 local function check_one_sel_err(r)
     local err = G.style_selector_error(r)
-    local prev = rule_sel_err_cache[r]
-    if prev ~= nil and prev ~= err then
+    if (rule_sel_err_cache[r] or "") ~= err then
         fire(r, "Changed", "SelectorError")
         fire(r, "Changed:SelectorError")
     end
@@ -2946,6 +2947,16 @@ local function flush_sel_err()
             check_one_sel_err(r)
         end
     elseif next(dirty) ~= nil then
+        -- A nested rule's error follows its ancestors' selectors.
+        local nested = {}
+        for r in dirty do
+            if tracked.StyleRule[r] then
+                for _, d in r:GetDescendants() do
+                    if tracked.StyleRule[d] then table.insert(nested, d) end
+                end
+            end
+        end
+        for _, d in nested do dirty[d] = true end
         for r in dirty do
             if tracked.StyleRule[r] then
                 check_one_sel_err(r)
