@@ -2812,8 +2812,41 @@ impl<M: AutoText> Sizer<'_, M> {
                 ));
             }
         } else {
+            // While it is measured, its childless children size against its
+            // own Size on a growing axis (the Scale part against the room it
+            // may grow into, capped by a MaxSize, less its padding against its
+            // base size; with no room, the offset alone), not against its
+            // content before it grows. A Roblox 0.747 client, RUR
+            // fixtures/layout-autosize-aspect6.luau: a (1, 1) frame in a 240 x
+            // 60 frame growing on Y with 10 + 10 px of padding counts 60 tall,
+            // not 40 (the rule the Anime-Vanguards r-interface project measured).
+            let leaf_basis = {
+                let own = udim2(d, r, "Size");
+                // (only on the axes it grows on itself: deeper down, a holder
+                // measured for its parent sizes them against its box)
+                let grows = auto & enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
+                let cap = child_of_class(d, r, "UISizeConstraint").map(|c| vec2(d, c, "MaxSize", [f32::INFINITY; 2]));
+                let pads = child_of_class(d, r, "UIPadding").map_or([0.0; 2], |p| {
+                    let side = |n: &str, along: f32| {
+                        let u = udim(d, p, n);
+                        u[0] * along + u[1] * scale
+                    };
+                    [side("PaddingLeft", size.x) + side("PaddingRight", size.x), side("PaddingTop", size.y) + side("PaddingBottom", size.y)]
+                });
+                let along = |grows: bool, part: [f32; 2], room: f32, cap: f32, pads: f32, content: f32| match (grows, room.is_finite()) {
+                    (false, _) => content,
+                    (true, true) => (part[0] * (room.min(cap) - pads).max(0.0) + part[1] * scale).max(0.0),
+                    (true, false) => (part[1] * scale).max(0.0),
+                };
+                let cap = cap.map_or([f32::INFINITY; 2], |m| [constraint_bound(m[0], scale), constraint_bound(m[1], scale)]);
+                Rect::from_min_size(Pos2::ZERO, egui::vec2(
+                    along(grows & 1 != 0, [own[0], own[1]], room.x, cap[0], pads[0], inner.width()),
+                    along(grows & 2 != 0, [own[2], own[3]], room.y, cap[1], pads[1], inner.height()),
+                ))
+            };
             for k in kids {
-                let mut s = self.auto_child_size(k, inner, kid_room, scale, auto, depth + 1);
+                let leaf = !children(d, k).into_iter().any(|c| d.class_of(c).is_some_and(|x| doc::is_a(&x, "GuiObject")));
+                let mut s = self.auto_child_size(k, if leaf { leaf_basis } else { inner }, kid_room, scale, auto, depth + 1);
                 let p = udim2(d, k, "Position");
                 let anchor = anchor_point(d, k);
                 let at = egui::vec2(
@@ -3134,6 +3167,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 size.y = ay * sy;
             }
         };
+        let unfitted = size;
         apply_constraints(&mut size);
         // AutomaticSize: None 0, X 1, Y 2, XY 3 (runs after UISizeConstraint/AspectRatio, matching Studio).
         let auto = enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
@@ -3197,16 +3231,80 @@ impl<M: AutoText> Sizer<'_, M> {
             let bound_content = |held: egui::Vec2| {
                 bounds.map_or(held, |(lo, hi)| (held - pad_offsets).clamp(lo, hi) + pad_offsets)
             };
+            // A UIAspectRatioConstraint (FitWithinMaxSize) on an automatic
+            // object that holds children takes the width from what they hold
+            // fitted to the ratio, and the height from that width: the content
+            // inside the padding, measured at the base Size, its height as far
+            // as the ratio lets the content's width carry it, plus the top and
+            // bottom padding on an automatic height, times the ratio; no less
+            // than the fitted base width and, unless the width grows, no more
+            // than the base width. Then the children lay out in that box and
+            // push the growing axes further. A Roblox 0.747 client (RUR
+            // fixtures/layout-autosize-aspect*.luau; the rule the
+            // Anime-Vanguards r-interface project measured): a 240 x 60 frame
+            // of ratio 3 growing on Y holding a (1, 1) frame and an 80 px box
+            // is 240 x 80; with a 110 px box, 240 x 110.
+            let fit_ratio = child_of_class(d, r, "UIAspectRatioConstraint")
+                .filter(|a| enum_u32(eff_prop(d, *a, "AspectType")).unwrap_or(0) == 0)
+                .map(|a| num(d, a, "AspectRatio", 1.0).max(1e-3))
+                .filter(|_| children(d, r).into_iter().any(|k| d.class_of(k).is_some_and(|x| doc::is_a(&x, "GuiObject")) && boolp(d, k, "Visible", true)));
             let old_x = size.x;
-            let c = bound_content(self.content_size_in(r, size, scale, auto, depth, egui::vec2(room, room_h)));
-            if auto & 1 != 0 {
-                size.x = size.x.max(c.x);
-            }
-            if auto == 3 && size.x > old_x {
-                let c = bound_content(self.content_size_in(r, size, scale, 2, depth, egui::vec2(size.x, room_h)));
-                size.y = size.y.max(c.y);
-            } else if auto & 2 != 0 {
-                size.y = size.y.max(c.y);
+            if let Some(ratio) = fit_ratio {
+                let mut held = self.content_size_in(r, unfitted, scale, auto, depth, egui::vec2(room, room_h)) - pad_offsets;
+                // (on an axis it doesn't grow on, a plain holder's children
+                // count where they end, save those that hold children and are
+                // sized by Scale there: they count by what they hold, measured
+                // below them, not by the holder's own box; RUR
+                // fixtures/layout-autosize-aspect5.luau halfleaf: 90 wide, the
+                // fitted base, beside a 10 px bar)
+                if auto != 3 && !["UIListLayout", "UIGridLayout"].iter().any(|c| child_of_class(d, r, c).is_some()) {
+                    let inner = Rect::from_min_size(Pos2::ZERO, (unfitted - pad_offsets).max(egui::Vec2::ZERO));
+                    let mut natural = egui::Vec2::ZERO;
+                    for k in children(d, r) {
+                        if !d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject")) || !boolp(d, k, "Visible", true) {
+                            continue;
+                        }
+                        let s = self.own_size_in_auto(k, inner, scale, depth + 1, 0, inner.size()).max(egui::Vec2::ZERO);
+                        let sz = udim2(d, k, "Size");
+                        let holds = children(d, k).into_iter().any(|c| d.class_of(c).is_some_and(|x| doc::is_a(&x, "GuiObject")));
+                        let p = udim2(d, k, "Position");
+                        let anchor = anchor_point(d, k);
+                        let end = egui::vec2(p[0] * inner.width() + p[1] * scale + s.x * (1.0 - anchor[0]), p[2] * inner.height() + p[3] * scale + s.y * (1.0 - anchor[1]));
+                        if !(holds && sz[0] != 0.0) {
+                            natural.x = natural.x.max(end.x);
+                        }
+                        if !(holds && sz[2] != 0.0) {
+                            natural.y = natural.y.max(end.y);
+                        }
+                    }
+                    if auto & 1 == 0 {
+                        held.x = natural.x;
+                    }
+                    if auto & 2 == 0 {
+                        held.y = natural.y;
+                    }
+                }
+                let tall = held.y.min(held.x / ratio);
+                let pads_y = if auto & 2 != 0 { pad_offsets.y } else { 0.0 };
+                let mut wide = ratio * (tall + pads_y);
+                if auto == 3 {
+                    wide = wide.min(unfitted.x.max(ratio * tall + pad_offsets.x));
+                }
+                let fitted = size;
+                let w = if auto & 1 != 0 { fitted.x.max(wide) } else { unfitted.x.min(fitted.x.max(wide)) };
+                let h = if auto & 2 != 0 { w / ratio } else { (w / ratio).min(unfitted.y) };
+                size = egui::vec2(w, h);
+            } else {
+                let c = bound_content(self.content_size_in(r, size, scale, auto, depth, egui::vec2(room, room_h)));
+                if auto & 1 != 0 {
+                    size.x = size.x.max(c.x);
+                }
+                if auto == 3 && size.x > old_x {
+                    let c = bound_content(self.content_size_in(r, size, scale, 2, depth, egui::vec2(size.x, room_h)));
+                    size.y = size.y.max(c.y);
+                } else if auto & 2 != 0 {
+                    size.y = size.y.max(c.y);
+                }
             }
             // The children laid out in the size that measure found push the
             // object further where they end up past it, and keep laying out
@@ -3220,7 +3318,10 @@ impl<M: AutoText> Sizer<'_, M> {
             // up pushes it past a MaxSize too (a 40 px child of a frame capped
             // at 30 makes it 40: RUR fixtures/layout-autosize-constraint.luau).
             let measured = size;
-            let laid = self.laid_out_extent(r, measured, scale, depth);
+            // (an aspect ratio sizes the object by its own rule unless it is
+            // the holder rule above)
+            let aspect_other = fit_ratio.is_none() && child_of_class(d, r, "UIAspectRatioConstraint").is_some();
+            let laid = if aspect_other { egui::Vec2::ZERO } else { self.laid_out_extent(r, measured, scale, depth) };
             if let Some((lo, hi)) = bounds {
                 if auto & 1 != 0 {
                     size.x = size.x.clamp(lo.x, hi.x);
@@ -3262,7 +3363,7 @@ impl<M: AutoText> Sizer<'_, M> {
     fn laid_out_extent(&mut self, r: Ref, size: egui::Vec2, scale: f32, depth: usize) -> egui::Vec2 {
         let d = self.d;
         let list = child_of_class(d, r, "UIListLayout");
-        if ["UIGridLayout", "UITableLayout", "UIPageLayout", "UIAspectRatioConstraint"].iter().any(|c| child_of_class(d, r, c).is_some())
+        if ["UIGridLayout", "UITableLayout", "UIPageLayout"].iter().any(|c| child_of_class(d, r, c).is_some())
             || list.is_some_and(|l| {
                 boolp(d, l, "Wraps", false) || ["HorizontalFlex", "VerticalFlex"].iter().any(|f| enum_u32(eff_prop(d, l, f)).unwrap_or(0) != 0)
             })
