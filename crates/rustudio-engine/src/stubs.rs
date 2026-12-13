@@ -1030,9 +1030,13 @@ pub fn validate_method_args(
                 // (REE teleport_calls SetTeleportSetting(),
                 // argument_checks_members FireEvent()); trailing Variants left
                 // off after other arguments pass (argument_checks
-                // FireInGameEconomyEvent). StarterGui:SetCore() reports its
-                // name first (set_core_args).
-                None if !optional && args.len() <= 1 && !(class == "StarterGui" && member == "SetCore") => {
+                // FireInGameEconomyEvent). StarterGui:SetCore() and
+                // Translator:FormatByKey() report their first parameter
+                // (set_core_args, localization_lookup "FormatByKey nil key").
+                None if !optional
+                    && args.len() <= 1
+                    && !matches!((class, member), ("StarterGui", "SetCore") | ("Translator", "FormatByKey")) =>
+                {
                     return Err(rt_err(format!("Argument {pos} missing or nil")));
                 }
                 None => {}
