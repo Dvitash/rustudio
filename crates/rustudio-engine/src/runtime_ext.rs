@@ -5764,7 +5764,9 @@ fn sound_time(w: &World, r: Ref) -> f64 {
         .unwrap_or_else(|| sound_set_time(w, r))
 }
 
-/// The TimePosition a script set (stored), where the next Play() starts.
+/// The TimePosition a script set (stored), where the next Play() starts. A
+/// sound no asset loaded keeps what was written, a negative time too (REE
+/// sound_transport "empty tp write -1 reads -1").
 fn sound_set_time(w: &World, r: Ref) -> f64 {
     match w.d().prop(r, "TimePosition") {
         Some(Variant::Float64(v)) => v,
@@ -9489,15 +9491,18 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     value.type_name()
                 )));
             };
-            let t = if t.is_finite() { t.max(0.0) } else { 0.0 };
+            // (a NaN is ignored: REE sound_transport "tp write nan reads 1.9999")
+            if t.is_nan() {
+                return Ok(true);
+            }
             let mut w = world(lua)?;
             let old = if w.mode == RunMode::Edit { sound_set_time(&w, r) } else { sound_time(&w, r) };
             w.input.sound_pos.insert(r, t);
             if w.mode != RunMode::Edit && (w.input.sound_playing.contains(&r) || w.input.sound_paused.contains(&r)) {
                 if let Some(last) = w.requests.sound_seeks.last_mut().filter(|e| e.0 == r) {
-                    last.1 = t;
+                    last.1 = t.max(0.0);
                 } else {
-                    w.requests.sound_seeks.push((r, t));
+                    w.requests.sound_seeks.push((r, t.max(0.0)));
                 }
             }
             if let Some(i) = w.dm().dom.get_by_ref_mut(r) {

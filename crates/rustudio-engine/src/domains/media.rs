@@ -149,6 +149,12 @@ const CLAMPS: &[(&str, &str, f32, f32)] = &[
     ("AudioPlayer", "Volume", 0.0, 10.0),
     ("VideoFrame", "Volume", 0.0, 10.0),
     ("AudioPlayer", "PlaybackSpeed", 0.0, 20.0),
+    // (REE sound_group_volume: 0..10, a NaN ignored; sound_pitch and
+    // sound_transport: PlaybackSpeed and its alias Pitch 0..20)
+    ("Sound", "Volume", 0.0, 10.0),
+    ("SoundGroup", "Volume", 0.0, 10.0),
+    ("Sound", "PlaybackSpeed", 0.0, 20.0),
+    ("Sound", "Pitch", 0.0, 20.0),
     ("AudioFilter", "Frequency", 20.0, 22000.0),
     ("AudioFilter", "Gain", -30.0, 30.0),
     ("AudioFilter", "Q", 0.1, 10.0),
@@ -1196,7 +1202,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     // Studio's clamps.
     if let Some((_, _, lo, hi)) = CLAMPS.iter().find(|(c, p, _, _)| *c == class && *p == key) {
         if let Some(n) = crate::ltypes::num(value) {
-            if class == "VideoFrame" && n.is_nan() {
+            if matches!(class, "VideoFrame" | "Sound" | "SoundGroup") && n.is_nan() {
                 return Ok(true);
             }
             let c = if class == "AudioPlayer" && matches!(key, "Volume" | "PlaybackSpeed") && n.is_nan() {
