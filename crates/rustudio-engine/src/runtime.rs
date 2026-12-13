@@ -10163,17 +10163,35 @@ local BAD_RET = newproxy(false) -- a module that did not return exactly one valu
 -- Require by string (Luau's require-by-string, as Studio's own messages
 -- read): "./X" is a sibling of the requiring script, "../X" one level up,
 -- "@self/X" its child, "@game/Service/X" from the DataModel (estimated); ".." inside a
--- path goes to the parent. Children are found, not waited for.
+-- path goes to the parent; "\" separates as "/" does. Children are found,
+-- not waited for. Studio checks the prefix first; a caller whose `script`
+-- is no Instance resolves from the DataModel; with no Luau caller at all
+-- (`coroutine.wrap(require)`, ctx false) it refuses (REE script_env,
+-- chunknames).
 local function require_path(path, ctx)
     -- Studio's require raises without a position (RE-GLOBALS.md require.*).
     local function fail(why) error(string.format('error requiring "%s": %s', path, why), 0) end
-    if typeof(ctx) ~= "Instance" then fail("could not get requiring context") end
-    local node, rest
-    if path:sub(1, 2) == "./" then
-        node, rest = ctx.Parent, path:sub(3)
-    elseif path:sub(1, 3) == "../" then
-        node, rest = ctx.Parent and ctx.Parent.Parent, path:sub(4)
+    local kind, rest
+    local p2, p3 = path:sub(1, 2), path:sub(1, 3)
+    if p2 == "./" or p2 == ".\\" then
+        kind, rest = "sibling", path:sub(3)
+    elseif p3 == "../" or p3 == "..\\" then
+        kind, rest = "parent", path:sub(4)
     elseif path:sub(1, 1) == "@" then
+        kind = "alias"
+    else
+        fail("require path must start with a valid prefix: ./, ../, or @")
+    end
+    if ctx == false then
+        error("require must be called by a Luau function in this context (e.g. function() require(...) end)", 0)
+    end
+    if typeof(ctx) ~= "Instance" then ctx = game end
+    local node
+    if kind == "sibling" then
+        node = ctx.Parent
+    elseif kind == "parent" then
+        node = ctx.Parent and ctx.Parent.Parent
+    else
         local alias
         alias, rest = path:match("^@([^/\\]*)[/\\]?(.*)$")
         local lower_alias = alias and alias:lower() or ""
@@ -10193,19 +10211,21 @@ local function require_path(path, ctx)
             if not ok_r then error(res, 0) end
             node = res
         end
-    else
-        fail("require path must start with a valid prefix: ./, ../, or @")
     end
     if not node then fail("could not get parent of requiring context") end
-    for comp in rest:gmatch("[^/]+") do
+    local first = true
+    for comp in rest:gmatch("[^/\\]+") do
         if comp == ".." then
             node = node.Parent
-            if not node then fail('could not get parent of component "' .. comp .. '"') end
+            if not node then
+                fail(if first then "could not get parent of requiring context" else 'could not get parent of component "' .. comp .. '"')
+            end
         elseif comp ~= "." then
             local c = node:FindFirstChild(comp)
             if not c then fail('could not resolve child component "' .. comp .. '"') end
             node = c
         end
+        first = false
     end
     return node
 end

@@ -459,8 +459,9 @@ unsafe extern "C-unwind" fn task_cancel(l: *mut ffi::lua_State) -> c_int {
 /// Pushes the environment of the function that called require (level 2:
 /// the C function asking, require, its caller), read without getfenv
 /// (which would clear the caller's safeenv and with it Luau's fast paths);
-/// with only C frames below (pcall(require, "./x")), the thread's globals.
-unsafe fn push_caller_env(l: *mut ffi::lua_State) {
+/// with only C frames below (`coroutine.wrap(require)`), the thread's
+/// globals, answering false.
+unsafe fn push_caller_env(l: *mut ffi::lua_State) -> bool {
     unsafe {
         ffi::lua_settop(l, 0);
         let mut ar: ffi::lua_Debug = std::mem::zeroed();
@@ -473,7 +474,7 @@ unsafe fn push_caller_env(l: *mut ffi::lua_State) {
             if lua_fn {
                 ffi::lua_getfenv(l, -1);
                 if ffi::lua_istable(l, -1) != 0 {
-                    return;
+                    return true;
                 }
                 ffi::lua_pop(l, 1);
             }
@@ -481,14 +482,19 @@ unsafe fn push_caller_env(l: *mut ffi::lua_State) {
             level += 1;
         }
         ffi::lua_pushvalue(l, ffi::LUA_GLOBALSINDEX);
+        false
     }
 }
 
 /// `__rs_caller_script()` for require-by-string: the `script` of the
-/// function that called require.
+/// function that called require; false when no Luau function did (Studio:
+/// "require must be called by a Luau function in this context").
 unsafe extern "C-unwind" fn caller_script(l: *mut ffi::lua_State) -> c_int {
     unsafe {
-        push_caller_env(l);
+        if !push_caller_env(l) {
+            ffi::lua_pushboolean(l, 0);
+            return 1;
+        }
         ffi::lua_pushstring(l, c"script".as_ptr());
         ffi::lua_rawget(l, -2);
         1
@@ -798,21 +804,25 @@ pub fn new_privileged_env(lua: &Lua, script: Option<Value>) -> mlua::Result<Tabl
 /// `new_env` in a given Luau VM: `vm` (`actor_vm`) for a script under an
 /// Actor or a module it requires, None for the main one.
 pub fn new_env_in(lua: &Lua, script: Option<Value>, vm: Option<&Table>) -> mlua::Result<Table> {
+    // Keys in Studio's order: `next` over an environment lists _G, script,
+    // shared (REE script_env; "script" and "shared" share a slot of the
+    // 4-node table, so the first one set comes first).
     let env = lua.create_table_with_capacity(0, 4)?;
-    match vm {
+    let (g, shared) = match vm {
         Some(vm) => {
-            env.raw_set("_G", vm.raw_get::<Table>("G")?)?;
-            env.raw_set("shared", vm.raw_get::<Table>("shared")?)?;
             reg::<Table>(lua, "rs_env_vm")?.raw_set(&env, vm)?;
+            (vm.raw_get::<Value>("G")?, vm.raw_get::<Value>("shared")?)
         }
-        None => {
-            env.raw_set("_G", reg::<Table>(lua, "rs_script_G")?)?;
-            env.raw_set("shared", lua.globals().raw_get::<Value>("shared")?)?;
-        }
-    }
+        None => (
+            Value::Table(reg::<Table>(lua, "rs_script_G")?),
+            lua.globals().raw_get::<Value>("shared")?,
+        ),
+    };
+    env.raw_set("_G", g)?;
     if let Some(s) = script {
         env.raw_set("script", s)?;
     }
+    env.raw_set("shared", shared)?;
     env.set_metatable(Some(reg::<Table>(lua, "rs_env_mt")?))?;
     env.set_safeenv(true);
     Ok(env)
