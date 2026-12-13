@@ -723,17 +723,41 @@ fn pick_best_root(d: &Document, parts: &[Ref], serials: &FxHashMap<Ref, u64>) ->
     best
 }
 
-fn collect_taken_up_parts(d: &Document, r: Ref, out: &mut Vec<Ref>) {
+/// A moved subtree's parts in taken-up order (the moved root first if it is a
+/// BasePart, then descendants post-order), and each rigid joint met on the
+/// way with how many parts came in before it: a link joins when the last of
+/// its joint and its parts comes in (REE grid_assemblies A1: a weld after its
+/// parts in their Model joins once all five wait; Z1: two welds after their
+/// part join in child order).
+fn collect_taken_up(d: &Document, r: Ref, parts: &mut Vec<Ref>, joints: &mut Vec<(Ref, usize)>) {
     let Some(inst) = d.dom.get_by_ref(r) else { return };
     let c = inst.class.as_str();
     if c == "WorldModel" || c == "Terrain" {
         return;
     }
     if is_base_part(c) {
-        out.push(r);
+        parts.push(r);
+    } else if is_rigid_joint_class(c) {
+        joints.push((r, 0));
     }
     for &child in inst.children() {
-        visit_post_order_parts(d, child, out);
+        visit_taken_up(d, child, parts, joints);
+    }
+}
+
+fn visit_taken_up(d: &Document, r: Ref, parts: &mut Vec<Ref>, joints: &mut Vec<(Ref, usize)>) {
+    let Some(inst) = d.dom.get_by_ref(r) else { return };
+    let c = inst.class.as_str();
+    if c == "WorldModel" || c == "Terrain" {
+        return;
+    }
+    for &child in inst.children() {
+        visit_taken_up(d, child, parts, joints);
+    }
+    if is_base_part(c) {
+        parts.push(r);
+    } else if is_rigid_joint_class(c) {
+        joints.push((r, parts.len()));
     }
 }
 
@@ -1075,6 +1099,17 @@ impl SpatialGrid {
         }
     }
 
+    /// A link coming in: it joins its parts once both are in `root` too.
+    fn enter_link(&mut self, d: &Document, root: Ref, joint: Ref, p0: Ref, p1: Ref) {
+        if !self.active_links.contains_key(&joint)
+            && self.holder.get(&p0) == Some(&root)
+            && self.holder.get(&p1) == Some(&root)
+        {
+            self.register_link(joint, root, p0, p1);
+            self.join_parts(d, root, p0, p1);
+        }
+    }
+
     fn join_parts(&mut self, d: &Document, root: Ref, first: Ref, second: Ref) {
         if self.holder.get(&first) != Some(&root) || self.holder.get(&second) != Some(&root) {
             return;
@@ -1282,7 +1317,8 @@ pub fn on_reparent(
     sg.reset_if_doc_changed(d.id);
 
     let mut moved_parts = Vec::new();
-    collect_taken_up_parts(d, r, &mut moved_parts);
+    let mut walked_joints = Vec::new();
+    collect_taken_up(d, r, &mut moved_parts, &mut walked_joints);
     let mut moved_joints = Vec::new();
     collect_subtree_joints(d, r, &mut moved_joints);
 
@@ -1291,6 +1327,21 @@ pub fn on_reparent(
         if sg.worlds.contains_key(&oroot) {
             let leaving_set: FxHashSet<Ref> = moved_parts.iter().copied().collect();
             let mut split_units: Vec<(u32, Ref, Vec<Ref>, bool)> = Vec::new();
+            // Each leaving part's neighbours, oldest named link first, read
+            // before the joints leaving with it drop their links: the piece
+            // across its oldest link keeps the unit (REE grid_assemblies H8,
+            // a hub destroyed with its welds inside it: "a,x,c,b").
+            let mut neighbors_of: FxHashMap<Ref, Vec<Ref>> = FxHashMap::default();
+            for &p in &moved_parts {
+                if sg.holder.get(&p) != Some(&oroot) {
+                    continue;
+                }
+                if let Some(v) = sg.part_links.get(&p) {
+                    let mut links: Vec<(Ref, u64)> = v.iter().map(|&(j, o)| (o, sg.named_at(j, p))).collect();
+                    links.sort_by_key(|x| x.1);
+                    neighbors_of.insert(p, links.into_iter().map(|x| x.0).collect());
+                }
+            }
             for &j in &moved_joints {
                 if let Some((jwr, p0, p1)) = sg.unregister_link(j) {
                     if jwr == oroot && !leaving_set.contains(&p0) && !leaving_set.contains(&p1) {
@@ -1309,14 +1360,9 @@ pub fn on_reparent(
                 if sg.holder.get(&p) != Some(&oroot) {
                     continue;
                 }
-                let mut links: Vec<(Ref, Ref, u64)> = sg
-                    .part_links
-                    .get(&p)
-                    .map(|v| v.iter().map(|&(j, o)| (j, o, sg.named_at(j, p))).collect())
-                    .unwrap_or_default();
-                links.sort_by_key(|x| x.2);
-                let neighbors: Vec<Ref> = links.iter().map(|x| x.1).collect();
-                for (j, _, _) in links {
+                let links: Vec<Ref> = sg.part_links.get(&p).map(|v| v.iter().map(|&(j, _)| j).collect()).unwrap_or_default();
+                let neighbors = neighbors_of.remove(&p).unwrap_or_default();
+                for j in links {
                     sg.unregister_link(j);
                 }
                 let Some(uid) = sg.worlds.get(&oroot).and_then(|wg| wg.unit_of.get(&p).copied()) else {
@@ -1409,14 +1455,29 @@ pub fn on_reparent(
                     }
                 });
             }
-            for &p in &moved_parts {
+            // A joint walked in the moved subtree comes in at its place in the
+            // walk; any other is in already.
+            let link_of: FxHashMap<Ref, (Ref, Ref)> =
+                newly_active.iter().map(|&(j, p0, p1)| (j, (p0, p1))).collect();
+            let walked_at: FxHashMap<Ref, usize> = walked_joints.iter().copied().collect();
+            let mut next_joint = 0;
+            for (i, &p) in moved_parts.iter().enumerate() {
+                while let Some(&(j, at)) = walked_joints.get(next_joint) {
+                    if at > i {
+                        break;
+                    }
+                    next_joint += 1;
+                    if let Some(&(p0, p1)) = link_of.get(&j) {
+                        sg.enter_link(d, nroot, j, p0, p1);
+                    }
+                }
                 if sg.holder.get(&p) == Some(&nroot) {
                     continue;
                 }
                 sg.queue_part(lua, d, nroot, p);
                 let mut ready_links: Vec<(u64, Ref, Ref, Ref)> = Vec::new();
                 for &(j, p0, p1) in &newly_active {
-                    if sg.active_links.contains_key(&j) {
+                    if sg.active_links.contains_key(&j) || walked_at.get(&j).is_some_and(|&at| at > i) {
                         continue;
                     }
                     if (p0 == p || p1 == p)
@@ -1433,14 +1494,13 @@ pub fn on_reparent(
                     sg.join_parts(d, nroot, p0, p1);
                 }
             }
-            for (j, p0, p1) in newly_active {
-                if !sg.active_links.contains_key(&j)
-                    && sg.holder.get(&p0) == Some(&nroot)
-                    && sg.holder.get(&p1) == Some(&nroot)
-                {
-                    sg.register_link(j, nroot, p0, p1);
-                    sg.join_parts(d, nroot, p0, p1);
+            for &(j, _) in &walked_joints[next_joint..] {
+                if let Some(&(p0, p1)) = link_of.get(&j) {
+                    sg.enter_link(d, nroot, j, p0, p1);
                 }
+            }
+            for (j, p0, p1) in newly_active {
+                sg.enter_link(d, nroot, j, p0, p1);
             }
         }
     }
