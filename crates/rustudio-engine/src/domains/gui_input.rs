@@ -2353,6 +2353,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(world(lua)?.destroyed.contains(&r))
         })?,
     )?;
+    // The size a play server's last frame's layout gave a GUI (0, 0 for one
+    // in a tree no script read; `runtime::server_gui`).
     g.set(
         "server_laid_size",
         lua.create_function(|lua, v: Value| {
