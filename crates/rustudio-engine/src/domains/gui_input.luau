@@ -146,10 +146,17 @@ local gs_state = {
     selected_core = nil,
     center_dialogs = {},
 }
+-- Studio 0.747 takes any write to CoreGuiNavigationEnabled and keeps it
+-- true, with no Changed (REE gui_members).
 get["GuiService.CoreGuiNavigationEnabled"] = function() return gs_state.nav end
-set["GuiService.CoreGuiNavigationEnabled"] = function(inst, _, v)
-    if type(v) ~= "boolean" then error("Unable to assign property CoreGuiNavigationEnabled. bool expected, got " .. typeof(v), 0) end
-    if gs_state.nav ~= v then gs_state.nav = v changed(inst, "CoreGuiNavigationEnabled") end
+set["GuiService.CoreGuiNavigationEnabled"] = function() return true end
+-- UserInputService.ModalEnabled is GuiService.TouchControlsEnabled turned
+-- over: a write sets that (its signals fire on GuiService), a read answers
+-- from it (REE gui_screen).
+get["UserInputService.ModalEnabled"] = function() return not svc("GuiService").TouchControlsEnabled end
+set["UserInputService.ModalEnabled"] = function(_, _, v)
+    if type(v) ~= "boolean" then error("Unable to assign property ModalEnabled. bool expected, got " .. typeof(v), 0) end
+    svc("GuiService").TouchControlsEnabled = not v
     return true
 end
 get["GuiService.PreferredTextSize"] = function()
