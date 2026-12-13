@@ -7261,51 +7261,12 @@ fn store_prop_in_world(
         if let Variant::Vector2(cp) = v {
             let is_sf = w.d().class_of(r).is_some_and(|c| c == "ScrollingFrame");
             if is_sf {
-                let (cs, acs) = {
-                    let d = w.d();
-                    let cs = match d.prop(r, "CanvasSize") {
-                        Some(Variant::UDim2(u)) => {
-                            [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32]
-                        }
-                        _ => [0.0, 0.0, 2.0, 0.0],
-                    };
-                    let acs = rustudio_render::scene::enum_u32(d.prop(r, "AutomaticCanvasSize"))
-                        .unwrap_or(0);
-                    (cs, acs)
-                };
-                let clamped = if let Some(b) = w.input.gui_layout.get(&r).copied() {
-                    b.canvas_for(cs).or(b.canvas).map(|canvas| {
-                        let win = b.window.unwrap_or(b.size);
-                        let max_x = (canvas[0] - win[0]).max(0.0);
-                        let max_y = (canvas[1] - win[1]).max(0.0);
-                        rbx_dom_weak::types::Vector2::new(
-                            cp.x.clamp(0.0, max_x),
-                            cp.y.clamp(0.0, max_y),
-                        )
-                    })
-                } else {
-                    let ab = ext::abs_now(&mut w, r);
-                    if ab.size[0] > 0.0 || ab.size[1] > 0.0 {
-                        let nx = if acs & 1 != 0 {
-                            cp.x.max(0.0)
-                        } else {
-                            let max_x = ((cs[0] * ab.size[0] + cs[1]).max(ab.size[0]) - ab.size[0]).max(0.0);
-                            cp.x.clamp(0.0, max_x)
-                        };
-                        let ny = if acs & 2 != 0 {
-                            cp.y.max(0.0)
-                        } else {
-                            let max_y = ((cs[2] * ab.size[1] + cs[3]).max(ab.size[1]) - ab.size[1]).max(0.0);
-                            cp.y.clamp(0.0, max_y)
-                        };
-                        Some(rbx_dom_weak::types::Vector2::new(nx, ny))
-                    } else {
-                        None
-                    }
-                };
-                if let Some(c) = clamped {
-                    v = Variant::Vector2(c);
-                }
+                // (clamped at once against the frame as it lays out now, a
+                // frame with no GUI above it against its own size: RUR
+                // fixtures/layout-canvas-unparented.luau, the rule the
+                // Anime-Vanguards r-interface project measured)
+                let range = ext::canvas_position_range(&mut w, r);
+                v = Variant::Vector2(rbx_dom_weak::types::Vector2::new(cp.x.clamp(0.0, range[0]), cp.y.clamp(0.0, range[1])));
             }
         }
     }

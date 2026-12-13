@@ -6736,12 +6736,57 @@ pub(crate) fn scrolling_prop(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Value
 }
 
 fn scroll_geometry_now(w: &mut World, r: Ref, size: [f32; 2], scale: f32) -> ScrollGeometry {
-    let basis = w.read_layout.get(&r).and_then(|l| l.scroll_basis)
-        .or_else(|| w.input.gui_layout.get(&r)?.canvas_fit.map(|f| f.basis))
-        .unwrap_or(size);
+    // (a frame with no GUI above it, unparented or in storage, takes its
+    // CanvasSize's scale against its own size: a Roblox 0.747 client, RUR
+    // fixtures/layout-canvas-unparented.luau U_*, as the Anime-Vanguards
+    // r-interface project measured it)
+    let d = w.doc.as_ref().expect("checked by World::d");
+    let mut up = d.dom.get_by_ref(r).map(|i| i.parent());
+    let mut under_gui = false;
+    for _ in 0..64 {
+        let Some(i) = up.and_then(|p| d.dom.get_by_ref(p)) else { break };
+        if doc::is_a(&i.class, "GuiBase2d") {
+            under_gui = true;
+            break;
+        }
+        up = Some(i.parent());
+    }
+    let basis = if under_gui {
+        w.read_layout.get(&r).and_then(|l| l.scroll_basis)
+            .or_else(|| w.input.gui_layout.get(&r)?.canvas_fit.map(|f| f.basis))
+            .unwrap_or(size)
+    } else {
+        size
+    };
     let d = w.doc.as_ref().expect("checked by World::d");
     ReadLayout::entry(&mut w.read_layout, d, r).scroll_geometry(d, r, ScrollSizeInputs {
         size, parent_size: basis, scale,
+    })
+}
+
+/// How far a ScrollingFrame's CanvasPosition may go on each axis as it lays
+/// out now (a write is clamped there at once): the canvas less the window on
+/// an axis that scrolls, the window as the bars leave it even when that is
+/// negative (a 3 x 1 frame with 7 + 1 px bars and a 16.1 x 9.3 canvas takes
+/// up to 21.1 x 16.3: RUR fixtures/layout-canvas-unparented.luau U_p4c),
+/// unbounded on an AutomaticCanvasSize axis. A frame of no size scrolls
+/// over its whole canvas and bars (U_full_offsets: 0 x 0 over a 200 x 400
+/// canvas takes up to 213 x 413).
+pub(crate) fn canvas_position_range(w: &mut World, r: Ref) -> [f32; 2] {
+    let size = abs_now(w, r).size;
+    let auto = rustudio_render::scene::enum_u32(w.d().prop(r, "AutomaticCanvasSize")).unwrap_or(0);
+    let scale = layout_scale(w, r);
+    let g = scroll_geometry_now(w, r, size, scale);
+    // (bars[0] is the vertical bar's width, bars[1] the horizontal one's
+    // height: an axis scrolls when the bar across it shows)
+    std::array::from_fn(|i| {
+        if auto & (1 << i) != 0 {
+            f32::INFINITY
+        } else if g.bars[1 - i] > 0.0 || g.canvas[i] > size[i] {
+            (g.canvas[i] - g.window[i]).max(0.0)
+        } else {
+            0.0
+        }
     })
 }
 
