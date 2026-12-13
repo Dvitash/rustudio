@@ -11315,8 +11315,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             }
             one(Value::Table(list(lua, parts)?))
         }
+        // (on the game clock, with the script time spent so far that game
+        // time has not taken in: a frame's work moves it on, as a real
+        // engine's clock runs during it; REE long_frame_clocks "the work and
+        // the wait on the clock true")
         "GetServerTimeNow" => one(Value::Number(
-            crate::runtime::fixed_epoch_time(lua).unwrap_or_else(rustudio_core::sim_clock::epoch_secs),
+            crate::runtime::fixed_epoch_time(lua).unwrap_or_else(rustudio_core::sim_clock::epoch_secs)
+                + crate::runtime::game_clock_spent(),
         )),
         "GetRealPhysicsFPS" => one(Value::Number(rustudio_physics::physics::step_rate().0 as f64)),
         "MoveTo" => {

@@ -8833,7 +8833,7 @@ pub fn take_game_clock_spent(hz: f32) -> f32 {
 
 /// RUSTUDIO_GAME_CLOCK: the script time spent so far (`take_game_clock_spent`
 /// starts it again).
-fn game_clock_spent() -> f64 {
+pub(crate) fn game_clock_spent() -> f64 {
     *GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
