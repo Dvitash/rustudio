@@ -890,6 +890,10 @@ struct Sched {
     /// Heartbeat: its clock already reads the next frame's time, `dt` ahead
     /// (`Runtime::resume_legacy`).
     legacy_lookahead: f64,
+    /// The frame's step and the game clock's script time when it began
+    /// (`Runtime::advance_time`), for what a frame has spent so far.
+    frame_dt: f64,
+    frame_spent0: f64,
 }
 
 /// Which due timers a resumption point takes: Studio resumes task waits and
@@ -918,6 +922,16 @@ impl Sched {
     #[inline]
     fn free_slot(&mut self, slot: i32) {
         self.free_slots.push(slot);
+    }
+
+    /// What the frame's scripts have spent of the game clock (os.clock) so
+    /// far; nothing on the wall clock, where the frame's time is real.
+    fn frame_spent(&self) -> f64 {
+        if rustudio_core::sim_clock::on() {
+            (game_clock_spent() - self.frame_spent0).max(0.0)
+        } else {
+            0.0
+        }
     }
 
     fn schedule(&mut self, now: f64, delay: f64, thread: Thread, args: Option<Vec<Value>>, legacy: bool) {
@@ -950,8 +964,12 @@ impl Sched {
         child_wait: Option<Box<ChildWait>>,
     ) {
         let minimum = if legacy { mech::WAIT_MIN_S } else { 0.0 };
-        // (a legacy wait made on the legacy queue counts from its clock)
-        let now = if legacy { now + self.legacy_lookahead } else { now };
+        // (a legacy wait counts from its call on the legacy queue's clock,
+        // which reads a frame ahead: on that queue `legacy_lookahead` ahead;
+        // elsewhere the frame's time plus what its scripts have spent so
+        // far, at most a frame, so one made after a frame's long work counts
+        // from the frame after it: REE long_frame "begun after it")
+        let now = if legacy { now + self.legacy_lookahead.max(self.frame_spent().min(self.frame_dt)) } else { now };
         let at = now + delay.max(minimum);
         self.next_id += 1;
         let id = self.next_id;
@@ -1096,14 +1114,14 @@ impl Sched {
             }
         } else {
             let wall_now = rustudio_core::sim_clock::now();
-            // (the legacy queue's clock runs a frame ahead, as `now` does)
-            let ahead = if which == Due::Legacy { self.legacy_lookahead } else { 0.0 };
+            // (the wall clock's elapsed time as it is: the frame ahead is
+            // the game clock's, `now`)
             let mut due_ids = Vec::new();
             for (&id, t) in &self.timer_map {
                 if t.scheduled_step < step
                     && wanted(t)
                     && (t.at <= now + 1e-9
-                        || wall_now.saturating_duration_since(t.wall).as_secs_f64() + ahead >= t.at - t.started)
+                        || wall_now.saturating_duration_since(t.wall).as_secs_f64() >= t.at - t.started)
                 {
                     due_ids.push(id);
                 }
@@ -8780,6 +8798,12 @@ pub fn take_game_clock_spent(hz: f32) -> f32 {
     (n / hz as f64) as f32
 }
 
+/// RUSTUDIO_GAME_CLOCK: the script time spent so far (`take_game_clock_spent`
+/// starts it again).
+fn game_clock_spent() -> f64 {
+    *GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn process_start() -> Instant {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     *START.get_or_init(Instant::now)
@@ -14592,6 +14616,10 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
         if let Ok(mut s) = sched(lua) {
             s.step += 1;
+            s.frame_dt = dt;
+            if rustudio_core::sim_clock::on() {
+                s.frame_spent0 = game_clock_spent();
+            }
         }
     }
 
