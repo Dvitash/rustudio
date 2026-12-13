@@ -901,7 +901,6 @@ pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
 }
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
-    replenish_camera(lua)?;
     // Admit newly parented parts into QueryCache on tree changes so they enter
     // GetLargestCutoffDistance on the next frame without updating the spatial
     // grid for CFrame-only frames when no spatial query is running.
@@ -962,7 +961,12 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     Ok(())
 }
 
-fn replenish_camera(lua: &Lua) -> mlua::Result<()> {
+/// The simulation step's camera: with none current in the Workspace, its
+/// first Camera child becomes current (every other Camera child of the
+/// Workspace parented to nil, as a script's write does), else a new one is
+/// made. Runs after the PostSimulation handlers (runtime step_timers; REE
+/// camera_current "nil beside two Workspace cameras").
+pub(crate) fn replenish_camera(lua: &Lua) -> mlua::Result<()> {
     let (ws, cam, made, replaced) = {
         let mut w = world(lua)?;
         let d = w.dm();
@@ -983,6 +987,19 @@ fn replenish_camera(lua: &Lua) -> mlua::Result<()> {
         fire_parent_signals(lua, cam, Ref::none(), ws, vec![cam])?;
     }
     notify_prop_in(lua, ws, "CurrentCamera");
+    if !made {
+        let others: Vec<Ref> = {
+            let w = world(lua)?;
+            let d = w.d();
+            d.dom
+                .get_by_ref(ws)
+                .map(|i| i.children().iter().copied().filter(|&c| c != cam && d.class_of(c).as_deref() == Some("Camera")).collect())
+                .unwrap_or_default()
+        };
+        for c in others {
+            crate::runtime::set_parent(lua, c, Ref::none())?;
+        }
+    }
     Ok(())
 }
 #[cfg(test)]

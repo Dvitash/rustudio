@@ -15133,6 +15133,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             let _s = rustudio_core::bench::scope("rt_dispatch1");
             self.dispatch();
         }
+        // The simulation step's camera, after the PostSimulation handlers ran
+        // (REE camera_current: CurrentCamera written nil reads nil in them).
+        if let Err(e) = domains::world::camera::replenish_camera(lua) {
+            report(lua, &e);
+        }
         let _st = rustudio_core::bench::scope("rt_timers");
         self.resume_due_timers(now, realtime, fixed_step, which);
         actor_scheduler::timers(lua, dt);
