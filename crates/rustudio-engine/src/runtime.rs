@@ -11426,7 +11426,9 @@ local function require_path(path, ctx)
         local lower_alias = alias and alias:lower() or ""
         if lower_alias == "self" then node = ctx
         elseif lower_alias == "game" then node = game
-        elseif lower_alias == "rbx" and rest ~= "" then
+        -- (a separator after @rbx names a library, an empty one too: REE
+        -- require_aliases "@rbx/" error Unsupported rbx library '')
+        elseif lower_alias == "rbx" and #path > 4 then
             local first = rest:match("^([^/\\]+)") or rest
             local pl = game:FindFirstChild("PlatformLibraries") or game:FindService("PlatformLibraries")
             local rbx = pl and pl:FindFirstChild("rbx")
@@ -13862,7 +13864,7 @@ fn alias_config_env(lua: &Lua) -> mlua::Result<Table> {
         "getfenv", "getmetatable", "ipairs", "math", "newproxy", "next", "pairs",
         "pcall", "rawequal", "rawget", "rawlen", "rawset", "select", "setfenv",
         "setmetatable", "string", "table", "tonumber", "tostring", "type",
-        "unpack", "utf8", "vector", "xpcall",
+        "unpack", "vector", "xpcall",
     ];
     let g = lua.globals();
     let env = lua.create_table()?;
@@ -13872,6 +13874,9 @@ fn alias_config_env(lua: &Lua) -> mlua::Result<Table> {
     for (lib, names) in [
         ("os", &["clock", "date", "difftime", "time"][..]),
         ("debug", &["info", "traceback"][..]),
+        // (Luau's own utf8, without Roblox's additions: REE
+        // require_alias_configs "utf8 keys ... char,charpattern,codepoint,codes,len,offset")
+        ("utf8", &["char", "charpattern", "codepoint", "codes", "len", "offset"][..]),
     ] {
         let kept = lua.create_table()?;
         if let Value::Table(full) = g.raw_get::<Value>(lib)? {
@@ -13909,7 +13914,9 @@ fn eval_alias_config(lua: &Lua, source: &str) -> Option<std::rc::Rc<std::collect
         let chunk = lua
             .load(&bytecode[..])
             .set_mode(mlua::chunk::ChunkMode::Binary)
-            .set_name("config")
+            // (REE require_alias_configs "chunk name ... \"config\"", "a global
+            // write ... \"falseconfig:1: attempt to modify a readonly table\"")
+            .set_name("=config")
             .set_environment(env)
             .into_function()
             .ok()?;
@@ -13956,7 +13963,9 @@ fn alias_walk(lua: &Lua, start: Ref, rel: &str, full_path: &str) -> Result<Ref, 
         let w = world(lua).map_err(|_| fail("could not get parent of requiring context".into()))?;
         let p = w.d().dom.get_by_ref(node).map(|i| i.parent()).unwrap_or(Ref::none());
         if p.is_none() {
-            return Err(fail("could not get parent of component \"..\"".into()));
+            // (REE require_aliases "@GameUp/A" with GameUp = "../x" on a
+            // config in game: "could not get parent of requiring context")
+            return Err(fail("could not get parent of requiring context".into()));
         }
         node = p;
         r
@@ -13965,6 +13974,11 @@ fn alias_walk(lua: &Lua, start: Ref, rel: &str, full_path: &str) -> Result<Ref, 
     };
     let w = world(lua).map_err(|_| fail("could not get requiring context".into()))?;
     let d = w.d();
+    // (a path whose very first step leaves the root names the requiring
+    // context: REE require_alias_values "@game/..": "could not get parent of
+    // requiring context", "@game/ReplicatedStorage/../..": "could not get
+    // parent of component \"..\"")
+    let mut first = std::ptr::eq(rest, rel);
     for comp in rest.split('/') {
         if comp.is_empty() || comp == "." {
             continue;
@@ -13972,9 +13986,14 @@ fn alias_walk(lua: &Lua, start: Ref, rel: &str, full_path: &str) -> Result<Ref, 
         if comp == ".." {
             let p = d.dom.get_by_ref(node).map(|i| i.parent()).unwrap_or(Ref::none());
             if p.is_none() {
-                return Err(fail("could not get parent of component \"..\"".into()));
+                return Err(fail(if first {
+                    "could not get parent of requiring context".into()
+                } else {
+                    "could not get parent of component \"..\"".into()
+                }));
             }
             node = p;
+            first = false;
         } else {
             // As the direct path's FindFirstChild: no hidden core service for game scripts.
             let hide_core = d.dom.root_ref() == node && security::hides_core_services(lua);
@@ -13989,6 +14008,7 @@ fn alias_walk(lua: &Lua, start: Ref, rel: &str, full_path: &str) -> Result<Ref, 
                 return Err(fail(format!("could not resolve child component \"{comp}\"")));
             };
             node = c;
+            first = false;
         }
     }
     Ok(node)
