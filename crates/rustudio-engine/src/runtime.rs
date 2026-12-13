@@ -11076,6 +11076,9 @@ fn call_method_routed(
                     }
                 }
             }
+            // (what scripts wrote to stub properties goes with the copy: REE
+            // particle_detail_warp "clone WarpContent ... rbxassetid://7")
+            stubs::copy_written(lua, this, r)?;
             // Omit non-copyable objects and non-archivable subtrees:
             // prune them BEFORE recording stitch keys so indices stay 1:1.
             {

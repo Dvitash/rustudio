@@ -172,6 +172,34 @@ fn slot(r: Ref) -> String {
     format!("{r:?}")
 }
 
+/// A clone keeps the stub property values scripts wrote to the instances it
+/// copies (`from`'s tree onto `to`'s, the same shape); callbacks stay behind.
+pub fn copy_written(lua: &Lua, from: Ref, to: Ref) -> mlua::Result<()> {
+    let st = store(lua)?;
+    if st.is_empty() {
+        return Ok(());
+    }
+    let pairs: Vec<(Ref, Ref)> = {
+        let w = world(lua)?;
+        let d = w.d();
+        let copies = d.dom.descendants_of(to).map(|i| i.referent());
+        let pairs = d.dom.descendants_of(from).map(|i| i.referent()).zip(copies);
+        std::iter::once((from, to)).chain(pairs).collect()
+    };
+    for (o, c) in pairs {
+        let Some(t) = st.get::<Option<Table>>(slot(o))? else { continue };
+        let copy = lua.create_table()?;
+        for kv in t.pairs::<Value, Value>() {
+            let (k, v) = kv?;
+            if !matches!(v, Value::Function(_)) {
+                copy.set(k, v)?;
+            }
+        }
+        st.set(slot(c), copy)?;
+    }
+    Ok(())
+}
+
 /// The typed empty value of a stub (its generated Luau expression).
 fn value(lua: &Lua, r: Ref, s: &Stub) -> mlua::Result<Value> {
     match s.default {
@@ -347,14 +375,26 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
     else {
         return Ok(false);
     };
+    // (a value of the wrong DataType is refused, writable or not; a bool
+    // takes the value's truth: REE particle_detail_warp "write AlphaErosion
+    // number error ... NumberSequence expected, got number", "write
+    // DetailEnabled number ok boolean true")
+    if let Some(e) = crate::runtime::datatype_mismatch(class, s.member, key, value) {
+        return Err(e);
+    }
     if s.read_only {
-        if let Some(e) = crate::runtime::datatype_mismatch(class, s.member, key, value) {
-            return Err(e);
-        }
         return Err(rt_err(format!(
             "Unable to assign property {key}. Property is read only"
         )));
     }
+    let is_bool = s.kind == Kind::Property && matches!(s.default, "false" | "true");
+    let cast;
+    let value = if is_bool && !matches!(value, Value::Boolean(_)) {
+        cast = Value::Boolean(!value.is_nil());
+        &cast
+    } else {
+        value
+    };
     crate::lua_bridge::gap(lua, "stub-write", s.class, s.member);
     let st = store(lua)?;
     let t: Table = match st.get::<Option<Table>>(slot(r))? {
