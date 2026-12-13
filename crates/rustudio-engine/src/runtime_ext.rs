@@ -6918,33 +6918,81 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
         }
         (cpos, if sc > 0.0 { sc } else { 1.0 }, (is_grid, is_list))
     };
+    let place = |w: &mut World, node: Ref| -> [f32; 4] {
+        let mut b = abs_now(w, node);
+        if hb.rot != 0.0 {
+            // (in the parent's terms: before its rotation, REE
+            // tools/parity/expected/server/gui_detached.txt "rotated
+            // frame | 5 1 @ 341 6 | detached 5 1 @ 4 6")
+            let hc = [hb.pos[0] + hb.size[0] * 0.5, hb.pos[1] + hb.size[1] * 0.5];
+            let (dx, dy) = (b.pos[0] + b.size[0] * 0.5 - hc[0], b.pos[1] + b.size[1] * 0.5 - hc[1]);
+            let (sn, cs) = (-(hb.rot as f64)).to_radians().sin_cos();
+            let (sn, cs) = (sn as f32, cs as f32);
+            b.pos = [hc[0] + cs * dx - sn * dy - b.size[0] * 0.5, hc[1] + sn * dx + cs * dy - b.size[1] * 0.5];
+        }
+        let (ax, ay) = if holder_grid.0 {
+            (0.5, 0.5)
+        } else if holder_grid.1 {
+            (0.0, 0.0)
+        } else {
+            let a = crate::gui::anchor_point(w.d(), node);
+            (a[0], a[1])
+        };
+        let (scroll_x, scroll_y) = {
+            let d = w.d();
+            if d.class_of(holder).as_deref() == Some("ScrollingFrame") {
+                match d.prop(holder, "CanvasPosition") {
+                    Some(Variant::Vector2(p)) => (p.x, p.y),
+                    _ => (0.0, 0.0),
+                }
+            } else {
+                (0.0, 0.0)
+            }
+        };
+        let rel_x = (b.pos[0] + scroll_x + ax * b.size[0] - cpos[0]) / parent_scale;
+        let rel_y = (b.pos[1] + scroll_y + ay * b.size[1] - cpos[1]) / parent_scale;
+        [rel_x, rel_y, ax, ay]
+    };
+    // A layout isn't run again before the frame: an item leaving after
+    // another this frame keeps the cell or row it had (REE
+    // tools/parity/expected/server/gui_detached.txt "grid, detached 10 10 @
+    // 25 15 | 10 10 @ 90 15"), so the first to leave notes them all.
+    let laid_out = holder_grid.0 || holder_grid.1;
+    let stamp = w.time.to_bits();
+    if laid_out && w.layout_left.0 != stamp {
+        w.layout_left = (stamp, Default::default());
+    }
     let mut pending = vec![r];
     while let Some(node) = pending.pop() {
         let cls = w.d().class_of(node);
         if cls.as_deref().is_some_and(|c| doc::is_a(c, "GuiObject")) {
-            let b = abs_now(w, node);
-            let (ax, ay) = if holder_grid.0 {
-                (0.5, 0.5)
-            } else if holder_grid.1 {
-                (0.0, 0.0)
-            } else {
-                let a = crate::gui::anchor_point(w.d(), node);
-                (a[0], a[1])
-            };
-            let (scroll_x, scroll_y) = {
-                let d = w.d();
-                if d.class_of(holder).as_deref() == Some("ScrollingFrame") {
-                    match d.prop(holder, "CanvasPosition") {
-                        Some(Variant::Vector2(p)) => (p.x, p.y),
-                        _ => (0.0, 0.0),
+            let kept = if laid_out {
+                if !w.layout_left.1.contains_key(&node) {
+                    let items: Vec<Ref> = {
+                        let d = w.d();
+                        d.dom.get_by_ref(holder).map_or_else(Vec::new, |i| {
+                            i.children()
+                                .iter()
+                                .copied()
+                                .filter(|&k| d.class_of(k).as_deref().is_some_and(|c| doc::is_a(c, "GuiObject")))
+                                .collect()
+                        })
+                    };
+                    for k in items {
+                        if !w.layout_left.1.contains_key(&k) {
+                            let p = place(w, k);
+                            w.layout_left.1.insert(k, p);
+                        }
                     }
-                } else {
-                    (0.0, 0.0)
                 }
+                match w.layout_left.1.remove(&node) {
+                    Some(p) => p,
+                    None => place(w, node),
+                }
+            } else {
+                place(w, node)
             };
-            let rel_x = (b.pos[0] + scroll_x + ax * b.size[0] - cpos[0]) / parent_scale;
-            let rel_y = (b.pos[1] + scroll_y + ay * b.size[1] - cpos[1]) / parent_scale;
-            w.kept_gui_pos.insert(node, [rel_x, rel_y, ax, ay]);
+            w.kept_gui_pos.insert(node, kept);
         } else if cls.as_deref() == Some("Folder") {
             if let Some(kids) = w.d().dom.get_by_ref(node).map(|i| i.children().to_vec()) {
                 pending.extend(kids);
@@ -7291,7 +7339,11 @@ fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox
             (cx, cy)
         } else {
             let (pcx, pcy) = (cur.pos[0] + cur.size[0] * 0.5, cur.pos[1] + cur.size[1] * 0.5);
-            let (sn, cs) = cur.rot.to_radians().sin_cos();
+            // (double-precision trig: a quarter turn is exact, REE
+            // tools/parity/expected/server/gui_detached.txt "rotated frame |
+            // 5 1 @ 341 6")
+            let (sn, cs) = (cur.rot as f64).to_radians().sin_cos();
+            let (sn, cs) = (sn as f32, cs as f32);
             let (dx, dy) = (cx - pcx, cy - pcy);
             (pcx + cs * dx - sn * dy, pcy + sn * dx + cs * dy)
         };

@@ -383,6 +383,11 @@ side {
     /// Last laid-out placement `[rel_x, rel_y, anchor_x, anchor_y]` of a GuiObject detached
     /// from a `LayerCollector` tree (Studio 0.747 `gui_detached` parity).
     pub kept_gui_pos: rustc_hash::FxHashMap<Ref, [f32; 4]>,
+    /// The game time (bits) and the placements, as `kept_gui_pos`, of a
+    /// UIGridLayout / UIListLayout's items when the first of them left the
+    /// GUI then: the layout isn't run again before the frame
+    /// (`ext::record_detached_gui_placements`).
+    pub layout_left: (u64, rustc_hash::FxHashMap<Ref, [f32; 4]>),
     /// Tools whose `Equipped`/`Unequipped` was already fired synchronously in `set_parent_opts`.
     pub equipped_fired: rustc_hash::FxHashSet<Ref>,
     pub unequipped_fired: rustc_hash::FxHashSet<Ref>,
@@ -1985,6 +1990,7 @@ impl World {
             realtime: false,
             display_command_as_4: false,
             kept_gui_pos: Default::default(),
+            layout_left: Default::default(),
             equipped_fired: Default::default(),
             unequipped_fired: Default::default(),
             drop_deferred: false,

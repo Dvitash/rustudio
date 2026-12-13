@@ -1415,6 +1415,21 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         if old_parent == new_parent {
                             return true;
                         }
+                        // (leaving a LayerCollector's tree: the slow path keeps
+                        // its last placement, record_detached_gui_placements)
+                        let under_lc = |mut cur: Ref| {
+                            for _ in 0..64 {
+                                let Some(i) = d.dom.get_by_ref(cur) else { break };
+                                if doc::is_a(&i.class, "LayerCollector") {
+                                    return true;
+                                }
+                                cur = i.parent();
+                            }
+                            false
+                        };
+                        if old_parent.is_some() && under_lc(old_parent) && !(new_parent.is_some() && under_lc(new_parent)) {
+                            return false;
+                        }
                         if new_parent.is_some() {
                             let Some(pinst) = d.dom.get_by_ref(new_parent) else { return false };
                             if w.destroyed.contains(&new_parent)
