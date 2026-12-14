@@ -2610,6 +2610,14 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 }
             };
             if !stepped {
+                // (a track Stop(0) cut still lets go in a world, its rig
+                // with no joint to pose: REE animation_stepping "workspace
+                // no joints after stop false"; "outside ... after stop true")
+                let cut = tracks(lua).all.get(&r).is_some_and(|s| s.cut && s.active);
+                if cut && world(lua).is_ok_and(|w| under_world_root(w.d(), owner)) {
+                    step_track(lua, r, dt)?;
+                    continue;
+                }
                 // (its clip still comes while the Animator is in the
                 // DataModel: REE animation_stepping "replicated storage
                 // length 4.30000019 moved false")
