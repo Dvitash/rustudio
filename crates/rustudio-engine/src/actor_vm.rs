@@ -566,7 +566,7 @@ fn serial(rt: &Runtime, action: Serial) -> mlua::Result<()> {
         }
         Serial::Timers(dt) => rt.step_actor_timers(dt),
         Serial::Stop(ids, retired) => {
-            stop_script_callbacks(lua, &ids.into_iter().collect(), retired);
+            stop_script_callbacks(lua, &ids.into_iter().collect(), retired, false);
         }
     }
     native_drain(lua);

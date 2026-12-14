@@ -136,7 +136,7 @@ impl Scheduler {
                 self.run(lua, i, Serial::Stop(ids.clone(), retired));
             }
             if source.is_some() {
-                stop_script_callbacks(lua, &ids.into_iter().collect(), retired);
+                stop_script_callbacks(lua, &ids.into_iter().collect(), retired, false);
             }
         }
         for event in events {

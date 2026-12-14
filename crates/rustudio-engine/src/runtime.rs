@@ -1415,6 +1415,42 @@ const DYN_SIG_MARK: char = '\u{1}';
 /// The queued-event name a script's start goes by (`World::queue_start`).
 const START_HOOK: &str = "\0start";
 
+/// The queued-event name a disabled script's connections go by
+/// (`stop_script`, `Signals::dead`).
+const REAP_HOOK: &str = "\0reap";
+
+/// Disconnects a stopped script's dead connections (`Signals::dead`).
+fn reap_dead_of(lua: &Lua, script: Ref) {
+    let emptied: Vec<Ref> = {
+        let Ok(mut s) = signals(lua) else { return };
+        if s.dead.is_empty() {
+            return;
+        }
+        let keys: Vec<_> = s.script_connections.get(&script).map_or_else(Vec::new, |k| k.keys().copied().collect());
+        keys.into_iter().filter(|key| s.purge_dead(key)).map(|key| key.0).collect()
+    };
+    for r in emptied {
+        prune_listener(lua, r);
+    }
+}
+
+/// Disconnects every dead connection left (the end of a frame's Heartbeat).
+fn reap_all_dead(lua: &Lua) {
+    let emptied: Vec<Ref> = {
+        let Ok(mut s) = signals(lua) else { return };
+        if s.dead.is_empty() {
+            return;
+        }
+        let keys: Vec<_> = s.conns.keys().copied().collect();
+        let emptied = keys.into_iter().filter(|key| s.purge_dead(key)).map(|key| key.0).collect();
+        s.dead.clear();
+        emptied
+    };
+    for r in emptied {
+        prune_listener(lua, r);
+    }
+}
+
 /// The slot names (`DYN_SIG_MARK` and a number, interned) the signal
 /// tables key `is_dyn_sig_name` signals by. A slot goes back to the free
 /// list once no connection or waiter is on it and no signal object holds it
@@ -1570,8 +1606,26 @@ struct Signals {
     /// Active and queued handlers by their callback's script.
     /// Destroy can stop a script without inspecting other scripts' callbacks.
     script_connections: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), usize>>,
+    /// Connections of a script that stopped, not yet disconnected: they read
+    /// Connected and run no more. Studio drops them lazily: a Disabled
+    /// script's at the next resumption point (REAP_HOOK), a destroyed or
+    /// moved one's as their event next delivers, and every one left by the
+    /// end of the frame's Heartbeat (REE script_stops "Destroy, deferred:
+    /// hb true, be false", "next frame: hb false, be false").
+    dead: rustc_hash::FxHashSet<u64>,
 }
 impl Signals {
+    /// Drops `key`'s dead connections (`dead`); whether its list emptied.
+    fn purge_dead(&mut self, key: &(Ref, rbx_dom_weak::Ustr)) -> bool {
+        if self.dead.is_empty() {
+            return false;
+        }
+        let dead = std::mem::take(&mut self.dead);
+        let emptied = self.remove_connections(key, false, |c| dead.contains(&c.id));
+        self.dead = dead;
+        emptied
+    }
+
     fn note_name(&mut self, r: Ref, name: rbx_dom_weak::Ustr) {
         let names = self.conn_names.entry(r).or_default();
         if !names.contains(&name) {
@@ -6567,7 +6621,7 @@ fn set_parent_opts(
     }
     if !stopped.is_empty() {
         signal_timing::flush_immediate(lua);
-        stop_code_of(lua, &stopped);
+        stop_code_of(lua, &stopped, true);
     }
     Ok(())
 }
@@ -8835,7 +8889,13 @@ fn stop_script(lua: &Lua, r: Ref) {
             w.actor_stops.push((owner, vec![r], false));
         }
     }
-    stop_script_callbacks(lua, &HashSet::from([r]), false);
+    // (its connections go at the next resumption point: REE script_stops
+    // "Enabled false, right after: hb true, be true", "deferred: hb false")
+    stop_script_callbacks(lua, &HashSet::from([r]), false, true);
+    if let Ok(mut w) = world(lua) {
+        let (seq, depth) = (w.conn_seq, w.defer_depth);
+        w.events.push((r, ustr(REAP_HOOK), Vec::new(), seq, depth));
+    }
 }
 
 /// Whether a suspended thread is owned by or has any Lua frame matching `pred`
@@ -8903,8 +8963,10 @@ fn thread_runs_any_state(lua: &Lua, thread: *mut mlua::ffi::lua_State, set: &Has
 
 /// Ends every thread and connection running code of `set`'s scripts,
 /// wherever it yields (an unloaded plugin: Studio stops all of its code,
-/// including threads parked inside its ModuleScripts).
-fn stop_code_of(lua: &Lua, set: &HashSet<Ref>) {
+/// including threads parked inside its ModuleScripts). `lazy`: a destroyed
+/// or moved script's connections stay Connected until they next deliver
+/// (`Signals::dead`); a plugin's go at once.
+fn stop_code_of(lua: &Lua, set: &HashSet<Ref>, lazy: bool) {
     if set.is_empty() {
         return;
     }
@@ -8918,10 +8980,10 @@ fn stop_code_of(lua: &Lua, set: &HashSet<Ref>) {
             w.started.remove(r);
         }
     }
-    stop_script_callbacks(lua, set, true);
+    stop_script_callbacks(lua, set, true, lazy);
 }
 
-fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
+fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool, lazy: bool) {
     let (mut waiters, mut changed) = {
         let Ok(mut s) = signals(lua) else { return };
         let keys: rustc_hash::FxHashSet<_> = set.iter()
@@ -8931,7 +8993,15 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
         let mut changed = Vec::new();
         for key in keys {
             let remove = |c: &Conn| c.owner.is_some_and(|r| set.contains(&r));
-            if s.remove_connections(&key, false, remove) {
+            if lazy {
+                let ids: Vec<u64> = s.conns.get(&key).map_or_else(Vec::new, |l| {
+                    l.iter().filter(|c| remove(c)).map(|c| c.id).collect()
+                });
+                if !ids.is_empty() {
+                    s.dead.extend(ids);
+                    s.disconnect_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else if s.remove_connections(&key, false, remove) {
                 changed.push(key.0);
             }
             if include_retired && !s.retired.is_empty() {
@@ -10388,7 +10458,7 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     // A running Script destroyed with its model also loses its connections
     // on surviving objects, such as RunService, and its scheduled threads.
     // A ModuleScript may be shared by other live scripts.
-    stop_code_of(lua, &stopped_scripts);
+    stop_code_of(lua, &stopped_scripts, true);
     Ok(())
 }
 
@@ -16865,6 +16935,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 for (r, name, args, seq, depth) in events.by_ref().take(count) {
                     if name.as_str() == START_HOOK {
                         self.start_queued(r);
+                    } else if name.as_str() == REAP_HOOK {
+                        reap_dead_of(lua, r);
                     } else if name.as_str() == "\0col" {
                         signal_timing::deliver_collection(lua, &args, depth);
                     } else if name.as_str().starts_with('\0') {
@@ -17038,6 +17110,10 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 self.start_queued(er);
                 continue;
             }
+            if ename.as_str() == REAP_HOOK {
+                reap_dead_of(&self.lua, er);
+                continue;
+            }
             if ename.as_str().starts_with('\0') {
                 domains::anim::run_hook(&self.lua, ename.as_str(), &eargs);
                 continue;
@@ -17045,6 +17121,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             signal_timing::deliver_deferred(&self.lua, er, ename, eargs, seq, depth);
         }
         self.dispatch();
+        // (a stopped script's connections left by the frame's Heartbeat go:
+        // REE script_stops "next frame: hb false, be false")
+        if name == "Heartbeat" {
+            reap_all_dead(&self.lua);
+        }
         if outermost {
             end_budget(&self.lua);
         }
@@ -19209,7 +19290,7 @@ impl Runtime {
     /// Ends every thread and connection running code of these scripts
     /// (ModuleScripts too), wherever on its stack (the plugin host's unload).
     pub fn stop_code_of(&self, scripts: &HashSet<Ref>) {
-        stop_code_of(&self.lua, scripts);
+        stop_code_of(&self.lua, scripts, false);
     }
 
     /// Reports an error to Output as a script error is (the plugin host).
@@ -22278,6 +22359,10 @@ mod legacy_tests {
             assert(_G.npc_connection.Connected)
             assert(count > 0)
             {action}
+            -- (connected until the next frame, as in Studio: REE script_stops
+            -- "Destroy ... deferred: hb true", "next frame: hb false")
+            assert(_G.npc_connection.Connected)
+            task.wait()
             assert(not _G.npc_connection.Connected)
             local before = count
             task.wait(1.25)

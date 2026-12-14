@@ -727,6 +727,11 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
     let in_actor = super::in_actor_vm(lua);
     let plan = match unsafe {
         lua.with_fast_slot_mut::<SLOT_SIGNALS, Signals, _>(|s| {
+            // (a stopped script's connections go as their event delivers:
+            // runtime.rs Signals::dead)
+            if !s.dead.is_empty() {
+                s.purge_dead(key);
+            }
             let has_waiters = !s.waiters.is_empty() && s.waiters.get(key).is_some_and(|w| !w.is_empty());
             let has_retired = !s.retired.is_empty()
                 && s.retired.get(key)
@@ -799,7 +804,8 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                         let live = s
                             .conns
                             .get(key)
-                            .is_some_and(|l| l.binary_search_by_key(&c.id, |x| x.id).is_ok());
+                            .is_some_and(|l| l.binary_search_by_key(&c.id, |x| x.id).is_ok())
+                            && !s.dead.contains(&c.id);
                         if live && c.once {
                             removed |= s.remove_conn_by_id(key, c.id);
                         }
@@ -886,7 +892,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                     } else {
                         s.conns.get(key).map(|v| &**v)
                     };
-                    let live = list.is_some_and(|l| l.iter().any(|c| c.id == id));
+                    let live = list.is_some_and(|l| l.iter().any(|c| c.id == id)) && !s.dead.contains(&id);
                     if live && once {
                         removed |= s.remove_connections(key, retired, |c| c.id == id);
                     }
