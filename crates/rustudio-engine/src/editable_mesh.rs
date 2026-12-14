@@ -2161,12 +2161,20 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             // (its faces in GetVertexFaces' order, the latest corner first:
             // REE editable_mesh_quads "quad-lists ... v1=f{5:2,5:1}...
             // a{1:4,1:2,1:5,1:3}")
+            // Each corner gives its incoming then its outgoing edge's other
+            // end; an edge whose twin (the same edge the other way round) was
+            // given already is skipped, one the same way round is not (REE
+            // editable_mesh_vertex_batch "vertex-singles ... v1 ...
+            // a{1:4,1:3,1:2}; v2 ... a{1:5,1:3,1:1,1:3}").
             let mut out: Vec<u64> = Vec::new();
+            let mut given: Vec<(u64, u64)> = Vec::new();
             for (fid, k) in m.vertex_corners_latest(v) {
                 let Some(f) = m.faces.get(fid) else { continue };
                 let n = f.v.len();
-                for x in [f.v[(k + n - 1) % n], f.v[(k + 1) % n]] {
-                    if x != v && !out.contains(&x) {
+                let (p, q) = (f.v[(k + n - 1) % n], f.v[(k + 1) % n]);
+                for (x, edge) in [(p, (p, v)), (q, (v, q))] {
+                    if x != v && !given.contains(&(edge.1, edge.0)) {
+                        given.push(edge);
                         out.push(x);
                     }
                 }
