@@ -5031,7 +5031,13 @@ impl Game {
     /// player's `Humanoid.MoveDirection` saw zero while it walked. Only a
     /// value the client's copy changed to is sent (one replicated to it is
     /// the server's own, and is skipped), and none comes back to it.
-    fn replicate_owner_props(&mut self) {
+    /// `before_step`: the call before the characters step, which takes the
+    /// client's PreAnimation changes. A value its copy has then that the
+    /// server already has came from the server at the client's receive
+    /// point (after its render step) and is left for the step's end: taken
+    /// as the client's own, the client's next Move undid a server's
+    /// Humanoid:Move on a character the server owns every other frame.
+    fn replicate_owner_props(&mut self, before_step: bool) {
         let Some(s) = self.play.as_ref() else { return };
         let Some(cd) = s.other_doc.as_ref() else { return };
         let mut keys: Vec<(Ref, &'static str)> = Vec::new();
@@ -5059,11 +5065,14 @@ impl Game {
         let mut sends = Vec::new();
         let mut seen = HashMap::with_capacity(now.len());
         for (k, v) in now {
-            let moved = s.owner_sent.get(&k).is_some_and(|last| *last != v);
-            if moved && self.doc.prop(k.0, k.1).unwrap_or_else(|| owner_prop_default(k.1)) != v {
+            let last = s.owner_sent.get(&k);
+            let moved = last.is_some_and(|last| *last != v);
+            let send = moved && self.doc.prop(k.0, k.1).unwrap_or_else(|| owner_prop_default(k.1)) != v;
+            if send {
                 sends.push((k, v.clone()));
             }
-            seen.insert(k, v);
+            let kept = last.filter(|_| before_step && !send).cloned();
+            seen.insert(k, kept.unwrap_or(v));
         }
         if let Some(s) = self.play.as_mut() {
             s.owner_sent = seen;
@@ -7956,7 +7965,7 @@ impl Game {
                 // Replicate client MoveDirection / Jump / Sit changes made in
                 // PreAnimation before stepping a server-owned character.
                 if !self.server_authority() {
-                    self.replicate_owner_props();
+                    self.replicate_owner_props(true);
                 }
                 if self.play_has_character()
                     && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
@@ -9493,7 +9502,7 @@ impl Game {
         if let Some((seat, cseat)) = vehicle_seat {
             self.replicate_vehicle_seat(seat, cseat);
         }
-        self.replicate_owner_props();
+        self.replicate_owner_props(false);
         self.fire_server_gui_buttons(server_buttons);
         let req = rustudio_core::bench::scope("p6c_requests");
         self.game_requests(Side::Client);
