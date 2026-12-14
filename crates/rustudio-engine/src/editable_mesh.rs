@@ -2158,16 +2158,16 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "GetAdjacentVertices" => {
             let v = m.check(id1, K_VERTEX)?;
+            // (its faces in GetVertexFaces' order, the latest corner first:
+            // REE editable_mesh_quads "quad-lists ... v1=f{5:2,5:1}...
+            // a{1:4,1:2,1:5,1:3}")
             let mut out: Vec<u64> = Vec::new();
-            for (_, f) in m.faces.iter() {
+            for (fid, k) in m.vertex_corners_latest(v) {
+                let Some(f) = m.faces.get(fid) else { continue };
                 let n = f.v.len();
-                for k in 0..n {
-                    if f.v[k] == v {
-                        for x in [f.v[(k + n - 1) % n], f.v[(k + 1) % n]] {
-                            if x != v && !out.contains(&x) {
-                                out.push(x);
-                            }
-                        }
+                for x in [f.v[(k + n - 1) % n], f.v[(k + 1) % n]] {
+                    if x != v && !out.contains(&x) {
+                        out.push(x);
                     }
                 }
             }
