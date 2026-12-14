@@ -1340,7 +1340,11 @@ pub fn mesh_part_source(c: &Content) -> Option<mlua::Result<(String, Vec3)>> {
         return Some(Err(rt_err("CreateMeshPartAsync: the EditableMesh has no faces")));
     }
     register_live(r, &id, lo, hi);
-    Some(Ok((id, (hi - lo).max(Vec3::splat(0.001)))))
+    // (MeshSize spans every vertex too, as GetSize does: REE
+    // editable_mesh_quads "quad-part ok V3(2 2 2) V3(2 2 2)" for a quad
+    // under a loose vertex at (2, 2, 2))
+    let size = extent.unwrap_or(hi - lo);
+    Some(Ok((id, size.max(Vec3::splat(0.001)))))
 }
 
 /// MeshParts made from an EditableMesh (CreateMeshPartAsync): part →
