@@ -11608,15 +11608,16 @@ function wait(t)
     return elapsed, time()
 end
 
-local function fmt(...)
+local print_tostring, warn_tostring = __rs_print_tostring, __rs_warn_tostring
+local function fmt(tostr, ...)
     local n = select("#", ...)
     local parts = table.create(n)
-    for i = 1, n do parts[i] = tostring((select(i, ...))) end
+    for i = 1, n do parts[i] = tostr((select(i, ...))) end
     return table.concat(parts, " ")
 end
 function print(...)
     local src, line = debug.info(2, "sl")
-    rs_output("print", fmt(...), src, line)
+    rs_output("print", fmt(print_tostring, ...), src, line)
 end
 function warn(...)
     local src, line = debug.info(2, "sl")
@@ -13870,6 +13871,21 @@ impl Runtime {
             }
         })?;
         lua.globals().set("__rs_resolve_alias", rs_resolve_alias)?;
+        // print and warn convert their arguments through a C function
+        // carrying their own name, so a __tostring sees them one level up
+        // (REE engine_functions "levels print @ 390 __tostring / [C] -1 print").
+        unsafe extern "C-unwind" fn named_tostring(l: *mut mlua::ffi::lua_State) -> std::ffi::c_int {
+            unsafe { mlua::ffi::luaL_tolstring_(l, 1, std::ptr::null_mut()) };
+            1
+        }
+        for (global, name) in [("__rs_print_tostring", c"print"), ("__rs_warn_tostring", c"warn")] {
+            let f = unsafe {
+                lua.exec_raw::<Function>((), |l| {
+                    mlua::ffi::lua_pushcclosurek(l, named_tostring, name.as_ptr(), 0, None);
+                })?
+            };
+            lua.globals().set(global, f)?;
+        }
         let (inst_index, inst_newindex, wrap): (Function, Function, Function) =
             lua.load(PRELUDE).set_name("=rustudio.prelude").call((
                 rs_wait,
