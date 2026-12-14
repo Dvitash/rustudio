@@ -15444,6 +15444,15 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 || (Some("(main chunk)".into()), None),
                 || resume(lua, &th, vec![]),
             ),
+            // A script that does not compile: its message alone, no stack
+            // and no ScriptContext.Error (REE script_starts "log
+            // MessageError <path>.E3T3:2: Expected identifier ...").
+            Err(e @ mlua::Error::SyntaxError { .. }) => {
+                let msg = describe_error(&e);
+                if let Ok(mut w) = world(lua) {
+                    w.output.push((Level::Error, msg));
+                }
+            }
             Err(e) => report(lua, &e),
         }
     }
