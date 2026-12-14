@@ -10027,12 +10027,28 @@ pub(crate) fn cast_bytes_param(lua: &Lua, value: &Value, arg_idx: usize, warn_no
                 frames.push(format!("    Script '{clean}', Line {line}"));
             }
         }
-        if !frames.is_empty() {
-            msg.push_str("\n    Stack Begin\n");
-            msg.push_str(&frames.join("\n"));
-            msg.push_str("\n    Stack End");
+        let mut w = world(lua)?;
+        if w.mode == RunMode::Edit {
+            // (an edit session logs the trace as MessageInfo lines of their
+            // own: REE logservice_edit "argument-warning ... out(MessageInfo:
+            // Stack Begin),out(MessageInfo:Script '<probe>', Line @210)")
+            w.output.push((rustudio_core::log::Level::Warn, msg));
+            if !frames.is_empty() {
+                let mark = crate::runtime::STACK_MARK;
+                w.output.push((rustudio_core::log::Level::Info, format!("{mark}Stack Begin")));
+                for f in &frames {
+                    w.output.push((rustudio_core::log::Level::Info, format!("{mark}{}", f.trim_start())));
+                }
+                w.output.push((rustudio_core::log::Level::Info, format!("{mark}Stack End")));
+            }
+        } else {
+            if !frames.is_empty() {
+                msg.push_str("\n    Stack Begin\n");
+                msg.push_str(&frames.join("\n"));
+                msg.push_str("\n    Stack End");
+            }
+            w.output.push((rustudio_core::log::Level::Warn, msg));
         }
-        world(lua)?.output.push((rustudio_core::log::Level::Warn, msg));
     }
     Ok(match value {
         Value::Boolean(b) => b.to_string().into_bytes(),

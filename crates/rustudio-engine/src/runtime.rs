@@ -9346,6 +9346,21 @@ pub(crate) fn warn_string_param(lua: &Lua, value: &Value, arg_idx: usize) {
     let ty = crate::cmeta::lua_typeof(lua, value);
     let header = format!("argument #{arg_idx} expects a string, but {ty} was passed");
     let frames = capture_script_stack_lines(lua);
+    let Ok(mut w) = world(lua) else { return };
+    // (an edit session logs the trace as MessageInfo lines of their own:
+    // REE logservice_edit "argument-warning ... out(MessageInfo:Stack Begin)")
+    if w.mode == RunMode::Edit {
+        w.output.push((Level::Warn, header));
+        if !frames.is_empty() {
+            let mark = STACK_MARK;
+            w.output.push((Level::Info, format!("{mark}Stack Begin")));
+            for f in &frames {
+                w.output.push((Level::Info, format!("{mark}{f}")));
+            }
+            w.output.push((Level::Info, format!("{mark}Stack End")));
+        }
+        return;
+    }
     let full = if frames.is_empty() {
         header
     } else {
@@ -9361,9 +9376,7 @@ pub(crate) fn warn_string_param(lua: &Lua, value: &Value, arg_idx: usize) {
         out.push_str("    Stack End");
         out
     };
-    if let Ok(mut w) = world(lua) {
-        w.output.push((Level::Warn, full));
-    }
+    w.output.push((Level::Warn, full));
 }
 
 /// Reflected string parameter coercion (Studio 0.747):
@@ -11730,7 +11743,7 @@ local function noop() end
 local function connect(self, fn, once, parallel)
     gate(self, "connect")
     if type(fn) ~= "function" then
-        rs_output("error", "Attempt to connect failed: Passed value is not a function")
+        rs_output("error_stack", "Attempt to connect failed: Passed value is not a function", debug.traceback())
         local c = rs_connect(self.__inst, self.__name, noop, once, true)
         c:Disconnect()
         return c
@@ -13880,6 +13893,29 @@ impl Runtime {
                         }
                     }
                     report_frames(lua, &mlua::Error::RuntimeError(msg), frames);
+                    return Ok(());
+                }
+                // An engine error a script's call made: Studio's edit session
+                // follows it with the script's stack as MessageInfo lines; a
+                // play session logs the error alone (REE logservice_edit
+                // "engine-message ... out(MessageInfo:Script '<probe>', Line
+                // @205)", logservice "engine-message ... out(MessageError:...)").
+                if kind == "error_stack" {
+                    let mut w = world(lua)?;
+                    let edit = w.mode == RunMode::Edit;
+                    w.output.push((Level::Error, msg));
+                    if edit {
+                        let mark = STACK_MARK;
+                        w.output.push((Level::Info, format!("{mark}Stack Begin")));
+                        for (path, ln, func) in src.unwrap_or_default().lines().filter_map(parse_frame) {
+                            let text = match func {
+                                Some(f) => format!("Script '{path}', Line {ln} - function {f}"),
+                                None => format!("Script '{path}', Line {ln}"),
+                            };
+                            w.output.push((Level::Info, format!("{mark}{text}  —  {path}:{ln}")));
+                        }
+                        w.output.push((Level::Info, format!("{mark}Stack End")));
+                    }
                     return Ok(());
                 }
                 if kind == "warn_stack" {
