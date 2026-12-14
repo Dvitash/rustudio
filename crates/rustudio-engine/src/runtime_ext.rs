@@ -9445,9 +9445,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         return Ok(true);
     }
     if key == "CollisionGroup" && doc::is_a(class, "BasePart") {
-        let mut s = match value {
-            Value::String(s) => s.to_str()?.to_string(),
-            Value::Number(_) | Value::Integer(_) => super::cast_text(lua, value)?,
+        let s: Vec<u8> = match value {
+            Value::String(s) => s.as_bytes().to_vec(),
+            Value::Number(_) | Value::Integer(_) => super::cast_text(lua, value)?.into_bytes(),
             other => {
                 return Err(rt_err(format!(
                     "Unable to assign property CollisionGroup. string expected, got {}",
@@ -9462,12 +9462,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         if s.is_empty() {
             return Ok(true);
         }
-        crate::runtime::domains::world::groups::cut_name(&mut s);
-        let same = matches!(world(lua)?.d().prop(r, "CollisionGroup"), Some(Variant::String(old)) if old == s);
-        if same {
+        let s = crate::runtime::domains::world::groups::name_value(&s);
+        if world(lua)?.d().prop(r, "CollisionGroup").as_ref() == Some(&s) {
             return Ok(true);
         }
-        store_prop(lua, r, "CollisionGroup", Variant::String(s))?;
+        store_prop(lua, r, "CollisionGroup", s)?;
         crate::runtime::domains::world::groups::name_written(lua, r)?;
         return Ok(true);
     }

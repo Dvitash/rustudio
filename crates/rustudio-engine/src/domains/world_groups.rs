@@ -273,6 +273,7 @@ fn used(d: &rustudio_core::doc::Document, world: Owner) -> Owner {
 fn id_in(lua: &Lua, registry: Owner, part: Ref) -> mlua::Result<i32> {
     let group = match world(lua)?.d().prop(part, "CollisionGroup") {
         Some(Variant::String(s)) => s.into_bytes(),
+        Some(Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(&b).to_vec(),
         _ => DEFAULT.as_bytes().to_vec(),
     };
     read_reg(lua, registry, |r| r.id(&group).map_or(-1, |id| id as i32))
@@ -430,15 +431,15 @@ pub fn use_workspace_changed(lua: &Lua, model: Ref) -> mlua::Result<()> {
     Ok(())
 }
 
-/// A group name a part holds: its first 100 bytes (REE collision_group_args
-/// "part-long-name ok 100"; a cut inside a character keeps its whole start).
-pub fn cut_name(s: &mut String) {
-    if s.len() > MAX_NAME_LEN {
-        let mut cut = MAX_NAME_LEN;
-        while cut > 0 && !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
+/// A group name a part holds: its first 100 bytes, a cut inside a UTF-8
+/// sequence too (REE collision_group_args "part-long-name ok 100",
+/// "part-unicode-cut ok 100"), kept byte for byte as a BinaryString when
+/// they are no UTF-8, as a string property keeps such text.
+pub fn name_value(bytes: &[u8]) -> Variant {
+    let b = &bytes[..bytes.len().min(MAX_NAME_LEN)];
+    match std::str::from_utf8(b) {
+        Ok(t) => Variant::String(t.to_owned()),
+        Err(_) => Variant::BinaryString(b.to_vec().into()),
     }
 }
 
@@ -877,13 +878,11 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             let Some(part) = part.filter(|_| is_part) else {
                 return Err(rt_err("Parameter 1 must be BasePart in SetPartCollisionGroup."));
             };
-            let mut s = String::from_utf8_lossy(&group).into_owned();
-            if !s.is_empty() {
-                cut_name(&mut s);
+            if !group.is_empty() {
                 {
                     let mut w = world(lua)?;
                     if let Some(inst) = w.dm().dom.get_by_ref_mut(part) {
-                        inst.properties.insert(ustr("CollisionGroup"), Variant::String(s));
+                        inst.properties.insert(ustr("CollisionGroup"), name_value(&group));
                     }
                     w.dm().mark_prop(part, ustr("CollisionGroup"));
                     w.record(RepOp::Prop(part, "CollisionGroup".into()));
