@@ -89,6 +89,15 @@ Off by default; only the value `1` enables it. Any other value no longer
 skips loading the settings file, as it did before.
 `RUSTUDIO_GUI_DEBUG=1` logs GUI clicks and remote calls to Output;
 `RUSTUDIO_NO_GUI=1` hides every GUI (to tell GUI from 3D in a picture).
+`RUSTUDIO_TEXT_SUBPIXEL` sets how GUI text advances from glyph to glyph.
+Unset or `off`, the default, gives whole-pixel text: each glyph's exact
+advance is rounded to a whole device pixel on its own. `on` (or `true`,
+`1`) gives quarter-pixel text: one pen runs through the whole text and only
+its position is rounded, so "11111" in Montserrat Bold at 18 px is 31 px
+where whole pixels give 30. Whole pixels are the default because the Roblox
+client captures rustudio is checked against were taken that way: RUR's
+text and layout datasets and REE's text probes (text_fit is 232 of 238 lines
+with whole pixels, 120 with the pen). The value is read once at startup.
 `RUSTUDIO_HEADLESS_HZ=144` paces a headless run (and a `--bench` with it,
 which is otherwise unpaced) at that display rate instead of 60 Hz, to see
 how Play behaves on a faster monitor.
