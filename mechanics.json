@@ -2,6 +2,12 @@
  "version": 1,
  "values": [
   {"group":"networking","name":"Player transport ping sample interval","value":0.5,"unit":"s","source":"Studio 0.750"},
+  {"group":"characters","name":"Spawn point with no SpawnLocation (height)","value":100,"unit":"studs","source":"Studio 0.747 (REE server.luau Place, loopback/character_r15)"},
+  {"group":"characters","name":"Spawned character's lift above its spawn point","value":0.01,"unit":"studs","source":"Studio 0.747 (REE server.luau Place)"},
+  {"group":"characters","name":"Default R15 body's root above its lowest point at a spawn","value":3.0000112056732178,"unit":"studs","source":"Studio 0.747 (REE server.luau R15_HEIGHT)"},
+  {"group":"characters","name":"Join wait for an avatar's appearance with no web","value":128,"unit":"frames","source":"Studio 0.747 offline (REE loopback/character_appearance_offline)"},
+  {"group":"characters","name":"LoadCharacter wait for an avatar's appearance with no web","value":121,"unit":"frames","source":"Studio 0.747 offline (REE loopback/character_load)"},
+  {"group":"characters","name":"Avatar web request failure time with no web","value":2,"unit":"s","source":"Studio 0.747 offline (REE server.luau AppearanceWait)"},
   {"group":"scripting","name":"os.date convertible time range (nil outside)","value":[-43200,32535215999],"unit":"s","source":"REE tools/parity/expected/buffer_vector_time.txt and datetime.txt, Studio 0.747"},
   {"group":"streaming","name":"Workspace streaming radius bounds","value":[64,2097088],"unit":"studs","source":"Studio 0.750, target at least minimum"},
   {"group":"streaming","name":"Absolute limit for occupied focus coordinates","value":1000000,"unit":"studs","source":"Studio 0.750 replication focus tracking"},

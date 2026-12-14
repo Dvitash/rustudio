@@ -433,6 +433,22 @@ side {
     /// (anim.rs `left_workspace`): a server's NPC simulation takes them up
     /// anew as they come back.
     pub hums_left: Vec<Ref>,
+    /// Players whose next replicated Character change a server script's
+    /// write made (`RepOp::Event` "CharacterWrite"): the client fires
+    /// CharacterRemoving and CharacterAdded with it (players_chat.rs
+    /// character_write).
+    pub character_writes: HashSet<Ref>,
+    /// Players a script took out of Players this frame, for the session to
+    /// fail the InvokeClient calls waiting on them (players_chat.rs
+    /// player_leaving).
+    pub players_left: Vec<Ref>,
+    /// Players that left: their Parent is locked (REE loopback/player_leaving
+    /// "The Parent property of <name> is locked, current parent: NULL").
+    pub left_players: HashSet<Ref>,
+    /// The player whose leave is moving it out of Players now: its
+    /// Players.DescendantRemoving went first, and PlayerRemoving goes before
+    /// its ChildRemoved (players_chat.rs player_leaving).
+    pub leaving_player: Ref,
     /// Tools new to this linked client that arrived in a character with the
     /// server's replication, and the model: `Runtime::settle_tool_arrivals`.
     pub unsettled_tools: Vec<(Ref, Ref)>,
@@ -2249,6 +2265,10 @@ impl World {
             own_grip_of: HashMap::new(),
             client_tool_move: false,
             hums_left: Vec::new(),
+            character_writes: HashSet::new(),
+            players_left: Vec::new(),
+            left_players: HashSet::new(),
+            leaving_player: Ref::none(),
             unsettled_tools: Vec::new(),
             unequipped_fired: Default::default(),
             drop_deferred: false,
@@ -6070,6 +6090,12 @@ fn is_service_root(d: &Document, parent: Ref) -> bool {
     parent.is_some()
         && (parent == d.dom.root_ref() || d.class_of(parent).is_some_and(|c| c.as_str() == "GlobalSettings"))
 }
+thread_local! {
+    /// A session's own Parent write or Destroy (Runtime::apply_parent,
+    /// apply_destroy): a player it takes out of Players has left already.
+    static ENGINE_MOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn set_parent(lua: &Lua, r: Ref, new_parent: Ref) -> mlua::Result<()> {
     set_parent_opts(lua, r, new_parent, true, true, domains::world::part::EnterPose::Full, false)
 }
@@ -6085,6 +6111,15 @@ fn set_parent_opts(
     pose: domains::world::part::EnterPose,
     destroy_detach: bool,
 ) -> mlua::Result<()> {
+    // A script taking a player out of Players on a server: the player's
+    // leave, then the move, then its Parent locks (REE services/players.rs).
+    if !ENGINE_MOVE.with(|f| f.get()) && domains::players_chat::player_leaving(lua, r, new_parent)? {
+        let was = ENGINE_MOVE.with(|f| f.replace(true));
+        let moved = set_parent_opts(lua, r, new_parent, replicate, stop_scripts, pose, destroy_detach);
+        ENGINE_MOVE.with(|f| f.set(was));
+        moved?;
+        return domains::players_chat::player_left(lua, r);
+    }
     let (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds, tool_equip, tool_unequip) = {
         let mut w = world(lua)?;
         let old = w
@@ -6145,6 +6180,7 @@ fn set_parent_opts(
             }
         };
         let inst_locked = w.destroyed.contains(&r)
+            || w.left_players.contains(&r)
             || r == root
             || (old == root && is_service && INSTANCE_LOCKED_SERVICES.contains(&class_str))
             || matches!(class_str, "PlayerMouse" | "GetTextBoundsParams");
@@ -7098,8 +7134,12 @@ fn fire_parent_signals_slice_ex(
     let mut fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
     let mut add_fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
     let busy = !old_listen.is_empty() || !new_listen.is_empty() || !tag_map.is_empty();
+    let leaving = r.is_some() && world(lua)?.leaving_player == r;
     for &d in if busy { nodes } else { &[] } {
         for a in &old_listen {
+            if leaving && d == r && *a == old {
+                continue;
+            }
             fires.push((*a, "DescendantRemoving".into(), value_of(d)?));
         }
         for a in &new_listen {
@@ -7187,6 +7227,7 @@ fn fire_parent_signals_slice_ex(
     }
     let cas_out = if old.is_some() { cas_tool_event(lua, r, old)? } else { None };
     let cas_in = if new_parent.is_some() { cas_tool_event(lua, r, new_parent)? } else { None };
+    let removing_player = if leaving { Some(value_of(r)?) } else { None };
     let mut w = world(lua)?;
     // A rule's owner changes at reparent time. Waiting for a class-watch
     // callback would put this signal a full round behind the Parent write.
@@ -7217,6 +7258,9 @@ fn fire_parent_signals_slice_ex(
         }
         if let Some((cas, tool)) = cas_out {
             w.fire(cas, "LocalToolUnequipped", vec![tool]);
+        }
+        if let Some(p) = removing_player {
+            w.fire(old, "PlayerRemoving", vec![p]);
         }
         w.fire(old, "ChildRemoved", vec![me.clone()]);
     }
@@ -10204,7 +10248,7 @@ fn script_moved_part(lua: &Lua, r: Ref) -> mlua::Result<()> {
 /// a parent before its children, then the connections go. An immediate
 /// ancestry handler can inspect the intermediate tree. Otherwise the
 /// descendants are detached in bulk, with fires made only for listeners.
-fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
+pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     if security::is_sandboxed(lua) {
         security::sandbox_check_destroy(lua, r)?;
     }
@@ -19163,6 +19207,37 @@ impl Runtime {
             ("Character", Variant::Ref(c)) if c.is_some() => Some(*c),
             _ => None,
         };
+        // (a server script's write: CharacterRemoving with the old one the
+        // client holds, CharacterAdded with the new one, then Changed; REE
+        // loopback/character_write "client: M1 to M2: M1 AncestryChanged nil,
+        // CharacterRemoving M1, CharacterAdded M2, Character M2")
+        let written = (name == "Character")
+            .then(|| {
+                let mut w = world(&self.lua).ok()?;
+                if !w.character_writes.remove(&r) {
+                    return None;
+                }
+                let old = match w.d().prop(r, "Character") {
+                    Some(Variant::Ref(c)) if c.is_some() => Some(c),
+                    _ => None,
+                };
+                let new = match &v {
+                    Variant::Ref(c) if c.is_some() => Some(*c),
+                    _ => None,
+                };
+                (old != new).then_some((old, new))
+            })
+            .flatten();
+        if let Some((old, new)) = written {
+            for (signal, c) in [("CharacterRemoving", old), ("CharacterAdded", new)] {
+                if let Some(c) = c {
+                    let a = self.inst(c);
+                    if let Ok(mut w) = world(&self.lua) {
+                        w.fire(r, signal, vec![a]);
+                    }
+                }
+            }
+        }
         // Workspace's groups from the server become the session's table
         // (Roblox: `WorldRoot::deprecatedSetCollisionGroupDataCallback`
         // decodes them into the client's CollisionGroups).
@@ -19275,6 +19350,11 @@ impl Runtime {
     pub fn apply_sound_event(&self, r: Ref, name: &'static str) {
         let lua = &self.lua;
         let Ok(mut w) = world(lua) else { return };
+        if name == "CharacterWrite" {
+            w.character_writes.insert(r);
+            w.record(RepOp::Event(r, name));
+            return;
+        }
         let sid = match w.d().prop(r, "SoundId") {
             Some(Variant::ContentId(c)) => c.as_str().to_string(),
             Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
@@ -19289,9 +19369,11 @@ impl Runtime {
 
     /// Replication: reparents as the server did (fires ChildAdded etc.).
     pub fn apply_parent(&self, r: Ref, parent: Ref) {
+        let was = ENGINE_MOVE.with(|f| f.replace(true));
         if let Err(e) = set_parent(&self.lua, r, parent) {
             report(&self.lua, &e);
         }
+        ENGINE_MOVE.with(|f| f.set(was));
     }
 
     pub(crate) fn apply_parent_replicated(&self, r: Ref, parent: Ref) {
@@ -19387,9 +19469,11 @@ impl Runtime {
     /// Parent locks, connections go), as Studio's client does on a
     /// DestroyInstance item.
     pub fn apply_destroy(&self, r: Ref) {
+        let was = ENGINE_MOVE.with(|f| f.replace(true));
         if let Err(e) = destroy_inst(&self.lua, r) {
             report(&self.lua, &e);
         }
+        ENGINE_MOVE.with(|f| f.set(was));
     }
 }
 

@@ -79,6 +79,10 @@ pub const SOURCE: &str = r#"
 local ctx=...;local module={methods={}}
 local function is_client()return game:GetService('RunService'):IsClient()end
 local function await(token)
+    -- (a web call yields whatever its answer: a thread that cannot yield
+    -- fails before it, REE server/teleport_calls "cannot yield ReserveServer
+    -- | thread is not yieldable")
+    if not coroutine.isyieldable() then error('thread is not yieldable',0)end
     while true do
         local done,body,err=ctx.poll(token)
         if done then return body,err end
@@ -250,12 +254,15 @@ local http={JSONDecode=function()return {ReservedServerAccessCode='access',Reser
 game={GetService=function(_,name)if name=='RunService'then return {IsClient=function()return client end}end;assert(name=='HttpService');return http end}
 task={wait=function()count+=1;ready=true end}
 local module=assert(loadstring(source))({reserve_begin=function(id)assert(id==7);ready=false;return 1 end,poll=function(token)assert(token==1);return ready,'{}',failure end})
+local ok,e=pcall(module.methods.ReserveServer,{},7);assert(not ok and e=='thread is not yieldable' and count==0)
+coroutine.wrap(function()
 for _,name in {'ReserveServer','ReserveServerAsync'}do
  local code,id=module.methods[name]({},7);assert(code=='access' and id=='private')
 end
 assert(count==2)
 failure='HTTP 429 (Too Many Requests)';local ok,e=pcall(module.methods.ReserveServerAsync,{},7);assert(not ok and e==failure)
 client=true;local before=count;local ok,e=pcall(module.methods.ReserveServerAsync,{},7);assert(not ok and e=='TeleportService:ReserveServer can only be called by the server.' and count==before)
+end)()
 "#).exec()
     }
     /// A client's legacy Teleport returns; then OnTeleport(Failed), the

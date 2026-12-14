@@ -1344,11 +1344,145 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
 }
 
+/// A server script's write of a Player's Character (REE services/players.rs
+/// set_character; loopback/character_write, character_respawn): the same
+/// value fires nothing; else CharacterRemoving with the old character, the
+/// old one taken out of its parent (destroyed a second on), then for a new
+/// one the player's new Backpack, CharacterAdded and, the character in the
+/// DataModel, the PlayerGui's reset; then Changed. The client hears
+/// CharacterRemoving and CharacterAdded as the change reaches it
+/// (`RepOp::Event` "CharacterWrite").
+fn character_write(lua: &Lua, player: Ref, value: &Value) -> mlua::Result<bool> {
+    let new = match value {
+        Value::Nil => Ref::none(),
+        v => match opt_inst(v) {
+            Some(m) if world(lua)?.d().class_of(m).is_some_and(|c| doc::is_a(&c, "Model")) => m,
+            // (the generic write's cast and its error)
+            _ => return Ok(false),
+        },
+    };
+    let (old, old_parent, in_dm) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let old = match d.prop(player, "Character") {
+            Some(Variant::Ref(c)) => c,
+            _ => Ref::none(),
+        };
+        let root = d.dom.root_ref();
+        (old, d.dom.get_by_ref(old).map_or_else(Ref::none, |i| i.parent()), new.is_some() && d.is_ancestor(root, new))
+    };
+    if old == new {
+        return Ok(true);
+    }
+    let call = |name: &str, args: MultiValue| -> mlua::Result<()> {
+        match lua.globals().get::<Function>(name) {
+            Ok(f) => f.call::<()>(args),
+            Err(_) => Ok(()),
+        }
+    };
+    if old.is_some() {
+        let arg = inst_value(lua, old)?;
+        world(lua)?.fire(player, "CharacterRemoving", vec![arg]);
+        if old_parent.is_some() {
+            crate::runtime::set_parent(lua, old, Ref::none())?;
+        }
+        call("__rs_character_retire", MultiValue::from_vec(vec![inst_value(lua, old)?]))?;
+    }
+    if new.is_some() {
+        call("__rs_respawn_backpack", MultiValue::from_vec(vec![inst_value(lua, player)?]))?;
+        let arg = inst_value(lua, new)?;
+        world(lua)?.fire(player, "CharacterAdded", vec![arg]);
+        if in_dm {
+            call("__rs_spawn_player_gui", MultiValue::from_vec(vec![inst_value(lua, player)?]))?;
+        }
+    }
+    world(lua)?.record(RepOp::Event(player, "CharacterWrite"));
+    store_prop(lua, player, "Character", Variant::Ref(new))?;
+    Ok(true)
+}
+
+/// A script on a server taking a Player out of Players (a Parent write or
+/// Destroy): the player's leave before the move. Players.DescendantRemoving
+/// of the player; when its Character is an instance, CharacterRemoving, the
+/// character out of its parent and Character nil, the character to go a
+/// second on; the PlayerGui destroyed. The move then fires the rest of the
+/// DescendantRemoving events, PlayerRemoving, then ChildRemoved
+/// (`fire_parent_signals`, `World::leaving_player`). False when `player` is
+/// not a player leaving (REE services/players.rs; loopback/player_leaving).
+pub fn player_leaving(lua: &Lua, player: Ref, new_parent: Ref) -> mlua::Result<bool> {
+    let (character, gui, players) = {
+        let w = world(lua)?;
+        if w.side != Side::Server || w.mode == RunMode::Edit || w.left_players.contains(&player) {
+            return Ok(false);
+        }
+        let d = w.d();
+        let Some(i) = d.dom.get_by_ref(player) else { return Ok(false) };
+        if i.class != "Player" {
+            return Ok(false);
+        }
+        let old = i.parent();
+        if old == new_parent || !d.class_of(old).is_some_and(|c| c == "Players") {
+            return Ok(false);
+        }
+        let character = match d.prop(player, "Character") {
+            Some(Variant::Ref(c)) if d.exists(c) => c,
+            _ => Ref::none(),
+        };
+        let gui = d.find_child(player, "PlayerGui").filter(|g| d.class_of(*g).is_some_and(|c| c == "PlayerGui"));
+        (character, gui, old)
+    };
+    let v = inst_value(lua, player)?;
+    world(lua)?.fire(players, "DescendantRemoving", vec![v]);
+    if character.is_some() {
+        let arg = inst_value(lua, character)?;
+        world(lua)?.fire(player, "CharacterRemoving", vec![arg]);
+        let parent = world(lua)?.d().dom.get_by_ref(character).map_or_else(Ref::none, |i| i.parent());
+        if parent.is_some() {
+            crate::runtime::set_parent(lua, character, Ref::none())?;
+        }
+        store_prop(lua, player, "Character", Variant::Ref(Ref::none()))?;
+        if let Ok(f) = lua.globals().get::<Function>("__rs_character_retire") {
+            f.call::<()>(inst_value(lua, character)?)?;
+        }
+    }
+    if let Some(gui) = gui {
+        // (its Destroying, then its removal's DescendantRemoving and
+        // ChildRemoved: REE "gui Destroying, player.DescendantRemoving gui,
+        // Players.DescendantRemoving gui, game.DescendantRemoving gui,
+        // player.ChildRemoved gui")
+        let subtree: Vec<Ref> = world(lua)?.d().dom.descendants_of(gui).map(|i| i.referent()).collect();
+        crate::runtime::destroy_inst(lua, gui)?;
+        crate::runtime::fire_descendant_removing(lua, player, &subtree)?;
+        let v = inst_value(lua, gui)?;
+        world(lua)?.fire(player, "ChildRemoved", vec![v]);
+    }
+    world(lua)?.leaving_player = player;
+    Ok(true)
+}
+
+/// After a leaving player's move: its Parent locked, the session told (its
+/// InvokeClient calls fail), the Player to be destroyed five seconds on.
+pub fn player_left(lua: &Lua, player: Ref) -> mlua::Result<()> {
+    {
+        let mut w = world(lua)?;
+        w.leaving_player = Ref::none();
+        w.left_players.insert(player);
+        w.players_left.push(player);
+    }
+    if let Ok(f) = lua.globals().get::<Function>("__rs_player_retire") {
+        f.call::<()>(inst_value(lua, player)?)?;
+    }
+    Ok(())
+}
+
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
     if loc::newindex(lua, r, class, key, value)? {
         return Ok(true);
     }
     match (class, key) {
+        ("Player", "Character") if world(lua)?.side == Side::Server && world(lua)?.mode != RunMode::Edit => {
+            character_write(lua, r, value)
+        }
         // Setting Player.Team [verified: matches Roblox]: the team
         // is only a way to set TeamColor and Neutral; the Team itself follows
         // from those (`relink_team`, run by their stores).
@@ -1656,6 +1790,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // (a load without the appearance has it loaded with no event:
+    // HasAppearanceLoaded true, REE services.luau HasAppearanceLoaded)
+    r.set(
+        "appearance_loaded",
+        lua.create_function(|lua, player: Value| {
+            let Some(p) = opt_inst(&player) else { return Ok(()) };
+            store_prop(lua, p, "InternalCharacterAppearanceLoaded", Variant::Bool(true))
+        })?,
+    )?;
     for (fn_name, core_only) in [("fire_game", false), ("fire_core", true)] {
         r.set(
             fn_name,
@@ -1680,6 +1823,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     r.set("side", lua.create_function(|lua, ()| side_name(lua))?)?;
+    // The web unreachable (RUSTUDIO_OFFLINE=1): how long a web read takes to
+    // fail and how many frames a LoadCharacter waits for the appearance (mech.rs).
+    r.set(
+        "no_web",
+        lua.create_function(|_, ()| {
+            use rustudio_core::mech;
+            let off = rustudio_core::assets::offline();
+            Ok((off.then_some(mech::NO_WEB_REQUEST_S), off.then_some(mech::NO_WEB_LOAD_APPEARANCE_FRAMES)))
+        })?,
+    )?;
     // The chat step's per-frame reads, natively (players_chat.luau
     // `source_of`, `server_sources`): every frame it looked through each
     // channel's children for each player (an Instance made for every child,

@@ -398,7 +398,18 @@ pub const PLAY_JOIN_DELAY_S: f64 = 0.077; // Play: server game time before the l
 pub const CHARACTER_STEP_HEIGHT: f32 = 1.1; // ledges the character walks up (estimated)
 pub const MAX_SLOPE_DEG: f32 = 89.0; // Humanoid.MaxSlopeAngle default
 pub const PLAYER_NAME: &str = "Player"; // offline Studio names the Play player "Player" (seen in an offline Studio)
-pub const NO_SPAWN_HEIGHT: f32 = 10.0; // capsule centre when there is no SpawnLocation (estimated)
+pub const NO_SPAWN_BASE_Y: f32 = 100.0; // with no SpawnLocation a character's spawn point is (0, 100, 0) (REE server.luau Place, measured 0.747: loopback/character_r15 "root at 0.000 103.010")
+pub const SPAWN_LIFT: f32 = 0.01; // a spawned character's lowest point is this far above its spawn point (REE server.luau Place, measured 0.747: character_spawn, character_placement)
+pub const R15_SPAWN_HEIGHT: f32 = 3.0000112056732178; // the default R15 body's root above its lowest point as a server places it (measured 0.747 at spawns of 0, 10, 50, 100, 500 and none: REE server.luau R15_HEIGHT); another model's from its parts' boxes
+// With the web unreachable (RUSTUDIO_OFFLINE=1), as a Roblox 0.747 server and
+// client measured with every web request sent to a closed port (REE
+// loopback/character_appearance_offline, character_join; server.luau
+// R.AppearanceWait): a load that takes the avatar's appearance waits for the
+// avatar request to fail, then the character comes as a blank R15
+// description in the classic colours.
+pub const NO_WEB_JOIN_APPEARANCE_FRAMES: u8 = 128; // a joining player's character: CharacterAdded this many frames after PlayerAdded (127 to 129 measured)
+pub const NO_WEB_LOAD_APPEARANCE_FRAMES: u32 = 121; // LoadCharacter / LoadCharacterAsync: CharacterAdded this many frames after the call (121 to 122 measured)
+pub const NO_WEB_REQUEST_S: f64 = 2.0; // a web read fails this long after it was made (GroupService:GetGroupInfoAsync, Players:GetHumanoidDescriptionFromUserIdAsync: 2.0 s measured)
 /// StarterPlayer property → the Player property each joining player gets (Roblox docs, StarterPlayer).
 pub const STARTER_PLAYER_TO_PLAYER: &[(&str, &str)] = &[
     ("CameraMaxZoomDistance", "CameraMaxZoomDistance"),

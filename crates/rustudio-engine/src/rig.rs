@@ -2551,17 +2551,19 @@ pub fn upgrade_spec(joint: &str) -> Option<UpgradeSpec> {
     Some(match joint {
         "LeftWrist" | "RightWrist" => s(30.0, -10.0, 10.0, 15.193_29),
         "LeftElbow" | "RightElbow" => s(20.0, 5.0, 120.0, 52.447_754),
+        // (the arm side's -0s as Roblox keeps them: REE loopback/character_r15
+        // "JointRotation Attachment CFrame=0 0 0 0 -1 -0 -1 0 -0 0 0 -1")
         "LeftShoulder" => UpgradeSpec {
             rotation: Some((
                 [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0],
-                [0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0],
+                [0.0, -1.0, -0.0, -1.0, 0.0, -0.0, 0.0, 0.0, -1.0],
             )),
             ..s(110.0, -85.0, 85.0, 44.990_4)
         },
         "RightShoulder" => UpgradeSpec {
             rotation: Some((
                 [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-                [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, -0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
             )),
             ..s(110.0, -85.0, 85.0, 44.990_4)
         },
@@ -2679,12 +2681,21 @@ pub fn upgrade_rig(dom: &mut rbx_dom_weak::WeakDom, model: Ref) -> usize {
             Some((i.referent(), i.name.clone(), part("Part0")?, part("Part1")?))
         })
         .collect();
+    let motors: Vec<(Ref, String, Ref, Ref, Ref, Ref)> = motors
+        .into_iter()
+        .filter_map(|(m, name, p0, p1)| {
+            let att = format!("{name}RigAttachment");
+            Some((m, name, p0, rig_attachment(dom, p0, &att)?, p1, rig_attachment(dom, p1, &att)?))
+        })
+        .collect();
+    // (the NoCollisionConstraints go in first, before each part's upgraded
+    // joint: REE loopback/character_r15 "LeftUpperArm.LeftHandNoCollision"
+    // then "LeftUpperArm.LeftShoulder AnimationConstraint")
+    if !motors.is_empty() {
+        add_r15_no_collisions(dom, model);
+    }
     let mut n = 0;
-    for (m, name, p0, p1) in motors {
-        let att = format!("{name}RigAttachment");
-        let (Some(a0), Some(a1)) = (rig_attachment(dom, p0, &att), rig_attachment(dom, p1, &att)) else {
-            continue;
-        };
+    for (m, name, p0, a0, p1, a1) in motors {
         let transform = dom
             .get_by_ref(m)
             .and_then(|i| i.properties.get(&ustr("Transform")).cloned());
@@ -2694,9 +2705,6 @@ pub fn upgrade_rig(dom: &mut rbx_dom_weak::WeakDom, model: Ref) -> usize {
         }
         dom.destroy(m);
         n += 1;
-    }
-    if n > 0 {
-        add_r15_no_collisions(dom, model);
     }
     n
 }

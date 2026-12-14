@@ -190,6 +190,47 @@ fn player_signal(rt: &Runtime, owner: Ref, signal: PlayerSignal, arg: Ref) {
     rt.fire(owner, signal.name(), vec![rt.inst(arg)]);
 }
 
+/// How far a model's HumanoidRootPart is above the lowest point of its
+/// parts' boxes, as the model stands.
+fn model_root_above_lowest(doc: &Document, model: Ref) -> Option<f32> {
+    let root = doc.find_named(model, "HumanoidRootPart")?;
+    let root_y = match doc.prop(root, "CFrame") {
+        Some(Variant::CFrame(c)) => c.position.y,
+        _ => return None,
+    };
+    let mut lowest = f32::INFINITY;
+    for i in doc.dom.descendants_of(model) {
+        if !doc::is_a(&i.class, "BasePart") {
+            continue;
+        }
+        let (Some(Variant::CFrame(c)), Some(Variant::Vector3(size))) = (doc.prop(i.referent(), "CFrame"), doc.prop(i.referent(), "Size")) else {
+            continue;
+        };
+        let m = c.orientation;
+        let half = (m.y.x.abs() * size.x + m.y.y.abs() * size.y + m.y.z.abs() * size.z) * 0.5;
+        lowest = lowest.min(c.position.y - half);
+    }
+    lowest.is_finite().then(|| root_y - lowest)
+}
+
+/// The capsule height whose root (`y + root_lift`, as the pose adds it)
+/// lands on `root_y` exactly in float32.
+fn body_y_for_root(root_y: f32, root_lift: f32) -> f32 {
+    let step = |y: f32, up: bool| {
+        let b = y.to_bits();
+        f32::from_bits(if (y >= 0.0) == up { b + 1 } else { b - 1 })
+    };
+    let mut y = root_y - root_lift;
+    for _ in 0..8 {
+        let r = y + root_lift;
+        if r == root_y {
+            break;
+        }
+        y = step(y, r < root_y);
+    }
+    y
+}
+
 /// A change of seat this frame: Humanoid.Seated(active, seat).
 #[derive(Clone)]
 struct SeatChange {
@@ -3050,8 +3091,10 @@ impl Game {
                 rustudio_core::load_trace::mark("play: client queries warmed");
                 self.setup_client_player(core_scripts);
                 if auto_loads {
+                    let player = self.play.as_ref().map_or_else(Ref::none, |s| s.player);
+                    let frames = if self.offline_appearance(player) { mech::NO_WEB_JOIN_APPEARANCE_FRAMES } else { 6 };
                     if let Some(s) = self.play.as_mut() {
-                        s.initial_spawn_frames = Some(6);
+                        s.initial_spawn_frames = Some(frames);
                         s.map.set_streaming_await_character(true);
                     }
                 }
@@ -4188,12 +4231,16 @@ impl Game {
                 }
             }
         }
+        // (StarterGear first: a spawn's new Backpack comes last, REE
+        // loopback/character_respawn "listed [StarterGear PlayerGui Backpack]")
+        self.doc.dom.insert(player, InstanceBuilder::new("StarterGear"));
         let gui = self.doc.dom.insert(
             player,
             InstanceBuilder::new("PlayerGui").with_name("PlayerGui"),
         );
-        self.doc.dom.insert(player, InstanceBuilder::new("StarterGear"));
-        let backpack = self.doc.dom.insert(
+        // (empty until the first spawn fills a new one: REE loopback/
+        // player_join "Backpack={}" before the character)
+        self.doc.dom.insert(
             player,
             InstanceBuilder::new("Backpack").with_name("Backpack"),
         );
@@ -4209,19 +4256,6 @@ impl Game {
         // PlayerGui starts empty: StarterGui is copied in when a character
         // spawns (reset_player_gui), as on Roblox.
         let _ = gui;
-        for (from, to) in [(self.doc.find_child(root, "StarterPack"), backpack)] {
-            let Some(from) = from else { continue };
-            for k in self
-                .doc
-                .dom
-                .get_by_ref(from)
-                .map(|i| i.children().to_vec())
-                .unwrap_or_default()
-            {
-                let c = self.doc.dom.clone_within(k);
-                self.doc.dom.transfer_within(c, to);
-            }
-        }
         // Teams: join the auto-assignable team with the fewest players.
         let team = self.doc.find_child(root, "Teams").and_then(|t| {
             let d = &self.doc;
@@ -4672,6 +4706,21 @@ impl Game {
     /// `dispatch` false: the change handlers wait for the clients' dispatch
     /// after their legacy queue (`receive_point`).
     fn replicate_with(&mut self, budgeted: bool, dispatch: bool) {
+        // (players a server script took out of Players: the InvokeClient
+        // calls waiting on them fail, REE loopback/player_leaving "Player
+        // <name> disconnected during remote call to ...")
+        let left: Vec<Ref> = self.server_world().map(|w| std::mem::take(&mut w.players_left)).unwrap_or_default();
+        if !left.is_empty() {
+            self.with_side(Side::Server, |rt, _, _| {
+                for &p in &left {
+                    let name = rustudio_engine::runtime::world(&rt.lua)
+                        .ok()
+                        .and_then(|w| w.d().dom.get_by_ref(p).map(|i| i.name.clone()))
+                        .unwrap_or_default();
+                    rt.fail_invokes_for_player(p, &format!("Player {name} disconnected during remote call"));
+                }
+            });
+        }
         let (mut ops, mut requests, trees) = match self.server_world() {
             Some(w) => (
                 std::mem::take(&mut w.rep),
@@ -5325,7 +5374,7 @@ impl Game {
                         .max(0.0);
                         let right = xf.rot * Vec3::X;
                         spawns.push((
-                            top + Vec3::Y * (mech::CHARACTER_HALF_HEIGHT + mech::CHARACTER_RADIUS + 0.5),
+                            top,
                             yaw,
                             duration,
                             right,
@@ -5351,7 +5400,7 @@ impl Game {
         } else {
             0.0
         };
-        (Vec3::new(x_off, mech::NO_SPAWN_HEIGHT, 0.0), 0.0, 0.0)
+        (Vec3::new(x_off, mech::NO_SPAWN_BASE_Y, 0.0), 0.0, 0.0)
     }
 
     /// The Humanoid's settings come from StarterPlayer (Character* properties).
@@ -5426,8 +5475,21 @@ impl Game {
             Some((sc, _)) => {
                 let m = self.doc.dom.clone_within(sc);
                 self.doc.dom.transfer_within(m, ws);
+                // (named after the player, not archivable, its Humanoid's
+                // DisplayName the player's: REE server.luau Load;
+                // loopback/character_load "StarterCharacter ... archivable
+                // false", "display Player")
                 if let Some(i) = self.doc.dom.get_by_ref_mut(m) {
                     i.name = name.clone();
+                    i.properties.insert(ustr("Archivable"), Variant::Bool(false));
+                }
+                let display = self.player_display_name();
+                if let Some(h) = self.doc.dom.get_by_ref(m).and_then(|i| {
+                    i.children().iter().copied().find(|c| self.doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
+                }) {
+                    if let Some(i) = self.doc.dom.get_by_ref_mut(h) {
+                        i.properties.insert(ustr("DisplayName"), Variant::String(display));
+                    }
                 }
                 // Animate finds the Animator with FindFirstChildOfClass.
                 if let Some(h) = self.doc.dom.descendants_of(m).find(|i| i.class == "Humanoid").map(|i| i.referent()) {
@@ -5453,6 +5515,12 @@ impl Game {
                 if let Some(inst) = self.doc.dom.get_by_ref_mut(m) {
                     inst.properties.insert(ustr("Archivable"), Variant::Bool(false));
                 }
+                // StarterPlayer.StarterHumanoid: a default rig's Humanoid
+                // takes its values (Health too), keeping the rig's RigType,
+                // HipHeight and children (REE server.luau Load;
+                // loopback/character_load "StarterHumanoid: Humanoid walk 25
+                // max 250").
+                self.use_starter_humanoid(m);
                 // What the body is made of, for a report of a character that
                 // can't be seen (the Studio files' meshes or the stand-in blocks).
                 let (parts, meshes) = self
@@ -5608,10 +5676,22 @@ impl Game {
         let rig = Rig::read(&self.doc, m);
         let rig_key = rig::joints_key(&self.doc, m);
 
-        let (start, start_yaw, spawn_ff_duration) = self.character_spawn_point();
+        let (base, start_yaw, spawn_ff_duration) = self.character_spawn_point();
         let root_lift =
             rig::root_height(&self.doc, m)
                 - (mech::CHARACTER_HALF_HEIGHT + mech::CHARACTER_RADIUS + mech::CHARACTER_HOVER);
+        // The root as high above the spawn point as it is above the model's
+        // lowest point, plus SPAWN_LIFT, in float32 steps: the default R15
+        // body's measured height, another model's from its parts' boxes (REE
+        // server.luau Place; loopback/character_r15 "root at 0.000 103.010",
+        // character_load "StarterCharacter ... root 101.01000213623047").
+        let above = if !custom_starter && rig_type == RigType::R15 {
+            mech::R15_SPAWN_HEIGHT
+        } else {
+            model_root_above_lowest(&self.doc, m).unwrap_or(root_lift + mech::CHARACTER_HALF_HEIGHT + mech::CHARACTER_RADIUS + mech::CHARACTER_HOVER)
+        };
+        let root_y = (base.y + mech::SPAWN_LIFT) + above;
+        let start = Vec3::new(base.x, body_y_for_root(root_y, root_lift), base.z);
         let ch = Character {
             model: m,
             accessories_seen: usize::MAX,
@@ -5678,14 +5758,13 @@ impl Game {
             p.respawn_at = None;
         }
 
-        // Apply the player's StarterGear on each spawn. The first spawn
-        // keeps the StarterPack copies that were made at player join.
+        // A new Backpack on each spawn (refill_backpack).
         let first = self.play.as_ref().is_some_and(|s| s.spawns == 0);
         if let Some(s) = self.play.as_mut() {
             s.initial_spawn_frames = None;
             s.spawns += 1;
         }
-        let tools = self.refill_backpack(player, first);
+        let tools = self.refill_backpack(player);
 
         // SpawnLocation.Duration > 0 grants a temporary ForceField child on the
         // character model, destroyed automatically when the timer expires.
@@ -6068,8 +6147,80 @@ impl Game {
     /// Rig type, colours and scales for the next character: the rig from
     /// [`Self::rig_choice`]; colours and (R15) scales from the signed-in
     /// avatar when it has been fetched, else the default body's.
+    /// Whether a load of `player`'s character with the web unreachable waits
+    /// for the avatar's appearance and comes as its stand-in: no
+    /// StarterCharacter, the player and StarterPlayer loading the appearance
+    /// (CanLoadCharacterAppearance, LoadCharacterAppearance), an R15 rig
+    /// (REE server.luau Load, R.AppearanceWait; loopback/character_appearance_offline).
+    fn offline_appearance(&self, player: Ref) -> bool {
+        rustudio_core::assets::offline() && self.rig_choice().0 == RigType::R15 && self.takes_appearance(player)
+    }
+
+    fn use_starter_humanoid(&mut self, m: Ref) {
+        let root = self.doc.dom.root_ref();
+        let Some(starter) = self
+            .doc
+            .find_child(root, "StarterPlayer")
+            .and_then(|sp| self.doc.find_child(sp, "StarterHumanoid"))
+            .filter(|h| self.doc.class_of(*h).is_some_and(|c| c == "Humanoid"))
+        else {
+            return;
+        };
+        let Some(kept) = self.doc.dom.get_by_ref(m).and_then(|i| {
+            i.children().iter().copied().find(|c| self.doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
+        }) else {
+            return;
+        };
+        let rig_type = self.doc.prop(kept, "RigType");
+        let hip = self.doc.prop(kept, "HipHeight");
+        let display = self.doc.prop(kept, "DisplayName");
+        let h = self.doc.dom.clone_within(starter);
+        self.doc.dom.transfer_within(h, m);
+        if let Some(i) = self.doc.dom.get_by_ref_mut(h) {
+            i.name = "Humanoid".into();
+            for (k, v) in [("RigType", rig_type), ("HipHeight", hip), ("DisplayName", display)] {
+                if let Some(v) = v {
+                    i.properties.insert(ustr(k), v);
+                }
+            }
+        }
+        let has_animator = self.doc.find_child(h, "Animator").is_some_and(|a| self.doc.class_of(a).is_some_and(|c| c == "Animator"));
+        if !has_animator {
+            self.doc.dom.insert(h, InstanceBuilder::new("Animator").with_name("Animator"));
+        }
+        let children: Vec<Ref> = self.doc.dom.get_by_ref(kept).map(|i| i.children().to_vec()).unwrap_or_default();
+        for c in children {
+            if self.doc.class_of(c).is_some_and(|k| k != "Animator") {
+                self.doc.dom.transfer_within(c, h);
+            }
+        }
+        self.doc.dom.destroy(kept);
+    }
+
+    /// Whether a load of `player`'s character takes the avatar's appearance:
+    /// no StarterCharacter, the player's CanLoadCharacterAppearance and
+    /// StarterPlayer's LoadCharacterAppearance on (REE server.luau Load).
+    fn takes_appearance(&self, player: Ref) -> bool {
+        if self.starter_character().is_some() {
+            return false;
+        }
+        let d = &self.doc;
+        let sp = d.find_child(d.dom.root_ref(), "StarterPlayer");
+        !matches!(d.prop(player, "CanLoadCharacterAppearance"), Some(Variant::Bool(false)))
+            && !sp.is_some_and(|sp| matches!(d.prop(sp, "LoadCharacterAppearance"), Some(Variant::Bool(false))))
+    }
+
     fn character_look(&self) -> (RigType, rig::BodyColors, rig::Scales) {
         let (rig, _) = self.rig_choice();
+        // (the web unreachable: a blank description's body in the classic
+        // colours, head and arms Bright yellow, torso Bright blue, legs Br.
+        // yellowish green; REE server.luau R.AppearanceOf)
+        let player = self.play.as_ref().map_or_else(Ref::none, |p| p.player);
+        if self.account.avatar().is_none() && player.is_some() && self.offline_appearance(player) {
+            let (yellow, blue, green) = ([245, 205, 48], [13, 105, 172], [164, 189, 71]);
+            let colors = rig::BodyColors { head: yellow, torso: blue, left_arm: yellow, right_arm: yellow, left_leg: green, right_leg: green };
+            return (rig, colors, rig::Scales::default());
+        }
         match self.account.avatar() {
             Some(a) => (
                 rig,
@@ -6488,55 +6639,50 @@ impl Game {
             });
         }
         self.spawn_character();
+        // (destroyed a second on, as a departed player's character, unless
+        // Workspace.PlayerCharacterDestroyBehavior is Disabled: REE
+        // services/players.rs; loopback/character_load "old: destroyed a
+        // second on")
         if let Some(old) = old {
             self.with_side(Side::Server, |rt, _, _| {
-                rt.apply_destroy(old);
+                rt.spawn_global("__rs_character_retire", vec![rt.inst(old)]);
                 rt.dispatch();
             });
         }
     }
 
-    /// Copies StarterGear on every spawn and refreshes the StarterPack
-    /// tools on later spawns. Returns the copies for client LocalScripts.
-    fn refill_backpack(&mut self, player: Ref, first: bool) -> Vec<Ref> {
-        let Some(bp) = self.doc.find_child(player, "Backpack") else {
-            return Vec::new();
-        };
-        if !first {
-            let old = self.doc.dom.get_by_ref(bp)
-                .map(|i| i.children().to_vec())
-                .unwrap_or_default();
-            self.with_side(Side::Server, |rt, _, _| {
-                for c in &old {
-                    rt.apply_destroy(*c);
-                }
-            });
+    /// A spawn's Backpack: the player's old one is destroyed (what a script
+    /// put in it with it) and a new one holding copies of StarterPack's
+    /// children, then of the player's StarterGear's, takes its place, the
+    /// copies in it already as it arrives (REE services/players.rs
+    /// respawn_backpack; loopback/character_respawn "old Backpack Destroying,
+    /// Player.ChildRemoved Backpack, ..., Player.ChildAdded Backpack",
+    /// character_load "same Backpack false"). Returns the copies.
+    fn refill_backpack(&mut self, player: Ref) -> Vec<Ref> {
+        let old = self.doc.dom.get_by_ref(player).and_then(|i| {
+            i.children().iter().copied().find(|&c| self.doc.class_of(c).is_some_and(|k| k == "Backpack"))
+        });
+        if let Some(old) = old {
+            self.with_side(Side::Server, |rt, _, _| rt.apply_destroy(old));
         }
-        let pack = (!first)
-            .then(|| self.doc.find_child(self.doc.dom.root_ref(), "StarterPack"))
-            .flatten();
+        let bp = self.doc.dom.insert(player, InstanceBuilder::new("Backpack").with_name("Backpack"));
+        let pack = self.doc.find_child(self.doc.dom.root_ref(), "StarterPack");
         let gear = self.doc.find_child(player, "StarterGear");
         let mut copies = Vec::new();
         for source in [pack, gear].into_iter().flatten() {
-            let children = self.doc.dom.get_by_ref(source)
-                .map(|i| i.children().to_vec())
-                .unwrap_or_default();
+            let children = self.doc.dom.get_by_ref(source).map(|i| i.children().to_vec()).unwrap_or_default();
             for child in children {
                 let copy = self.doc.dom.clone_within(child);
                 self.doc.dom.transfer_within(copy, bp);
-                self.doc.mark_tree(copy);
-                self.record(RepOp::Parent(copy));
                 copies.push(copy);
             }
         }
-        if copies.is_empty() {
-            return copies;
-        }
-        let scripts: Vec<Ref> = copies
-            .iter()
-            .flat_map(|c| self.server_scripts(Some(*c)))
-            .collect();
+        self.doc.mark_tree(bp);
+        self.record(RepOp::Parent(bp));
+        let subtree: Vec<Ref> = self.doc.dom.descendants_of(bp).map(|i| i.referent()).collect();
+        let scripts: Vec<Ref> = copies.iter().flat_map(|c| self.server_scripts(Some(*c))).collect();
         self.with_side(Side::Server, |rt, _, _| {
+            rt.notify_parent(bp, Ref::none(), player, subtree);
             for r in scripts {
                 rt.start_collected(r);
             }
@@ -10057,7 +10203,8 @@ mod client_start_order_tests {
             "#.to_string());
         game.doc.dom.insert(rs, client("Existing"));
         game.doc.dom.insert(storage, client("Dynamic"));
-        // The Backpack copy arrives during each join, including late joins.
+        // The Backpack copy arrives with each player's character, including
+        // a late joiner's (REE services/players.rs respawn_backpack).
         game.doc.dom.insert(pack, client("InBackpack"));
         game.doc.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", r#"
             local copy = game:GetService("ServerStorage").Dynamic:Clone()
@@ -10073,6 +10220,7 @@ mod client_start_order_tests {
             assert(not game:GetService("Players").LocalPlayer and not _G.starts)
         "#), None);
         game.finish_join_for_tests();
+        tick(&mut game, 10);
         let joined = r#"
             assert(not _G.early, _G.early)
             local rs = game:GetService("ReplicatedStorage")
@@ -10085,6 +10233,7 @@ mod client_start_order_tests {
         "#;
         assert_eq!(game.run_luau_client(0, joined), None);
         let late = game.add_play_client(&mut ()).unwrap();
+        tick(&mut game, 10);
         assert_eq!(game.run_luau_client(late, joined), None);
         assert_eq!(game.run_luau(Side::Server, r#"
             local copy = game:GetService("ServerStorage").Dynamic:Clone()

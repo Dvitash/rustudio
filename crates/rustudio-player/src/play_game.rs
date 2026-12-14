@@ -884,6 +884,22 @@ impl Game {
                 }
                 None
             });
+            // A player with no client of this session (a loopback run's
+            // joined one): it stays about a second, then leaves as any
+            // leaving player (REE services/players.rs kick, network_step;
+            // loopback/player_leaving "left about a second after the call").
+            if target_slot.is_none() {
+                if let Some(kr) = kicked_ref {
+                    self.with_side(Side::Server, |rt, _, _| {
+                        if let Ok(f) = rt.lua.globals().get::<mlua::Function>("__rs_kick_leave") {
+                            if let Err(e) = f.call::<()>(rt.inst(kr)) {
+                                rt.report_error(&e);
+                            }
+                        }
+                    });
+                }
+                return;
+            }
             let prev_slot = self.play.as_ref().map(|s| s.active_client).unwrap_or(0);
             if let Some(slot_idx) = target_slot {
                 self.swap_client(slot_idx);
