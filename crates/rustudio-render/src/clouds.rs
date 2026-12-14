@@ -236,15 +236,15 @@ fn decode_bc1(src: &[u8], w: u32, h: u32) -> Vec<u8> {
     out
 }
 
-/// A texture from Studio's content (`rbxasset://sky/…`), all its mips; a
-/// 1-texel stand-in when missing.
-fn content_texture(device: &wgpu::Device, queue: &wgpu::Queue, id: &str, three_d: bool) -> wgpu::TextureView {
-    let parsed = rustudio_core::assets::read_local_bytes(id, None)
-        .and_then(|b| read_dds(&b));
-    if parsed.is_none() {
-        eprintln!("[clouds] {id} missing: clouds will not draw right");
-    }
-    let (dds, rgba) = parsed.unwrap_or_else(|| (Dds { mips: vec![(1, 1, 1, vec![255; 4])] }, true));
+/// Uploads a parsed Studio cloud DDS texture (all its mips).
+fn upload_dds_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    id: &str,
+    three_d: bool,
+    dds: Dds,
+    rgba: bool,
+) -> wgpu::TextureView {
     let (w, h, d, _) = dds.mips[0];
     let format = if rgba { wgpu::TextureFormat::Rgba8Unorm } else { wgpu::TextureFormat::R8Unorm };
     let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -272,6 +272,35 @@ fn content_texture(device: &wgpu::Device, queue: &wgpu::Queue, id: &str, three_d
     })
 }
 
+/// Attempts to load a Studio cloud texture (`rbxasset://sky/…`) without
+/// allocating a fallback when the background content download hasn't finished yet.
+fn try_content_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    id: &str,
+    three_d: bool,
+) -> Option<wgpu::TextureView> {
+    let (dds, rgba) = rustudio_core::assets::read_local_bytes(id, None)
+        .and_then(|b| read_dds(&b))?;
+    Some(upload_dds_texture(device, queue, id, three_d, dds, rgba))
+}
+
+/// A texture from Studio's content (`rbxasset://sky/…`), all its mips; a
+/// 1-texel stand-in when missing (retried later once background content arrives).
+fn content_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    id: &str,
+    three_d: bool,
+) -> (wgpu::TextureView, bool) {
+    if let Some(view) = try_content_texture(device, queue, id, three_d) {
+        return (view, true);
+    }
+    log::info!(target: "rustudio::gpu", "[clouds] {id} not yet available; will retry once Studio content finishes loading");
+    let standin = Dds { mips: vec![(1, 1, 1, vec![255; 4])] };
+    (upload_dds_texture(device, queue, id, three_d, standin, true), false)
+}
+
 struct Sized {
     full: [u32; 2],
     quarter: [u32; 2],
@@ -287,6 +316,12 @@ pub struct CloudsGpu {
     adv: wgpu::TextureView,
     detail: wgpu::TextureView,
     noise: wgpu::TextureView,
+    dist_ok: bool,
+    adv_ok: bool,
+    detail_ok: bool,
+    noise_ok: bool,
+    last_tex_retry: Option<Instant>,
+    work_format: wgpu::TextureFormat,
     bsm: wgpu::TextureView,
     cover_tex: wgpu::Texture,
     cover_view: wgpu::TextureView,
@@ -382,11 +417,19 @@ impl CloudsGpu {
                 cache: crate::pipeline_cache::current(),
             })
         };
-        let f16 = wgpu::TextureFormat::Rgba16Float;
-        let bsm_pipe = pipe("clouds bsm", "fs_clouds_bsm", f16);
+        let work_format = if crate::gpu_caps::rgba16f_renderable_and_filterable() {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            log::info!(
+                target: "rustudio::gpu",
+                "[clouds] adapter lacks renderable+filterable Rgba16Float; using Rgba8Unorm cloud intermediates"
+            );
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let bsm_pipe = pipe("clouds bsm", "fs_clouds_bsm", work_format);
         let cover_pipe = pipe("clouds sun cover", "fs_clouds_cover", wgpu::TextureFormat::R8Unorm);
-        let wind_pipe = pipe("clouds wind", "fs_clouds_wind", f16);
-        let up_pipe = pipe("clouds upsample", "fs_clouds_up", f16);
+        let wind_pipe = pipe("clouds wind", "fs_clouds_wind", work_format);
+        let up_pipe = pipe("clouds upsample", "fs_clouds_up", work_format);
         let comp_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("clouds sky"),
             layout: Some(&pl),
@@ -426,10 +469,10 @@ impl CloudsGpu {
             })
         };
         let rt = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let bsm = target("clouds bsm", BSM_SIZE, BSM_SIZE, f16, 1, rt).create_view(&Default::default());
+        let bsm = target("clouds bsm", BSM_SIZE, BSM_SIZE, work_format, 1, rt).create_view(&Default::default());
         let cover_tex = target("clouds sun cover", 1, 1, wgpu::TextureFormat::R8Unorm, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
         let cover_view = cover_tex.create_view(&Default::default());
-        let dummy2d = target("clouds none", 1, 1, f16, 1, rt).create_view(&Default::default());
+        let dummy2d = target("clouds none", 1, 1, work_format, 1, rt).create_view(&Default::default());
         let sampler = |label: &str, w: wgpu::AddressMode, uv: wgpu::AddressMode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(label),
@@ -457,13 +500,24 @@ impl CloudsGpu {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let (dist, dist_ok) = content_texture(device, queue, "rbxasset://sky/clouds.dds", true);
+        let (adv, adv_ok) = content_texture(device, queue, "rbxasset://sky/cloudAdvection.dds", false);
+        let (detail, detail_ok) = content_texture(device, queue, "rbxasset://sky/cloudDetail3D.dds", true);
+        let (noise, noise_ok) = content_texture(device, queue, "rbxasset://sky/bn.dds", false);
+        let all_ok = dist_ok && adv_ok && detail_ok && noise_ok;
         Self {
             buf,
             layout,
-            dist: content_texture(device, queue, "rbxasset://sky/clouds.dds", true),
-            adv: content_texture(device, queue, "rbxasset://sky/cloudAdvection.dds", false),
-            detail: content_texture(device, queue, "rbxasset://sky/cloudDetail3D.dds", true),
-            noise: content_texture(device, queue, "rbxasset://sky/bn.dds", false),
+            dist,
+            adv,
+            detail,
+            noise,
+            dist_ok,
+            adv_ok,
+            detail_ok,
+            noise_ok,
+            last_tex_retry: (!all_ok).then(rustudio_core::sim_clock::now),
+            work_format,
             bsm,
             cover_tex,
             cover_view,
@@ -529,7 +583,7 @@ impl CloudsGpu {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba16Float,
+                    format: self.work_format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
@@ -571,6 +625,56 @@ impl CloudsGpu {
         COVER.store(shown.to_bits(), Ordering::Relaxed);
     }
 
+    /// Retries loading any Studio cloud DDS textures that were still
+    /// downloading in the background (mobile / Web first launch) when
+    /// `CloudsGpu::new` ran, rebuilding the Beer shadow map once they arrive.
+    fn retry_missing_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, now: Instant) {
+        if self.dist_ok && self.adv_ok && self.detail_ok && self.noise_ok {
+            return;
+        }
+        if self.last_tex_retry.is_some_and(|t| now.duration_since(t).as_secs_f32() < 1.0) {
+            return;
+        }
+        self.last_tex_retry = Some(now);
+        let mut loaded_any = false;
+        if !self.dist_ok {
+            if let Some(v) = try_content_texture(device, queue, "rbxasset://sky/clouds.dds", true) {
+                self.dist = v;
+                self.dist_ok = true;
+                loaded_any = true;
+            }
+        }
+        if !self.adv_ok {
+            if let Some(v) = try_content_texture(device, queue, "rbxasset://sky/cloudAdvection.dds", false) {
+                self.adv = v;
+                self.adv_ok = true;
+                loaded_any = true;
+            }
+        }
+        if !self.detail_ok {
+            if let Some(v) = try_content_texture(device, queue, "rbxasset://sky/cloudDetail3D.dds", true) {
+                self.detail = v;
+                self.detail_ok = true;
+                loaded_any = true;
+            }
+        }
+        if !self.noise_ok {
+            if let Some(v) = try_content_texture(device, queue, "rbxasset://sky/bn.dds", false) {
+                self.noise = v;
+                self.noise_ok = true;
+                loaded_any = true;
+            }
+        }
+        if loaded_any {
+            self.bsm_key = None;
+            log::info!(
+                target: "rustudio::gpu",
+                "[clouds] reloaded Studio cloud textures (dist={} adv={} detail={} noise={})",
+                self.dist_ok, self.adv_ok, self.detail_ok, self.noise_ok
+            );
+        }
+    }
+
     /// Records the cloud passes up to the half-resolution layer (before the
     /// scene); `composite` lays it over the scene later.
     pub fn encode(
@@ -586,6 +690,7 @@ impl CloudsGpu {
         let now = rustudio_core::sim_clock::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(1.0);
         self.last = now;
+        self.retry_missing_textures(device, queue, now);
         self.active = true;
         self.update_cover(device, dt);
         let time = std::env::var("RUSTUDIO_CLOUDS_TIME")

@@ -418,6 +418,9 @@ export function createMcpRelay(opts = {}) {
   const allowedWsOrigins = parseAllowedOrigins(opts.allowedOrigins ?? process.env.MCP_ALLOWED_ORIGINS);
   const maxSessions = Math.max(1, Number(opts.maxSessions ?? process.env.MCP_MAX_SESSIONS ?? MAX_SESSIONS_DEFAULT) || MAX_SESSIONS_DEFAULT);
   const maxWsPerIp = Math.max(1, Number(opts.maxWsPerIp ?? process.env.MCP_MAX_WS_PER_IP ?? MAX_WS_PER_IP_DEFAULT) || MAX_WS_PER_IP_DEFAULT);
+  const sessionIdleEvictMs = Math.max(1, Number(opts.sessionIdleEvictMs ?? SESSION_IDLE_EVICT_MS) || SESSION_IDLE_EVICT_MS);
+  const pingIntervalMs = Math.max(1, Number(opts.pingIntervalMs ?? WS_PING_INTERVAL_MS) || WS_PING_INTERVAL_MS);
+  const reconnectGraceMs = Math.max(0, Number(opts.reconnectGraceMs ?? RECONNECT_GRACE_MS));
   const authFailLimiter = makeRateLimiter(
     Math.max(1, Number(opts.authFailLimit ?? AUTH_FAIL_LIMIT_DEFAULT) || AUTH_FAIL_LIMIT_DEFAULT),
   );
@@ -452,11 +455,34 @@ export function createMcpRelay(opts = {}) {
   let saveInFlight = false;
   let saveQueued = false;
 
+  /**
+   * Sessions with active OAuth pairings (e.g. remote OAuth MCP connectors)
+   * must survive long offline gaps (up to REFRESH_TOKEN_TTL_MS) so closing or
+   * backgrounding Rustudio Web/mobile doesn't force OAuth reauthentication.
+   */
+  function hasActiveOAuthGrants(sessionId, now = Date.now()) {
+    for (const v of refreshTokens.values()) {
+      if (v.sessionId === sessionId && v.expiresAt > now) return true;
+    }
+    for (const v of accessTokens.values()) {
+      if (v.sessionId === sessionId && v.expiresAt > now) return true;
+    }
+    for (const v of authCodes.values()) {
+      if (v.sessionId === sessionId && v.expiresAt > now) return true;
+    }
+    return false;
+  }
+
   function serializeState() {
     const now = Date.now();
     const serSessions = [];
     for (const [sid, s] of sessions) {
-      if (!s.ws && s.disconnectedAt !== null && now - s.disconnectedAt > SESSION_IDLE_EVICT_MS) {
+      if (
+        !s.ws &&
+        s.disconnectedAt !== null &&
+        now - s.disconnectedAt > sessionIdleEvictMs &&
+        !hasActiveOAuthGrants(sid, now)
+      ) {
         continue;
       }
       const mcpClients = [];
@@ -589,6 +615,17 @@ export function createMcpRelay(opts = {}) {
     if (!data || data.version !== 1) return;
 
     const now = Date.now();
+    const pairedSessionIds = new Set();
+    for (const list of [data.authCodes, data.accessTokens, data.refreshTokens]) {
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const rec = entry[1];
+        if (rec && typeof rec.sessionId === "string" && typeof rec.expiresAt === "number" && rec.expiresAt > now) {
+          pairedSessionIds.add(rec.sessionId);
+        }
+      }
+    }
     if (Array.isArray(data.oauthClients)) {
       for (const entry of data.oauthClients) {
         if (oauthClients.size >= MAX_OAUTH_CLIENTS) break;
@@ -605,7 +642,7 @@ export function createMcpRelay(opts = {}) {
         const [sid, rec] = entry;
         if (typeof sid !== "string" || !SESSION_ID_RE.test(sid) || !rec || typeof rec !== "object") continue;
         const discAt = typeof rec.disconnectedAt === "number" ? rec.disconnectedAt : now;
-        if (now - discAt > SESSION_IDLE_EVICT_MS) continue;
+        if (now - discAt > sessionIdleEvictMs && !pairedSessionIds.has(sid)) continue;
         const mcpClients = new Map();
         if (Array.isArray(rec.mcpClients)) {
           for (const c of rec.mcpClients) {
@@ -723,10 +760,12 @@ export function createMcpRelay(opts = {}) {
     }
     const oauthList = [];
     const seen = new Set();
-    for (const t of accessTokens.values()) {
-      if (t.sessionId === session.id && t.expiresAt > now && !seen.has(t.clientId)) {
-        seen.add(t.clientId);
-        oauthList.push({ client_id: t.clientId, name: t.clientName });
+    for (const store of [accessTokens, refreshTokens]) {
+      for (const t of store.values()) {
+        if (t.sessionId === session.id && t.expiresAt > now && !seen.has(t.clientId)) {
+          seen.add(t.clientId);
+          oauthList.push({ client_id: t.clientId, name: t.clientName });
+        }
       }
     }
     session.ws.sendJson({ type: "clients", clients: list, oauth_clients: oauthList });
@@ -788,7 +827,7 @@ export function createMcpRelay(opts = {}) {
   function dispatchToTab(session, rpcMsg, clientName) {
     return new Promise(async (resolve, reject) => {
       if (!session.ws) {
-        const back = await waitForReconnect(session, RECONNECT_GRACE_MS);
+        const back = await waitForReconnect(session, reconnectGraceMs);
         if (!back || !session.ws) {
           logRelay(`dispatch offline sid=${sidShort(session.id)} client=${clientName} method=${rpcMsg?.method || ""}`);
           const hint =
@@ -825,15 +864,6 @@ export function createMcpRelay(opts = {}) {
   const pingInterval = setInterval(() => {
     const now = Date.now();
     let changed = false;
-    for (const [sid, s] of sessions) {
-      if (s.ws) {
-        s.ws.ping();
-      } else if (s.disconnectedAt !== null && now - s.disconnectedAt > SESSION_IDLE_EVICT_MS) {
-        revokeSessionTokens(sid);
-        sessions.delete(sid);
-        changed = true;
-      }
-    }
     for (const [k, v] of authCodes) {
       if (v.expiresAt < now) {
         authCodes.delete(k);
@@ -853,8 +883,21 @@ export function createMcpRelay(opts = {}) {
       }
     }
     for (const [k, v] of pendingAuths) if (v.expiresAt < now) pendingAuths.delete(k);
+    for (const [sid, s] of sessions) {
+      if (s.ws) {
+        s.ws.ping();
+      } else if (
+        s.disconnectedAt !== null &&
+        now - s.disconnectedAt > sessionIdleEvictMs &&
+        !hasActiveOAuthGrants(sid, now)
+      ) {
+        revokeSessionTokens(sid);
+        sessions.delete(sid);
+        changed = true;
+      }
+    }
     if (changed) scheduleSave();
-  }, WS_PING_INTERVAL_MS);
+  }, pingIntervalMs);
   if (typeof pingInterval.unref === "function") pingInterval.unref();
 
   // -------------------------------------------------------------------------
@@ -926,22 +969,26 @@ export function createMcpRelay(opts = {}) {
             // presenting the existing owner token to re-attach or replace the socket.
             const stillOwned =
               Boolean(existing.ws) ||
-              (existing.disconnectedAt !== null && Date.now() - existing.disconnectedAt <= SESSION_IDLE_EVICT_MS);
+              hasActiveOAuthGrants(sid) ||
+              (existing.disconnectedAt !== null && Date.now() - existing.disconnectedAt <= sessionIdleEvictMs);
             if (stillOwned && existing.ownerToken && !timingSafeEqualStr(token, existing.ownerToken)) {
               conn.sendJson({ type: "error", message: "Session id is already in use" });
               conn.close(1008, "Session id owned by another connection");
               return;
             }
           } else if (sessions.size >= maxSessions) {
-            // Evict oldest disconnected session if possible, otherwise reject
+            // Evict oldest unpaired disconnected session first, then any disconnected session
             let evicted = false;
-            for (const [oldSid, oldS] of sessions) {
-              if (!oldS.ws) {
-                revokeSessionTokens(oldSid);
-                sessions.delete(oldSid);
-                evicted = true;
-                break;
+            for (const allowPaired of [false, true]) {
+              for (const [oldSid, oldS] of sessions) {
+                if (!oldS.ws && (allowPaired || !hasActiveOAuthGrants(oldSid))) {
+                  revokeSessionTokens(oldSid);
+                  sessions.delete(oldSid);
+                  evicted = true;
+                  break;
+                }
               }
+              if (evicted) break;
             }
             if (!evicted) {
               conn.sendJson({ type: "error", message: "MCP relay at capacity" });
@@ -1544,11 +1591,13 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
           return true;
         }
         const access = `rsw_at_${randomHex(24)}`;
+        const now = Date.now();
+        rec.expiresAt = now + REFRESH_TOKEN_TTL_MS;
         accessTokens.set(access, {
           sessionId: rec.sessionId,
           clientId: rec.clientId,
           clientName: rec.clientName,
-          expiresAt: Date.now() + ACCESS_TOKEN_TTL_SEC * 1000,
+          expiresAt: now + ACCESS_TOKEN_TTL_SEC * 1000,
         });
         scheduleSave();
         logRelay(`oauth-token grant=refresh_token -> 200 sid=${sidShort(rec.sessionId)} auth=${authMode} ua=${shortUa(req)}`);

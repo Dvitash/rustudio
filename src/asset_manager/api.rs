@@ -329,6 +329,7 @@ fn classify_extension(ext: &str) -> Option<(&'static str, AssetKind, &'static st
         "obj" => Some(("Model", AssetKind::MeshPart, "model/obj")),
         "gltf" => Some(("Model", AssetKind::MeshPart, "model/gltf+json")),
         "glb" => Some(("Model", AssetKind::MeshPart, "model/gltf-binary")),
+        "zip" => Some(("Model", AssetKind::Model, "application/zip")),
         _ => None,
     }
 }
@@ -357,6 +358,7 @@ pub fn classify_import_file(path: &Path) -> Option<ImportItem> {
         mime,
         size_bytes,
         status: ImportStatus::Pending,
+        missing_companions: Vec::new(),
     })
 }
 
@@ -382,6 +384,7 @@ pub fn classify_import_bytes(filename: &str, bytes: Vec<u8>) -> Option<ImportIte
         mime,
         size_bytes,
         status: ImportStatus::Pending,
+        missing_companions: Vec::new(),
     })
 }
 
@@ -435,6 +438,9 @@ pub fn upload_import_item_ex(
     expected_price: Option<u64>,
     resolve_image_id: bool,
 ) -> Result<UploadedAsset, String> {
+    if item.mime == "application/zip" {
+        return Err("ZIP archives can be inserted locally; upload individual assets or a .glb to Roblox.".into());
+    }
     let owned;
     let bytes: &[u8] = if let Some(b) = &item.bytes {
         b.as_slice()
@@ -481,6 +487,9 @@ pub async fn upload_import_item_ex_async(
     expected_price: Option<u64>,
     resolve_image_id: bool,
 ) -> Result<UploadedAsset, String> {
+    if item.mime == "application/zip" {
+        return Err("ZIP archives can be inserted locally; upload individual assets or a .glb to Roblox.".into());
+    }
     let bytes = item
         .bytes
         .as_deref()

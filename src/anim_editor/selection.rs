@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::anim_editor::constants::FACS_CONTROLS;
 use crate::anim_editor::model::{AnimationData, Tick, Track, TrackPath, TrackType};
-use crate::anim_editor::state::{EditorState, SelectedKeyframes, SelectionNode, TrackListEntry};
+use crate::anim_editor::state::{
+    EditorState, PlayState, SelectedKeyframes, SelectionNode, TrackListEntry,
+};
 
 // ============================================================================
 // Keyframe Selection Operations
@@ -267,6 +269,167 @@ pub fn collect_selected_leaf_ticks(
         }
     }
     out
+}
+
+/// Returns `true` if `track_name` corresponds to a 3D rig joint or bone (non-FACS).
+pub fn is_rig_joint_track(state: &EditorState, track_name: &str) -> bool {
+    let is_facs = state
+        .animation_data
+        .as_ref()
+        .and_then(|d| d.instances.get("Root"))
+        .and_then(|i| i.tracks.get(track_name))
+        .is_some_and(|t| t.track_type == TrackType::Facs);
+    if is_facs {
+        return false;
+    }
+    state.rig_cache.joints_by_part.contains_key(track_name)
+        || state.rig_cache.bone_map.contains_key(track_name)
+}
+
+fn track_has_keyframe_at(track: &Track, tick: Tick) -> bool {
+    if track.data.contains_key(&tick) {
+        return true;
+    }
+    track
+        .components
+        .values()
+        .any(|child| track_has_keyframe_at(child, tick))
+}
+
+/// Returns sorted distinct selected ticks that exist on `joint_name` in `"Root"`.
+pub fn selected_joint_ticks(state: &EditorState, joint_name: &str) -> Vec<Tick> {
+    if !is_rig_joint_track(state, joint_name) {
+        return Vec::new();
+    }
+    let Some(data_track) = state
+        .animation_data
+        .as_ref()
+        .and_then(|d| d.instances.get("Root"))
+        .and_then(|i| i.tracks.get(joint_name))
+    else {
+        return Vec::new();
+    };
+    let Some(sel_node) = state
+        .selected_keyframes
+        .get("Root")
+        .and_then(|tracks| tracks.get(joint_name))
+    else {
+        return Vec::new();
+    };
+    sel_node
+        .selection
+        .iter()
+        .copied()
+        .filter(|&t| track_has_keyframe_at(data_track, t))
+        .collect()
+}
+
+/// Returns sorted distinct selected ticks across all 3D rig joint/bone tracks in `"Root"`.
+pub fn all_selected_joint_ticks(state: &EditorState) -> Vec<Tick> {
+    let Some(root_tracks) = state
+        .animation_data
+        .as_ref()
+        .and_then(|d| d.instances.get("Root"))
+        .map(|i| &i.tracks)
+    else {
+        return Vec::new();
+    };
+    let Some(sel_tracks) = state.selected_keyframes.get("Root") else {
+        return Vec::new();
+    };
+    let mut ticks = BTreeSet::new();
+    for (track_name, sel_node) in sel_tracks {
+        if !is_rig_joint_track(state, track_name) {
+            continue;
+        }
+        let Some(data_track) = root_tracks.get(track_name) else {
+            continue;
+        };
+        for &t in &sel_node.selection {
+            if track_has_keyframe_at(data_track, t) {
+                ticks.insert(t);
+            }
+        }
+    }
+    ticks.into_iter().collect()
+}
+
+/// Returns rig joint/bone track names that currently have at least one selected keyframe,
+/// ordered by rig hierarchy (then alphabetically).
+pub fn selected_keyframe_joint_names(state: &EditorState) -> Vec<String> {
+    let Some(root_tracks) = state
+        .animation_data
+        .as_ref()
+        .and_then(|d| d.instances.get("Root"))
+        .map(|i| &i.tracks)
+    else {
+        return Vec::new();
+    };
+    let Some(sel_tracks) = state.selected_keyframes.get("Root") else {
+        return Vec::new();
+    };
+    let hierarchy_index: HashMap<&str, usize> = state
+        .rig_cache
+        .hierarchy_order
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (name.as_str(), idx))
+        .collect();
+    let mut names: Vec<String> = sel_tracks
+        .iter()
+        .filter_map(|(track_name, sel_node)| {
+            if !is_rig_joint_track(state, track_name) {
+                return None;
+            }
+            let data_track = root_tracks.get(track_name)?;
+            sel_node
+                .selection
+                .iter()
+                .any(|&t| track_has_keyframe_at(data_track, t))
+                .then(|| track_name.clone())
+        })
+        .collect();
+    names.sort_by(|a, b| {
+        let oa = hierarchy_index.get(a.as_str()).copied().unwrap_or(usize::MAX);
+        let ob = hierarchy_index.get(b.as_str()).copied().unwrap_or(usize::MAX);
+        oa.cmp(&ob).then_with(|| a.cmp(b))
+    });
+    names
+}
+
+/// Returns the inactive selected keyframe ticks (those != `playhead`) to render
+/// as ghosts in Clip Editor+ when keyframes at 2 or more distinct ticks are selected.
+///
+/// Evenly subsamples to at most `max_ghosts` ticks (preserving endpoints) so large
+/// selections like Ctrl+A remain fast and readable.
+pub fn selected_inactive_ghost_ticks(state: &EditorState, max_ghosts: usize) -> Vec<Tick> {
+    if max_ghosts == 0 || state.playback.play_state != PlayState::Pause {
+        return Vec::new();
+    }
+    let all_ticks = all_selected_joint_ticks(state);
+    if all_ticks.len() < 2 {
+        return Vec::new();
+    }
+    let inactive: Vec<Tick> = all_ticks
+        .into_iter()
+        .filter(|&t| t != state.playback.playhead)
+        .collect();
+    if inactive.len() <= max_ghosts {
+        return inactive;
+    }
+    if max_ghosts == 1 {
+        return vec![inactive[0]];
+    }
+    let last = inactive.len() - 1;
+    let mut sampled = Vec::with_capacity(max_ghosts);
+    for i in 0..max_ghosts {
+        let idx = (i * last) / (max_ghosts - 1);
+        let t = inactive[idx];
+        if sampled.last().copied() != Some(t) {
+            sampled.push(t);
+        }
+    }
+    sampled
 }
 
 /// Removes references to deleted tracks, components, keyframes, or events from

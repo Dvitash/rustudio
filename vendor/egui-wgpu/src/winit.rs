@@ -345,16 +345,30 @@ impl Painter {
             let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
                 #[cfg(target_os = "android")]
-                let can_fallback_to_gl = self.render_state.is_none()
+                let android_fallback_backend = if self.render_state.is_none()
                     && wgpu::Backends::from_env().is_none()
-                    && matches!(
-                        &self.config.wgpu_setup,
+                {
+                    match &self.config.wgpu_setup {
                         crate::WgpuSetup::CreateNew(setup)
-                            if setup.instance_descriptor.backends == wgpu::Backends::VULKAN
-                    );
+                            if setup.instance_descriptor.backends == wgpu::Backends::VULKAN =>
+                        {
+                            Some((wgpu::Backends::GL, "Vulkan", "GLES"))
+                        }
+                        crate::WgpuSetup::CreateNew(setup)
+                            if setup.instance_descriptor.backends == wgpu::Backends::GL =>
+                        {
+                            Some((wgpu::Backends::VULKAN, "GLES", "Vulkan"))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 #[cfg(target_os = "android")]
-                if can_fallback_to_gl {
-                    let vk_res: Result<(), crate::WgpuError> = match self
+                if let Some((fallback_backend, primary_name, fallback_name)) =
+                    android_fallback_backend
+                {
+                    let primary_res: Result<(), crate::WgpuError> = match self
                         .instance
                         .create_surface(Arc::clone(&window))
                     {
@@ -365,25 +379,25 @@ impl Painter {
                         .surfaces
                         .get(&viewport_id)
                         .is_some_and(|s| s.needs_recreate);
-                    if vk_res.is_ok() && !configure_failed {
+                    if primary_res.is_ok() && !configure_failed {
                         return Ok(());
                     }
-                    let reason = match &vk_res {
+                    let reason = match &primary_res {
                         Err(err) => err.to_string(),
                         Ok(()) => "Surface::configure failed".to_owned(),
                     };
                     log::warn!(
                         target: "rustudio::gpu",
-                        "Android Vulkan initialization failed ({reason}); falling back to GLES"
+                        "Android {primary_name} initialization failed ({reason}); falling back to {fallback_name}"
                     );
-                    // Drop the Vulkan surface & device before creating a GLES-only
+                    // Drop the primary surface & device before creating the fallback
                     // instance so the ANativeWindow is released cleanly.
                     self.surfaces.clear();
                     self.depth_texture_view.clear();
                     self.msaa_texture_view.clear();
                     self.render_state = None;
                     if let crate::WgpuSetup::CreateNew(setup) = &mut self.config.wgpu_setup {
-                        setup.instance_descriptor.backends = wgpu::Backends::GL;
+                        setup.instance_descriptor.backends = fallback_backend;
                     }
                     self.instance = self.config.wgpu_setup.new_instance().await;
                     let surface = self.instance.create_surface(window)?;

@@ -430,6 +430,9 @@ pub struct ImportItem {
     pub mime: &'static str,
     pub size_bytes: u64,
     pub status: ImportStatus,
+    /// External companion files (e.g. `scene.bin` for a `.gltf`) currently
+    /// missing from the item's directory / companion map.
+    pub missing_companions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -784,9 +787,50 @@ pub struct AssetManager {
 #[derive(Debug, Clone)]
 pub struct ImportModal {
     pub items: Vec<ImportItem>,
+    /// In-memory companion files (e.g. `.bin`, `.mtl`, textures) picked alongside
+    /// `.gltf`/`.obj` files (primarily used on Web where there is no disk dir).
+    pub companions: HashMap<String, Vec<u8>>,
     pub target_group: Option<u64>,
     pub target_folder: Option<String>,
     pub uploading: bool,
+}
+
+impl ImportModal {
+    /// Checks each `.gltf` item in the modal for missing external buffer files
+    /// (such as `scene.bin`) and updates `item.missing_companions`.
+    pub fn refresh_missing_companions(&mut self) {
+        let siblings = (!self.companions.is_empty()).then_some(&self.companions);
+        for item in &mut self.items {
+            let is_gltf = item
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gltf"));
+            if !is_gltf {
+                item.missing_companions.clear();
+                continue;
+            }
+            let base_dir = if item.bytes.is_some() { None } else { item.path.parent() };
+            #[cfg(not(target_arch = "wasm32"))]
+            let owned;
+            #[cfg(not(target_arch = "wasm32"))]
+            let bytes_opt: Option<&[u8]> = if let Some(b) = item.bytes.as_deref() {
+                Some(b)
+            } else if let Ok(b) = std::fs::read(&item.path) {
+                owned = b;
+                Some(&owned)
+            } else {
+                None
+            };
+            #[cfg(target_arch = "wasm32")]
+            let bytes_opt: Option<&[u8]> = item.bytes.as_deref();
+
+            item.missing_companions = match bytes_opt {
+                Some(b) => rustudio_core::asset_import::missing_gltf_buffers(b, base_dir, siblings),
+                None => Vec::new(),
+            };
+        }
+    }
 }
 
 impl Default for AssetManager {
@@ -1901,7 +1945,26 @@ mod tests {
         let mesh = api::classify_import_bytes("rock.glb", vec![0; 16]).unwrap();
         assert_eq!(mesh.kind, AssetKind::MeshPart);
 
+        let zip = api::classify_import_bytes("bundle.zip", vec![0x50, 0x4B, 0x03, 0x04]).unwrap();
+        assert_eq!(zip.kind, AssetKind::Model);
+        assert_eq!(zip.mime, "application/zip");
+
         assert!(api::classify_import_bytes("notes.txt", vec![1, 2]).is_none());
+
+        let gltf_json = br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"scene.bin","byteLength":4}]}"#;
+        let gltf_item = api::classify_import_bytes("scene.gltf", gltf_json.to_vec()).unwrap();
+        let mut modal = ImportModal {
+            items: vec![gltf_item],
+            companions: HashMap::new(),
+            target_group: None,
+            target_folder: None,
+            uploading: false,
+        };
+        modal.refresh_missing_companions();
+        assert_eq!(modal.items[0].missing_companions, vec!["scene.bin".to_string()]);
+        modal.companions.insert("scene.bin".into(), vec![1, 2, 3, 4]);
+        modal.refresh_missing_companions();
+        assert!(modal.items[0].missing_companions.is_empty());
     }
 
     #[test]

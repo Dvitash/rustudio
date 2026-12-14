@@ -20,6 +20,7 @@ pub struct JoinProgress {
     pub place: u64,
     version: Option<u64>,
     pub(crate) as_copy: bool,
+    pub(crate) hint: Option<crate::start_page::CloudOpenHint>,
     pub universe: u64,
     pub name: String,
     pub experience: String,
@@ -50,6 +51,7 @@ impl JoinProgress {
             place,
             version,
             as_copy: as_copy || version.is_some(),
+            hint: None,
             universe: 0,
             name: String::new(),
             experience: String::new(),
@@ -66,6 +68,14 @@ impl JoinProgress {
             failed_after: None,
             total_failed_after: None,
         }
+    }
+
+    /// True when this in-flight progress already tracks the same open request.
+    pub fn matches_opening(&self, place: u64, version: Option<u64>, as_copy: bool) -> bool {
+        self.error.is_none()
+            && self.place == place
+            && self.version == version
+            && self.as_copy == (as_copy || version.is_some())
     }
 
     /// The place was looked up and has Team Create on.
@@ -206,6 +216,7 @@ impl Editor {
         let retry_place = j.place;
         let retry_version = j.version;
         let retry_copy = j.as_copy;
+        let retry_hint = j.hint.clone();
         let mut open_copy = false;
         let mut cancel = false;
         let mut retry = false;
@@ -264,7 +275,12 @@ impl Editor {
                             None if failed => Mark::Failed(j.failed_after.unwrap_or_default()),
                             None => Mark::Now(j.stage_started.elapsed()),
                         };
-                        step_row(ui, "Looking up the place", lookup, None);
+                        let lookup_label = if self.cloud.open_when_ready.is_some() && j.lookup.is_none() {
+                            "Checking Roblox session"
+                        } else {
+                            "Looking up the place"
+                        };
+                        step_row(ui, lookup_label, lookup, None);
                         if !j.joining() {
                             return;
                         }
@@ -351,6 +367,7 @@ impl Editor {
         }
         if retry || open_copy {
             self.cloud.join = None;
+            self.cloud.open_hint = retry_hint;
             self.perform_open_cloud(retry_place, retry_version, retry_copy || open_copy);
         } else if cancel {
             self.cancel_join();
@@ -362,6 +379,7 @@ impl Editor {
     pub fn cancel_join(&mut self) {
         let failed = self.cloud.join.take().is_some_and(|j| j.error.is_some());
         if !failed {
+            self.cloud.open_when_ready = None;
             if self.live_join_pending() {
                 self.cloud.drop_live();
             }
@@ -395,5 +413,34 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(25));
         assert_eq!(progress.total_elapsed(), frozen_total);
         assert_eq!(progress.failed_after, Some(frozen_step));
+    }
+
+    #[test]
+    fn matches_opening_and_cancel_clears_open_when_ready() {
+        let mut progress = JoinProgress::opening(93294940618117, None, false);
+        assert!(progress.matches_opening(93294940618117, None, false));
+        assert!(!progress.matches_opening(93294940618117, None, true));
+        assert!(!progress.matches_opening(1, None, false));
+        progress.fail("boom".into());
+        assert!(!progress.matches_opening(93294940618117, None, false));
+
+        let mut app = crate::app::RustudioApp::new_in(
+            &egui::Context::default(),
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        ed.show_start_page();
+        ed.cloud.open_when_ready = Some((93294940618117, None, false));
+        ed.cloud.join = Some(JoinProgress::opening(93294940618117, None, false));
+        assert_eq!(ed.place_caption(""), "Opening Place 93294940618117… - Rustudio");
+
+        ed.cancel_join();
+        assert!(ed.cloud.open_when_ready.is_none());
+        assert!(ed.cloud.join.is_none());
+        assert_eq!(ed.place_caption(""), "Rustudio");
     }
 }

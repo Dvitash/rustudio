@@ -188,7 +188,7 @@ pub struct Game {
     /// the material-pack generation they were built at.
     pub terrain_params_dirty: bool,
     pub terrain_params_gen: u64,
-    pub terrain_present: [bool; 23],
+    pub terrain_present: [bool; rustudio_core::terrain::MATERIAL_SLOTS],
     /// Chunks with Grass tops (decoration candidates) and those whose blades
     /// are built.
     pub terrain_grass_chunks: std::collections::HashSet<[i32; 3]>,
@@ -538,7 +538,7 @@ impl Game {
             terrain_shared: None,
             terrain_params_dirty: true,
             terrain_params_gen: u64::MAX,
-            terrain_present: [false; 23],
+            terrain_present: [false; rustudio_core::terrain::MATERIAL_SLOTS],
             terrain_grass_chunks: Default::default(),
             terrain_grass_built: Default::default(),
             terrain_grass_density: -1.0,
@@ -1000,7 +1000,7 @@ impl Game {
         self.terrain_shared = None;
         self.terrain_params_dirty = true;
         self.terrain_params_gen = u64::MAX;
-        self.terrain_present = [false; 23];
+        self.terrain_present = [false; rustudio_core::terrain::MATERIAL_SLOTS];
         self.terrain_grass_chunks.clear();
         self.terrain_grass_built.clear();
         self.terrain_grass_density = -1.0;

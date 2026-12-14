@@ -2090,6 +2090,7 @@ impl AssetManager {
         let Some(mut modal) = self.import_modal.take() else { return };
         let mut open = true;
         let mut close_clicked = false;
+        let mut add_files_clicked = false;
         let mut start_upload = false;
         let mut local_imports: Vec<(usize, std::path::PathBuf, Option<Vec<u8>>)> = Vec::new();
         let groups = self.groups.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
@@ -2152,15 +2153,30 @@ impl AssetManager {
                                 }
                             });
                         });
-                        let _ = idx;
+                        if !item.missing_companions.is_empty()
+                            && matches!(item.status, ImportStatus::Pending | ImportStatus::Failed(_))
+                        {
+                            ui.indent(ui.id().with(("missing_comp", idx)), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Missing companion file(s): {} — click \"Add Files…\" to select them, or import a .zip / .glb",
+                                        item.missing_companions.join(", ")
+                                    ))
+                                    .size(11.0)
+                                    .color(theme::warn()),
+                                );
+                            });
+                        }
                     }
                 });
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let has_pending = modal.items.iter().any(|i| matches!(i.status, ImportStatus::Pending));
+                    let has_uploadable = modal.items.iter().any(|i| {
+                        matches!(i.status, ImportStatus::Pending) && i.mime != "application/zip"
+                    });
                     if self.signed_in {
-                        ui.add_enabled_ui(has_pending && !modal.uploading, |ui| {
+                        ui.add_enabled_ui(has_uploadable && !modal.uploading, |ui| {
                             if primary_btn(ui, "Upload to Roblox").clicked() {
                                 start_upload = true;
                             }
@@ -2176,16 +2192,20 @@ impl AssetManager {
                             .and_then(|e| e.to_str())
                             .is_some_and(rustudio_core::asset_import::is_supported_import_ext)
                     };
-                    let has_local_items = modal
-                        .items
-                        .iter()
-                        .any(|i| matches!(i.status, ImportStatus::Pending) && is_local_importable(&i.path));
+                    let is_local_ready = |i: &super::ImportItem| {
+                        matches!(i.status, ImportStatus::Pending | ImportStatus::Failed(_))
+                            && is_local_importable(&i.path)
+                    };
+                    let has_local_items = modal.items.iter().any(is_local_ready);
                     if has_local_items && ui.button("Insert Locally").clicked() {
                         for (idx, item) in modal.items.iter().enumerate() {
-                            if matches!(item.status, ImportStatus::Pending) && is_local_importable(&item.path) {
+                            if is_local_ready(item) {
                                 local_imports.push((idx, item.path.clone(), item.bytes.clone()));
                             }
                         }
+                    }
+                    if !modal.uploading && ui.button("Add Files…").clicked() {
+                        add_files_clicked = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Close").clicked() {
@@ -2197,6 +2217,9 @@ impl AssetManager {
 
         if close_clicked {
             open = false;
+        }
+        if add_files_clicked {
+            self.actions.push(Action::OpenImportDialog);
         }
 
         for (index, path, bytes) in local_imports {
@@ -2211,7 +2234,7 @@ impl AssetManager {
                 modal.uploading = true;
                 let gid = modal.target_group;
                 for (index, item) in modal.items.iter_mut().enumerate() {
-                    if !matches!(item.status, ImportStatus::Pending) {
+                    if !matches!(item.status, ImportStatus::Pending) || item.mime == "application/zip" {
                         continue;
                     }
                     item.status = ImportStatus::Uploading;

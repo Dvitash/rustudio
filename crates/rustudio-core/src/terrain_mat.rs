@@ -168,9 +168,25 @@ pub fn pre2022_pack(pack: u64) -> bool {
 }
 
 /// The table entry of SmoothGrid material `m` (MaterialService.Use2022Materials picks the table).
+/// Studio's tables end at Pavement (22); the newer slots (`terrain::MATERIAL_SLOTS`)
+/// draw with a classic material of a similar look and surface (an estimate)
+/// until Studio's terrain tables carry them.
 pub fn material(m: u8, use2022: bool) -> Option<&'static Material> {
-    let t = tables();
-    if use2022 { &t.v2022 } else { &t.pre2022 }.get(m as usize)
+    const STAND_IN: [u8; 8] = [
+        11, // Cardboard: Sandstone
+        14, // Carpet: Ground
+        22, // CeramicTiles: Pavement
+        5,  // ClayRoofTiles: Brick
+        3,  // RoofShingles: Slate
+        12, // Leather: Mud
+        21, // Plaster: Limestone
+        16, // Rubber: Asphalt
+    ];
+    let t = if use2022 { &tables().v2022 } else { &tables().pre2022 };
+    t.get(m as usize).or_else(|| {
+        let s = *STAND_IN.get((m as usize).checked_sub(t.len())?)?;
+        t.get(s as usize)
+    })
 }
 
 pub(crate) fn default_colors_2022() -> rbx_dom_weak::types::MaterialColors {
@@ -342,7 +358,7 @@ pub fn palette_generation(doc: &crate::doc::Document, packs: u64) -> u64 {
             bytes.hash(&mut h);
         }
     }
-    for m in 2..23 {
+    for m in 2..crate::terrain::MATERIAL_SLOTS as u8 {
         if let Some(tex) = terrain_override(doc, m, crate::doc::use_2022_materials(doc)) {
             m.hash(&mut h); tex.pack.hash(&mut h); tex.tiling.to_bits().hash(&mut h);
         }
@@ -407,11 +423,13 @@ mod live_palette_tests {
 /// used for parts. An invalid name leaves the built-in terrain material active.
 pub fn terrain_override(doc: &crate::doc::Document, m: u8, use2022: bool) -> Option<Tex> {
     use rbx_dom_weak::types::Variant;
-    let base = material(m, use2022)?;
+    material(m, use2022)?;
+    // The slot's own name: a newer slot's table entry is a stand-in's.
+    let base = crate::terrain::material_name(m);
     let ms = doc.find_child(doc.dom.root_ref(), "MaterialService")?;
-    let Variant::String(name) = doc.prop(ms, &format!("{}Name", base.name))? else { return None };
+    let Variant::String(name) = doc.prop(ms, &format!("{base}Name"))? else { return None };
     if name.is_empty() { return None; }
-    let expected = crate::doc::enum_item_value("Material", &base.name)?;
+    let expected = crate::doc::enum_item_value("Material", base)?;
     let v = doc.dom.descendants_of(ms).find(|v| v.class == "MaterialVariant" && v.name == name
         && matches!(doc.prop(v.referent(), "BaseMaterial"), Some(Variant::Enum(e)) if e.to_u32() == expected))?.referent();
     let id = |key: &str| {

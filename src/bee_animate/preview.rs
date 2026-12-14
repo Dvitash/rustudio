@@ -1,12 +1,58 @@
+use std::collections::HashSet;
+
 use super::{
     extras::*,
     host::{BeeAnimatePlugin, PLUGIN_ID},
     ops::ticks_per_frame,
 };
+use crate::anim_editor::selection::selected_inactive_ghost_ticks;
+use crate::anim_editor::state::EditorState;
 use crate::app::Editor;
 use rbx_dom_weak::types::Ref;
+use rustudio_core::doc::Document;
 use rustudio_core::math::{cf_inv, cf_mul};
-use rustudio_render::render::TexMode;
+use rustudio_render::render::{PartDraw, Renderer, TexMode};
+use rustudio_render::scene::Scene;
+
+#[allow(clippy::too_many_arguments)]
+fn push_solid_ghost(
+    state: &EditorState,
+    doc: &Document,
+    scene: &Scene,
+    renderer: &Renderer,
+    tick: i32,
+    rgb: [u8; 3],
+    opacity: f32,
+    draws: &mut Vec<PartDraw>,
+) {
+    let world = sample_rig_world_at(state, doc, tick);
+    for (name, xf) in world {
+        let Some(&r) = state.rig_cache.part_refs.get(&name) else {
+            continue;
+        };
+        let Some(&idx) = scene.index.get(&r) else {
+            continue;
+        };
+        let Some(mut draw) = renderer.item_draws(r).and_then(|v| v.first()).copied() else {
+            continue;
+        };
+        if draw.alpha <= 0.001 {
+            continue;
+        }
+        let local = cf_mul(&cf_inv(&scene.parts[idx].xf), &draw.xf);
+        draw.xf = cf_mul(&xf, &local);
+        draw.color = rgb.map(|v| (v as f32 / 255.).powi(2));
+        draw.texture = None;
+        draw.tex_mode = TexMode::None;
+        draw.surface_tint = None;
+        draw.cast_shadow = false;
+        draw.mat_layer = -1;
+        draw.reflectance = 0.;
+        draw.material = 0.;
+        draw.alpha *= opacity.clamp(0., 0.95);
+        draws.push(draw);
+    }
+}
 
 // Client windows use their player IDs. Reserve a separate display for the edit monitor.
 const MONITOR: u64 = u64::MAX - 1;
@@ -46,56 +92,71 @@ impl Editor {
             }
         }
         let onion = &bee.extras.onion_skin;
-        if !open || !onion.enabled || !onion.solid {
+        let selected_ticks =
+            selected_inactive_ghost_ticks(&bee.inner.state, MAX_SELECTED_KEYFRAME_GHOSTS);
+        if !open || !onion.solid || (!onion.enabled && selected_ticks.is_empty()) {
             return;
         }
         let Some(renderer) = game.renderer.as_mut() else {
             return;
         };
         let mut draws = vec![];
-        for e in std::iter::once(&bee.inner).chain(bee.project.actors.iter().map(|a| &a.editor)) {
-            let state = &e.state;
-            let Some(data) = &state.animation_data else {
-                continue;
-            };
-            let step = ticks_per_frame(state.frame_rate) * onion.frame_step.max(1) as i32;
-            for (count, dir, rgb) in [
-                (onion.before_count, -1, onion.past),
-                (onion.after_count, 1, onion.future),
-            ] {
-                for i in 1..=count.min(5) {
-                    let t = state.playback.playhead + dir * i as i32 * step;
-                    if t < 0 || t > data.metadata.end_tick {
-                        continue;
-                    }
-                    let world = sample_rig_world_at(state, &game.doc, t);
-                    for (name, xf) in world {
-                        let Some(&r) = state.rig_cache.part_refs.get(&name) else {
-                            continue;
-                        };
-                        let Some(&idx) = game.scene.index.get(&r) else {
-                            continue;
-                        };
-                        let Some(mut draw) =
-                            renderer.item_draws(r).and_then(|v| v.first()).copied()
-                        else {
-                            continue;
-                        };
-                        if draw.alpha <= 0.001 {
+        let mut drawn_selected = HashSet::new();
+        if !selected_ticks.is_empty() && bee.inner.state.animation_data.is_some() {
+            let state = &bee.inner.state;
+            let base_alpha = onion.opacity.clamp(0.18, 0.90)
+                / (selected_ticks.len().min(6) as f32).powf(0.22);
+            for &t in &selected_ticks {
+                let rgb = if t < state.playback.playhead {
+                    onion.past
+                } else {
+                    onion.future
+                };
+                push_solid_ghost(
+                    state,
+                    &game.doc,
+                    &game.scene,
+                    renderer,
+                    t,
+                    rgb,
+                    base_alpha,
+                    &mut draws,
+                );
+                drawn_selected.insert(t);
+            }
+        }
+        if onion.enabled {
+            for (actor_idx, e) in std::iter::once(&bee.inner)
+                .chain(bee.project.actors.iter().map(|a| &a.editor))
+                .enumerate()
+            {
+                let state = &e.state;
+                let Some(data) = &state.animation_data else {
+                    continue;
+                };
+                let step = ticks_per_frame(state.frame_rate) * onion.frame_step.max(1) as i32;
+                for (count, dir, rgb) in [
+                    (onion.before_count, -1, onion.past),
+                    (onion.after_count, 1, onion.future),
+                ] {
+                    for i in 1..=count.min(5) {
+                        let t = state.playback.playhead + dir * i as i32 * step;
+                        if t < 0 || t > data.metadata.end_tick {
                             continue;
                         }
-                        let local = cf_mul(&cf_inv(&game.scene.parts[idx].xf), &draw.xf);
-                        draw.xf = cf_mul(&xf, &local);
-                        draw.color = rgb.map(|v| (v as f32 / 255.).powi(2));
-                        draw.texture = None;
-                        draw.tex_mode = TexMode::None;
-                        draw.surface_tint = None;
-                        draw.cast_shadow = false;
-                        draw.mat_layer = -1;
-                        draw.reflectance = 0.;
-                        draw.material = 0.;
-                        draw.alpha *= onion.opacity.clamp(0., 0.95) / (i as f32).sqrt();
-                        draws.push(draw);
+                        if actor_idx == 0 && drawn_selected.contains(&t) {
+                            continue;
+                        }
+                        push_solid_ghost(
+                            state,
+                            &game.doc,
+                            &game.scene,
+                            renderer,
+                            t,
+                            rgb,
+                            onion.opacity.clamp(0., 0.95) / (i as f32).sqrt(),
+                            &mut draws,
+                        );
                     }
                 }
             }

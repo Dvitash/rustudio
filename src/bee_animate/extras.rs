@@ -19,8 +19,12 @@ use crate::anim_editor::constants::TICK_FREQUENCY;
 use crate::anim_editor::curves;
 use crate::anim_editor::model::{nearest_frame, Tick, TrackType};
 use crate::anim_editor::rig;
+use crate::anim_editor::selection::selected_inactive_ghost_ticks;
 use crate::anim_editor::state::EditorState;
 use crate::bee_animate::ops::ticks_per_frame;
+
+/// Maximum number of inactive selected keyframes rendered simultaneously as ghosts.
+pub const MAX_SELECTED_KEYFRAME_GHOSTS: usize = 12;
 
 // ============================================================================
 // Onion Skinning & Motion Paths
@@ -122,12 +126,40 @@ pub fn append_onion_and_path_lines(
         .max(state.playback.editing_length);
     let max_f = ((end_tick as f64) * (fps as f64) / (TICK_FREQUENCY as f64)).round() as i32;
 
+    let selected_ticks = selected_inactive_ghost_ticks(state, MAX_SELECTED_KEYFRAME_GHOSTS);
+    let mut drawn_selected: HashSet<Tick> = HashSet::new();
+    if !selected_ticks.is_empty() {
+        let base_alpha = (onion.opacity.clamp(0.22, 0.90)
+            / (selected_ticks.len().min(6) as f32).powf(0.18))
+        .clamp(0.18, 0.9);
+        let draw_bones = !state.rig_cache.bone_map.is_empty();
+        for &t in &selected_ticks {
+            let rgb = if t < state.playback.playhead {
+                onion.past
+            } else {
+                onion.future
+            };
+            let col = ghost_color(rgb, base_alpha);
+            if !onion.solid {
+                let world = sample_rig_world_at(state, doc, t);
+                push_skeleton(&state.rig_cache, &world, col, lines);
+                drawn_selected.insert(t);
+            }
+            if draw_bones {
+                push_bone_skeleton_at(state, doc, t, col, lines);
+            }
+        }
+    }
+
     if onion.enabled && !onion.solid {
         let step = (onion.frame_step as i32).max(1);
         for i in 1..=(onion.before_count as i32) {
             let f = cur_f - i * step;
             if f >= 0 {
                 let t = nearest_frame(f * tpf, fps);
+                if drawn_selected.contains(&t) {
+                    continue;
+                }
                 let world = sample_rig_world_at(state, doc, t);
                 let fade = 1.0 - ((i - 1) as f32) / (onion.before_count.max(1) as f32 + 0.5);
                 let alpha = (onion.opacity * fade).clamp(0.12, 0.9);
@@ -143,6 +175,9 @@ pub fn append_onion_and_path_lines(
             let f = cur_f + i * step;
             if f <= max_f {
                 let t = nearest_frame(f * tpf, fps);
+                if drawn_selected.contains(&t) {
+                    continue;
+                }
                 let world = sample_rig_world_at(state, doc, t);
                 let fade = 1.0 - ((i - 1) as f32) / (onion.after_count.max(1) as f32 + 0.5);
                 let alpha = (onion.opacity * fade).clamp(0.12, 0.9);
@@ -242,6 +277,33 @@ fn push_skeleton(
         });
         lines.push(LineVertex {
             pos: p1.pos.to_array(),
+            color,
+        });
+    }
+}
+
+fn push_bone_skeleton_at(
+    state: &EditorState,
+    doc: &Document,
+    tick: Tick,
+    color: [f32; 4],
+    lines: &mut Vec<LineVertex>,
+) {
+    let pose = crate::anim_editor::viewport_dragger::sample_rig_pose_at(state, doc, tick);
+    for &bone_ref in state.rig_cache.bone_map.values() {
+        let child_pos =
+            crate::anim_editor::viewport_dragger::bone_world_at(doc, &state.rig_cache, &pose, bone_ref).pos;
+        let parent_pos =
+            crate::anim_editor::viewport_dragger::bone_parent_world_at(doc, &state.rig_cache, &pose, bone_ref).pos;
+        if (child_pos - parent_pos).length_squared() < 1e-6 {
+            continue;
+        }
+        lines.push(LineVertex {
+            pos: parent_pos.to_array(),
+            color,
+        });
+        lines.push(LineVertex {
+            pos: child_pos.to_array(),
             color,
         });
     }

@@ -3731,9 +3731,24 @@ impl Editor {
                                 i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
                             )
                         });
+                        let sel_handles = ui.ctx().data(|d| {
+                            let f = d
+                                .get_temp::<u64>(egui::Id::new("rustudio_touch_sel_handles_frame"))
+                                .unwrap_or(0);
+                            if frame_nr.saturating_sub(f) <= 2 {
+                                d.get_temp::<Vec<egui::Rect>>(egui::Id::new(
+                                    "rustudio_touch_sel_handles",
+                                ))
+                            } else {
+                                None
+                            }
+                        });
                         let on_overlay = |p: egui::Pos2| {
                             buf.touch_clipboard_rect.is_some_and(|r| r.contains(p))
                                 || buf.top_right_pill_rect.is_some_and(|r| r.contains(p))
+                                || sel_handles
+                                    .as_ref()
+                                    .is_some_and(|rs| rs.iter().any(|r| r.contains(p)))
                         };
                         let in_code = primary_down
                             && press_origin.is_some_and(|o| {
@@ -3741,12 +3756,20 @@ impl Editor {
                                     && !on_overlay(o)
                                     && ui.ctx().layer_id_at(o) == Some(ui.layer_id())
                             });
+                        // On native iOS/Android, `TouchScroll` already holds pointer-down
+                        // for 0.36 s before releasing it to egui; waiting 0.14 s here
+                        // yields a crisp ~0.50 s iOS-standard long-press instead of 0.78 s.
+                        let long_press_secs = if cfg!(any(target_os = "ios", target_os = "android")) {
+                            0.14
+                        } else {
+                            0.42
+                        };
                         if in_code {
                             match buf.touch_long_press {
                                 Some((started, origin, false)) => {
                                     if cur_pos.is_some_and(|p| p.distance(origin) > 10.0) {
                                         buf.touch_long_press = None;
-                                    } else if started.elapsed().as_secs_f32() >= 0.42 {
+                                    } else if started.elapsed().as_secs_f32() >= long_press_secs {
                                         let ccursor = out.galley.cursor_from_pos(origin - out.galley_pos);
                                         let word_range = word_char_range_at(&buf.text, ccursor.index.0);
                                         if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
@@ -4413,13 +4436,16 @@ impl Editor {
         buf.top_right_pill_rect = Some(pill_out.response.rect);
         }
 
-        // Floating Touch Selection & Clipboard Bar in Desktop UI on touch devices
-        // (tablets / desktop-mode phones don't have the Mobile Drawer script toolbar).
+        // Floating Touch Selection & Clipboard Bar on touch devices:
+        // - Desktop UI (iPad / desktop-mode phones) when the keyboard toolbar isn't shown
+        // - Mobile UI (iPhone) whenever text is actively selected and the keyboard is hidden,
+        //   giving an iOS-style Copy / Cut / Paste / All callout right above the selection.
         buf.touch_clipboard_rect = None;
         let show_touch_clipboard = !web_dom_mode
-            && desktop_touch_chrome
+            && touch_editor
             && !show_desktop_touch_bar
-            && (has_selection || self.mobile_ui.script_touch_select)
+            && (has_selection || (desktop_touch_chrome && self.mobile_ui.script_touch_select))
+            && (desktop_touch_chrome || ime_h <= 0.0)
             && buf.color_picker.is_none()
             && !buf.autocomplete.open
             // Both positions below reserve 38 points. During a keyboard

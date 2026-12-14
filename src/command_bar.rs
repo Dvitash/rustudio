@@ -647,7 +647,8 @@ impl NativePlugin for CommandBarPlugin {
         let ctx = ui.ctx().clone();
 
         // Global Ctrl+9 shortcut (Studio 0.748: opens if hidden and focuses Command Bar).
-        let focus_shortcut = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Num9));
+        let focus_shortcut = !host_ctx.is_playing
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Num9));
         if focus_shortcut {
             if !self.open {
                 self.open = true;

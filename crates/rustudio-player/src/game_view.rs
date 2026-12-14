@@ -360,8 +360,12 @@ impl Game {
                 i.pointer.press_origin(),
             )
         });
-        let origin_on_overlay = press_origin
-            .is_some_and(|p| ctx.layer_id_at(p).is_some_and(|l| l.order != egui::Order::Background));
+        let origin_on_overlay = press_origin.is_some_and(|p| {
+            !resp.rect.contains(p)
+                || ctx
+                    .layer_id_at(p)
+                    .is_some_and(|l| l != resp.layer_id && l.order != egui::Order::Background)
+        });
         let raw_delta = raw_mouse_delta(ctx);
         // When the virtual cursor locks RMB position over the viewport and emits only
         // Event::MouseMoved(delta), egui would otherwise wait for `max_click_duration`
@@ -452,11 +456,12 @@ impl Game {
     /// during a right-drag orbit, LockCenter for shift-lock and first person),
     /// as Roblox does, and comes back where it was.
     /// True while either the legacy fallback menu or Roblox CoreScripts' menu
-    /// (`GuiService:SetMenuIsOpen` / inspect menu) is open.
+    /// (`GuiService:SetMenuIsOpen` / inspect menu / kick ErrorPrompt) is open.
     pub fn any_menu_open(&self) -> bool {
-        self.show_core_gui
-            && (self.play.as_ref().is_some_and(|s| s.game.menu_open)
-                || rustudio_engine::gui::share().core_menu_open)
+        self.play.as_ref().is_some_and(|s| s.game.kicked.is_some())
+            || (self.show_core_gui
+                && (self.play.as_ref().is_some_and(|s| s.game.menu_open)
+                    || rustudio_engine::gui::share().core_menu_open))
     }
 
     pub fn update_game_mouse(
@@ -474,10 +479,10 @@ impl Game {
                 ctx.send_viewport_cmd(V::Fullscreen(on));
             }
         }
-        let Some((behavior, icon, menu)) = self
+        let Some((behavior, icon, menu, kicked)) = self
             .play
             .as_ref()
-            .map(|s| (s.mouse_behavior, s.mouse_icon, s.game.menu_open))
+            .map(|s| (s.mouse_behavior, s.mouse_icon, s.game.menu_open, s.game.kicked.is_some()))
         else {
             return;
         };
@@ -485,11 +490,12 @@ impl Game {
         // ForceShow icon override): no grab, the arrow shows, no mouse-look.
         // MouseBehavior itself keeps the game's value and applies again on
         // Resume.
-        // An editor dialog (egui Modal: "Discard unsaved changes?", …) frees
+        // An editor dialog (egui Modal: "Discard unsaved changes?", …) or
+        // ErrorPrompt (Player:Kick, MouseIconOverrideService ForceShow) frees
         // it the same way, so its buttons can be clicked during first person
         // or shift lock; the game's grab comes back when the dialog closes.
         let core_menu = self.show_core_gui && rustudio_engine::gui::share().core_menu_open;
-        let menu = (self.show_core_gui && menu) || core_menu || ctx.memory(|m| m.top_modal_layer()).is_some();
+        let menu = (self.show_core_gui && menu) || core_menu || kicked || ctx.memory(|m| m.top_modal_layer()).is_some();
         let (behavior, icon) = if menu { (0, true) } else { (behavior, icon) };
         // The engine's right-mouse pan: a right press over the game view
         // that no GUI took holds the mouse (its motion reported as Delta)
@@ -643,17 +649,21 @@ impl Game {
         // view (or, with no position known before, its whole position): no
         // look motion from that either.
         let first = self.game_grab.as_ref().is_some_and(|g| g.frames <= 1);
-        let d = if grabbed && first {
+        // A mobile tap can move the compatibility pointer a frame before
+        // TouchStarted. Only the virtual/captured mouse supplies relative
+        // motion here. Never turn the distance between taps into mouse look.
+        let raw_only = touch && grabbed && behavior == 1;
+        let d = if !grabbed || first {
             Vec2::ZERO
-        } else if grabbed {
-            ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
+        } else if raw_only {
+            raw_mouse_delta(ctx).unwrap_or(Vec2::ZERO)
         } else {
-            Vec2::ZERO
+            ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
         };
         // With the virtual mouse enabled a finger also moves egui's
         // compatibility pointer. Sending MouseMovement after Touch would
         // flip LastInputType back to mouse on every drag sample.
-        let moved = resp.hovered() && pointer_delta != Vec2::ZERO
+        let moved = !raw_only && resp.hovered() && pointer_delta != Vec2::ZERO
             && (!touch || !vm_active || ctx.input(|i| {
                 !i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
                     || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseMoved(_)))
@@ -3019,7 +3029,7 @@ impl Game {
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
         let mut params = vec![[0.0f32; 4]; rustudio_render::render::TERRAIN_PALETTE * 4];
         let mut waiting = false;
-        for m in 0..23u8 {
+        for m in 0..rustudio_core::terrain::MATERIAL_SLOTS as u8 {
             let Some(t) = rustudio_core::terrain_mat::material(m, use2022) else {
                 continue;
             };
@@ -3615,18 +3625,20 @@ impl Game {
         // CoreScripts' SettingsHub is drawn by `gui` itself, so `gui.input` must run.)
         if playing && !menu_open && !rustudio_core::profiler::pixel_inspect::armed() {
             let vp_layer = resp.layer_id;
-            let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some();
+            let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some()
+                || egui::Popup::is_any_open(ctx)
+                || ctx.data(|d| {
+                    d.get_temp::<bool>(egui::Id::new("rustudio_modal_open"))
+                        .unwrap_or(false)
+                });
             let is_game_layer = |pos: Pos2| -> bool {
-                if modal_open {
-                    return false;
-                }
-                match ctx.layer_id_at(pos) {
-                    None => true,
-                    Some(l) => l == vp_layer || l.order == egui::Order::Background,
-                }
+                touch_targets_game_viewport(rect, vp_layer, modal_open, ctx.layer_id_at(pos), pos)
             };
             let hotbar_rects = self.native_hotbar_rects(rect);
             let took = if use_multi_touch {
+                if !vm_active {
+                    self.gui.clear_hover();
+                }
                 let t = ctx.input(|i| i.time);
                 let mut gui_touches = Vec::with_capacity(real_touches.len());
                 let mut resolved = Vec::with_capacity(real_touches.len());
@@ -3758,6 +3770,7 @@ impl Game {
             took
         } else {
             if menu_open {
+                self.gui.clear_hover();
                 self.multi_touch.clear();
                 self.hotbar_touch_slot.clear();
                 self.pending_hotbar_touch_slots.clear();
@@ -5019,6 +5032,10 @@ impl Game {
             &self.lighting.sky_irr,
             &self.lighting.indoor_irr,
         );
+        // Blur the viewport behind the disconnect modal while kicked.
+        if self.play.as_ref().is_some_and(|s| s.game.kicked.is_some()) {
+            fl.postfx.blur_size = fl.postfx.blur_size.max(20.0);
+        }
         if let Some(profile) = quality {
             fl.globals.perf[0] = profile.detail();
             fl.globals.perf[3] = 1.0;
@@ -6883,6 +6900,25 @@ mod sky_turn_tests {
     }
 }
 
+/// Whether a `TouchPhase::Start` at `pos` targets the active Play viewport
+/// rather than a sibling docked panel (Explorer, Properties, Output, Ribbon in
+/// Desktop UI), an overlying window/popup, or a modal dialog.
+pub(crate) fn touch_targets_game_viewport(
+    rect: Rect,
+    vp_layer: egui::LayerId,
+    modal_open: bool,
+    top_layer_at_pos: Option<egui::LayerId>,
+    pos: Pos2,
+) -> bool {
+    if modal_open || !rect.contains(pos) {
+        return false;
+    }
+    match top_layer_at_pos {
+        None => true,
+        Some(l) => l == vp_layer,
+    }
+}
+
 /// Collapse multiple `TouchPhase::Move` samples for the same finger within a
 /// single UI frame (e.g. 120Hz iOS touch digitizer vs 44-60 FPS frames) into a
 /// single `Move` at the finger's latest position, preserving `Start`/`End`/`Cancel`
@@ -6989,5 +7025,26 @@ mod decal_tests {
         // Below the cap (e.g. 1.5x display) or uncapped desktop: unchanged.
         assert!((capped_render_ppp(1.2, 1.5, cap) - 1.2).abs() < 1e-6);
         assert!((capped_render_ppp(2.4, 3.0, None) - 2.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn desktop_ui_panels_never_clickthrough_to_play_touch_camera() {
+        let vp_rect = Rect::from_min_max(egui::pos2(0.0, 80.0), egui::pos2(700.0, 600.0));
+        let vp_layer = egui::LayerId::new(egui::Order::Background, egui::Id::new("central_panel"));
+        let explorer_pos = egui::pos2(820.0, 260.0); // Explorer docked beside viewport on same Order::Background layer
+        let ribbon_pos = egui::pos2(200.0, 30.0); // Top ribbon panel
+        let in_vp_pos = egui::pos2(300.0, 300.0);
+        let floating_win = egui::LayerId::new(egui::Order::Middle, egui::Id::new("floating_explorer"));
+        let sibling_bg = egui::LayerId::new(egui::Order::Background, egui::Id::new("side_panel"));
+
+        // Docked Explorer & Ribbon outside viewport rect must be rejected even on same layer.
+        assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(vp_layer), explorer_pos));
+        assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(sibling_bg), ribbon_pos));
+        // Touch inside viewport on viewport layer is accepted.
+        assert!(touch_targets_game_viewport(vp_rect, vp_layer, false, Some(vp_layer), in_vp_pos));
+        // Floating window, popup, or modal over viewport is rejected.
+        assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(floating_win), in_vp_pos));
+        assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(sibling_bg), in_vp_pos));
+        assert!(!touch_targets_game_viewport(vp_rect, vp_layer, true, Some(vp_layer), in_vp_pos));
     }
 }

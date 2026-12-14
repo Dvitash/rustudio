@@ -194,11 +194,13 @@ pub fn call(lua: &Lua, class: &str, name: &str, _this: Ref, args: &MultiValue) -
                 let size = match d.prop(p, "Size") {
                     Some(Variant::Float32(f)) => f,
                     Some(Variant::Float64(f)) => f as f32,
-                    _ => 14.0,
+                    Some(Variant::Int32(n)) => n as f32,
+                    _ => 20.0,
                 };
                 let width = match d.prop(p, "Width") {
                     Some(Variant::Float32(f)) => f,
                     Some(Variant::Float64(f)) => f as f32,
+                    Some(Variant::Int32(n)) => n as f32,
                     _ => 0.0,
                 };
                 let font = match d.prop(p, "Font") {
@@ -269,5 +271,36 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn edit_mode_text_service_get_text_bounds_async_works_for_plugins() {
+        let mut doc = rustudio_core::doc::Document::empty();
+        let ts = doc.dom.insert(doc.dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("TextService"));
+        let _ = ts;
+        let rt = crate::studio_hooks::new_runtime().unwrap();
+        rt.enter(rustudio_engine::runtime::World::new(doc, rustudio_engine::runtime::RunMode::Edit));
+        rt.bind_globals().unwrap();
+        let (bx, by, sx, sy): (f64, f64, f64, f64) = rt
+            .lua
+            .load(
+                r#"
+                local TextService = game:GetService("TextService")
+                local params = Instance.new("GetTextBoundsParams")
+                params.Text = "Connect"
+                params.Font = Font.fromEnum(Enum.Font.GothamMedium)
+                params.Size = 20
+                params.Width = math.huge
+                params.RichText = false
+                local b = TextService:GetTextBoundsAsync(params)
+                local s = TextService:GetTextSize("Connect", 20, Enum.Font.GothamMedium, Vector2.new(math.huge, math.huge))
+                return b.X, b.Y, s.X, s.Y
+                "#,
+            )
+            .eval()
+            .unwrap();
+        let _ = rt.leave();
+        assert!(bx > 20.0 && by >= 18.0, "Edit-mode GetTextBoundsAsync must return real bounds, got ({bx}, {by})");
+        assert!(sx > 20.0 && sy >= 18.0, "Edit-mode GetTextSize must return real bounds, got ({sx}, {sy})");
     }
 }

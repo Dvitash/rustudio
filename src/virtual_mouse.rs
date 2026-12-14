@@ -191,12 +191,13 @@ pub fn is_over_unobstructed_viewport(ctx: &egui::Context, pos: Pos2) -> bool {
 /// including `Order::Tooltip` overlays like the virtual mouse pad, virtual
 /// keyboard, menus, and popups) when active, initialized, and not hidden/locked.
 pub fn paint_virtual_cursor(ctx: &egui::Context) {
-    let (active, hidden, pos) = {
+    let (active, hidden, pos, primary_held) = {
         let vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
         (
             ((vm.active && vm.is_captured) || vm.soft_active) && vm.initialized,
             vm.locked_look || vm.cursor_hidden,
             vm.pos,
+            (vm.buttons & BUTTON_PRIMARY) != 0,
         )
     };
     if !active || hidden {
@@ -207,6 +208,9 @@ pub fn paint_virtual_cursor(ctx: &egui::Context) {
     }
     let layer = egui::LayerId::new(Order::Debug, Id::new("rustudio_virtual_cursor"));
     let painter = ctx.layer_painter(layer);
+    if primary_held {
+        painter.circle_stroke(pos, 5.5, Stroke::new(1.5, theme::accent()));
+    }
     let p0 = pos;
     let p1 = pos + Vec2::new(0.0, 17.0);
     let p2 = pos + Vec2::new(4.2, 13.0);
@@ -494,10 +498,6 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                             vm.pos = pos;
                             vm.drag_pos = pos;
                             vm.initialized = true;
-                            #[cfg(target_os = "android")]
-                            {
-                                vm.active = true;
-                            }
                         }
                         Event::PointerButton {
                             pos,
@@ -534,10 +534,6 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                                         vm.locked_look = false;
                                     }
                                 }
-                            }
-                            #[cfg(target_os = "android")]
-                            {
-                                vm.active = true;
                             }
                         }
                         _ => {}
@@ -621,8 +617,10 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                     if let Some(a) = anchor {
                         vm.pos = a;
                         vm.drag_pos = a;
-                        raw.events.push(Event::PointerMoved(a));
                     }
+                    // Clear egui hover when minimizing/disabling the virtual
+                    // mouse so UI buttons and game HUDs don't stay highlighted.
+                    raw.events.push(Event::PointerGone);
                 }
             }
             VirtualMouseOp::MouseCapture {
@@ -1014,6 +1012,15 @@ impl VirtualMousePad {
     /// True if `id` is currently owned by the virtual mouse pad or restore pill.
     pub fn is_touch_owned(&self, id: TouchId) -> bool {
         self.pad_touches.contains_key(&id) || self.pill_touch == Some(id)
+    }
+
+    /// Expands the touchpad if it was previously minimized to the edge pill.
+    pub fn expand(&mut self) {
+        if self.collapsed {
+            self.collapsed = false;
+            self.pill_pressed = false;
+            self.persist_layout();
+        }
     }
 
     /// Clears LMB drag-lock if active (e.g. Android Back button). Returns true if cleared.
@@ -3318,5 +3325,62 @@ mod tests {
             "soft trackpad deltas must still stream: {:?}",
             raw_drag.events
         );
+    }
+
+    #[test]
+    fn stray_pointer_events_never_auto_hide_virtual_mouse_and_minimize_clears_hover() {
+        let _g = begin_test();
+
+        let ctx = test_ctx();
+        let screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 400.0));
+        let mut vm = VirtualMousePad::new();
+        assert!(vm.is_visible(false));
+
+        // Stray uncaptured PointerMoved / PointerButton without Event::Touch
+        // (e.g. Android hover/stylus/trailing synthetic pointer) must NEVER
+        // permanently latch physical-mouse state and auto-hide Virtual Mouse.
+        let _ = pump_frame(
+            &ctx,
+            &mut vm,
+            screen,
+            vec![
+                Event::PointerMoved(Pos2::new(200.0, 120.0)),
+                Event::PointerButton {
+                    pos: Pos2::new(200.0, 120.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!is_physical_mouse_active());
+        assert!(vm.is_visible(false));
+
+        // Expand pad and hover over a UI point, then tap Minimize ("—").
+        run_show(&ctx, &mut vm, screen);
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![]);
+        assert!(is_virtual_mouse_active());
+
+        let hide = vm.hide_rect.center();
+        let raw_min = pump_frame(
+            &ctx,
+            &mut vm,
+            screen,
+            vec![
+                touch_ev(201, TouchPhase::Start, hide),
+                touch_ev(201, TouchPhase::End, hide),
+            ],
+        );
+        assert!(vm.collapsed);
+        assert!(!is_virtual_mouse_active());
+        assert!(
+            raw_min.events.iter().any(|e| matches!(e, Event::PointerGone)),
+            "minimizing virtual mouse must emit PointerGone to clear UI hover: {:?}",
+            raw_min.events
+        );
+
+        // Explicitly re-expanding via menu toggle restores the expanded pad.
+        vm.expand();
+        assert!(!vm.collapsed);
     }
 }

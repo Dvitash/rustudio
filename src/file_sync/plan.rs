@@ -667,6 +667,32 @@ mod tests {
         lines(doc, p).iter().map(|l| format!("{} {}{}", l.kind, l.path, l.prop.as_ref().map(|p| format!(".{p}")).unwrap_or_default())).collect()
     }
 
+    #[test]
+    fn nested_project_folder_takes_the_project_name() {
+        // @rbxts-js/react ships default.project.json named "React" and is
+        // required as `@rbxts-js.React`; Rojo names the folder from `name`.
+        let dir = std::env::temp_dir().join(format!("rustudio-filesync-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pkgs/react/src")).unwrap();
+        std::fs::create_dir_all(dir.join("pkgs/plain/src")).unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name": "t", "tree": {"$className": "DataModel", "ReplicatedStorage": {"$className": "ReplicatedStorage", "Pkgs": {"$path": "pkgs"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("pkgs/react/default.project.json"), r#"{"name": "React", "tree": {"$path": "src"}}"#).unwrap();
+        std::fs::write(dir.join("pkgs/react/src/init.luau"), "return {}\n").unwrap();
+        std::fs::write(dir.join("pkgs/plain/default.project.json"), r#"{"tree": {"$path": "src"}}"#).unwrap();
+        std::fs::write(dir.join("pkgs/plain/src/init.luau"), "return {}\n").unwrap();
+        let tree = read(&dir);
+        let rs = tree.children.iter().find(|c| c.name == "ReplicatedStorage").unwrap();
+        let pkgs = rs.children.iter().find(|c| c.name == "Pkgs").unwrap();
+        let mut names: Vec<_> = pkgs.children.iter().map(|c| (c.name.as_str(), c.class.as_str())).collect();
+        names.sort();
+        assert_eq!(names, [("React", "ModuleScript"), ("plain", "ModuleScript")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     const ALL_IN: Opts = Opts { create_missing: true, keep_unknowns: false, code_only: false };
 
     #[test]

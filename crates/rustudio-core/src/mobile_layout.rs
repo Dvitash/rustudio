@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub const SHARE_PREFIX: &str = "RSTUI1:";
 
 /// Current schema version.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// Safety caps enforced during import & sanitization.
 pub const MAX_SHARE_INPUT_BYTES: usize = 64 * 1024;
@@ -233,7 +233,7 @@ impl MobileAction {
             Self::DrawerToolbox => "Toolbox",
             Self::DrawerTerrain => "Terrain",
             Self::DrawerScripts => "Scripts",
-            Self::DrawerAnim => "Animation Editor",
+            Self::DrawerAnim => "Legacy Clip Editor",
             Self::DrawerBeeAnimate => "Clip Editor+",
             Self::DrawerPlugins => "Plugins",
             Self::DrawerAssets => "Asset Manager",
@@ -911,7 +911,6 @@ impl MobileLayoutConfig {
                             MenuItem::Action { action: MobileAction::DrawerToolbox },
                             MenuItem::Action { action: MobileAction::DrawerTerrain },
                             MenuItem::Action { action: MobileAction::DrawerScripts },
-                            MenuItem::Action { action: MobileAction::DrawerAnim },
                             MenuItem::Action { action: MobileAction::DrawerBeeAnimate },
                             MenuItem::Action { action: MobileAction::DrawerPlugins },
                             MenuItem::Action { action: MobileAction::DrawerAssets },
@@ -1048,7 +1047,6 @@ impl MobileLayoutConfig {
                             MobileAction::DrawerToolbox,
                             MobileAction::DrawerTerrain,
                             MobileAction::DrawerScripts,
-                            MobileAction::DrawerAnim,
                             MobileAction::DrawerBeeAnimate,
                             MobileAction::DrawerPlugins,
                             MobileAction::DrawerAssets,
@@ -1610,6 +1608,51 @@ impl MobileLayoutConfig {
                 }
             }
         }
+        // v9 -> v10 upgrade: hide legacy Animation Editor from quick-access bars &
+        // dropdowns since Clip Editor+ replaces it (keeping it available in the
+        // Studio menu and HUD Customizer).
+        if saved_version < 10 {
+            for w in &mut self.widgets {
+                if let WidgetKind::Bar { items, .. } = &mut w.kind {
+                    let has_bee = items.iter().any(|it| {
+                        matches!(it, MenuItem::Action { action: MobileAction::DrawerBeeAnimate })
+                    });
+                    if has_bee {
+                        let before = items.len();
+                        items.retain(|it| {
+                            !matches!(it, MenuItem::Action { action: MobileAction::DrawerAnim })
+                        });
+                        if items.len() != before {
+                            changed = true;
+                        }
+                    } else if let Some(pos) = items.iter().position(|it| {
+                        matches!(it, MenuItem::Action { action: MobileAction::DrawerAnim })
+                    }) {
+                        items[pos] = MenuItem::Action {
+                            action: MobileAction::DrawerBeeAnimate,
+                        };
+                        changed = true;
+                    }
+                    for it in items.iter_mut() {
+                        if let MenuItem::Dropdown { items: ditems, .. } = it {
+                            let has_bee = ditems.contains(&MobileAction::DrawerBeeAnimate);
+                            if has_bee {
+                                let before = ditems.len();
+                                ditems.retain(|a| *a != MobileAction::DrawerAnim);
+                                if ditems.len() != before {
+                                    changed = true;
+                                }
+                            } else if let Some(pos) =
+                                ditems.iter().position(|a| *a == MobileAction::DrawerAnim)
+                            {
+                                ditems[pos] = MobileAction::DrawerBeeAnimate;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         changed
     }
 
@@ -1927,10 +1970,12 @@ mod tests {
             .iter()
             .position(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerScripts }))
             .expect("scripts");
-        let anim_i = items
-            .iter()
-            .position(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerAnim }))
-            .expect("anim");
+        assert!(
+            !items
+                .iter()
+                .any(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerAnim })),
+            "legacy DrawerAnim should be hidden from default quick-access Panels Dock"
+        );
         let bee_i = items
             .iter()
             .position(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerBeeAnimate }))
@@ -1939,14 +1984,19 @@ mod tests {
             .iter()
             .position(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerPlugins }))
             .expect("plugins");
-        assert_eq!(anim_i, scripts_i + 1);
-        assert_eq!(bee_i, anim_i + 1);
+        assert_eq!(bee_i, scripts_i + 1);
         assert_eq!(plugins_i, bee_i + 1);
-        assert_eq!(items.len(), 13);
+        assert_eq!(items.len(), 12);
 
         let min = MobileLayoutConfig::preset_minimal_dropdowns();
+        assert!(
+            !min.widgets
+                .iter()
+                .any(|w| any_bar_contains_action(w, MobileAction::DrawerAnim)),
+            "legacy DrawerAnim should be hidden from Minimal Dropdowns Panels menu"
+        );
         for act in [
-            MobileAction::DrawerAnim,
+            MobileAction::DrawerBeeAnimate,
             MobileAction::DrawerPlugins,
             MobileAction::DrawerAssets,
             MobileAction::DrawerAssistant,
@@ -1965,6 +2015,7 @@ mod tests {
                         it,
                         MenuItem::Action {
                             action: MobileAction::DrawerAnim
+                                | MobileAction::DrawerBeeAnimate
                                 | MobileAction::DrawerAssets
                                 | MobileAction::DrawerAssistant
                                 | MobileAction::DrawerRigs
@@ -1976,8 +2027,9 @@ mod tests {
         }
         assert!(legacy.migrate_saved(6));
         let d = legacy.widget("drawers").unwrap();
+        assert!(!bar_contains_action(d, MobileAction::DrawerAnim));
         for act in [
-            MobileAction::DrawerAnim,
+            MobileAction::DrawerBeeAnimate,
             MobileAction::DrawerPlugins,
             MobileAction::DrawerAssets,
             MobileAction::DrawerAssistant,
@@ -1986,6 +2038,34 @@ mod tests {
         ] {
             assert!(bar_contains_action(d, act), "migrated missing {act:?}");
         }
+    }
+
+    #[test]
+    fn v10_hides_legacy_anim_from_quick_access_and_preserves_manual_v10_add() {
+        // Simulate a v9 saved layout that had both DrawerAnim and DrawerBeeAnimate.
+        let mut v9 = MobileLayoutConfig::default_ergonomic();
+        if let Some(d) = v9.widget_mut("drawers") {
+            if let WidgetKind::Bar { items, .. } = &mut d.kind {
+                let pos = items
+                    .iter()
+                    .position(|it| matches!(it, MenuItem::Action { action: MobileAction::DrawerBeeAnimate }))
+                    .unwrap();
+                items.insert(pos, MenuItem::Action { action: MobileAction::DrawerAnim });
+            }
+        }
+        assert!(v9.migrate_saved(9));
+        let d = v9.widget("drawers").unwrap();
+        assert!(!bar_contains_action(d, MobileAction::DrawerAnim));
+        assert!(bar_contains_action(d, MobileAction::DrawerBeeAnimate));
+
+        // If a v10 user manually re-adds DrawerAnim via HUD Customizer, migration stays a no-op.
+        if let Some(d) = v9.widget_mut("drawers") {
+            if let WidgetKind::Bar { items, .. } = &mut d.kind {
+                items.push(MenuItem::Action { action: MobileAction::DrawerAnim });
+            }
+        }
+        assert!(!v9.migrate_saved(10));
+        assert!(bar_contains_action(v9.widget("drawers").unwrap(), MobileAction::DrawerAnim));
     }
 
     #[test]

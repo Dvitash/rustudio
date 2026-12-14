@@ -228,6 +228,77 @@ pub(crate) struct UnsyncedEdit {
     pub(crate) message: String,
 }
 
+/// True when `LiveEvent::PropertySkipped` only reports a property that the
+/// Team Create server's schema does not replicate at all (e.g. `SourceAssetId`
+/// or `Capabilities` on pasted/inserted instances). Those are expected schema
+/// differences, not unsynced edits, and must not accumulate or block
+/// auto-reconnect.
+pub(super) fn is_non_replicated_property_skip(reason: &str) -> bool {
+    reason.ends_with("is not replicated by this server")
+}
+
+/// Recently queued Team Create edits kept for disconnect loss reports and the
+/// auto-reconnect safety window, deduplicated by edit label so multi-frame
+/// drags count once per affected instance/property instead of once per frame.
+#[derive(Default)]
+pub(super) struct SentEdits {
+    seq: u64,
+    latest: HashMap<String, (u64, std::time::Instant)>,
+    queue: std::collections::VecDeque<(u64, std::time::Instant, String)>,
+    last_at: Option<std::time::Instant>,
+}
+
+impl SentEdits {
+    pub(super) fn record(&mut self, at: std::time::Instant, label: String) {
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        self.last_at = Some(self.last_at.map_or(at, |prev| prev.max(at)));
+        self.latest.insert(label.clone(), (seq, at));
+        self.queue.push_back((seq, at, label));
+        if self.queue.len() > self.latest.len().saturating_mul(4).max(256) {
+            let latest = &self.latest;
+            self.queue
+                .retain(|(s, _, l)| latest.get(l).is_some_and(|&(cur, _)| cur == *s));
+        }
+    }
+
+    pub(super) fn prune(&mut self, now: std::time::Instant, window: std::time::Duration) {
+        while let Some((seq, at, label)) = self.queue.front() {
+            let expired = now.saturating_duration_since(*at) > window;
+            let stale = self.latest.get(label).is_none_or(|&(cur, _)| cur != *seq);
+            if !expired && !stale {
+                break;
+            }
+            if let Some((seq, _, label)) = self.queue.pop_front() {
+                if expired && self.latest.get(&label).is_some_and(|&(cur, _)| cur == seq) {
+                    self.latest.remove(&label);
+                }
+            }
+        }
+    }
+
+    pub(super) fn has_recent(&self, now: std::time::Instant, window: std::time::Duration) -> bool {
+        self.last_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= window)
+    }
+
+    pub(super) fn last_sent(&self) -> Option<std::time::Instant> {
+        self.last_at
+    }
+
+    pub(super) fn recent(&self, now: std::time::Instant, window: std::time::Duration) -> Vec<String> {
+        let mut items: Vec<(u64, &str)> = self
+            .latest
+            .iter()
+            .filter_map(|(label, &(seq, at))| {
+                (now.saturating_duration_since(at) <= window).then_some((seq, label.as_str()))
+            })
+            .collect();
+        items.sort_unstable_by_key(|(seq, _)| *seq);
+        items.into_iter().map(|(_, label)| label.to_string()).collect()
+    }
+}
+
 struct LiveView {
     session: rustudio_net::live::LiveSession,
     model: rustudio_net::model::LiveModel,
@@ -280,11 +351,12 @@ struct LiveView {
     /// Referents this session deleted: `(local ref, path, log label)`. A later
     /// server op naming one means the server did not apply the delete.
     deleted: HashMap<u64, (rbx_types::Ref, String, String)>,
-    /// Document edits queued, newest last: (when, what), for the report a
+    /// Document edits queued, deduplicated by label, for the report a
     /// disconnect gives of edits the server may not have applied.
-    sent: std::collections::VecDeque<(std::time::Instant,String)>,
-    /// Edits that were not sent at all this session.
+    sent: SentEdits,
+    /// Edits that were not sent at all this session (deduplicated).
     unsynced: Vec<UnsyncedEdit>,
+    unsynced_keys: HashSet<(Option<rbx_types::Ref>, String)>,
     collaborators: HashSet<rbx_types::Ref>,
     players: HashMap<u64,u64>,
     selections: HashMap<u64,Vec<u64>>,
@@ -491,6 +563,15 @@ impl LiveView {
     pub(super) fn unconfirmed_window(&self) -> std::time::Duration {
         effective_unconfirmed_window(self.session.time_since_last_rx())
     }
+
+    fn record_unsynced(&mut self, edit: UnsyncedEdit) -> bool {
+        if self.unsynced_keys.insert((edit.reference, edit.message.clone())) {
+            self.unsynced.push(edit);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn tc_warning_marker_path() -> std::path::PathBuf {
@@ -597,6 +678,64 @@ fn unconfirmed_window_expands_during_server_rx_stall() {
         effective_unconfirmed_window(Some(Duration::from_secs(28))),
         Duration::from_secs(30)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn sent_edits_deduplicates_repeated_frames_and_prunes_expired() {
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    let mut sent = SentEdits::default();
+    assert!(!sent.has_recent(t0, Duration::from_secs(10)));
+    assert!(sent.last_sent().is_none());
+
+    // Simulate dragging 2 parts for 300 frames: should count as 2 edits, not 600.
+    for i in 0..300u64 {
+        let t = t0 + Duration::from_millis(i * 16);
+        sent.record(t, "set Workspace.PartA.CFrame".into());
+        sent.record(t, "set Workspace.PartB.CFrame".into());
+    }
+    let t_drag_end = t0 + Duration::from_millis(299 * 16);
+    assert_eq!(sent.last_sent(), Some(t_drag_end));
+    assert!(sent.has_recent(t_drag_end, Duration::from_secs(10)));
+    assert_eq!(
+        sent.recent(t_drag_end, Duration::from_secs(10)),
+        vec![
+            "set Workspace.PartA.CFrame".to_string(),
+            "set Workspace.PartB.CFrame".to_string(),
+        ]
+    );
+    // Updating PartA later moves it after PartB and refreshes its timestamp.
+    let t_later = t_drag_end + Duration::from_secs(6);
+    sent.record(t_later, "set Workspace.PartA.CFrame".into());
+    let t_prune = t_drag_end + Duration::from_secs(11);
+    sent.prune(t_prune, Duration::from_secs(10));
+    assert_eq!(
+        sent.recent(t_prune, Duration::from_secs(10)),
+        vec!["set Workspace.PartA.CFrame".to_string()]
+    );
+    // Once past the window from the last edit, nothing remains in doubt.
+    let t_expired = t_later + Duration::from_secs(11);
+    sent.prune(t_expired, Duration::from_secs(10));
+    assert!(!sent.has_recent(t_expired, Duration::from_secs(10)));
+    assert!(sent.recent(t_expired, Duration::from_secs(10)).is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn non_replicated_property_skip_is_distinguished_from_wire_failures() {
+    assert!(is_non_replicated_property_skip(
+        "Part.SourceAssetId is not replicated by this server"
+    ));
+    assert!(is_non_replicated_property_skip(
+        "MeshPart.FluidFidelityInternal is not replicated by this server"
+    ));
+    assert!(!is_non_replicated_property_skip(
+        "Property index exceeds protocol range"
+    ));
+    assert!(!is_non_replicated_property_skip(
+        "Part.Color: unsupported value"
+    ));
 }
 
 impl CloudUi {
@@ -825,10 +964,18 @@ impl CloudUi {
         self.opening += 1;
         // A live session has no historical revision. Never silently switch
         // to the latest place when a user is recovering an old version.
-        let progress = crate::join_ui::JoinProgress::opening(place, version, as_copy);
-        let as_copy = progress.as_copy;
-        self.join = Some(progress);
+        let keep = self.join.as_ref().is_some_and(|j| j.matches_opening(place, version, as_copy));
+        let as_copy = as_copy || version.is_some();
         let hint = self.open_hint.take().filter(|h| h.place_id == place);
+        if !keep {
+            let mut progress = crate::join_ui::JoinProgress::opening(place, version, as_copy);
+            progress.hint = hint.clone();
+            self.join = Some(progress);
+        } else if let Some(progress) = self.join.as_mut() {
+            if progress.hint.is_none() {
+                progress.hint = hint.clone();
+            }
+        }
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |a, tx| {
             let what = match version {
@@ -885,7 +1032,11 @@ impl CloudUi {
                 }
             };
             let mut st = a.team_create(origin.universe_id);
-            st.enabled = st.enabled.or(origin.team_create).or_else(|| hint.as_ref().and_then(|h| h.team_create));
+            st.enabled = st
+                .enabled
+                .or(origin.team_create)
+                .or_else(|| hint.as_ref().and_then(|h| h.team_create))
+                .or_else(|| st.inferred_enabled());
             origin.team_create = st.enabled;
             let _ = tx.send(Msg::Status(origin.universe_id, st.clone()));
             if open_mode(st.enabled, as_copy) == OpenMode::JoinTeamCreate {
@@ -907,6 +1058,22 @@ impl CloudUi {
                     }
                 }
                 Err(e) => {
+                    // Collaborators cannot download non-uncopylocked place files via
+                    // assetdelivery; if Team Create wasn't explicitly off and Roblox
+                    // says this account can collaborate/cloud-edit, join live instead.
+                    if !as_copy
+                        && version.is_none()
+                        && origin.universe_id != 0
+                        && refused(&e.0)
+                        && st.enabled != Some(false)
+                        && (st.can_collaborate == Some(true) || st.can_cloud_edit == Some(true))
+                    {
+                        origin.team_create = Some(true);
+                        origin.local_copy = false;
+                        let _ = cache.remember(&origin);
+                        let _ = tx.send(Msg::TeamCreateOn(Box::new(origin)));
+                        return;
+                    }
                     // Roblox refused (no access, no such place): say so. A
                     // network failure falls back to the cache.
                     match (!refused(&e.0)).then(|| from_cache(e.0.clone())).flatten() {
@@ -1261,7 +1428,7 @@ impl Editor {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: requested_doc_id,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, initial_model_used: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, annotations_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(), live_ot_sessions: HashMap::new(), ot_by_session_id: HashMap::new(), next_ot_session_id: 1, remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
-                    last_presence: None, last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), terrain_shared: None, terrain_synced: None, last_terrain_flush: None,
+                    last_presence: None, last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: SentEdits::default(), unsynced: Vec::new(), unsynced_keys: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), terrain_shared: None, terrain_synced: None, last_terrain_flush: None,
                 });
                 if !auto_reconnect {
                     self.info(format!("Joining live Team Create place {place}…"));
@@ -1294,7 +1461,7 @@ impl Editor {
             && live.script_commits.is_empty()
             && !live.sync_failed
             && live.unsynced.is_empty()
-            && live.sent.iter().all(|(at, _)| at.elapsed() > window)
+            && !live.sent.has_recent(std::time::Instant::now(), window)
     }
 
     fn handle_auto_reconnect_failure(&mut self, reason: &str) {
@@ -2764,14 +2931,12 @@ impl Editor {
             }
             rustudio_core::doc::Marks::Some(_) => {
                 let window = live.unconfirmed_window();
-                while live.sent.front().is_some_and(|(at, _)| at.elapsed() > window) {
-                    live.sent.pop_front();
-                }
+                live.sent.prune(std::time::Instant::now(), window);
             }
             // The journal overflowed: which edits were made is unknown.
             rustudio_core::doc::Marks::All => {
                 live.sync_failed = true;
-                live.unsynced.push(UnsyncedEdit {
+                live.record_unsynced(UnsyncedEdit {
                     reference: None,
                     path: None,
                     message: "a burst of edits too large for the change journal".into(),
@@ -2788,16 +2953,33 @@ impl Editor {
         crate::live_sync::renew_shared_script_guids(&mut self.game.doc, &live.model, marks);
         let session = &live.session;
         let plan = crate::live_sync::plan(&self.game.doc, &mut live.model, marks, &mut || session.allocate_id().map_err(|e| e.to_string()));
+        const MAX_WARNS_PER_FRAME: usize = 10;
+        let mut frame_warns = 0usize;
+        let mut suppressed_warns = 0usize;
         for (reference, message) in plan.skipped {
             let path = crate::live_sync::path(&self.game.doc, reference);
-            self.warn(format!("Team Create: not synchronized: {message}"));
-            live.unsynced.push(UnsyncedEdit { reference: Some(reference), path: Some(path), message });
+            if live.record_unsynced(UnsyncedEdit { reference: Some(reference), path: Some(path), message: message.clone() }) {
+                if frame_warns < MAX_WARNS_PER_FRAME {
+                    self.warn(format!("Team Create: not synchronized: {message}"));
+                    frame_warns += 1;
+                } else {
+                    log::warn!("Team Create: not synchronized: {message}");
+                    suppressed_warns += 1;
+                }
+            }
         }
         for (reference, message) in plan.unsynced {
             let path = crate::live_sync::path(&self.game.doc, reference);
             live.sync_failed = true;
-            self.warn(format!("Team Create: not synchronized: {message}"));
-            live.unsynced.push(UnsyncedEdit { reference: Some(reference), path: Some(path), message });
+            if live.record_unsynced(UnsyncedEdit { reference: Some(reference), path: Some(path), message: message.clone() }) {
+                if frame_warns < MAX_WARNS_PER_FRAME {
+                    self.warn(format!("Team Create: not synchronized: {message}"));
+                    frame_warns += 1;
+                } else {
+                    log::warn!("Team Create: not synchronized: {message}");
+                    suppressed_warns += 1;
+                }
+            }
         }
         for op in plan.ops {
             let (reference, path, label, result) = match op {
@@ -2882,7 +3064,7 @@ impl Editor {
                                         self.warn(format!("Live Scripting: failed to send edit: {error}"));
                                     } else {
                                         live.drafts.receive(id, text.clone());
-                                        live.sent.push_back((std::time::Instant::now(), format!("edited {path}")));
+                                        live.sent.record(std::time::Instant::now(), format!("edited {path}"));
                                         synced_via_ot = true;
                                     }
                                 } else {
@@ -2920,7 +3102,7 @@ impl Editor {
                                             (id, std::time::Instant::now(), text.clone(), true),
                                         );
                                         live.drafts.receive(id, text);
-                                        live.sent.push_back((std::time::Instant::now(), format!("edited {path}")));
+                                        live.sent.record(std::time::Instant::now(), format!("edited {path}"));
                                     }
                                     Err(error) => {
                                         self.warn(format!("Live Scripting: atomic update failed: {error}"));
@@ -2937,7 +3119,7 @@ impl Editor {
                                 self.warn(format!("Live Scripting: source property update failed: {error}"));
                             } else {
                                 live.drafts.receive(id, text);
-                                live.sent.push_back((std::time::Instant::now(), format!("edited {path}")));
+                                live.sent.record(std::time::Instant::now(), format!("edited {path}"));
                             }
                         }
                     }
@@ -2968,8 +3150,9 @@ impl Editor {
                         Err(e) => {
                             let msg = format!("edited {path} terrain: {e}");
                             live.sync_failed = true;
-                            self.warn(format!("Team Create: not synchronized: {msg}"));
-                            live.unsynced.push(UnsyncedEdit { reference: Some(reference), path: Some(path), message: msg });
+                            if live.record_unsynced(UnsyncedEdit { reference: Some(reference), path: Some(path), message: msg.clone() }) {
+                                self.warn(format!("Team Create: not synchronized: {msg}"));
+                            }
                             continue;
                         }
                     };
@@ -2998,17 +3181,27 @@ impl Editor {
                 }
             };
             match result {
-                Ok(()) => live.sent.push_back((std::time::Instant::now(), label)),
+                Ok(()) => live.sent.record(std::time::Instant::now(), label),
                 Err(error) => {
                     live.sync_failed = true;
-                    self.warn(format!("Team Create: {label} was not sent: {error}"));
-                    live.unsynced.push(UnsyncedEdit { reference: Some(reference), path: Some(path), message: label });
+                    if live.record_unsynced(UnsyncedEdit { reference: Some(reference), path: Some(path), message: label.clone() }) {
+                        if frame_warns < MAX_WARNS_PER_FRAME {
+                            self.warn(format!("Team Create: {label} was not sent: {error}"));
+                            frame_warns += 1;
+                        } else {
+                            log::warn!("Team Create: {label} was not sent: {error}");
+                            suppressed_warns += 1;
+                        }
+                    }
                 }
             }
         }
+        if suppressed_warns > 0 {
+            self.warn(format!("Team Create: … and {suppressed_warns} more edit warning(s) (see log)"));
+        }
         // Kept for the disconnect report only.
         let window = live.unconfirmed_window();
-        while live.sent.front().is_some_and(|(at, _)| at.elapsed() > window) { live.sent.pop_front(); }
+        live.sent.prune(std::time::Instant::now(), window);
     }
 
     /// Instances the server sent under one referent: rustudio can't name
@@ -3027,7 +3220,8 @@ impl Editor {
     /// edits; a reset drops whatever it had not processed).
     fn report_live_loss(&mut self, live: &LiveView) {
         let window = live.unconfirmed_window();
-        let recent: Vec<&String> = live.sent.iter().filter(|(at, _)| at.elapsed() <= window).map(|(_, l)| l).collect();
+        let recent_owned = live.sent.recent(std::time::Instant::now(), window);
+        let recent: Vec<&String> = recent_owned.iter().collect();
         if live.unsynced.is_empty() && recent.is_empty() { return; }
         let list = |items: &[&String]| {
             let mut text = items.iter().take(12).map(|l| format!("\n  • {l}")).collect::<String>();
@@ -3268,7 +3462,7 @@ impl Editor {
                                 log::warn!("Team Create (place={}): {message} ({id:#x})", live.place);
                                 self.error(format!("Team Create: {message}"));
                                 live.sync_failed = true;
-                                live.unsynced.push(UnsyncedEdit { reference: Some(reference), path: Some(path), message });
+                                live.record_unsynced(UnsyncedEdit { reference: Some(reference), path: Some(path), message });
                             }
                         }
                         if let rustudio_net::replicator::RepOp::Event {id,name,args} = &op {
@@ -3927,16 +4121,20 @@ impl Editor {
                     let path = live.labels.get(&id).cloned()
                         .or_else(|| reference.map(|r| crate::live_sync::path(&self.game.doc, r)));
                     let what = path.clone().unwrap_or_else(|| format!("instance {id:#x}"));
-                    self.error(format!("Team Create: {what} did not reach the server: {error}"));
-                    live.unsynced.push(UnsyncedEdit { reference, path, message: format!("{what}: {error}") });
+                    if live.record_unsynced(UnsyncedEdit { reference, path, message: format!("{what}: {error}") }) {
+                        self.error(format!("Team Create: {what} did not reach the server: {error}"));
+                    }
                 }
                 LiveEvent::PropertySkipped { id, name, reason } => {
                     let reference = live.model.reference(id);
                     let path = live.labels.get(&id).cloned()
                         .or_else(|| reference.map(|r| crate::live_sync::path(&self.game.doc, r)));
                     let what = path.clone().unwrap_or_else(|| format!("instance {id:#x}"));
-                    self.warn(format!("Team Create: {what} was created without {name}: {reason}"));
-                    live.unsynced.push(UnsyncedEdit { reference, path, message: format!("{what}.{name}: {reason}") });
+                    if is_non_replicated_property_skip(&reason) {
+                        log::debug!("Team Create: skipped non-replicated {what}.{name}: {reason}");
+                    } else if live.record_unsynced(UnsyncedEdit { reference, path, message: format!("{what}.{name}: {reason}") }) {
+                        self.warn(format!("Team Create: {what} was created without {name}: {reason}"));
+                    }
                 }
                 LiveEvent::Notice(message) => self.warn(format!("Team Create: {message}")),
                 LiveEvent::Error(e) => {

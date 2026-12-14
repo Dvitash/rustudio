@@ -116,7 +116,15 @@ impl Profile {
         }
     }
     pub fn clouds(self) -> bool {
-        self.0 > 10
+        self.0 >= Self::clouds_min_level(cfg!(any(target_os = "ios", target_os = "android")))
+    }
+
+    /// Minimum quality level at which volumetric `Terrain.Clouds` render.
+    /// Desktop matches Studio (`> 10`, i.e. L11+). Native mobile caps
+    /// Automatic quality at L10 (`max_auto_level`), so mobile enables clouds
+    /// from L7+ while keeping struggling/low-end devices at L1..6 cloud-free.
+    fn clouds_min_level(mobile_native: bool) -> u8 {
+        if mobile_native { 7 } else { 11 }
     }
     pub fn depth_of_field(self) -> bool {
         self.post_fx_tier() >= 3
@@ -434,6 +442,9 @@ mod tests {
         assert_eq!(Profile(1).distance(), 500.0);
         assert!(!Profile(1).ssao());
         assert!(!Profile(1).clouds());
+        assert_eq!(Profile::clouds_min_level(false), 11);
+        assert_eq!(Profile::clouds_min_level(true), 7);
+        assert!(Profile::clouds_min_level(true) <= 10, "mobile auto quality cap must allow clouds");
         assert_eq!(Profile(21).distance(), 100000.0);
         assert!(Profile(21).ssao());
         assert_eq!(

@@ -14,6 +14,10 @@ Click **Local** or **World** to switch axes, or press **Ctrl+L** over the viewpo
 
 Hold **Shift** while dragging a Move arrow or Rotate ring for unsnapped movement at one-tenth speed. The readout shows **0.1×**. Release Shift to resume normal speed and snapping from the adjusted pose. You can switch repeatedly within one drag and undo it in one step.
 
+## Multi-keyframe ghosts and editing
+
+Select keyframes across two or more frames in DopeSheet or Curves while paused to show translucent ghosts for the inactive selected frames (using past/future onion-skin colors and solid/skeleton style, even when Onion Skin is off). Drag the Move arrows or Rotate rings to adjust all selected keyframes together in one undo step—root joints obey Median, Individual, and Active pivots across frames, while child limbs rotate around their own sockets at each frame.
+
 ## Clip shortcuts
 
 Point at the clip timeline or rig viewport. On Apple keyboards, use **Option** for **Alt** and **Command** for **Ctrl**. For touch or a shortcut reserved by the operating system, open the timeline gear and choose **Clip shortcuts**. The same commands are available in Legacy Clip Editor.

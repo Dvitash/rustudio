@@ -564,28 +564,81 @@ impl Audio {
 
     fn spawn_open(&mut self) -> Output {
         let (tx, rx) = mpsc::channel();
-        let (hold_tx, hold_rx) = mpsc::channel::<()>();
-        let spawned = std::thread::Builder::new()
-            .name("rustudio-audio".into())
-            .spawn(move || {
-                match rodio::DeviceSinkBuilder::open_default_sink() {
-                    Ok(mut sink) => {
-                        sink.log_on_drop(false);
-                        if tx.send(Ok(sink.mixer().clone())).is_ok() {
-                            let _ = hold_rx.recv(); // returns when `Audio` is dropped
+        #[cfg(target_os = "android")]
+        {
+            // Android's legacy AAudio backend (`AudioStreamLegacy`) can abort with
+            // `__cxa_pure_virtual` in `AudioTrackThread` when `AAudioStream_close`
+            // races an active callback on Play/Stop or place teardown. Keep one
+            // process-wide output sink alive for the lifetime of the app; dropping
+            // an `Audio` instance still drops all its `Player`s and buses cleanly.
+            static ANDROID_SINK: OnceLock<Mutex<Option<Result<Mixer, String>>>> = OnceLock::new();
+            if let Some(Ok(mixer)) = ANDROID_SINK
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|g| g.clone())
+            {
+                return Output::Ready(mixer);
+            }
+            let spawned = std::thread::Builder::new()
+                .name("rustudio-audio".into())
+                .spawn(move || {
+                    let slot = ANDROID_SINK.get_or_init(|| Mutex::new(None));
+                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(res) = guard.as_ref() {
+                        let _ = tx.send(res.clone());
+                        return;
+                    }
+                    match rodio::DeviceSinkBuilder::open_default_sink() {
+                        Ok(mut sink) => {
+                            sink.log_on_drop(false);
+                            let mixer = sink.mixer().clone();
+                            *guard = Some(Ok(mixer.clone()));
+                            drop(guard);
+                            let _ = tx.send(Ok(mixer));
+                            // Park the thread forever so `sink` (and its AAudio stream)
+                            // stays alive for the process lifetime.
+                            loop {
+                                std::thread::park();
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("no audio output device: {e}");
+                            *guard = Some(Err(msg.clone()));
+                            drop(guard);
+                            let _ = tx.send(Err(msg));
                         }
                     }
-                    Err(e) => {
-                        let _ = tx.send(Err(format!("no audio output device: {e}")));
+                });
+            return match spawned {
+                Ok(_) => Output::Opening { rx, waited: false },
+                Err(e) => Output::Failed(format!("cannot start audio thread: {e}")),
+            };
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let (hold_tx, hold_rx) = mpsc::channel::<()>();
+            let spawned = std::thread::Builder::new()
+                .name("rustudio-audio".into())
+                .spawn(move || {
+                    match rodio::DeviceSinkBuilder::open_default_sink() {
+                        Ok(mut sink) => {
+                            sink.log_on_drop(false);
+                            if tx.send(Ok(sink.mixer().clone())).is_ok() {
+                                let _ = hold_rx.recv(); // returns when `Audio` is dropped
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("no audio output device: {e}")));
+                        }
                     }
+                });
+            match spawned {
+                Ok(_) => {
+                    self.hold = Some(hold_tx);
+                    Output::Opening { rx, waited: false }
                 }
-            });
-        match spawned {
-            Ok(_) => {
-                self.hold = Some(hold_tx);
-                Output::Opening { rx, waited: false }
+                Err(e) => Output::Failed(format!("cannot start audio thread: {e}")),
             }
-            Err(e) => Output::Failed(format!("cannot start audio thread: {e}")),
         }
     }
 

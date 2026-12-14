@@ -54,6 +54,8 @@ pub enum Purpose {
     GameSettingsIcon,
     /// Experience Settings > Basic Info > Add Screenshot.
     GameSettingsThumbnail,
+    /// AI Assistant > Attach photo(s) or text/code file(s) to the prompt.
+    AssistantAttach,
 }
 
 pub enum Kind {

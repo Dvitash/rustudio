@@ -2885,7 +2885,7 @@ struct GrassOut {
 // offset, sharpness, 0], [luma scale, chroma cos, chroma sin, 0],
 // [colour (linear) when the pack isn't loaded, 0].
 struct TerrainParams {
-    p: array<vec4<f32>, 276>,
+    p: array<vec4<f32>, 372>,
 };
 @group(1) @binding(0) var<uniform> tp: TerrainParams;
 

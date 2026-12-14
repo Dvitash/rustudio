@@ -633,7 +633,12 @@ impl crate::app::Editor {
             .unwrap_or(&self.game.doc);
         let window = live.unconfirmed_window();
         let mut lost: Vec<String> = lacking(doc, live);
-        lost.extend(live.sent.iter().filter(|(at, _)| at.elapsed() <= window).map(|(_, l)| format!("{l} (sent just before the disconnect)")));
+        lost.extend(
+            live.sent
+                .recent(std::time::Instant::now(), window)
+                .into_iter()
+                .map(|l| format!("{l} (sent just before the disconnect)")),
+        );
         self.cloud.ended_live = Some(EndedLive {
             document_id,
             universe: live.universe,

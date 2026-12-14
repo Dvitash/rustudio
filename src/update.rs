@@ -89,6 +89,47 @@ pub fn installed_exe() -> Option<PathBuf> {
     INSTALLED_EXE.lock().ok()?.clone()
 }
 
+/// Executable path to spawn when opening another window or restarting.
+///
+/// Prefers a newly installed update binary, and recovers from Linux's
+/// `" (deleted)"` `/proc/self/exe` suffix when the running binary was
+/// atomically replaced in place while this session stayed open.
+pub fn launch_exe() -> std::io::Result<PathBuf> {
+    resolve_launch_exe(
+        installed_exe(),
+        std::env::current_exe(),
+        std::env::args_os().next().map(PathBuf::from),
+    )
+}
+
+fn resolve_launch_exe(
+    installed: Option<PathBuf>,
+    current: std::io::Result<PathBuf>,
+    argv0: Option<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    if let Some(exe) = installed.filter(|p| p.is_file()) {
+        return Ok(exe);
+    }
+    let exe = current?;
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(stripped) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+            let candidate = PathBuf::from(std::ffi::OsStr::from_bytes(stripped));
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Some(arg0) = argv0.filter(|p| p.is_file()) {
+        return Ok(arg0);
+    }
+    Ok(exe)
+}
+
 pub enum Action {
     None,
     Restart,
@@ -879,5 +920,26 @@ mod tests {
         assert!(v("v0.3.2") <= v("0.3.2"));
         // This build's own version parses, whatever its suffix.
         assert!(version_of(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_exe_recovers_from_linux_deleted_suffix() {
+        let dir = std::env::temp_dir().join(format!("rustudio-launch-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replaced = dir.join("rustudio");
+        std::fs::write(&replaced, b"new-bin").unwrap();
+        let deleted = dir.join("rustudio (deleted)");
+
+        let got = resolve_launch_exe(None, Ok(deleted), None).unwrap();
+        assert_eq!(got, replaced);
+
+        let updated = dir.join("rustudio-updated");
+        std::fs::write(&updated, b"updated-bin").unwrap();
+        let got_installed = resolve_launch_exe(Some(updated.clone()), Ok(replaced.clone()), None).unwrap();
+        assert_eq!(got_installed, updated);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

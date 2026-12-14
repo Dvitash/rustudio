@@ -94,14 +94,22 @@ fn with_cams<R>(lua: &Lua, f: impl FnOnce(&mut CamState) -> R) -> mlua::Result<R
 }
 
 fn has_screen(lua: &Lua, cam: Ref) -> mlua::Result<bool> {
-    if world(lua)?.side == Side::Server {
+    let headless = {
+        let w = world(lua)?;
+        w.side == Side::Server && w.mode != RunMode::Edit
+    };
+    if headless {
         return Ok(false);
     }
     with_cams(lua, |st| st.start_cam == Some(cam) || st.screened.contains(&cam))
 }
 
 fn near_plane(lua: &Lua, cam: Ref) -> mlua::Result<f32> {
-    if world(lua)?.side == Side::Server {
+    let headless = {
+        let w = world(lua)?;
+        w.side == Side::Server && w.mode != RunMode::Edit
+    };
+    if headless {
         return Ok(0.5);
     }
     let is_01 = with_cams(lua, |st| st.start_cam == Some(cam) || st.near_01.contains(&cam))?;
@@ -924,11 +932,13 @@ pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
 /// it goes (ViewportSize's Changed, then NearPlaneZ's; a camera the engine
 /// made has the window already, so only NearPlaneZ's). REE
 /// camera_current_screen "preRender: New Changed ViewportSize | preRender:
-/// New Changed NearPlaneZ". Whether anything changed.
+/// New Changed NearPlaneZ". Studio's edit DataModel draws its view too, so
+/// its CurrentCamera is screened the same way; only a play server has none.
+/// Whether anything changed.
 pub fn screen_current(lua: &Lua) -> mlua::Result<bool> {
     let cam = {
         let w = world(lua)?;
-        if w.side == Side::Server {
+        if w.side == Side::Server && w.mode != RunMode::Edit {
             return Ok(false);
         }
         match w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera")) {
@@ -1265,5 +1275,42 @@ mod tests {
             end
         "#).exec().expect("orthographic modes");
         rt.leave();
+    }
+
+    /// Edit-mode plugins (such as Moon Animator 2) run in a `RunMode::Edit`
+    /// VM whose `side` is `Side::Server`; `workspace.CurrentCamera.ViewportSize`
+    /// must still report the live viewport rather than `(1, 1)`, while a Play
+    /// server camera remains `(1, 1)`.
+    #[test]
+    fn edit_mode_camera_reports_live_viewport_size() {
+        let rt = Runtime::new().expect("runtime");
+        let mut w = World::new(Document::new_place(), RunMode::Edit);
+        w.input.view_size = [800.0, 360.0];
+        rt.enter(w);
+        rt.bind_globals().expect("globals");
+        rt.step(1.0 / 60.0);
+        rt.lua.load(r#"
+            local cam = workspace.CurrentCamera
+            assert(cam.ViewportSize == Vector2.new(800, 360), "edit ViewportSize: " .. tostring(cam.ViewportSize))
+            assert(math.abs(cam.NearPlaneZ - (-0.1)) < 1e-4, "edit NearPlaneZ: " .. tostring(cam.NearPlaneZ))
+            local w, h = 532, 304
+            local x = math.clamp(math.floor(cam.ViewportSize.X / 2 - w / 2), 1, cam.ViewportSize.X - w - 1)
+            local y = math.clamp(math.floor(cam.ViewportSize.Y / 2 - h / 2), 1, cam.ViewportSize.Y - h - 1)
+            assert(x == 134 and y == 28, "centered window: " .. x .. "," .. y)
+        "#).exec().expect("edit viewport");
+        rt.leave();
+
+        let srv = Runtime::new().expect("server runtime");
+        let mut sw = World::new(Document::new_place(), RunMode::Play);
+        sw.side = Side::Server;
+        sw.input.view_size = [800.0, 360.0];
+        srv.enter(sw);
+        srv.bind_globals().expect("server globals");
+        srv.lua.load(r#"
+            local cam = workspace.CurrentCamera
+            assert(cam.ViewportSize == Vector2.new(1, 1), "play server ViewportSize: " .. tostring(cam.ViewportSize))
+            assert(math.abs(cam.NearPlaneZ - (-0.5)) < 1e-4, "play server NearPlaneZ: " .. tostring(cam.NearPlaneZ))
+        "#).exec().expect("play server viewport");
+        srv.leave();
     }
 }

@@ -1487,15 +1487,38 @@ impl PlaySession {
         out
     }
 
-    /// All alive player character model refs across every client slot.
-    pub(super) fn all_alive_player_character_models(&self) -> Vec<Ref> {
+    /// Manual network owner for `part`'s assembly (resolved via its ownership root),
+    /// if a server script explicitly called `SetNetworkOwner`.
+    pub(super) fn part_manual_owner(&self, doc: &Document, part: Ref) -> Option<Ref> {
+        let owners = self.server.as_ref().and_then(|s| s.world.as_ref()).map(|w| &w.network_owners)?;
+        let own_root = rustudio_engine::runtime::domains::world::part::with_graph(doc, |g| g.ownership_root(doc, part));
+        owners
+            .manual(own_root)
+            .or_else(|| (own_root != part).then(|| owners.manual(part)).flatten())
+    }
+
+    /// Whether the active client's character is simulated by the server rather
+    /// than by its client: either Server Authority mode or an explicit
+    /// `SetNetworkOwner(nil)` (or another non-local manual owner) on its root.
+    pub(super) fn character_server_owned(&self, doc: &Document) -> bool {
+        if self.authority.server {
+            return true;
+        }
+        let Some(root) = self.character.as_ref().map(|c| c.rig.root) else {
+            return false;
+        };
+        self.part_manual_owner(doc, root).is_some_and(|owner| owner != self.player)
+    }
+
+    /// All alive player character `(model, root)` pairs across every client slot.
+    pub(super) fn all_alive_player_characters(&self) -> Vec<(Ref, Ref)> {
         let mut out = Vec::with_capacity(self.client_count.max(1));
         if let Some(c) = self.character.as_ref().filter(|c| !c.dead) {
-            out.push(c.model);
+            out.push((c.model, c.rig.root));
         }
         for slot in self.client_slots.iter().flatten() {
             if let Some(c) = slot.character.as_ref().filter(|c| !c.dead) {
-                out.push(c.model);
+                out.push((c.model, c.rig.root));
             }
         }
         out
@@ -1587,21 +1610,30 @@ impl PlaySession {
         })
     }
 
-    /// Writes a pose (server refs) to all OTHER (parked) clients' DataModels.
-    pub(super) fn write_pose_to_other_clients(&mut self, pose: &[(Ref, Xform)]) {
+    /// Writes a pose (server refs) to all OTHER (parked) clients' DataModels
+    /// that have received the assembly's `asm_root` (`AssemblyRootPart`),
+    /// matching Studio physics replication gating.
+    pub(super) fn write_pose_to_other_clients(&mut self, pose: &[(Ref, Xform)], asm_root: Ref) {
         for slot in self.client_slots.iter_mut().flatten() {
+            if !slot.map.s2c.contains_key(&asm_root) {
+                continue;
+            }
             if let Some(cd) = slot.doc.as_mut() {
                 rig::write_pose(cd, pose, Some(&slot.map.s2c));
             }
         }
     }
 
-    /// Writes a pose (server refs) to ALL clients' DataModels (active + parked).
-    pub(super) fn write_pose_to_all_clients(&mut self, pose: &[(Ref, Xform)]) {
-        if let Some(cd) = self.other_doc.as_mut() {
-            rig::write_pose(cd, pose, Some(&self.map.s2c));
+    /// Writes a pose (server refs) to ALL clients' DataModels (active + parked)
+    /// that have received the assembly's `asm_root` (`AssemblyRootPart`),
+    /// matching Studio physics replication gating.
+    pub(super) fn write_pose_to_all_clients(&mut self, pose: &[(Ref, Xform)], asm_root: Ref) {
+        if self.map.s2c.contains_key(&asm_root) {
+            if let Some(cd) = self.other_doc.as_mut() {
+                rig::write_pose(cd, pose, Some(&self.map.s2c));
+            }
         }
-        self.write_pose_to_other_clients(pose);
+        self.write_pose_to_other_clients(pose, asm_root);
     }
 
     /// Writes a replicated property directly to ALL clients' copies of `server_ref`
@@ -4453,7 +4485,61 @@ impl Game {
             rt.dispatch();
         });
     }
+}
 
+/// Growth-aware throttle for mobile emergency Luau burst GC.
+///
+/// Reacts quickly (`750 ms`) when a script actually bursts Luau memory upward
+/// (`+32 MiB` above the previous post-GC floor), but backs off to `20 s` when a
+/// game's live working set sits steadily above the threshold so we never stall
+/// the main thread with repeated stop-the-world GC passes every second.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+#[derive(Default)]
+struct BurstGcGate {
+    last_at: Option<std::time::Instant>,
+    post_gc_total: usize,
+}
+
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+impl BurstGcGate {
+    const SIDE_BYTES: usize = 220 << 20;
+    const TOTAL_BYTES: usize = 260 << 20;
+    const GROWTH_BYTES: usize = 32 << 20;
+    const FAST_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(750);
+    const STEADY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(20);
+
+    fn should_collect(&mut self, now: std::time::Instant, lua_s: usize, lua_c: usize) -> bool {
+        let total = lua_s.saturating_add(lua_c);
+        let over_threshold =
+            lua_s >= Self::SIDE_BYTES || lua_c >= Self::SIDE_BYTES || total >= Self::TOTAL_BYTES;
+        if !over_threshold {
+            self.post_gc_total = 0;
+            return false;
+        }
+        let cooldown = match self.last_at {
+            None => return {
+                self.last_at = Some(now);
+                true
+            },
+            Some(_) if self.post_gc_total == 0 || total >= self.post_gc_total.saturating_add(Self::GROWTH_BYTES) => {
+                Self::FAST_COOLDOWN
+            }
+            Some(_) => Self::STEADY_COOLDOWN,
+        };
+        if self.last_at.is_none_or(|t| now.saturating_duration_since(t) >= cooldown) {
+            self.last_at = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn note_after_collect(&mut self, lua_s: usize, lua_c: usize) {
+        self.post_gc_total = lua_s.saturating_add(lua_c);
+    }
+}
+
+impl Game {
     /// Frees what each side's scripts can no longer reach (Runtime::collect),
     /// twice a second, and drops the freed instances from the replication
     /// pairs. Roblox's Lua GC does the same; without it every tracer, hole
@@ -4478,35 +4564,34 @@ impl Game {
             }
             self.swap_client(viewed_client);
         }
-        // On iOS, trigger an aggressive Luau GC + orphan sweep when a VM bursts
-        // past 220 MiB (e.g. a zone streaming script creating/destroying
-        // 40k-part zones during teleports) immediately rather than waiting for
-        // a delayed OS memory warning cooldown while Lua bloats past 500 MiB.
+        // On iOS/Android, trigger an aggressive Luau GC + orphan sweep when a VM
+        // bursts past 220/260 MiB (e.g. a zone streaming script creating/destroying
+        // 40k-part zones during teleports), but back off when live memory sits
+        // steadily above the threshold so we don't hitch every ~0.75 s.
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            static LAST_BURST_GC: std::sync::Mutex<Option<std::time::Instant>> =
-                std::sync::Mutex::new(None);
+            static BURST_GC: std::sync::Mutex<BurstGcGate> = std::sync::Mutex::new(BurstGcGate {
+                last_at: None,
+                post_gc_total: 0,
+            });
             let (lua_s, lua_c) = self
                 .play
                 .as_ref()
                 .map_or((0usize, 0usize), |s| s.lua_memory_bytes());
-            const BURST_SIDE_BYTES: usize = 220 << 20;
-            const BURST_TOTAL_BYTES: usize = 260 << 20;
-            if lua_s >= BURST_SIDE_BYTES
-                || lua_c >= BURST_SIDE_BYTES
-                || lua_s.saturating_add(lua_c) >= BURST_TOTAL_BYTES
-            {
-                let due = LAST_BURST_GC.lock().ok().is_some_and(|mut slot| {
-                    let ok = slot.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(750));
-                    if ok {
-                        *slot = Some(std::time::Instant::now());
-                    }
-                    ok
-                });
-                if due {
-                    self.trim_play_memory_server_front();
-                    rustudio_core::heap::trim();
+            let due = BURST_GC
+                .lock()
+                .ok()
+                .is_some_and(|mut gate| gate.should_collect(std::time::Instant::now(), lua_s, lua_c));
+            if due {
+                self.trim_play_memory_server_front();
+                let (after_s, after_c) = self
+                    .play
+                    .as_ref()
+                    .map_or((0usize, 0usize), |s| s.lua_memory_bytes());
+                if let Ok(mut gate) = BURST_GC.lock() {
+                    gate.note_after_collect(after_s, after_c);
                 }
+                rustudio_core::heap::trim_async();
             }
         }
         let Some(s) = self.play.as_mut() else { return };
@@ -6281,11 +6366,15 @@ impl Game {
         self.play.as_ref().is_some_and(|s| s.authority.server)
     }
 
+    pub(super) fn character_server_owned(&self) -> bool {
+        self.play.as_ref().is_some_and(|s| s.character_server_owned(&self.doc))
+    }
+
     fn owned_humanoid_prop(&self, h: Ref, name: &str) -> Option<Variant> {
-        // (Server Authority: the server's Humanoid; a LocalScript's
-        // WalkSpeed, JumpPower … doesn't move the character. Estimate of
-        // Studio's server-authoritative character.)
-        if self.server_authority() {
+        // Server Authority or explicit SetNetworkOwner(nil) on the character:
+        // the server's Humanoid drives physics; a LocalScript's WalkSpeed,
+        // JumpPower, etc. do not affect the server-owned character.
+        if self.character_server_owned() {
             return self.doc.prop(h, name);
         }
         let client = self
@@ -6321,13 +6410,19 @@ impl Game {
             ch.dead = true;
             ch.state = State::Dead;
             s.respawn_at = auto.then(|| s.time + mech::RESPAWN_TIME as f64);
-            let parts: Vec<Ref> = self
+            let mut parts: Vec<Ref> = self
                 .doc
                 .dom
                 .descendants_of(ch.model)
                 .filter(|i| doc::is_a(&i.class, "BasePart"))
                 .map(|i| i.referent())
                 .collect();
+            let carried_ext: Vec<Ref> = ch
+                .carried
+                .drain()
+                .filter(|r| !parts.contains(r) && self.doc.exists(*r))
+                .collect();
+            parts.extend(carried_ext);
             (ch.model, ch.humanoid, parts)
         };
         let break_joints = !matches!(
@@ -6780,8 +6875,9 @@ impl Game {
         let Some(ch) = s.character.as_ref() else {
             return out;
         };
+        let server_owned = s.character_server_owned(&self.doc);
         for j in &ch.rig.joints {
-            let client = (!s.authority.server)
+            let client = (!server_owned)
                 .then(|| s.other_doc.as_ref().zip(s.map.s2c.get(&j.motor).copied()))
                 .flatten();
             let v = match client {
@@ -6812,10 +6908,10 @@ impl Game {
         if let Some(peer) = s.client.as_ref().and_then(|c| c.world.as_ref()).and_then(|w| w.play_peer.as_deref()).filter(|_| !s.authority.server) {
             return (peer.direction, true);
         }
-        // Server Authority: the server's Humanoid, which Roblox's PlayerModule
-        // moves from the player's ControlState in a server BindToAnimation
-        // callback (it ran just before this, play_fixed_sim.rs).
-        let (cd, h) = if s.authority.server {
+        // Server Authority or explicit SetNetworkOwner(nil): read the server's
+        // Humanoid (which still receives client WASD MoveDirection via
+        // `replicate_owner_props` in classic networking).
+        let (cd, h) = if s.character_server_owned(&self.doc) {
             (&self.doc, humanoid)
         } else {
             let Some((cd, h)) = s.other_doc.as_ref().zip(s.map.s2c.get(&humanoid).copied()) else {
@@ -7857,6 +7953,11 @@ impl Game {
             }
             for idx in 0..client_count {
                 self.swap_client(idx);
+                // Replicate client MoveDirection / Jump / Sit changes made in
+                // PreAnimation before stepping a server-owned character.
+                if !self.server_authority() {
+                    self.replicate_owner_props();
+                }
                 if self.play_has_character()
                     && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
                 {
@@ -10937,6 +11038,7 @@ mod client_start_order_tests {
     /// GamepadEnabled and Gamepad1 at once, PreferredInput still Touch.
     #[test]
     fn controller_connects_gamepad1_at_once() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(Some("iphone_14"));
         pad_log(&mut game);
         game.controller_on = true;
@@ -10949,6 +11051,7 @@ mod client_start_order_tests {
     /// the keyboard hears nothing (measured).
     #[test]
     fn first_mapped_key_prefers_gamepad() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(Some("iphone_14"));
         game.controller_on = true;
         ptick(&mut game, 3);
@@ -10977,6 +11080,7 @@ mod client_start_order_tests {
     /// Closing the panel gives the phone back its own input (measured).
     #[test]
     fn closing_restores_the_device() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(Some("iphone_14"));
         game.controller_on = true;
         ptick(&mut game, 3);
@@ -11082,6 +11186,7 @@ mod client_start_order_tests {
     /// With no device simulated (Current device): desktop flags plus a pad.
     #[test]
     fn controller_with_current_device() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = pad_game(None);
         pad_log(&mut game);
         game.controller_on = true;
@@ -11336,6 +11441,71 @@ mod client_start_order_tests {
         run_frame(&mut game, vec![mk_touch(4, egui::TouchPhase::End, jb_win)]);
         let after_multi = client_string(&mut game, r#"_G.out = string.format("%d,%d,%d", _G.act, _G.deact, _G.m1)"#);
         assert_eq!(after_multi, "2,2,2", "world tap during multi-touch GUI hold must still activate tool");
+    }
+
+    #[test]
+    fn first_person_separated_taps_do_not_turn_the_camera() {
+        use egui::{Event, TouchPhase};
+        let _guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if rustudio_core::default_scripts::studio_dir().is_none() {
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                rustudio_engine::mouse_lock::set_virtual_mouse_active(false);
+            }
+        }
+        let _reset = Reset;
+        rustudio_engine::mouse_lock::set_virtual_mouse_active(true);
+        let mut game = Game::new(None);
+        game.force_native_touch = true;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(926., 428.));
+        game.viewport_rect = rect;
+        game.show_core_gui = false;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let frame = |g: &mut Game, events: Vec<Event>| {
+            let raw = egui::RawInput { focused: true, screen_rect: Some(rect), events, ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                g.update_game_mouse(&ctx, &resp, ui.input(|i| i.pointer.delta()), &[]);
+                let took = g.draw_view_gui(&ctx, &ui.painter_at(rect), rect, &resp, true);
+                g.finish_view_gui(&ctx, rect, 1. / 60.);
+                g.game_viewport(ui, rect, &resp, took);
+            }).textures_delta.clear();
+            g.play_tick(&ctx, 1. / 60., &mut (), true, false);
+        };
+        let a = egui::pos2(740., 110.);
+        let b = egui::pos2(490., 275.);
+        frame(&mut game, vec![Event::PointerMoved(a)]);
+        for _ in 0..20 { frame(&mut game, vec![]); }
+        assert_eq!(game.run_luau(Side::Client, "game.Players.LocalPlayer.CameraMode = Enum.CameraMode.LockFirstPerson"), None);
+        for _ in 0..50 { frame(&mut game, vec![]); }
+        assert!(game.lock_center_held());
+        let look = |g: &mut Game| client_string(g, r#"
+            local v = workspace.CurrentCamera.CFrame.LookVector
+            _G.out = string.format("%.4f %.4f %.4f", v.X, v.Y, v.Z)
+        "#);
+        let touch = |phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+        };
+        let button = |pressed, pos| Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        let start = look(&mut game);
+        // The compatibility pointer can arrive one frame before TouchStarted.
+        for pos in [b, a] {
+            frame(&mut game, vec![Event::PointerMoved(pos), button(true, pos)]);
+            assert_eq!(look(&mut game), start);
+            frame(&mut game, vec![touch(TouchPhase::Start, pos)]);
+            frame(&mut game, vec![touch(TouchPhase::End, pos), button(false, pos)]);
+            assert_eq!(look(&mut game), start);
+        }
+        frame(&mut game, vec![touch(TouchPhase::Start, a)]);
+        frame(&mut game, vec![touch(TouchPhase::Move, a - egui::vec2(35., 0.))]);
+        frame(&mut game, vec![]);
+        assert_ne!(look(&mut game), start, "a real drag must still turn the camera");
     }
 
     #[test]
@@ -14015,6 +14185,26 @@ mod autoplay_sound_tests {
         // Verify the client document is still in front and its DOM didn't leak the 201 instances.
         assert_eq!(game.play.as_ref().unwrap().showing, Side::Client);
         assert_eq!(game.doc.dom.descendants().count(), before_dom);
+    }
+
+    #[test]
+    fn burst_gc_gate_backs_off_on_steady_live_heap_and_reacts_to_growth() {
+        let mut gate = super::BurstGcGate::default();
+        let t0 = std::time::Instant::now();
+        // Below threshold -> never triggers.
+        assert!(!gate.should_collect(t0, 100 << 20, 100 << 20));
+        // Crossing threshold triggers immediately.
+        assert!(gate.should_collect(t0, 230 << 20, 40 << 20));
+        // Suppose GC couldn't shrink live memory below 265 MiB.
+        gate.note_after_collect(225 << 20, 40 << 20);
+        // 1 s later with no growth -> backed off (must not hitch every 750 ms!).
+        assert!(!gate.should_collect(t0 + std::time::Duration::from_secs(1), 226 << 20, 40 << 20));
+        assert!(!gate.should_collect(t0 + std::time::Duration::from_secs(10), 230 << 20, 40 << 20));
+        // Growing by >= 32 MiB above post-GC floor reacts after 750 ms fast cooldown.
+        assert!(gate.should_collect(t0 + std::time::Duration::from_secs(11), 260 << 20, 40 << 20));
+        gate.note_after_collect(225 << 20, 40 << 20);
+        // After steady cooldown (20 s), a periodic safety pass is allowed again.
+        assert!(gate.should_collect(t0 + std::time::Duration::from_secs(32), 225 << 20, 40 << 20));
     }
 
     #[test]

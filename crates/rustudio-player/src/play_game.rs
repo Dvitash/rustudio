@@ -1587,10 +1587,10 @@ impl Game {
                         w.walking.remove(&h);
                     }
                 });
-                if side == Side::Client && server_authority {
+                self.swap_client(idx);
+                if side == Side::Client && self.character_server_owned() {
                     continue;
                 }
-                self.swap_client(idx);
                 if let Some(s) = self.play.as_mut() {
                     s.game.move_target = Some(target);
                 }
@@ -1701,8 +1701,8 @@ impl Game {
         }
         for (h, state) in reqs.change_state {
             if let Some(idx) = target_client_for(h, self) {
-                if !(side == Side::Client && server_authority) {
-                    self.swap_client(idx);
+                self.swap_client(idx);
+                if !(side == Side::Client && self.character_server_owned()) {
                     if let Some(s) = self.play.as_mut() {
                         s.game.forced_state = Some(state);
                     }
@@ -1715,8 +1715,8 @@ impl Game {
         }
         for (seat, h) in reqs.sits {
             if let Some(idx) = target_client_for(h, self) {
-                if !(side == Side::Client && server_authority) {
-                    self.swap_client(idx);
+                self.swap_client(idx);
+                if !(side == Side::Client && self.character_server_owned()) {
                     let seat = match side {
                         Side::Client => self.server_of(seat),
                         Side::Server => Some(seat),
@@ -1729,8 +1729,8 @@ impl Game {
         }
         for (h, state, on) in reqs.state_enabled {
             if let Some(idx) = target_client_for(h, self) {
-                if !(side == Side::Client && server_authority) {
-                    self.swap_client(idx);
+                self.swap_client(idx);
+                if !(side == Side::Client && self.character_server_owned()) {
                     if let Some(s) = self.play.as_mut() {
                         if on {
                             s.game.states_off.remove(&state);
@@ -4793,49 +4793,224 @@ impl Game {
     }
 }
 
-/// Studio's "Disconnected" dialog after Player:Kick (paint-only fallback).
-pub(crate) fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
-    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(110));
-    let body = if msg.is_empty() {
+// Disconnected kick prompt layout and palette constants:
+// - Frame: FLINT (57, 59, 61), sharp corners (0 px radius)
+// - Width: clamp(screenW - 2*SIDE_MARGIN, 320, 400); MinHeight: 250; VerticalMargin: 50
+// - TitleFrame: 50 px tall, "Disconnected" 25 pt semibold WHITE, centered
+// - SplitLine: 1 px tall, width - 40 px, PUMICE (189, 190, 190)
+// - MessageArea: 20 px padding; 20 pt PUMICE, centered X & Y, wrapped
+// - ButtonArea: 36 px tall, 20 px gap above, full-width primary white button (8 px radius),
+//   "Leave" 20 pt SLATE (35, 37, 39)
+// - Error Code 267, custom kick message capped at 200 bytes.
+const ERROR_PROMPT_FLINT: Color32 = Color32::from_rgb(57, 59, 61);
+const ERROR_PROMPT_PUMICE: Color32 = Color32::from_rgb(189, 190, 190);
+const ERROR_PROMPT_SLATE: Color32 = Color32::from_rgb(35, 37, 39);
+const ERROR_PROMPT_MIN_WIDTH: f32 = 320.0;
+const ERROR_PROMPT_MAX_WIDTH: f32 = 400.0;
+const ERROR_PROMPT_MIN_HEIGHT: f32 = 250.0;
+const ERROR_TITLE_FRAME_HEIGHT: f32 = 50.0;
+const ERROR_SPLIT_LINE_THICKNESS: f32 = 1.0;
+const ERROR_SIDE_PADDING: f32 = 20.0;
+const ERROR_LAYOUT_PADDING: f32 = 20.0;
+const ERROR_BUTTON_HEIGHT: f32 = 36.0;
+const ERROR_SIDE_MARGIN: f32 = 20.0;
+const ERROR_VERTICAL_MARGIN: f32 = 50.0;
+const MAX_KICK_MESSAGE_LEN: usize = 200;
+
+/// Formats the kick dialog body with Error Code 267 and a 200-byte message cap.
+pub(crate) fn format_kick_message(msg: &str) -> String {
+    let base = if msg.is_empty() {
         "You have been kicked by this experience or its moderators.".to_string()
     } else {
-        format!("You have been kicked by this experience or its moderators. Moderation message:\n\n{msg}")
+        // Cap custom kick messages at 200 bytes on a valid UTF-8 char boundary.
+        let mut end = msg.len().min(MAX_KICK_MESSAGE_LEN);
+        while end > 0 && !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!(
+            "You have been kicked by this experience or its moderators. Moderation message:  {}",
+            &msg[..end]
+        )
     };
-    let g = painter.layout(body, egui::FontId::proportional(15.0), Color32::from_gray(220), 310.0);
-    let size = egui::vec2(350.0, g.size().y + 100.0);
-    let r = Rect::from_center_size(rect.center(), size);
-    painter.rect_filled(r, 8.0, Color32::from_rgb(35, 37, 39));
-    painter.text(r.min + egui::vec2(20.0, 18.0), egui::Align2::LEFT_TOP, "Disconnected", egui::FontId::proportional(18.0), Color32::WHITE);
-    painter.galley(r.min + egui::vec2(20.0, 50.0), g, Color32::WHITE);
+    format!("{base}\n(Error Code: 267)")
+}
+
+fn error_prompt_font(painter: &egui::Painter, text_size: f32, semibold: bool) -> egui::FontId {
+    let fam = if semibold {
+        egui::FontFamily::Name("medium".into())
+    } else {
+        egui::FontFamily::Proportional
+    };
+    let line = painter
+        .ctx()
+        .fonts_mut(|f| f.row_height(&egui::FontId::new(100.0, fam.clone())))
+        / 100.0;
+    let em = (text_size * rustudio_core::mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5)).max(1.0);
+    egui::FontId::new(em, fam)
+}
+
+/// Computes Studio's `ErrorPrompt` outer frame rect, wrapped centered galley, and Leave button rect.
+fn layout_error_prompt(
+    painter: &egui::Painter,
+    rect: Rect,
+    msg: &str,
+    scale: f32,
+) -> (Rect, std::sync::Arc<egui::Galley>, Rect, f32) {
+    let max_fit_w = (rect.width() - 2.0 * ERROR_SIDE_MARGIN).max(160.0);
+    let min_w = ERROR_PROMPT_MIN_WIDTH.min(max_fit_w);
+    let prompt_w = max_fit_w.clamp(min_w, ERROR_PROMPT_MAX_WIDTH);
+    let inner_w = (prompt_w - 2.0 * ERROR_SIDE_PADDING).max(80.0);
+
+    let body = format_kick_message(msg);
+    let mut job = egui::text::LayoutJob::default();
+    job.halign = egui::Align::Center;
+    job.wrap.max_width = inner_w;
+    job.append(
+        &body,
+        0.0,
+        egui::TextFormat {
+            font_id: error_prompt_font(painter, 20.0, false),
+            color: ERROR_PROMPT_PUMICE,
+            line_height: Some(20.0),
+            ..Default::default()
+        },
+    );
+    let galley = painter.layout_job(job);
+
+    let max_h = (rect.height() - 2.0 * ERROR_VERTICAL_MARGIN).max(180.0);
+    let min_h = ERROR_PROMPT_MIN_HEIGHT.min(max_h);
+    let target_h = (ERROR_TITLE_FRAME_HEIGHT
+        + galley.size().y
+        + ERROR_SPLIT_LINE_THICKNESS
+        + ERROR_BUTTON_HEIGHT
+        + ERROR_LAYOUT_PADDING
+        + 2.0 * ERROR_SIDE_PADDING
+        + 1.0)
+        .min(max_h)
+        .max(min_h);
+
+    let s = scale.clamp(0.01, 1.0);
+    let frame = Rect::from_center_size(rect.center(), egui::vec2(prompt_w * s, target_h * s));
+    let btn_w = (frame.width() - 2.0 * ERROR_SIDE_PADDING * s).max(40.0);
+    let btn_h = ERROR_BUTTON_HEIGHT * s;
+    let btn = Rect::from_min_size(
+        egui::pos2(
+            frame.min.x + ERROR_SIDE_PADDING * s,
+            frame.max.y - ERROR_SIDE_PADDING * s - btn_h,
+        ),
+        egui::vec2(btn_w, btn_h),
+    );
+    (frame, galley, btn, s)
+}
+
+fn paint_error_prompt_body(
+    painter: &egui::Painter,
+    rect: Rect,
+    frame: Rect,
+    galley: std::sync::Arc<egui::Galley>,
+    btn: Rect,
+    s: f32,
+    btn_fill: Color32,
+) {
+    // Subtle dark scrim over the blurred viewport so the FLINT card separates cleanly
+    // even if post-fx blur is disabled on low-end GPUs.
+    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(64));
+
+    // ErrorPrompt outer card: FLINT, sharp corners (BorderSizePixel = 0).
+    painter.rect_filled(frame, 0.0, ERROR_PROMPT_FLINT);
+
+    // TitleFrame (50 px tall): "Disconnected", 25 pt SourceSansSemibold WHITE, centered.
+    let title_h = ERROR_TITLE_FRAME_HEIGHT * s;
+    let title_center = egui::pos2(frame.center().x, frame.min.y + title_h * 0.5);
+    painter.text(
+        title_center,
+        egui::Align2::CENTER_CENTER,
+        "Disconnected",
+        error_prompt_font(painter, (25.0 * s).max(1.0), true),
+        Color32::WHITE,
+    );
+
+    // SplitLine (1 px tall, inset 20 px on left and right, PUMICE).
+    let split_y = frame.min.y + title_h;
+    let split_rect = Rect::from_min_max(
+        egui::pos2(frame.min.x + ERROR_SIDE_PADDING * s, split_y),
+        egui::pos2(frame.max.x - ERROR_SIDE_PADDING * s, split_y + (ERROR_SPLIT_LINE_THICKNESS * s).max(1.0)),
+    );
+    painter.rect_filled(split_rect, 0.0, ERROR_PROMPT_PUMICE);
+
+    // ErrorMessage area: between SplitLine + 20 px and ButtonArea - 20 px, centered X & Y.
+    let msg_top = split_rect.max.y + ERROR_SIDE_PADDING * s;
+    let msg_bottom = btn.min.y - ERROR_LAYOUT_PADDING * s;
+    let msg_area = Rect::from_min_max(
+        egui::pos2(frame.min.x + ERROR_SIDE_PADDING * s, msg_top),
+        egui::pos2(frame.max.x - ERROR_SIDE_PADDING * s, msg_bottom.max(msg_top)),
+    );
+    let clipped = painter.with_clip_rect(msg_area);
+    let galley_pos = egui::pos2(
+        msg_area.center().x,
+        (msg_area.center().y - galley.size().y * 0.5).max(msg_area.min.y),
+    );
+    clipped.galley(galley_pos, galley, ERROR_PROMPT_PUMICE);
+
+    // Primary button ("Leave"): 8 px corner radius, WHITE fill, SLATE 20 pt centered text.
+    painter.rect_filled(btn, 8.0 * s, btn_fill);
+    painter.text(
+        btn.center(),
+        egui::Align2::CENTER_CENTER,
+        "Leave",
+        error_prompt_font(painter, (20.0 * s).max(1.0), false),
+        ERROR_PROMPT_SLATE,
+    );
+}
+
+/// Studio's "Disconnected" dialog after Player:Kick (paint-only fallback).
+pub(crate) fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
+    let (frame, galley, btn, s) = layout_error_prompt(painter, rect, msg, 1.0);
+    paint_error_prompt_body(painter, rect, frame, galley, btn, s, Color32::WHITE);
 }
 
 /// Interactive "Disconnected" dialog after Player:Kick; returns true when the
 /// user clicks Leave to exit Play cleanly.
 pub(crate) fn draw_kicked_interactive(ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, msg: &str) -> bool {
-    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(130));
-    let body = if msg.is_empty() {
-        "You have been kicked by this experience or its moderators.".to_string()
+    // Sink background pointer input while the disconnect modal is active.
+    let _ = ui.interact(rect, ui.id().with("kicked_overlay_sink"), egui::Sense::click_and_drag());
+
+    // Open animation: 0.15 s Quint InOut scale from 0 -> 1.
+    let anim_id = ui.id().with("kicked_open_t");
+    let now = ui.ctx().input(|i| i.time);
+    let start_t = ui.ctx().data_mut(|d| {
+        let key = (msg.to_owned(), rect.width().round() as i32);
+        match d.get_temp::<(f64, (String, i32))>(anim_id) {
+            Some((t0, prev)) if prev.0 == key.0 => t0,
+            _ => {
+                d.insert_temp(anim_id, (now, key));
+                now
+            }
+        }
+    });
+    let elapsed = ((now - start_t) as f32 / 0.15).clamp(0.0, 1.0);
+    let scale = if elapsed < 0.5 {
+        16.0 * elapsed.powi(5)
     } else {
-        format!("You have been kicked by this experience or its moderators. Moderation message:\n\n{msg}")
+        1.0 - (-2.0 * elapsed + 2.0).powi(5) * 0.5
     };
-    let g = painter.layout(body, egui::FontId::proportional(15.0), Color32::from_gray(220), 310.0);
-    let size = egui::vec2(350.0, g.size().y + 124.0);
-    let r = Rect::from_center_size(rect.center(), size);
-    painter.rect_filled(r, 8.0, Color32::from_rgb(35, 37, 39));
-    painter.text(r.min + egui::vec2(20.0, 18.0), egui::Align2::LEFT_TOP, "Disconnected", egui::FontId::proportional(18.0), Color32::WHITE);
-    painter.galley(r.min + egui::vec2(20.0, 50.0), g, Color32::WHITE);
-    let btn = Rect::from_min_size(
-        egui::pos2(r.center().x - 64.0, r.max.y - 46.0),
-        egui::vec2(128.0, 32.0),
-    );
+    if elapsed < 1.0 {
+        ui.ctx().request_repaint();
+    }
+
+    let (frame, galley, btn, s) = layout_error_prompt(painter, rect, msg, scale.max(0.05));
     let resp = ui.interact(btn, ui.id().with("kicked_leave_btn"), egui::Sense::click());
-    let bg = if resp.hovered() {
-        Color32::from_rgb(80, 84, 90)
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let btn_fill = if resp.is_pointer_button_down_on() {
+        Color32::from_rgb(214, 216, 219)
+    } else if resp.hovered() {
+        Color32::from_rgb(236, 238, 240)
     } else {
-        Color32::from_rgb(57, 59, 61)
+        Color32::WHITE
     };
-    painter.rect_filled(btn, 6.0, bg);
-    painter.text(btn.center(), egui::Align2::CENTER_CENTER, "Leave", egui::FontId::proportional(15.0), Color32::WHITE);
+    paint_error_prompt_body(painter, rect, frame, galley, btn, s, btn_fill);
     resp.clicked()
 }
 
@@ -6265,5 +6440,22 @@ end)
         assert_eq!(enters, 0, "stale MouseEnter must not fire on hidden ancestor");
         assert_eq!(leaves, 1, "MouseLeave must still fire for cleanup");
         assert!(sel_nil, "stale SelectCore must not select hidden CoreGui object");
+    }
+
+    #[test]
+    fn kick_message_matches_studio_connection_error_267() {
+        assert_eq!(
+            format_kick_message(""),
+            "You have been kicked by this experience or its moderators.\n(Error Code: 267)"
+        );
+        assert_eq!(
+            format_kick_message("Exploiting detected"),
+            "You have been kicked by this experience or its moderators. Moderation message:  Exploiting detected\n(Error Code: 267)"
+        );
+        let long = "a".repeat(260);
+        let formatted = format_kick_message(&long);
+        assert!(formatted.ends_with("\n(Error Code: 267)"));
+        assert!(formatted.contains(&"a".repeat(200)));
+        assert!(!formatted.contains(&"a".repeat(201)));
     }
 }

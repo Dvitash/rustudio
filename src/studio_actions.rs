@@ -1486,6 +1486,13 @@ impl Editor {
 
     /// The editor caption and the OS window title share the unsaved indicator.
     pub(crate) fn place_caption(&self, details: &str) -> String {
+        if self.start.visible {
+            if let Some(j) = self.cloud.join.as_ref().filter(|j| j.error.is_none()) {
+                let target = if j.name.is_empty() { format!("Place {}", j.place) } else { j.name.clone() };
+                return format!("Opening {target}… - Rustudio");
+            }
+            return "Rustudio".into();
+        }
         let doc = &self.game.doc;
         let name = if doc.title.is_empty() { "Untitled" } else { &doc.title };
         let dirty = if doc.dirty() { "• " } else { "" };

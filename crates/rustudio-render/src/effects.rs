@@ -628,7 +628,7 @@ fn chain_of(d: &Document, a: Ref, out: &mut Vec<Ref>) {
     for _ in 0..64 {
         let Some(i) = d.dom.get_by_ref(cur) else { return };
         out.push(cur);
-        if cur != a && doc::is_a(&i.class, "BasePart") {
+        if cur != a && (doc::is_a(&i.class, "BasePart") || i.class == "Camera") {
             return;
         }
         cur = i.parent();

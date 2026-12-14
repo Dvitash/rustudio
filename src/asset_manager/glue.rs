@@ -67,8 +67,13 @@ impl Editor {
             }
         }
 
-        // Scan the active document for In-Experience assets when revision changes.
-        if self.ui.panels_open.contains("Asset Manager") && self.asset_manager.persist.scope != Scope::Local {
+        // Scan the active document for In-Experience assets when revision changes
+        // (skip during Play so a live game changing `doc.revision` every frame
+        // doesn't trigger a full-DOM asset walk every second on the UI thread).
+        if !self.game.is_playing()
+            && self.ui.panels_open.contains("Asset Manager")
+            && self.asset_manager.persist.scope != Scope::Local
+        {
             self.asset_manager.scan_document(&self.game.doc);
         }
 
@@ -230,18 +235,31 @@ impl Editor {
                     crate::toolbox::ui::open_url(&url);
                 }
                 Action::ImportLocalModel { index, path, bytes } => {
-                    let result = self.asset_manager_import_local_model(&path, bytes.as_deref());
+                    let companions = self
+                        .asset_manager
+                        .import_modal
+                        .as_ref()
+                        .filter(|m| !m.companions.is_empty())
+                        .map(|m| m.companions.clone());
+                    let result = self.asset_manager_import_local_model(
+                        &path,
+                        bytes.as_deref(),
+                        companions.as_ref(),
+                    );
                     if let Some(modal) = self.asset_manager.import_modal.as_mut() {
+                        let is_retryable = |s: &super::ImportStatus| {
+                            matches!(s, super::ImportStatus::Pending | super::ImportStatus::Failed(_))
+                        };
                         let target_idx = modal
                             .items
                             .get(index)
-                            .filter(|i| i.path == path && matches!(i.status, super::ImportStatus::Pending))
+                            .filter(|i| i.path == path && is_retryable(&i.status))
                             .map(|_| index)
                             .or_else(|| {
                                 modal
                                     .items
                                     .iter()
-                                    .position(|i| i.path == path && matches!(i.status, super::ImportStatus::Pending))
+                                    .position(|i| i.path == path && is_retryable(&i.status))
                             });
                         if let Some(idx) = target_idx {
                             modal.items[idx].status = match &result {
@@ -249,6 +267,7 @@ impl Editor {
                                 Err(err) => super::ImportStatus::Failed(err.clone()),
                             };
                         }
+                        modal.refresh_missing_companions();
                     }
                     match result {
                         Ok(refs) => {
@@ -270,6 +289,7 @@ impl Editor {
         &mut self,
         path: &std::path::Path,
         in_memory: Option<&[u8]>,
+        companions: Option<&std::collections::HashMap<String, Vec<u8>>>,
     ) -> Result<Vec<rbx_dom_weak::types::Ref>, String> {
         #[cfg(not(target_arch = "wasm32"))]
         let owned: Vec<u8>;
@@ -291,7 +311,9 @@ impl Editor {
             .and_then(|s| s.to_str())
             .unwrap_or("asset");
         let base_dir = if in_memory.is_some() { None } else { path.parent() };
-        let dom = rustudio_core::asset_import::import_local_bytes(name, bytes, base_dir, target)?;
+        let dom = rustudio_core::asset_import::import_local_bytes_with_siblings(
+            name, bytes, base_dir, companions, target,
+        )?;
         let refs = self.game.doc.try_paste_dom(dom, parent, "Insert from file");
         if refs.is_empty() {
             return Err("file contained no instances".into());
@@ -312,7 +334,7 @@ impl Editor {
         }
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
-            let exe = match std::env::current_exe() {
+            let exe = match crate::update::launch_exe() {
                 Ok(exe) => exe,
                 Err(e) => {
                     self.error(format!("Can't open place {place} in a new window: {e}"));
@@ -375,20 +397,50 @@ impl Editor {
             .set_title("Import Assets")
             .add_filter(
                 "All Supported Assets",
-                &["png", "jpg", "jpeg", "bmp", "tga", "mp3", "ogg", "wav", "flac", "rbxm", "rbxmx", "fbx", "obj", "gltf", "glb"],
+                &[
+                    "png", "jpg", "jpeg", "bmp", "tga", "mp3", "ogg", "wav", "flac", "rbxm",
+                    "rbxmx", "fbx", "obj", "gltf", "glb", "zip", "bin", "mtl",
+                ],
             )
             .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "tga"])
             .add_filter("Audio", &["mp3", "ogg", "wav", "flac"])
-            .add_filter("Models & Meshes", &["rbxm", "rbxmx", "fbx", "obj", "gltf", "glb"]);
+            .add_filter("Models & Meshes", &["rbxm", "rbxmx", "fbx", "obj", "gltf", "glb", "zip", "bin", "mtl"]);
         self.dialogs.start_multi(Purpose::AssetManagerImport, d);
     }
 
     /// Called by `poll_file_dialogs` when the multi-file import dialog finishes (native).
     pub fn asset_manager_import_files(&mut self, paths: Vec<PathBuf>) {
-        let items: Vec<_> = paths
-            .iter()
-            .filter_map(|p| super::api::classify_import_file(p))
-            .collect();
+        let mut items = Vec::new();
+        let mut companion_names = Vec::new();
+        for p in &paths {
+            if let Some(item) = super::api::classify_import_file(p) {
+                items.push(item);
+            } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                companion_names.push(name.to_string());
+            }
+        }
+        if let Some(modal) = self.asset_manager.import_modal.as_mut() {
+            let mut added = 0usize;
+            for item in items {
+                if !modal.items.iter().any(|existing| existing.path == item.path) {
+                    modal.items.push(item);
+                    added += 1;
+                }
+            }
+            for item in &mut modal.items {
+                if matches!(item.status, super::ImportStatus::Failed(_)) {
+                    item.status = super::ImportStatus::Pending;
+                }
+            }
+            modal.refresh_missing_companions();
+            if added == 0 && !companion_names.is_empty() {
+                self.info(format!(
+                    "Added companion file(s): {}",
+                    companion_names.join(", ")
+                ));
+            }
+            return;
+        }
         if items.is_empty() {
             if !paths.is_empty() {
                 self.error("None of the selected files are supported Roblox asset formats.");
@@ -397,12 +449,15 @@ impl Editor {
         }
         let target_group = self.asset_manager_default_upload_group();
         let target_folder = self.asset_manager.persist.scope.folder_id().map(str::to_string);
-        self.asset_manager.import_modal = Some(ImportModal {
+        let mut modal = ImportModal {
             items,
+            companions: std::collections::HashMap::new(),
             target_group,
             target_folder,
             uploading: false,
-        });
+        };
+        modal.refresh_missing_companions();
+        self.asset_manager.import_modal = Some(modal);
     }
 
     /// Picks the default upload destination group: explicit Group scope, else
@@ -429,10 +484,40 @@ impl Editor {
     #[cfg(target_arch = "wasm32")]
     pub fn asset_manager_import_bytes(&mut self, files: Vec<(String, Vec<u8>)>) {
         let had_files = !files.is_empty();
-        let items: Vec<_> = files
-            .into_iter()
-            .filter_map(|(name, bytes)| super::api::classify_import_bytes(&name, bytes))
-            .collect();
+        let mut companions = std::collections::HashMap::new();
+        let mut items = Vec::new();
+        let mut companion_names = Vec::new();
+        for (name, bytes) in files {
+            companions.insert(name.clone(), bytes.clone());
+            if let Some(item) = super::api::classify_import_bytes(&name, bytes) {
+                items.push(item);
+            } else {
+                companion_names.push(name);
+            }
+        }
+        if let Some(modal) = self.asset_manager.import_modal.as_mut() {
+            modal.companions.extend(companions);
+            let mut added = 0usize;
+            for item in items {
+                if !modal.items.iter().any(|existing| existing.path == item.path) {
+                    modal.items.push(item);
+                    added += 1;
+                }
+            }
+            for item in &mut modal.items {
+                if matches!(item.status, super::ImportStatus::Failed(_)) {
+                    item.status = super::ImportStatus::Pending;
+                }
+            }
+            modal.refresh_missing_companions();
+            if added == 0 && !companion_names.is_empty() {
+                self.info(format!(
+                    "Added companion file(s): {}",
+                    companion_names.join(", ")
+                ));
+            }
+            return;
+        }
         if items.is_empty() {
             if had_files {
                 self.error("None of the selected files are supported Roblox asset formats.");
@@ -441,11 +526,14 @@ impl Editor {
         }
         let target_group = self.asset_manager_default_upload_group();
         let target_folder = self.asset_manager.persist.scope.folder_id().map(str::to_string);
-        self.asset_manager.import_modal = Some(ImportModal {
+        let mut modal = ImportModal {
             items,
+            companions,
             target_group,
             target_folder,
             uploading: false,
-        });
+        };
+        modal.refresh_missing_companions();
+        self.asset_manager.import_modal = Some(modal);
     }
 }

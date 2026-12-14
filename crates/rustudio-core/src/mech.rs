@@ -161,7 +161,7 @@ pub const GIZMO_HIT_PX: f32 = 19.2;
 pub const DRAG_SELECT_MIN_PX: f32 = 3.0;
 
 // New objects and the starter place
-pub const NEW_PART_SIZE: [f32; 3] = [4.0, 1.2, 2.0]; // Studio Part.Size default
+pub const NEW_PART_SIZE: [f32; 3] = [4.0, 1.0, 2.0]; // Studio ribbon Insert Part default (Luau Instance.new("Part") remains 4, 1.2, 2)
 pub const NEW_PART_COLOR: [u8; 3] = [163, 162, 165];
 pub const BASEPLATE_SIZE: [f32; 3] = [512.0, 20.0, 512.0];
 pub const BASEPLATE_COLOR: [u8; 3] = [99, 95, 98];

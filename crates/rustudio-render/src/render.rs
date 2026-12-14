@@ -2836,8 +2836,9 @@ const HIDDEN: InstanceRaw = InstanceRaw {
     tint: [0.0; 4],
 };
 
-/// Terrain palette entries: 23 SmoothGrid materials × top / side / bottom.
-pub const TERRAIN_PALETTE: usize = 69;
+/// Terrain palette entries: 31 SmoothGrid materials (`terrain::MATERIAL_SLOTS`)
+/// × top / side / bottom. shader.wgsl's `TerrainParams` holds 4 vec4s each.
+pub const TERRAIN_PALETTE: usize = 93;
 
 /// One terrain chunk's triangles (round 21) and their bounds.
 struct GrassRange {

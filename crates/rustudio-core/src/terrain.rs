@@ -39,8 +39,16 @@ const ISO: f32 = 0.5;
 /// Largest accepted |voxel coordinate| (keeps all arithmetic inside i32).
 const COORD_LIMIT: i64 = 1 << 29;
 
+/// How many SmoothGrid material slots rustudio knows: the 23 in Studio's
+/// PlatformContent/pc/terrain/materials.json, then the 8 materials Roblox
+/// added to Enum.Material after Pavement (api-dump.json values 2304 to 2311).
+pub const MATERIAL_SLOTS: usize = 31;
+
 /// SmoothGrid material slots, in index order (a subset of Enum.Material).
-const MATERIALS: [&str; 23] = [
+/// Slots 23 to 30 are an estimate: saved places do use index 23 (Momentum
+/// Mile, place 130598483015959, 2,652 voxels), but Studio's terrain tables
+/// stop at Pavement, so their order here follows the Enum's values.
+const MATERIALS: [&str; MATERIAL_SLOTS] = [
     "Air",
     "Water",
     "Grass",
@@ -64,6 +72,14 @@ const MATERIALS: [&str; 23] = [
     "Salt",
     "Limestone",
     "Pavement",
+    "Cardboard",
+    "Carpet",
+    "CeramicTiles",
+    "ClayRoofTiles",
+    "RoofShingles",
+    "Leather",
+    "Plaster",
+    "Rubber",
 ];
 
 /// Enum.Material name for a SmoothGrid material index ("Unknown" past the table).
@@ -137,6 +153,15 @@ pub fn material_color(m: u8) -> [u8; 3] {
         20 => [208, 204, 198], // Salt
         21 => [204, 194, 166], // Limestone
         22 => [148, 148, 143], // Pavement
+        // Estimates picked by eye (no Studio terrain table holds these).
+        23 => [170, 135, 95],  // Cardboard
+        24 => [110, 90, 80],   // Carpet
+        25 => [200, 200, 195], // CeramicTiles
+        26 => [160, 85, 60],   // ClayRoofTiles
+        27 => [80, 78, 76],    // RoofShingles
+        28 => [105, 70, 50],   // Leather
+        29 => [215, 210, 200], // Plaster
+        30 => [40, 40, 42],    // Rubber
         _ => [200, 0, 200],
     }
 }
@@ -3749,7 +3774,7 @@ impl Voxels {
 }
 
 /// Which SmoothGrid materials the grid holds.
-pub fn materials_present(v: &Voxels) -> [bool; 23] {
+pub fn materials_present(v: &Voxels) -> [bool; MATERIAL_SLOTS] {
     let mut mask = 0u32;
     for c in v.chunks.values() {
         mask |= c.mat_mask;
@@ -4453,6 +4478,38 @@ mod tests {
     /// (1,0,0), each with Water at local (0,0,0) and Pavement at (1,0,0)).
     const RBXDOM_VECTOR: &str = "AQUAAAAAAAAAAAAAAAABFoD/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP0AAAAAAAAAAAABAAABFoD/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP0=";
 
+    /// A newer material slot (index 23, which Momentum Mile's terrain uses)
+    /// decodes, names a real Enum.Material and saves back byte for byte.
+    /// Before, one such voxel failed the whole grid and the place opened with
+    /// no terrain at all.
+    #[test]
+    fn terrain_keeps_newer_material_slots() {
+        let mut bytes = base64(RBXDOM_VECTOR);
+        // Each chunk's Pavement voxel (flag 0x16 after the Water voxel 0x01) becomes index 23.
+        let mut swapped = 0;
+        for i in 0..bytes.len() - 2 {
+            if bytes[i..i + 3] == [0x01, 0x16, 0x80] {
+                bytes[i + 1] = 0x17;
+                swapped += 1;
+            }
+        }
+        assert_eq!(swapped, 2);
+        let v = Voxels::decode(&bytes).unwrap();
+        assert_eq!(v.count(), 4);
+        assert_eq!(v.get(1, 0, 0), (23, 1.0));
+        assert_eq!(material_name(23), "Cardboard");
+        assert_eq!(material_index("Rubber"), Some(30));
+        assert!(materials_present(&v)[23]);
+        assert_eq!(Voxels::decode(&v.encode()).unwrap().encode(), v.encode());
+        assert_eq!(v.encode(), bytes);
+        assert!(crate::terrain_mat::material(23, true).is_some());
+        assert!(crate::terrain_mat::material(MATERIAL_SLOTS as u8, true).is_none());
+        let mut past = bytes.clone();
+        let at = past.iter().position(|&b| b == 0x17).unwrap();
+        past[at] = MATERIAL_SLOTS as u8;
+        assert!(Voxels::decode(&past).is_err());
+    }
+
     #[test]
     fn terrain_decodes_published_vector() {
         let bytes = base64(RBXDOM_VECTOR);
@@ -4572,10 +4629,12 @@ mod tests {
         assert_eq!(material_name(3), "Slate");
         assert_eq!(material_name(8), "Rock");
         assert_eq!(material_name(22), "Pavement");
-        assert_eq!(material_name(23), "Unknown");
+        assert_eq!(material_name(23), "Cardboard");
+        assert_eq!(material_name(30), "Rubber");
+        assert_eq!(material_name(MATERIAL_SLOTS as u8), "Unknown");
         assert_eq!(material_index("LeafyGrass"), Some(19));
         assert!(is_water(1) && !is_water(2));
-        for m in 0..23u8 {
+        for m in 0..MATERIAL_SLOTS as u8 {
             assert_eq!(material_index(material_name(m)), Some(m));
         }
     }

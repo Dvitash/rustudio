@@ -2535,7 +2535,7 @@ impl Editor {
                 .collect()
         };
         let ui_covers_point = |ed: &Editor, pos: Pos2| -> bool {
-            if modal_open_now || ed.mobile_ui.context_popover.is_some() {
+            if modal_open_now || ed.mobile_ui.context_popover.is_some() || !rect.contains(pos) {
                 return true;
             }
             if drawer_sheet_rect.is_some_and(|r| r.contains(pos)) {
@@ -2553,7 +2553,6 @@ impl Editor {
                 l != joy_layer_id
                     && l != alt_layer_id
                     && viewport_layer_id != Some(l)
-                    && l.order != egui::Order::Background
             })
         };
         let up_covered = !customizing && ui_covers_point(self, up_r.center());
@@ -4110,12 +4109,85 @@ impl Editor {
         self.mobile_ui.multi_select_add = false;
     }
 
-    /// True when the Animation Editor's distraction-free Split View is active.
+    /// True when the Animation Editor or Clip Editor+ distraction-free Split View is active.
     pub fn mobile_anim_split_active(&self) -> bool {
         !self.game.is_playing()
             && !self.mobile_ui.customize_mode
-            && self.mobile_ui.open_drawer == Some(MobileDrawer::Anim)
+            && matches!(
+                self.mobile_ui.open_drawer,
+                Some(MobileDrawer::Anim | MobileDrawer::BeeAnimate)
+            )
             && self.mobile_ui.anim_split_view
+    }
+
+    fn anim_controls_use_bee(&self) -> bool {
+        self.mobile_ui.open_drawer == Some(MobileDrawer::BeeAnimate) || self.bee_animate_active()
+    }
+
+    fn active_anim_state(&self) -> Option<&crate::anim_editor::state::EditorState> {
+        if self.anim_controls_use_bee() {
+            return self
+                .plugins
+                .native()
+                .find(crate::bee_animate::host::PLUGIN_ID)
+                .and_then(|h| {
+                    h.plugin
+                        .as_any()
+                        .downcast_ref::<crate::bee_animate::host::BeeAnimatePlugin>()
+                })
+                .map(|b| &b.inner.state);
+        }
+        self.plugins
+            .native()
+            .find(crate::anim_editor::host::PLUGIN_ID)
+            .and_then(|h| {
+                h.plugin
+                    .as_any()
+                    .downcast_ref::<crate::anim_editor::host::AnimationEditorPlugin>()
+            })
+            .map(|a| &a.state)
+    }
+
+    fn active_anim_state_mut(&mut self) -> Option<&mut crate::anim_editor::state::EditorState> {
+        if self.anim_controls_use_bee() {
+            return self
+                .plugins
+                .native_mut()
+                .find_mut(crate::bee_animate::host::PLUGIN_ID)
+                .and_then(|h| {
+                    h.plugin
+                        .as_any_mut()
+                        .downcast_mut::<crate::bee_animate::host::BeeAnimatePlugin>()
+                })
+                .map(|b| &mut b.inner.state);
+        }
+        self.plugins
+            .native_mut()
+            .find_mut(crate::anim_editor::host::PLUGIN_ID)
+            .and_then(|h| {
+                h.plugin
+                    .as_any_mut()
+                    .downcast_mut::<crate::anim_editor::host::AnimationEditorPlugin>()
+            })
+            .map(|a| &mut a.state)
+    }
+
+    fn expand_bee_if_minibar(&mut self) {
+        if let Some(hosted) = self
+            .plugins
+            .native_mut()
+            .find_mut(crate::bee_animate::host::PLUGIN_ID)
+        {
+            if let Some(bee) = hosted
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<crate::bee_animate::host::BeeAnimatePlugin>()
+            {
+                if bee.extras.collapse_mode == crate::bee_animate::CollapseMode::MiniBar {
+                    bee.extras.collapse_mode = crate::bee_animate::CollapseMode::Standard;
+                }
+            }
+        }
     }
 
     /// True when a fullscreen drawer or Split View hides the surrounding mobile
@@ -4137,43 +4209,32 @@ impl Editor {
     /// so `cam.focus` sits dead-center on it in the viewport.
     pub fn focus_anim_target(&mut self) {
         let mut target: Option<(Vec3, f32)> = None;
-        if let Some(hosted) = self
-            .plugins
-            .native()
-            .find(crate::anim_editor::host::PLUGIN_ID)
-        {
-            if let Some(anim) = hosted
-                .plugin
-                .as_any()
-                .downcast_ref::<crate::anim_editor::host::AnimationEditorPlugin>()
+        if let Some(state) = self.active_anim_state() {
+            let cache = &state.rig_cache;
+            if let Some(sel_part) = state
+                .selected_tracks
+                .last()
+                .and_then(|p| p.first())
+                .and_then(|name| cache.part_refs.get(name))
+                .copied()
             {
-                let cache = &anim.state.rig_cache;
-                if let Some(sel_part) = anim
-                    .state
-                    .selected_tracks
-                    .last()
-                    .and_then(|p| p.first())
-                    .and_then(|name| cache.part_refs.get(name))
-                    .copied()
-                {
-                    if let Some(xf) = rustudio_core::doc::xform_of(&self.game.doc, sel_part) {
-                        target = Some((xf.pos, 2.6));
+                if let Some(xf) = rustudio_core::doc::xform_of(&self.game.doc, sel_part) {
+                    target = Some((xf.pos, 2.6));
+                }
+            }
+            if target.is_none() && !cache.part_refs.is_empty() {
+                let mut mn = Vec3::splat(f32::INFINITY);
+                let mut mx = Vec3::splat(f32::NEG_INFINITY);
+                for &r in cache.part_refs.values() {
+                    if let Some(xf) = rustudio_core::doc::xform_of(&self.game.doc, r) {
+                        mn = mn.min(xf.pos);
+                        mx = mx.max(xf.pos);
                     }
                 }
-                if target.is_none() && !cache.part_refs.is_empty() {
-                    let mut mn = Vec3::splat(f32::INFINITY);
-                    let mut mx = Vec3::splat(f32::NEG_INFINITY);
-                    for &r in cache.part_refs.values() {
-                        if let Some(xf) = rustudio_core::doc::xform_of(&self.game.doc, r) {
-                            mn = mn.min(xf.pos);
-                            mx = mx.max(xf.pos);
-                        }
-                    }
-                    if mn.is_finite() && mx.is_finite() {
-                        let center = (mn + mx) * 0.5;
-                        let radius = ((mx - mn).length() * 0.5).max(2.5);
-                        target = Some((center, radius));
-                    }
+                if mn.is_finite() && mx.is_finite() {
+                    let center = (mn + mx) * 0.5;
+                    let radius = ((mx - mn).length() * 0.5).max(2.5);
+                    target = Some((center, radius));
                 }
             }
         }
@@ -4192,98 +4253,20 @@ impl Editor {
 
     /// Returns the active animator viewport dragger's `(tool, world_space)` state.
     fn anim_dragger_state(&self) -> (crate::anim_editor::state::ToolMode, bool) {
-        if self.mobile_ui.open_drawer == Some(MobileDrawer::BeeAnimate) || self.bee_animate_active() {
-            return self
-                .plugins
-                .native()
-                .find(crate::bee_animate::host::PLUGIN_ID)
-                .and_then(|h| {
-                    h.plugin
-                        .as_any()
-                        .downcast_ref::<crate::bee_animate::host::BeeAnimatePlugin>()
-                })
-                .map(|b| {
-                    (
-                        b.inner.state.viewport_dragger.tool,
-                        b.inner.state.viewport_dragger.world_space,
-                    )
-                })
-                .unwrap_or((crate::anim_editor::state::ToolMode::Rotate, false));
-        }
-        self.plugins
-            .native()
-            .find(crate::anim_editor::host::PLUGIN_ID)
-            .and_then(|h| {
-                h.plugin
-                    .as_any()
-                    .downcast_ref::<crate::anim_editor::host::AnimationEditorPlugin>()
-            })
-            .map(|a| (a.state.viewport_dragger.tool, a.state.viewport_dragger.world_space))
+        self.active_anim_state()
+            .map(|s| (s.viewport_dragger.tool, s.viewport_dragger.world_space))
             .unwrap_or((crate::anim_editor::state::ToolMode::Rotate, false))
     }
 
     fn set_anim_dragger_tool(&mut self, tool: crate::anim_editor::state::ToolMode) {
-        if self.mobile_ui.open_drawer == Some(MobileDrawer::BeeAnimate) || self.bee_animate_active() {
-            if let Some(hosted) = self
-                .plugins
-                .native_mut()
-                .find_mut(crate::bee_animate::host::PLUGIN_ID)
-            {
-                if let Some(bee) = hosted
-                    .plugin
-                    .as_any_mut()
-                    .downcast_mut::<crate::bee_animate::host::BeeAnimatePlugin>()
-                {
-                    bee.inner.state.viewport_dragger.tool = tool;
-                }
-            }
-            return;
-        }
-        if let Some(hosted) = self
-            .plugins
-            .native_mut()
-            .find_mut(crate::anim_editor::host::PLUGIN_ID)
-        {
-            if let Some(anim) = hosted
-                .plugin
-                .as_any_mut()
-                .downcast_mut::<crate::anim_editor::host::AnimationEditorPlugin>()
-            {
-                anim.state.viewport_dragger.tool = tool;
-            }
+        if let Some(state) = self.active_anim_state_mut() {
+            state.viewport_dragger.tool = tool;
         }
     }
 
     pub(crate) fn toggle_anim_world_space(&mut self) {
-        if self.mobile_ui.open_drawer == Some(MobileDrawer::BeeAnimate) || self.bee_animate_active() {
-            if let Some(hosted) = self
-                .plugins
-                .native_mut()
-                .find_mut(crate::bee_animate::host::PLUGIN_ID)
-            {
-                if let Some(bee) = hosted
-                    .plugin
-                    .as_any_mut()
-                    .downcast_mut::<crate::bee_animate::host::BeeAnimatePlugin>()
-                {
-                    bee.inner.state.viewport_dragger.world_space =
-                        !bee.inner.state.viewport_dragger.world_space;
-                }
-            }
-            return;
-        }
-        if let Some(hosted) = self
-            .plugins
-            .native_mut()
-            .find_mut(crate::anim_editor::host::PLUGIN_ID)
-        {
-            if let Some(anim) = hosted
-                .plugin
-                .as_any_mut()
-                .downcast_mut::<crate::anim_editor::host::AnimationEditorPlugin>()
-            {
-                anim.state.viewport_dragger.world_space = !anim.state.viewport_dragger.world_space;
-            }
+        if let Some(state) = self.active_anim_state_mut() {
+            state.viewport_dragger.world_space = !state.viewport_dragger.world_space;
         }
     }
 
@@ -4303,7 +4286,7 @@ impl Editor {
     }
 
     pub(crate) fn anim_history_step(&mut self, is_undo: bool) {
-        if self.bee_animate_active() {
+        if self.anim_controls_use_bee() {
             if let Some(hosted) = self
                 .plugins
                 .native_mut()
@@ -4329,6 +4312,11 @@ impl Editor {
                         );
                     } else {
                         self.warn(if is_undo { "Nothing to undo" } else { "Nothing to redo" });
+                        self.show_mobile_toast(
+                            if is_undo { "arrow-back-up" } else { "arrow-forward-up" },
+                            if is_undo { "Nothing to undo" } else { "Nothing to redo" },
+                            ActionToastTone::Warning,
+                        );
                     }
                 }
             }
@@ -4464,12 +4452,7 @@ impl Editor {
     }
 
     fn anim_time_readout(&self) -> Option<String> {
-        let hosted = self.plugins.native().find(crate::anim_editor::host::PLUGIN_ID)?;
-        let anim = hosted
-            .plugin
-            .as_any()
-            .downcast_ref::<crate::anim_editor::host::AnimationEditorPlugin>()?;
-        let s = &anim.state;
+        let s = self.active_anim_state()?;
         let fps = s.frame_rate.max(1);
         let unit = s.settings.timeline_unit;
         let cur = crate::anim_editor::playback::format_time(s.playback.playhead, fps, unit);
@@ -4478,32 +4461,21 @@ impl Editor {
     }
 
     fn anim_open_duration_dialog(&mut self) {
-        if let Some(hosted) = self
-            .plugins
-            .native_mut()
-            .find_mut(crate::anim_editor::host::PLUGIN_ID)
-        {
-            if let Some(anim) = hosted
-                .plugin
-                .as_any_mut()
-                .downcast_mut::<crate::anim_editor::host::AnimationEditorPlugin>()
-            {
-                let s = &mut anim.state;
-                let end_tick = s
-                    .animation_data
-                    .as_ref()
-                    .map(|a| a.metadata.end_tick)
-                    .unwrap_or(0)
-                    .max(s.playback.editing_length);
-                let cur_frames = ((end_tick as f64) * (s.frame_rate.max(1) as f64)
-                    / (crate::anim_editor::constants::TICK_FREQUENCY as f64))
-                    .round() as i32;
-                s.active_dialog = crate::anim_editor::state::ActiveDialog::ChangeDuration {
-                    text: cur_frames.to_string(),
-                    current_duration_frames: cur_frames,
-                    error: None,
-                };
-            }
+        if let Some(s) = self.active_anim_state_mut() {
+            let end_tick = s
+                .animation_data
+                .as_ref()
+                .map(|a| a.metadata.end_tick)
+                .unwrap_or(0)
+                .max(s.playback.editing_length);
+            let cur_frames = ((end_tick as f64) * (s.frame_rate.max(1) as f64)
+                / (crate::anim_editor::constants::TICK_FREQUENCY as f64))
+                .round() as i32;
+            s.active_dialog = crate::anim_editor::state::ActiveDialog::ChangeDuration {
+                text: cur_frames.to_string(),
+                current_duration_frames: cur_frames,
+                error: None,
+            };
         }
     }
 
@@ -4534,6 +4506,13 @@ impl Editor {
         let mut do_undo = false;
         let mut do_redo = false;
         let mut open_duration = false;
+        let is_bee = self.mobile_ui.open_drawer == Some(MobileDrawer::BeeAnimate);
+        let split_title = if is_bee { "Clip+" } else { "Anim" };
+        let split_plugin_id = if is_bee {
+            crate::bee_animate::host::PLUGIN_ID
+        } else {
+            crate::anim_editor::host::PLUGIN_ID
+        };
         let (cur_tool, cur_world) = self.anim_dragger_state();
         let time_label = self.anim_time_readout();
 
@@ -4607,7 +4586,7 @@ impl Editor {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             ui.label(
-                                RichText::new("Anim")
+                                RichText::new(split_title)
                                     .size(13.0)
                                     .strong()
                                     .color(theme::text()),
@@ -4726,10 +4705,7 @@ impl Editor {
                         let body_rect = ui.available_rect_before_wrap();
                         ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
                             ui.set_clip_rect(body_rect);
-                            self.native_plugin_render_widget(
-                                crate::anim_editor::host::PLUGIN_ID,
-                                ui,
-                            );
+                            self.native_plugin_render_widget(split_plugin_id, ui);
                         });
                     });
             });
@@ -4826,6 +4802,12 @@ impl Editor {
             self.plugins
                 .native_mut()
                 .note_widget_open(crate::anim_editor::host::PLUGIN_ID, false);
+            self.plugins
+                .native_mut()
+                .set_widget_open(crate::bee_animate::host::PLUGIN_ID, false);
+            self.plugins
+                .native_mut()
+                .note_widget_open(crate::bee_animate::host::PLUGIN_ID, false);
             ctx.request_repaint();
         } else if go_fullscreen {
             android_bridge::haptic(HapticKind::Tick);
@@ -5431,20 +5413,35 @@ impl Editor {
         self.apply_live_play_pill_actions(live_actions);
     }
 
-    pub(crate) fn mobile_open_controller_drawer(&mut self) {
+    pub(crate) fn mobile_open_drawer(&mut self, drawer: MobileDrawer) {
         let prev = self.mobile_ui.open_drawer;
-        self.mobile_ui.open_drawer = Some(MobileDrawer::Controller);
-        self.mobile_ui.scripts_fullscreen = false;
-        self.mobile_ui.wide_drawer_fullscreen = false;
-        self.mobile_ui.anim_split_view = false;
+        self.mobile_ui.open_drawer = Some(drawer);
+        if drawer == MobileDrawer::Controller {
+            self.device_sim.controller = true;
+        } else if prev == Some(MobileDrawer::Controller) {
+            self.device_sim.controller = false;
+        }
+        if drawer != MobileDrawer::Scripts {
+            self.mobile_ui.scripts_fullscreen = false;
+        }
+        if !drawer.is_wide_bottom_in_landscape() {
+            self.mobile_ui.wide_drawer_fullscreen = false;
+        }
+        if !matches!(drawer, MobileDrawer::Anim | MobileDrawer::BeeAnimate) {
+            self.mobile_ui.anim_split_view = false;
+        }
         self.mobile_ui.open_dropdown = None;
         self.mobile_ui.context_popover = None;
         self.mobile_ui.menu_open = false;
         self.mobile_ui.insert_open = false;
         if prev.is_none() {
             self.mobile_ui.anims.drawer = self.mobile_ui.anims.drawer.max(0.08);
-            self.mobile_ui.anims.last_drawer = Some(MobileDrawer::Controller);
+            self.mobile_ui.anims.last_drawer = Some(drawer);
         }
+    }
+
+    pub(crate) fn mobile_open_controller_drawer(&mut self) {
+        self.mobile_open_drawer(MobileDrawer::Controller);
     }
 
     /// Layout decision for the floating Mobile Device Simulator bar, shared with
@@ -6213,7 +6210,10 @@ impl Editor {
             }
             MobileAction::Focus => {
                 android_bridge::haptic(HapticKind::Click);
-                if self.mobile_ui.open_drawer == Some(MobileDrawer::Anim) {
+                if matches!(
+                    self.mobile_ui.open_drawer,
+                    Some(MobileDrawer::Anim | MobileDrawer::BeeAnimate)
+                ) {
                     self.focus_anim_target();
                 } else {
                     self.focus_selection();
@@ -6313,7 +6313,7 @@ impl Editor {
                     if !next.is_some_and(MobileDrawer::is_wide_bottom_in_landscape) {
                         self.mobile_ui.wide_drawer_fullscreen = false;
                     }
-                    if next != Some(MobileDrawer::Anim) {
+                    if !matches!(next, Some(MobileDrawer::Anim | MobileDrawer::BeeAnimate)) {
                         self.mobile_ui.anim_split_view = false;
                     }
                     if next == Some(MobileDrawer::Rigs) {
@@ -10045,10 +10045,13 @@ impl Editor {
                                     if icon_pill(ui, icon, 26.0, self.mobile_ui.wide_drawer_fullscreen, theme::text(), tip).clicked() {
                                         android_bridge::haptic(HapticKind::Tick);
                                         self.mobile_ui.wide_drawer_fullscreen = !self.mobile_ui.wide_drawer_fullscreen;
+                                        if self.mobile_ui.wide_drawer_fullscreen && drawer == MobileDrawer::BeeAnimate {
+                                            self.expand_bee_if_minibar();
+                                        }
                                         self.mobile_ui.layout.wide_drawer_fullscreen = self.mobile_ui.wide_drawer_fullscreen;
                                         android_bridge::save_mobile_layout(&self.mobile_ui.layout);
                                     }
-                                    if drawer == MobileDrawer::Anim {
+                                    if matches!(drawer, MobileDrawer::Anim | MobileDrawer::BeeAnimate) {
                                         if icon_pill(
                                             ui,
                                             "layout-columns",
@@ -10062,6 +10065,9 @@ impl Editor {
                                             android_bridge::haptic(HapticKind::Tick);
                                             self.mobile_ui.anim_split_view = true;
                                             self.mobile_ui.wide_drawer_fullscreen = false;
+                                            if drawer == MobileDrawer::BeeAnimate {
+                                                self.expand_bee_if_minibar();
+                                            }
                                             self.focus_anim_target();
                                         }
                                         if icon_pill(
@@ -10201,6 +10207,7 @@ impl Editor {
                                             self.mobile_ui.script_ime_suppressed = false;
                                         }
                                     }
+                                    self.mobile_find_all_button(ui, 28.0);
                                 }
                                 if drawer == MobileDrawer::Output {
                                     let has_sel = self.output_view.has_selection();
@@ -11756,6 +11763,17 @@ impl Editor {
         outcome
     }
 
+    fn mobile_find_all_button(&mut self, ui: &mut egui::Ui, size: f32) {
+        if icon_pill(ui, "search", size, false, theme::text(), "Find in All Scripts").clicked() {
+            android_bridge::haptic(HapticKind::Tick);
+            self.mobile_ui.script_ime_suppressed = false;
+            let find = &mut self.scripts.global_find;
+            find.open = true;
+            find.focus = true;
+            find.last_query_key.clear();
+        }
+    }
+
     fn mobile_scripts_body(
         &mut self,
         ui: &mut egui::Ui,
@@ -11795,6 +11813,7 @@ impl Editor {
                     self.mobile_ui.scripts_browser_open = true;
                     self.mobile_ui.script_ime_suppressed = false;
                 }
+                self.mobile_find_all_button(ui, 26.0);
                 let controls_w = 84.0;
                 let tabs_max_w = (ui.available_width() - controls_w).max(60.0);
                 egui::ScrollArea::horizontal()
@@ -12376,7 +12395,7 @@ impl Editor {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = gap;
                                             ui.add_enabled_ui(!self.game.is_playing(), |ui| {
-                                                if menu_tile(ui, col_w, th, "movie", "Animation Editor") {
+                                                if menu_tile(ui, col_w, th, "movie", "Legacy Clip Editor") {
                                                     self.mobile_ui.open_drawer = Some(MobileDrawer::Anim);
                                                     close = true;
                                                 }
@@ -12466,6 +12485,9 @@ impl Editor {
                                         let mut vc_on = rustudio_core::rustudio_settings::virtual_mouse_enabled();
                                         if menu_toggle(ui, inner_w, "Virtual Mouse", &mut vc_on, t_vcursor) {
                                             rustudio_core::rustudio_settings::set_virtual_mouse_enabled(vc_on);
+                                            if vc_on {
+                                                self.virtual_mouse.expand();
+                                            }
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let mut vk_on = self.mobile_ui.virtual_keyboard.enabled;
@@ -12918,6 +12940,9 @@ impl Editor {
                                         let mut vc_disp = rustudio_core::rustudio_settings::virtual_mouse_enabled();
                                         if menu_toggle(ui, inner_w, "Virtual Mouse", &mut vc_disp, t_vcursor) {
                                             rustudio_core::rustudio_settings::set_virtual_mouse_enabled(vc_disp);
+                                            if vc_disp {
+                                                self.virtual_mouse.expand();
+                                            }
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let mut vk_disp = self.mobile_ui.virtual_keyboard.enabled;
@@ -13173,6 +13198,66 @@ mod tests {
     use super::{compute_dock_paging, resolve_widget_top_left, safe_bounds};
     use egui::{Pos2, Rect};
     use rustudio_core::mobile_layout::{AnchorH, AnchorV, WidgetPlacement};
+
+    #[test]
+    fn mobile_find_all_opens_unopened_script_at_matching_line() {
+        use crate::app::{Harness, RustudioApp};
+        use egui::{Event, PointerButton, RawInput, Shape};
+        let _mode = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(true), Some(true));
+        let ctx = egui::Context::default();
+        let mut harness = Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.find_child(ed.game.doc.dom.root_ref(), "Workspace").unwrap();
+        let first = ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Script")
+            .with_property("Source", "print(1)"));
+        let target = ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("ModuleScript")
+            .with_property("Source", "-- test\nreturn SearchNeedle"));
+        ed.open_script.push(first);
+        ed.mobile_ui.scripts_fullscreen = true;
+        ed.mobile_ui.anims.drawer = 1.0;
+        let mut frame = |events| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(840.0, 390.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                ed.mobile_editor_ui(ui, &ctx);
+                ed.script_global_find_ui(&ctx);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let locate = |out: egui::FullOutput, label: &str| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().contains(label) => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {label:?}"))
+        };
+        let tap = |pos, pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        }];
+        frame(vec![]);
+        frame(vec![]);
+        let icon = rustudio_engine::ti::glyph("search").unwrap().0;
+        let button = locate(frame(vec![]), &icon.to_string());
+        frame(tap(button, true));
+        frame(tap(button, false));
+        locate(frame(vec![]), "Find in All Scripts");
+        frame(vec![Event::Text("SearchNeedle".into())]);
+        let hit = locate(frame(vec![]), "return SearchNeedle");
+        frame(tap(hit, true));
+        frame(tap(hit, false));
+        frame(vec![]);
+        assert!(!ed.scripts.global_find.open);
+        assert_eq!(ed.mobile_ui.active_script, Some(target));
+        let id = egui::Id::new(("script_text", target));
+        let cursor = egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+        assert_eq!(cursor.primary.index.0, "-- test\n".len());
+    }
 
     #[test]
     fn centered_widgets_align_to_screen_center_with_asymmetric_notch_insets() {
@@ -13708,5 +13793,63 @@ mod tests {
         assert!(e_tight.height() >= 44.0);
         assert_eq!(e_tight.max.y, t_tight.min.y);
         assert!(t_tight.height() >= 32.0);
+    }
+
+    #[test]
+    fn mobile_bee_animate_drawer_supports_header_controls_and_split_view() {
+        use crate::anim_editor::state::{ActiveDialog, ToolMode};
+        use crate::app::{Harness, RustudioApp};
+        use crate::bee_animate::{
+            host::{BeeAnimatePlugin, PLUGIN_ID},
+            CollapseMode,
+        };
+        use crate::mobile_ui::MobileDrawer;
+
+        let ctx = egui::Context::default();
+        let mut harness = Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.plugins.load_native(PLUGIN_ID).unwrap();
+        {
+            let hosted = ed.plugins.native_mut().find_mut(PLUGIN_ID).unwrap();
+            hosted.widget_open = true;
+            let bee = hosted
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<BeeAnimatePlugin>()
+                .unwrap();
+            bee.inner.state.active = true;
+            bee.extras.collapse_mode = CollapseMode::MiniBar;
+            crate::anim_editor::ops::create_new_animation(&mut bee.inner.state, "Clip".into());
+        }
+
+        ed.mobile_ui.open_drawer = Some(MobileDrawer::BeeAnimate);
+        ed.mobile_ui.anim_split_view = true;
+        assert!(ed.mobile_anim_split_active());
+
+        assert_eq!(ed.anim_dragger_state(), (ToolMode::Rotate, false));
+        ed.set_anim_dragger_tool(ToolMode::Move);
+        ed.toggle_anim_world_space();
+        assert_eq!(ed.anim_dragger_state(), (ToolMode::Move, true));
+
+        assert!(ed.anim_time_readout().is_some());
+        ed.anim_open_duration_dialog();
+        ed.expand_bee_if_minibar();
+
+        let hosted = ed.plugins.native().find(PLUGIN_ID).unwrap();
+        let bee = hosted
+            .plugin
+            .as_any()
+            .downcast_ref::<BeeAnimatePlugin>()
+            .unwrap();
+        assert_eq!(bee.inner.state.viewport_dragger.tool, ToolMode::Move);
+        assert!(bee.inner.state.viewport_dragger.world_space);
+        assert!(matches!(
+            bee.inner.state.active_dialog,
+            ActiveDialog::ChangeDuration { .. }
+        ));
+        assert_eq!(bee.extras.collapse_mode, CollapseMode::Standard);
     }
 }

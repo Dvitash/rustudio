@@ -18,12 +18,12 @@ use crate::{assets, doc, fbx, fbx_anim, mesh, texture};
 
 /// All file extensions supported by the local asset importer.
 pub const ALL_IMPORT_EXTENSIONS: &[&str] = &[
-    "rbxm", "rbxmx", "fbx", "obj", "gltf", "glb", "mesh", "png", "jpg", "jpeg", "bmp", "tga",
-    "dds", "mp3", "ogg", "wav", "flac",
+    "rbxm", "rbxmx", "fbx", "obj", "gltf", "glb", "mesh", "zip", "png", "jpg", "jpeg", "bmp",
+    "tga", "dds", "mp3", "ogg", "wav", "flac",
 ];
 
 /// 3D model and mesh file extensions for the Import 3D dialog.
-pub const MESH_3D_EXTENSIONS: &[&str] = &["fbx", "obj", "gltf", "glb", "mesh"];
+pub const MESH_3D_EXTENSIONS: &[&str] = &["fbx", "obj", "gltf", "glb", "mesh", "zip"];
 
 /// Image file extensions for local image/decal import.
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "tga", "dds"];
@@ -137,6 +137,30 @@ pub fn import_local_bytes(
     base_dir: Option<&Path>,
     target: TargetKind,
 ) -> Result<WeakDom, String> {
+    import_local_bytes_with_siblings(filename, bytes, base_dir, None, target)
+}
+
+/// Like [`import_local_bytes`], but also resolves external sibling files (such
+/// as `.bin`, `.mtl`, and textures) from an optional in-memory map (e.g.
+/// multi-file browser picks or extracted archives).
+pub fn import_local_bytes_with_siblings(
+    filename: &str,
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    siblings: Option<&HashMap<String, Vec<u8>>>,
+    target: TargetKind,
+) -> Result<WeakDom, String> {
+    let src = SiblingSource { base_dir, memory: siblings, memory_prefix: "" };
+    import_local_bytes_inner(filename, bytes, src, target, 0)
+}
+
+fn import_local_bytes_inner(
+    filename: &str,
+    bytes: &[u8],
+    src: SiblingSource<'_>,
+    target: TargetKind,
+    zip_depth: u8,
+) -> Result<WeakDom, String> {
     if bytes.is_empty() {
         return Err(format!("{filename}: file is empty"));
     }
@@ -144,10 +168,11 @@ pub fn import_local_bytes(
     let stem = file_stem(filename);
     match ext.as_str() {
         "rbxm" | "rbxmx" => doc::Document::decode(bytes),
-        "fbx" => import_fbx_dom(&stem, bytes, base_dir),
-        "glb" | "gltf" => import_gltf_dom(&stem, bytes, base_dir),
-        "obj" => import_obj_dom(&stem, bytes, base_dir),
+        "fbx" => import_fbx_dom(&stem, bytes, src),
+        "glb" | "gltf" => import_gltf_dom(&stem, bytes, src),
+        "obj" => import_obj_dom(&stem, bytes, src),
         "mesh" => import_roblox_mesh_dom(&stem, bytes),
+        "zip" => import_zip_dom(&stem, bytes, target, zip_depth),
         "png" | "jpg" | "jpeg" | "bmp" | "tga" | "dds" => {
             import_image_dom(&stem, &ext, bytes, target)
         }
@@ -157,9 +182,11 @@ pub fn import_local_bytes(
             if bytes.starts_with(b"<roblox") || bytes.starts_with(b"<?xml") {
                 doc::Document::decode(bytes)
             } else if fbx::is_fbx(bytes) {
-                import_fbx_dom(&stem, bytes, base_dir)
+                import_fbx_dom(&stem, bytes, src)
             } else if bytes.starts_with(b"glTF") {
-                import_gltf_dom(&stem, bytes, base_dir)
+                import_gltf_dom(&stem, bytes, src)
+            } else if bytes.starts_with(b"PK\x03\x04") {
+                import_zip_dom(&stem, bytes, target, zip_depth)
             } else if bytes.starts_with(b"version ") {
                 import_roblox_mesh_dom(&stem, bytes)
             } else if texture::is_supported_image(bytes) {
@@ -171,6 +198,40 @@ pub fn import_local_bytes(
             }
         }
     }
+}
+
+/// Returns the list of external buffer URIs referenced by a JSON `.gltf` file
+/// that cannot currently be resolved from `base_dir` or `siblings`.
+/// Returns an empty list for binary `.glb` files, invalid JSON, or when all
+/// buffers are embedded or resolvable.
+pub fn missing_gltf_buffers(
+    bytes: &[u8],
+    base_dir: Option<&Path>,
+    siblings: Option<&HashMap<String, Vec<u8>>>,
+) -> Vec<String> {
+    if bytes.starts_with(b"glTF") {
+        return Vec::new();
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(arr) = json.get("buffers").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let src = SiblingSource { base_dir, memory: siblings, memory_prefix: "" };
+    let mut missing = Vec::new();
+    for buf in arr {
+        let Some(uri) = buf.get("uri").and_then(|u| u.as_str()) else {
+            continue;
+        };
+        if decode_data_uri(uri).is_some() {
+            continue;
+        }
+        if read_sibling(src, uri).is_none() && !missing.iter().any(|m| m == uri) {
+            missing.push(uri.to_string());
+        }
+    }
+    missing
 }
 
 /// Convenience wrapper for native paths.
@@ -187,7 +248,7 @@ pub fn import_local_file(path: &Path, target: TargetKind) -> Result<WeakDom, Str
 // FBX (meshes + embedded/sibling textures, or animation-only KeyframeSequence)
 // ---------------------------------------------------------------------------
 
-fn import_fbx_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<WeakDom, String> {
+fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<WeakDom, String> {
     let nodes = match fbx::import(bytes) {
         Ok(n) if n.iter().any(|x| x.mesh.is_some()) => n,
         mesh_res => {
@@ -219,7 +280,7 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<W
                     if !data.is_empty() {
                         Some(register_uri(&format!("fbx_{i}.tex"), data.clone()))
                     } else {
-                        read_sibling_file(base_dir, tex_name)
+                        read_sibling(src, tex_name)
                             .map(|b| register_uri(&format!("fbx_{i}.tex"), b))
                     }
                 });
@@ -310,12 +371,12 @@ fn insert_fbx_keyframe_sequence(dom: &mut WeakDom, parent: Ref, stem: &str, clip
 // Wavefront OBJ (+ optional sibling .mtl diffuse color/texture) & Roblox .mesh
 // ---------------------------------------------------------------------------
 
-fn import_obj_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<WeakDom, String> {
+fn import_obj_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<WeakDom, String> {
     let parsed = mesh::parse(bytes)?;
     let mesh_uri = register_uri("model.obj", bytes.to_vec());
     let (mut color, mut tex_uri) = ([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0], None);
-    if let Some(dir) = base_dir {
-        if let Some((kd, map_kd)) = parse_obj_mtl(bytes, dir) {
+    if !src.is_empty() {
+        if let Some((kd, map_kd)) = parse_obj_mtl(bytes, src) {
             if let Some(c) = kd {
                 color = c;
             }
@@ -335,13 +396,13 @@ fn import_obj_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<W
     Ok(dom)
 }
 
-fn parse_obj_mtl(obj_bytes: &[u8], base_dir: &Path) -> Option<(Option<[f32; 3]>, Option<Vec<u8>>)> {
+fn parse_obj_mtl(obj_bytes: &[u8], src: SiblingSource<'_>) -> Option<(Option<[f32; 3]>, Option<Vec<u8>>)> {
     let text = std::str::from_utf8(obj_bytes).ok()?;
     let mtl_rel = text.lines().find_map(|line| {
         let l = line.trim();
         l.strip_prefix("mtllib ").map(str::trim)
     })?;
-    let mtl_bytes = read_sibling_file(Some(base_dir), mtl_rel)?;
+    let mtl_bytes = read_sibling(src, mtl_rel)?;
     let mtl_text = std::str::from_utf8(&mtl_bytes).ok()?;
     let mut kd = None;
     let mut map_kd = None;
@@ -366,7 +427,7 @@ fn parse_obj_mtl(obj_bytes: &[u8], base_dir: &Path) -> Option<(Option<[f32; 3]>,
             if let Some(rest) = l.strip_prefix("map_Kd ") {
                 // Skip optional MTL texture flags (-s, -o, etc.) and take the path.
                 let tex_rel = rest.split_whitespace().last().unwrap_or("").trim();
-                if let Some(b) = read_sibling_file(Some(base_dir), tex_rel) {
+                if let Some(b) = read_sibling(src, tex_rel) {
                     if texture::is_supported_image(&b) {
                         map_kd = Some(b);
                     }
@@ -406,7 +467,7 @@ fn import_roblox_mesh_dom(stem: &str, bytes: &[u8]) -> Result<WeakDom, String> {
 /// Roblox standard conversion: 1 stud = 0.28 m (matches `GltfExporter`).
 const GLTF_STUDS_PER_METER: f32 = 1.0 / 0.28;
 
-fn import_gltf_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<WeakDom, String> {
+fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<WeakDom, String> {
     let (json, bin_chunk): (serde_json::Value, Option<&[u8]>) = if bytes.starts_with(b"glTF") {
         parse_glb(bytes)?
     } else {
@@ -421,10 +482,12 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<
             if let Some(uri) = buf.get("uri").and_then(|u| u.as_str()) {
                 if let Some(decoded) = decode_data_uri(uri) {
                     buffers.push(decoded);
-                } else if let Some(file_bytes) = read_sibling_file(base_dir, uri) {
+                } else if let Some(file_bytes) = read_sibling(src, uri) {
                     buffers.push(file_bytes);
                 } else {
-                    return Err(format!("glTF buffer {idx} ({uri}) could not be loaded"));
+                    return Err(format!(
+                        "glTF buffer {idx} ({uri}) could not be loaded (select '{uri}' alongside the .gltf, import the .zip archive, or use a self-contained .glb)"
+                    ));
                 }
             } else if idx == 0 {
                 if let Some(bin) = bin_chunk {
@@ -456,7 +519,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], base_dir: Option<&Path>) -> Result<
             let data = if let Some(bv_idx) = img.get("bufferView").and_then(|v| v.as_u64()) {
                 gltf_buffer_view_slice(&buffers, &buffer_views, bv_idx as usize).map(|s| s.to_vec())
             } else if let Some(uri) = img.get("uri").and_then(|u| u.as_str()) {
-                decode_data_uri(uri).or_else(|| read_sibling_file(base_dir, uri))
+                decode_data_uri(uri).or_else(|| read_sibling(src, uri))
             } else {
                 None
             };
@@ -1540,14 +1603,116 @@ fn mesh_part_builder(
     b
 }
 
-fn read_sibling_file(base_dir: Option<&Path>, raw_rel: &str) -> Option<Vec<u8>> {
-    let dir = base_dir?;
-    let clean = raw_rel.trim().replace('\\', "/");
-    if clean.is_empty() || clean.starts_with('/') || clean.contains("://") {
-        return None;
+#[derive(Clone, Copy, Default)]
+struct SiblingSource<'a> {
+    base_dir: Option<&'a Path>,
+    memory: Option<&'a HashMap<String, Vec<u8>>>,
+    memory_prefix: &'a str,
+}
+
+impl SiblingSource<'_> {
+    fn is_empty(self) -> bool {
+        self.base_dir.is_none() && self.memory.is_none()
     }
-    let rel = Path::new(&clean);
-    // Direct relative path (no parent traversal) or filename fallback inside base_dir.
+}
+
+fn percent_decode_uri(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_rel_path(prefix: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in prefix.split('/').chain(rel.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn read_memory_sibling(map: &HashMap<String, Vec<u8>>, prefix: &str, rel: &str) -> Option<Vec<u8>> {
+    if let Some(joined) = normalize_rel_path(prefix, rel) {
+        if let Some(b) = map.get(&joined).filter(|b| !b.is_empty()) {
+            return Some(b.clone());
+        }
+        if let Some((_, b)) = map
+            .iter()
+            .find(|(k, b)| !b.is_empty() && k.eq_ignore_ascii_case(&joined))
+        {
+            return Some(b.clone());
+        }
+    }
+    let fname = rel.rsplit('/').next().filter(|s| !s.is_empty())?;
+    // Prefer a basename match inside the same prefix, then anywhere in the map.
+    if !prefix.is_empty() {
+        if let Some((_, b)) = map.iter().find(|(k, b)| {
+            !b.is_empty()
+                && k.starts_with(prefix)
+                && k.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(fname))
+        }) {
+            return Some(b.clone());
+        }
+    }
+    map.iter()
+        .find(|(k, b)| {
+            !b.is_empty() && k.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(fname))
+        })
+        .map(|(_, b)| b.clone())
+}
+
+fn read_disk_file_ci(dir: &Path, fname: &str) -> Option<Vec<u8>> {
+    if let Ok(b) = std::fs::read(dir.join(fname)) {
+        if !b.is_empty() {
+            return Some(b);
+        }
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(fname)) {
+            if let Ok(b) = std::fs::read(entry.path()) {
+                if !b.is_empty() {
+                    return Some(b);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_disk_sibling(dir: &Path, clean: &str) -> Option<Vec<u8>> {
+    let rel = Path::new(clean);
     if rel
         .components()
         .all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
@@ -1557,9 +1722,224 @@ fn read_sibling_file(base_dir: Option<&Path>, raw_rel: &str) -> Option<Vec<u8>> 
                 return Some(b);
             }
         }
+        if let (Some(parent), Some(fname)) = (rel.parent(), rel.file_name().and_then(|s| s.to_str())) {
+            let sub = if parent.as_os_str().is_empty() { dir.to_path_buf() } else { dir.join(parent) };
+            if let Some(b) = read_disk_file_ci(&sub, fname) {
+                return Some(b);
+            }
+        }
     }
-    let fname = rel.file_name()?;
-    std::fs::read(dir.join(fname)).ok().filter(|b| !b.is_empty())
+    let fname = rel.file_name()?.to_str()?;
+    read_disk_file_ci(dir, fname)
+}
+
+fn read_sibling(src: SiblingSource<'_>, raw_rel: &str) -> Option<Vec<u8>> {
+    let clean = raw_rel.trim().replace('\\', "/");
+    if clean.is_empty() || clean.starts_with('/') || clean.contains("://") {
+        return None;
+    }
+    let decoded = percent_decode_uri(&clean);
+    let candidates: [&str; 2] = [clean.as_str(), decoded.as_str()];
+    if let Some(map) = src.memory {
+        for (i, cand) in candidates.iter().enumerate() {
+            if i == 1 && *cand == candidates[0] {
+                continue;
+            }
+            if let Some(b) = read_memory_sibling(map, src.memory_prefix, cand) {
+                return Some(b);
+            }
+        }
+    }
+    if let Some(dir) = src.base_dir {
+        for (i, cand) in candidates.iter().enumerate() {
+            if i == 1 && *cand == candidates[0] {
+                continue;
+            }
+            if let Some(b) = read_disk_sibling(dir, cand) {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// ZIP bundle importer (e.g. Sketchfab .zip containing scene.gltf + scene.bin + textures)
+// ---------------------------------------------------------------------------
+
+const ZIP_MAX_ENTRIES: usize = 512;
+const ZIP_MAX_ENTRY_BYTES: usize = 128 * 1024 * 1024;
+const ZIP_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
+fn import_zip_dom(
+    stem: &str,
+    bytes: &[u8],
+    target: TargetKind,
+    zip_depth: u8,
+) -> Result<WeakDom, String> {
+    if zip_depth >= 1 {
+        return Err(format!("{stem}.zip: nested ZIP archives are not supported"));
+    }
+    let entries = extract_zip_entries(bytes)?;
+    let primary = select_primary_zip_entry(&entries).ok_or_else(|| {
+        format!("{stem}.zip: no supported model, mesh, image, or audio file found inside archive")
+    })?;
+    let primary_bytes = entries
+        .get(&primary)
+        .ok_or_else(|| format!("{stem}.zip: could not read '{primary}'"))?;
+    let prefix = match primary.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/"),
+        None => String::new(),
+    };
+    let filename = primary.rsplit('/').next().unwrap_or(&primary);
+    let src = SiblingSource {
+        base_dir: None,
+        memory: Some(&entries),
+        memory_prefix: &prefix,
+    };
+    import_local_bytes_inner(filename, primary_bytes, src, target, zip_depth + 1)
+}
+
+fn select_primary_zip_entry(entries: &HashMap<String, Vec<u8>>) -> Option<String> {
+    let mut best: Option<(u8, usize, &str)> = None;
+    for name in entries.keys() {
+        let ext = file_ext(name);
+        let priority = match ext.as_str() {
+            "gltf" | "glb" => 0,
+            "fbx" | "obj" => 1,
+            "rbxm" | "rbxmx" | "mesh" => 2,
+            "png" | "jpg" | "jpeg" | "bmp" | "tga" | "dds" => 3,
+            "mp3" | "ogg" | "wav" | "flac" => 4,
+            _ => continue,
+        };
+        let depth = name.matches('/').count();
+        let cand = (priority, depth, name.as_str());
+        if best.is_none_or(|b| cand < b) {
+            best = Some(cand);
+        }
+    }
+    best.map(|(_, _, n)| n.to_string())
+}
+
+fn extract_zip_entries(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
+    use std::io::Read;
+
+    if bytes.len() < 22 {
+        return Err("ZIP archive is truncated".into());
+    }
+    // Locate End of Central Directory (EOCD) signature PK\x05\x06.
+    let search_start = bytes.len().saturating_sub(22 + 65535);
+    let eocd_pos = (search_start..=bytes.len() - 22)
+        .rev()
+        .find(|&i| &bytes[i..i + 4] == b"PK\x05\x06")
+        .ok_or_else(|| "ZIP archive missing End of Central Directory".to_string())?;
+
+    let cd_count = u16::from_le_bytes([bytes[eocd_pos + 10], bytes[eocd_pos + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        bytes[eocd_pos + 12],
+        bytes[eocd_pos + 13],
+        bytes[eocd_pos + 14],
+        bytes[eocd_pos + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        bytes[eocd_pos + 16],
+        bytes[eocd_pos + 17],
+        bytes[eocd_pos + 18],
+        bytes[eocd_pos + 19],
+    ]) as usize;
+
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| "ZIP Central Directory out of bounds".to_string())?;
+
+    let mut entries = HashMap::new();
+    let mut pos = cd_offset;
+    let mut total_unpacked: usize = 0;
+
+    for _ in 0..cd_count.min(ZIP_MAX_ENTRIES) {
+        if pos + 46 > cd_end || &bytes[pos..pos + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]);
+        let comp_size = u32::from_le_bytes([
+            bytes[pos + 20],
+            bytes[pos + 21],
+            bytes[pos + 22],
+            bytes[pos + 23],
+        ]) as usize;
+        let uncomp_size = u32::from_le_bytes([
+            bytes[pos + 24],
+            bytes[pos + 25],
+            bytes[pos + 26],
+            bytes[pos + 27],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[pos + 30], bytes[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[pos + 32], bytes[pos + 33]]) as usize;
+        let lfh_offset = u32::from_le_bytes([
+            bytes[pos + 42],
+            bytes[pos + 43],
+            bytes[pos + 44],
+            bytes[pos + 45],
+        ]) as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        if name_end > cd_end {
+            break;
+        }
+        let raw_name = String::from_utf8_lossy(&bytes[name_start..name_end]).replace('\\', "/");
+        pos = name_end + extra_len + comment_len;
+
+        if raw_name.ends_with('/') || raw_name.starts_with("__MACOSX/") || raw_name.contains("/__MACOSX/") {
+            continue;
+        }
+        let Some(norm_name) = normalize_rel_path("", &raw_name) else {
+            continue;
+        };
+        if uncomp_size > ZIP_MAX_ENTRY_BYTES {
+            return Err(format!("ZIP entry '{norm_name}' exceeds maximum size"));
+        }
+
+        if lfh_offset + 30 > bytes.len() || &bytes[lfh_offset..lfh_offset + 4] != b"PK\x03\x04" {
+            continue;
+        }
+        let lfh_name_len = u16::from_le_bytes([bytes[lfh_offset + 26], bytes[lfh_offset + 27]]) as usize;
+        let lfh_extra_len = u16::from_le_bytes([bytes[lfh_offset + 28], bytes[lfh_offset + 29]]) as usize;
+        let data_start = lfh_offset + 30 + lfh_name_len + lfh_extra_len;
+        let Some(data_end) = data_start.checked_add(comp_size).filter(|&e| e <= bytes.len()) else {
+            continue;
+        };
+        let comp_slice = &bytes[data_start..data_end];
+
+        let data = match method {
+            0 => comp_slice.to_vec(),
+            8 => {
+                let mut out = Vec::with_capacity(uncomp_size.min(1024 * 1024));
+                let limit = (ZIP_MAX_ENTRY_BYTES as u64).saturating_add(1);
+                flate2::read::DeflateDecoder::new(comp_slice)
+                    .take(limit)
+                    .read_to_end(&mut out)
+                    .map_err(|e| format!("ZIP entry '{norm_name}' deflate error: {e}"))?;
+                if out.len() > ZIP_MAX_ENTRY_BYTES {
+                    return Err(format!("ZIP entry '{norm_name}' exceeds maximum size"));
+                }
+                out
+            }
+            _ => continue,
+        };
+        total_unpacked = total_unpacked.saturating_add(data.len());
+        if total_unpacked > ZIP_MAX_TOTAL_BYTES {
+            return Err("ZIP archive exceeds maximum unpacked size".into());
+        }
+        entries.insert(norm_name, data);
+    }
+
+    if entries.is_empty() {
+        return Err("ZIP archive contains no readable files".into());
+    }
+    Ok(entries)
 }
 
 // ---------------------------------------------------------------------------
@@ -1944,7 +2324,7 @@ mod tests {
         let mut blend = json;
         blend["materials"][0]["alphaMode"] = "BLEND".into();
         blend["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][3] = 0.25.into();
-        let blended = import_gltf_dom("Cape", &make_glb(&blend), None).unwrap();
+        let blended = import_gltf_dom("Cape", &make_glb(&blend), SiblingSource::default()).unwrap();
         let part = blended.descendants().find(|i| i.class == "MeshPart").unwrap();
         assert_eq!(part.properties.get(&"Transparency".into()), Some(&Variant::Float32(0.75)));
     }
@@ -2101,5 +2481,169 @@ mod tests {
             .or_else(|| doc::content_string(back_decal.properties.get(&"TextureContent".into()).cloned()))
             .or_else(|| doc::content_string(back_decal.properties.get(&"Texture".into()).cloned()));
         assert_eq!(uri.as_deref(), Some("rbxassetid://123"));
+    }
+
+    fn make_test_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data, deflate) in entries {
+            let lfh_offset = out.len() as u32;
+            let (method, comp): (u16, Vec<u8>) = if deflate {
+                let mut enc = flate2::write::DeflateEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::default(),
+                );
+                enc.write_all(data).unwrap();
+                (8, enc.finish().unwrap())
+            } else {
+                (0, data.to_vec())
+            };
+            let mut crc = flate2::Crc::new();
+            crc.update(data);
+            let crc32 = crc.sum();
+            let name_bytes = name.as_bytes();
+
+            // Local file header
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc32.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&comp);
+
+            // Central directory header
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc32.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        // End of central directory
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn make_external_gltf(bin_uri: &str, tex_uri: Option<&str>) -> (Vec<u8>, Vec<u8>) {
+        let mut bin = Vec::new();
+        for v in [0.0f32, 0.0, 0.0, 0.28, 0.0, 0.0, 0.0, 0.56, 0.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let mut json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "uri": bin_uri, "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": 36, "byteLength": 6 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "meshes": [{
+                "name": "Tri",
+                "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }]
+            }],
+            "nodes": [{ "name": "Tri", "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+        if let Some(t) = tex_uri {
+            json["images"] = serde_json::json!([{ "uri": t }]);
+            json["textures"] = serde_json::json!([{ "source": 0 }]);
+            json["materials"] = serde_json::json!([{
+                "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } }
+            }]);
+            json["meshes"][0]["primitives"][0]["material"] = 0.into();
+        }
+        (serde_json::to_vec(&json).unwrap(), bin)
+    }
+
+    #[test]
+    fn imports_gltf_from_zip_and_siblings_and_reports_missing_buffers() {
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([40, 120, 220, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+
+        let (gltf, bin) = make_external_gltf("scene.bin", Some("textures/albedo%20map.png"));
+
+        // Missing buffer detection & actionable error when imported alone.
+        assert_eq!(missing_gltf_buffers(&gltf, None, None), vec!["scene.bin".to_string()]);
+        let err = import_local_bytes("scene.gltf", &gltf, None, TargetKind::Workspace)
+            .unwrap_err();
+        assert!(err.contains("scene.bin") && err.contains(".zip") && err.contains(".glb"), "err={err}");
+
+        // In-memory sibling map resolves both scene.bin and percent-encoded texture.
+        let mut siblings = HashMap::new();
+        siblings.insert("Scene.BIN".to_string(), bin.clone());
+        siblings.insert("albedo map.png".to_string(), png.clone());
+        assert!(missing_gltf_buffers(&gltf, None, Some(&siblings)).is_empty());
+        let dom = import_local_bytes_with_siblings(
+            "scene.gltf",
+            &gltf,
+            None,
+            Some(&siblings),
+            TargetKind::Workspace,
+        )
+        .unwrap();
+        let mp = dom.descendants().find(|i| i.class == "MeshPart").expect("MeshPart");
+        assert!(doc::content_string(mp.properties.get(&"TextureID".into()).cloned()).is_some());
+
+        // ZIP bundle with nested folder (deflated gltf + stored bin + deflated texture).
+        let zip = make_test_zip(&[
+            ("my_model/scene.gltf", &gltf, true),
+            ("my_model/scene.bin", &bin, false),
+            ("my_model/textures/albedo map.png", &png, true),
+        ]);
+        let zip_dom = import_local_bytes("my_model.zip", &zip, None, TargetKind::Workspace).unwrap();
+        let zip_mp = zip_dom.descendants().find(|i| i.class == "MeshPart").expect("MeshPart from zip");
+        assert!(doc::content_string(zip_mp.properties.get(&"TextureID".into()).cloned()).is_some());
+
+        // Disk sibling with percent-encoded URI and case-insensitive filename.
+        let tmp = std::env::temp_dir().join(format!("rustudio_gltf_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (gltf_enc, bin_enc) = make_external_gltf("My%20Model.bin", None);
+        std::fs::write(tmp.join("scene.gltf"), &gltf_enc).unwrap();
+        std::fs::write(tmp.join("my model.BIN"), &bin_enc).unwrap();
+        assert!(missing_gltf_buffers(&gltf_enc, Some(&tmp), None).is_empty());
+        let disk_dom = import_local_file(&tmp.join("scene.gltf"), TargetKind::Workspace).unwrap();
+        assert!(disk_dom.descendants().any(|i| i.class == "MeshPart"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

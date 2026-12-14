@@ -1435,6 +1435,54 @@ impl Editor {
         plugin_ui.q(at).extend(q);
     }
 
+    /// Unobstructed screen rect for floating `CoreGui` plugin windows (such as
+    /// Moon Animator) while Mobile UI is active, below the floating top toolbar
+    /// and clear of safe insets and the right drawer rail.
+    fn mobile_core_gui_safe_rect(&self, ctx: &egui::Context, rect: Rect) -> Rect {
+        let insets = crate::android_bridge::safe_insets_for(ctx);
+        let portrait = rect.height() > rect.width();
+        let top_band_limit = rect.min.y + insets[1] + 150.0;
+        let safe_top = if self.mobile_ui.hud_hidden {
+            rect.min.y + insets[1].max(4.0)
+        } else {
+            let mut hud_bottom = 0.0f32;
+            for id in ["play_pill", "top_left", "top_right", "tools"] {
+                if let Some(r) = self.mobile_ui.widget_rects.get(id) {
+                    if r.is_positive() && r.min.y < top_band_limit && r.max.y < top_band_limit {
+                        hud_bottom = hud_bottom.max(r.max.y);
+                    }
+                }
+            }
+            if hud_bottom > rect.min.y {
+                hud_bottom + 4.0
+            } else {
+                rect.min.y + insets[1].max(4.0) + if portrait { 94.0 } else { 52.0 }
+            }
+        }
+        .min(rect.min.y + rect.height() * 0.45);
+
+        let safe_left = rect.min.x + insets[0].max(4.0);
+        let mut safe_right = rect.max.x - insets[2].max(4.0);
+        if !self.mobile_ui.hud_hidden && !portrait {
+            if let Some(dock) = self
+                .mobile_ui
+                .widget_rects
+                .get("drawers")
+                .filter(|d| d.is_positive() && d.height() > d.width())
+            {
+                safe_right = safe_right.min(dock.min.x - 4.0);
+            }
+        }
+        let safe_bottom = rect.max.y - insets[3].max(4.0);
+        Rect::from_min_max(
+            Pos2::new(safe_left, safe_top),
+            Pos2::new(
+                safe_right.max(safe_left + 120.0).min(rect.max.x),
+                safe_bottom.max(safe_top + 80.0).min(rect.max.y),
+            ),
+        )
+    }
+
     /// CoreGui over the edit viewport, drawn after the view's own GUIs;
     /// then its input, the pointer for PluginMouse, and whether the
     /// editor's tools must leave this press alone (a CoreGui button, a
@@ -1483,18 +1531,14 @@ impl Editor {
                             || self.plugin_ui.core_adornment_at(p, 14.0)))
             })
         };
-        let pointer = resp
-            .hover_pos()
-            .or_else(|| resp.interact_pointer_pos().filter(|p| on_vp_layer(*p)))
-            .or_else(|| {
-                if resp.sense.interactive() {
-                    btn_or_touch_pos.filter(|p| rect.contains(*p) && on_vp_layer(*p))
-                } else {
-                    None
-                }
-            })
-            .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
-            .filter(|p| rect.contains(*p));
+        let pointer = if let Some(p) = btn_or_touch_pos {
+            (resp.sense.interactive() && rect.contains(p) && on_vp_layer(p)).then_some(p)
+        } else {
+            resp.hover_pos()
+                .or_else(|| resp.interact_pointer_pos().filter(|p| on_vp_layer(*p)))
+                .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
+                .filter(|p| rect.contains(*p))
+        };
         // Fire UserInputService.WindowFocused / WindowFocusReleased on OS
         // focus transitions, and re-fire WindowFocused when returning to the
         // 3D viewport after a DockWidgetPluginGui released focus (plugins like
@@ -1532,6 +1576,13 @@ impl Editor {
             ray: ray.as_ref().map(|r| (r.origin, r.dir)).unwrap_or_default(),
             hit,
         };
+        if rustudio_core::rustudio_settings::mobile_ui()
+            && !self.plugin_ui.uis_left_held
+            && !mouse_buttons[0]
+        {
+            let safe = self.mobile_core_gui_safe_rect(ctx, rect);
+            clamp_core_gui_windows_to_safe_area(&mut self.game.doc, rect, safe);
+        }
         let Editor {
             plugin_ui,
             game: Game { doc, cam, assets, render_state, fixed_dt, .. },
@@ -1594,11 +1645,16 @@ impl Editor {
         if (primary_pressed || self.plugin_ui.handle_press) && sync_handle_hit {
             adorn_hot = true;
             adorn_handles = true;
-        } else if primary_pressed && is_touch && !over_adorn && !self.plugin_ui.handle_press {
-            // Clear stale touch-lift hover state when tapping empty viewport
-            // space so camera orbit is not falsely blocked.
-            adorn_hot = false;
-            adorn_handles = false;
+        } else if primary_pressed && is_touch && !self.plugin_ui.handle_press {
+            // Clear stale touch-lift hover state on a fresh tap so tapping a
+            // non-handle adornment or empty viewport never inherits an earlier
+            // handle press or falsely blocks camera orbit.
+            if !sync_handle_hit {
+                adorn_handles = false;
+            }
+            if !over_adorn {
+                adorn_hot = false;
+            }
         }
         let mut took = gui_took || over_gui || sync_handle_hit || (adorn_hot && pointer.is_some());
         let direct_plugin_control = gui_took
@@ -1614,7 +1670,8 @@ impl Editor {
         } else if direct_plugin_control && self.mobile_ui.look_touch.is_none() {
             self.plugin_ui.adorn_or_gui_taken = true;
         }
-        if active && pointer.is_some() && !over_gui {
+        let touch_look_orbiting = self.mobile_ui.look_touch_engaged;
+        if active && pointer.is_some() && !over_gui && !touch_look_orbiting {
             let q = &mut self.plugin_ui.queue;
             let (presses, moved) = ctx.input(|i| {
                 let p: Vec<(egui::PointerButton, bool)> = i
@@ -1740,7 +1797,7 @@ impl Editor {
                 gp: false,
             });
         }
-        if !(active && pointer.is_some() && !over_gui) {
+        if !(active && pointer.is_some() && !over_gui && !touch_look_orbiting) {
             // (a release outside still ends a press the mouse had)
             for i in 0..2 {
                 let down = ctx.input(|inp| {
@@ -1752,11 +1809,18 @@ impl Editor {
                 });
                 if self.plugin_ui.view_buttons[i] && !down {
                     self.plugin_ui.view_buttons[i] = false;
-                    self.plugin_ui
-                        .queue
-                        .push(In::Mouse(if i == 0 { "Button1Up" } else { "Button2Up" }, None));
+                    if i == 0 && std::mem::take(&mut self.plugin_ui.handle_press) {
+                        self.plugin_ui.late.push(In::Mouse("Button1Up", None));
+                    } else {
+                        self.plugin_ui
+                            .queue
+                            .push(In::Mouse(if i == 0 { "Button1Up" } else { "Button2Up" }, None));
+                    }
                 }
             }
+        }
+        if !primary_down {
+            self.plugin_ui.handle_press = false;
         }
         took
     }
@@ -2542,6 +2606,151 @@ fn push_buttons(ctx: &egui::Context, q: &mut Vec<In>, gp: bool, xy: [f32; 2]) {
     }
 }
 
+fn skip_mobile_core_gui_container(name: &str) -> bool {
+    name.starts_with("Roblox")
+        || name.starts_with("UIEditor")
+        || name.starts_with("Rustudio")
+        || matches!(
+            name,
+            "TopBarApp" | "ExperienceChat" | "PlayerList" | "PurchasePrompt" | "DevConsoleMaster"
+        )
+}
+
+/// Keeps floating `CoreGui` plugin windows (e.g. Moon Animator 2) out from
+/// underneath Mobile UI's floating top toolbar and within reachable horizontal
+/// bounds so their title bars can always be grabbed and dragged on touchscreens.
+fn clamp_core_gui_windows_to_safe_area(doc: &mut Document, vp: Rect, safe: Rect) {
+    let vp_w = vp.width();
+    let vp_h = vp.height();
+    if vp_w < 1.0 || vp_h < 1.0 {
+        return;
+    }
+    let min_x = (safe.min.x - vp.min.x).clamp(0.0, vp_w);
+    let min_y = (safe.min.y - vp.min.y).clamp(0.0, vp_h);
+    let max_x = (safe.max.x - vp.min.x).clamp(min_x, vp_w);
+    let max_y = (safe.max.y - vp.min.y).clamp(min_y, vp_h);
+    let avail_w = max_x - min_x;
+    if avail_w < 40.0 || max_y - min_y < 40.0 {
+        return;
+    }
+
+    let Some(core) = doc.find_child(doc.dom.root_ref(), "CoreGui") else {
+        return;
+    };
+
+    let mut stack: Vec<Ref> = doc
+        .dom
+        .get_by_ref(core)
+        .map(|i| i.children().to_vec())
+        .unwrap_or_default();
+    let mut edits: Vec<(Ref, rbx_dom_weak::types::UDim2)> = Vec::new();
+
+    while let Some(r) = stack.pop() {
+        let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+        if skip_mobile_core_gui_container(&inst.name) {
+            continue;
+        }
+        let class = inst.class.as_str();
+        if class == "ScreenGui" {
+            if matches!(doc.prop(r, "Enabled"), Some(Variant::Bool(false))) {
+                continue;
+            }
+            let ignore_inset = matches!(doc.prop(r, "IgnoreGuiInset"), Some(Variant::Bool(true)));
+            let kids: Vec<Ref> = inst.children().to_vec();
+            for &kid in &kids {
+                let Some(ki) = doc.dom.get_by_ref(kid) else { continue };
+                let kcls = ki.class.as_str();
+                if kcls == "ScreenGui" || kcls == "Folder" {
+                    stack.push(kid);
+                    continue;
+                }
+                if ignore_inset || !rustudio_core::doc::is_a(kcls, "GuiObject") {
+                    continue;
+                }
+                if matches!(doc.prop(kid, "Visible"), Some(Variant::Bool(false))) {
+                    continue;
+                }
+                let size = match doc.prop(kid, "Size") {
+                    Some(Variant::UDim2(u)) => u,
+                    _ => continue,
+                };
+                if size.x.scale >= 0.9 && size.y.scale >= 0.9 {
+                    continue;
+                }
+                let pos = match doc.prop(kid, "Position") {
+                    Some(Variant::UDim2(u)) => u,
+                    _ => rbx_dom_weak::types::UDim2::new(
+                        rbx_dom_weak::types::UDim::new(0.0, 0),
+                        rbx_dom_weak::types::UDim::new(0.0, 0),
+                    ),
+                };
+                if pos.x.scale.abs() > 2.0 || pos.y.scale.abs() > 2.0 {
+                    continue;
+                }
+                let w = size.x.scale * vp_w + size.x.offset as f32;
+                let h = size.y.scale * vp_h + size.y.offset as f32;
+                if w < 100.0 || h < 60.0 {
+                    continue;
+                }
+                let active = matches!(doc.prop(kid, "Active"), Some(Variant::Bool(true)));
+                let opaque = match doc.prop(kid, "BackgroundTransparency") {
+                    Some(Variant::Float32(t)) => t < 0.95,
+                    Some(Variant::Float64(t)) => t < 0.95,
+                    None => true,
+                    _ => false,
+                };
+                let has_chrome = ki.children().iter().any(|&c| {
+                    doc.dom.get_by_ref(c).is_some_and(|ci| {
+                        matches!(
+                            ci.name.as_str(),
+                            "TitleBar" | "Header" | "TopBar" | "BG" | "Background" | "Drag" | "DragBar"
+                        )
+                    })
+                });
+                if !(active || opaque || has_chrome) {
+                    continue;
+                }
+                let anchor = match doc.prop(kid, "AnchorPoint") {
+                    Some(Variant::Vector2(v)) => [v.x, v.y],
+                    _ => [0.0, 0.0],
+                };
+                let left = pos.x.scale * vp_w + pos.x.offset as f32 - anchor[0] * w;
+                let top = pos.y.scale * vp_h + pos.y.offset as f32 - anchor[1] * h;
+
+                let max_top = (max_y - 44.0).max(min_y);
+                let new_top = top.clamp(min_y, max_top);
+                let new_left = if w <= avail_w {
+                    let grab_w = w.min(140.0);
+                    left.clamp(min_x + grab_w - w, max_x - grab_w)
+                } else {
+                    left.clamp(max_x - w, min_x)
+                };
+
+                if (new_left - left).abs() > 0.5 || (new_top - top).abs() > 0.5 {
+                    let dx = (new_left - left).round() as i32;
+                    let dy = (new_top - top).round() as i32;
+                    if dx != 0 || dy != 0 {
+                        let updated = rbx_dom_weak::types::UDim2::new(
+                            rbx_dom_weak::types::UDim::new(pos.x.scale, pos.x.offset.saturating_add(dx)),
+                            rbx_dom_weak::types::UDim::new(pos.y.scale, pos.y.offset.saturating_add(dy)),
+                        );
+                        edits.push((kid, updated));
+                    }
+                }
+            }
+        } else if !rustudio_core::doc::is_a(class, "LayerCollector")
+            && !rustudio_core::doc::is_a(class, "GuiObject")
+        {
+            stack.extend(inst.children().iter().copied());
+        }
+    }
+
+    let pos_key = rbx_dom_weak::ustr("Position");
+    for (r, pos) in edits {
+        doc.set_prop_live(r, pos_key, Variant::UDim2(pos));
+    }
+}
+
 /// The editor is closing: Studio saves the widget layout now.
 pub fn on_exit() {
     save_layout();
@@ -3189,5 +3398,89 @@ mod tests {
         }
         r.now.remove(bundled);
         r.now.remove(user);
+    }
+
+    #[test]
+    fn mobile_core_gui_clamp_keeps_floating_plugin_windows_draggable() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let core = doc
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("CoreGui")));
+        let folder = doc.dom.insert(core, InstanceBuilder::new("Folder").with_name("MoonAnimator2Gui"));
+
+        let make_win = |doc: &mut Document, parent: Ref, name: &str, x: i32, y: i32, w: i32, h: i32| -> Ref {
+            let sg = doc.dom.insert(
+                parent,
+                InstanceBuilder::new("ScreenGui")
+                    .with_name(name)
+                    .with_property("Enabled", Variant::Bool(true)),
+            );
+            let frame = doc.dom.insert(
+                sg,
+                InstanceBuilder::new("Frame")
+                    .with_name("Frame")
+                    .with_property("Active", Variant::Bool(true))
+                    .with_property("BackgroundTransparency", Variant::Float32(1.0))
+                    .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, w), UDim::new(0.0, h))))
+                    .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y)))),
+            );
+            doc.dom.insert(frame, InstanceBuilder::new("ImageButton").with_name("TitleBar"));
+            frame
+        };
+
+        // Moon Animator centered on 800x360 lands at y=28 (under the mobile top toolbar).
+        let moon = make_win(&mut doc, folder, "MoonAnimator", 134, 28, 532, 304);
+        // Character Inserter centered on 800x360 lands at y=66 (already below top toolbar).
+        let char_ins = make_win(&mut doc, folder, "CharacterInserter", 165, 66, 470, 228);
+        // Tall modal that overflowed negative Y on small landscape screen.
+        let modal = make_win(&mut doc, folder, "QuickInfo", 200, -70, 400, 500);
+        // Window pushed almost completely off the left edge.
+        let off_left = make_win(&mut doc, folder, "OffLeft", -450, 80, 470, 228);
+
+        // Fullscreen IgnoreGuiInset overlay (MoonAnimatorEffects) must not be touched.
+        let fx_sg = doc.dom.insert(
+            folder,
+            InstanceBuilder::new("ScreenGui")
+                .with_name("MoonAnimatorEffects")
+                .with_property("IgnoreGuiInset", Variant::Bool(true)),
+        );
+        let fx_bar = doc.dom.insert(
+            fx_sg,
+            InstanceBuilder::new("Frame")
+                .with_name("TopBar")
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 80))))
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))),
+        );
+
+        // Built-in UIEditor ScreenGui must not be touched.
+        let uied_sg = doc
+            .dom
+            .insert(core, InstanceBuilder::new("ScreenGui").with_name("UIEditor"));
+        let uied_box = doc.dom.insert(
+            uied_sg,
+            InstanceBuilder::new("Frame")
+                .with_name("Selection")
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 100))))
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10)))),
+        );
+
+        let vp = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 360.0));
+        let safe = Rect::from_min_max(Pos2::new(4.0, 54.0), Pos2::new(744.0, 356.0));
+        clamp_core_gui_windows_to_safe_area(&mut doc, vp, safe);
+
+        let pos_of = |r: Ref| match doc.prop(r, "Position") {
+            Some(Variant::UDim2(u)) => (u.x.offset, u.y.offset),
+            other => panic!("unexpected Position: {other:?}"),
+        };
+        assert_eq!(pos_of(moon), (134, 54));
+        assert_eq!(pos_of(char_ins), (165, 66));
+        assert_eq!(pos_of(modal), (200, 54));
+        assert_eq!(pos_of(off_left), (-326, 80)); // 4 + 140 - 470 = -326 (140px remains grabbable)
+        assert_eq!(pos_of(fx_bar), (0, 0));
+        assert_eq!(pos_of(uied_box), (10, 10));
     }
 }

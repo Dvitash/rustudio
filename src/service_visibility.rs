@@ -39,8 +39,33 @@ pub struct Prefs {
     pub show_plugin_gui: bool,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PREFS: std::cell::Cell<Option<Prefs>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub struct TestPrefsGuard(Option<Prefs>);
+
+#[cfg(test)]
+impl Drop for TestPrefsGuard {
+    fn drop(&mut self) {
+        TEST_PREFS.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub fn override_prefs_for_thread(prefs: Option<Prefs>) -> TestPrefsGuard {
+    let prev = TEST_PREFS.with(|c| c.replace(prefs));
+    TestPrefsGuard(prev)
+}
+
 impl Prefs {
     pub fn current() -> Self {
+        #[cfg(test)]
+        if let Some(p) = TEST_PREFS.with(|c| c.get()) {
+            return p;
+        }
         let f = |p: &str| crate::studio_settings::flag("Studio", p, false);
         Prefs {
             show_hidden: f("Show Hidden Objects in Explorer"),

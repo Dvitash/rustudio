@@ -348,12 +348,16 @@ impl<'a> Reader<'a> {
             .unwrap_or_else(|| dir.join("init.meta.json"));
         let mut s = match &init {
             Some((p, FileKind::Project)) => {
-                // A nested project replaces the directory.
+                // A nested project replaces the directory. Rojo names it
+                // after the project's `name` (e.g. @rbxts-js/react's
+                // "React"), and after the folder only when `name` is unset.
                 let mut s = match self.project_file(p) {
                     Some(s) => s,
                     None => Snap::new(&name, "Folder"),
                 };
-                s.name = name;
+                if s.name.is_empty() {
+                    s.name = name;
+                }
                 return s;
             }
             Some((p, kind)) => {

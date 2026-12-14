@@ -146,6 +146,63 @@ pub fn snippets(url: &str, token: Option<&str>) -> Snippets {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+use super::web_transport::WebState as RelayState;
+#[cfg(not(target_arch = "wasm32"))]
+use super::native_relay::WebState as RelayState;
+
+#[cfg_attr(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), allow(dead_code))]
+fn relay_state_badge(
+    state: &RelayState,
+    local_port: Option<u16>,
+    client_names: &[String],
+) -> (Color32, &'static str, String) {
+    let local_suffix = local_port.map(|p| format!(" · 127.0.0.1:{p}")).unwrap_or_default();
+    match state {
+        RelayState::Connecting => (
+            theme::warn(),
+            "Connecting",
+            format!("Connecting to relay…{local_suffix}"),
+        ),
+        RelayState::Reconnecting { attempt, reason } => (
+            theme::warn(),
+            "Reconnecting",
+            format!("Relay reconnecting (#{attempt}): {reason}{local_suffix}"),
+        ),
+        RelayState::Error(e) => (theme::error(), "Relay Error", format!("Relay error: {e}")),
+        RelayState::Connected => {
+            if client_names.is_empty() {
+                (STUDIO_GREEN, "Connected", format!("Connected to relay{local_suffix} · no clients yet"))
+            } else {
+                (STUDIO_BLUE, "Active", format!("{} client(s): {}", client_names.len(), client_names.join(", ")))
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), allow(dead_code))]
+fn relay_unready_warning(enabled: bool, state: Option<&RelayState>) -> Option<String> {
+    if !enabled {
+        return Some(
+            "MCP Server is off — turn it on above before connecting an MCP client, or it will report \"Session not found\"."
+                .into(),
+        );
+    }
+    match state {
+        Some(RelayState::Connected) => None,
+        Some(RelayState::Connecting) | None => Some(
+            "Connecting to the MCP relay… Wait until the status shows Connected before authorizing a client."
+                .into(),
+        ),
+        Some(RelayState::Reconnecting { attempt, reason }) => Some(format!(
+            "Relay disconnected (retry #{attempt}: {reason}). Remote clients will report \"Session not found\" until it reconnects."
+        )),
+        Some(RelayState::Error(e)) => Some(format!(
+            "Relay error: {e}. Remote clients cannot connect until the relay is connected."
+        )),
+    }
+}
+
 impl Editor {
     /// Short badge label + color for the sidebar pill, plus one-line status for tooltip/footer.
     fn mcp_status_badge(&self) -> (Color32, &'static str, String) {
@@ -169,33 +226,9 @@ impl Editor {
                 }
                 return (theme::text_dim(), "Off", "Server is turned off".into());
             };
-            let local_suffix = local_port.map(|p| format!(" · 127.0.0.1:{p}")).unwrap_or_default();
-            match web.state() {
-                super::web_transport::WebState::Connecting => {
-                    if let Some(p) = local_port {
-                        (STUDIO_GREEN, "Listening", format!("127.0.0.1:{p} · connecting to relay…"))
-                    } else {
-                        (theme::warn(), "Connecting", "Connecting to MCP relay…".into())
-                    }
-                }
-                super::web_transport::WebState::Reconnecting { attempt, reason } => {
-                    if let Some(p) = local_port {
-                        (STUDIO_GREEN, "Listening", format!("127.0.0.1:{p} · relay reconnecting (#{attempt})"))
-                    } else {
-                        (theme::warn(), "Reconnecting", format!("Reconnecting (#{attempt}): {reason}"))
-                    }
-                }
-                super::web_transport::WebState::Error(e) => (theme::error(), "Relay Error", format!("Relay error: {e}")),
-                super::web_transport::WebState::Connected => {
-                    let clients = self.mcp.clients();
-                    if clients.is_empty() {
-                        (STUDIO_GREEN, "Connected", format!("Connected to relay{local_suffix} · no clients yet"))
-                    } else {
-                        let names: Vec<String> = clients.iter().map(|c| c.name.clone()).collect();
-                        (STUDIO_BLUE, "Active", format!("{} client(s): {}", clients.len(), names.join(", ")))
-                    }
-                }
-            }
+            let state = web.state();
+            let client_names: Vec<String> = self.mcp.clients().into_iter().map(|c| c.name).collect();
+            relay_state_badge(&state, local_port, &client_names)
         }
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
@@ -788,6 +821,11 @@ impl Editor {
                     }
                 });
             });
+            let relay_state = self.mcp.web.as_ref().map(|w| w.state());
+            if let Some(msg) = relay_unready_warning(self.mcp.settings.enabled, relay_state.as_ref()) {
+                ui.add_space(8.0);
+                warning_banner(ui, &msg);
+            }
         }
 
         ui.add_space(12.0);
@@ -954,6 +992,15 @@ impl Editor {
         let url = self.mcp_current_url();
         let token = self.mcp.settings.require_token.then_some(self.mcp.settings.token.as_str());
         let sn = snippets(&url, token);
+
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        {
+            let relay_state = self.mcp.web.as_ref().map(|w| w.state());
+            if let Some(msg) = relay_unready_warning(self.mcp.settings.enabled, relay_state.as_ref()) {
+                warning_banner(ui, &msg);
+                ui.add_space(10.0);
+            }
+        }
 
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
@@ -1503,5 +1550,58 @@ mod tests {
             let cleared = ctx.data(|d| d.get_temp::<Vec<egui::Rect>>(egui::Id::new(super::MCP_NO_SCROLL_RECTS_KEY)));
             assert!(cleared.is_none(), "MCP_NO_SCROLL_RECTS_KEY must be cleared when MCP panel closes");
         }
+    }
+
+    #[test]
+    fn relay_badge_warns_and_shows_reason_even_when_local_port_is_listening() {
+        let (col, label, text) = super::relay_state_badge(&super::RelayState::Connecting, Some(44755), &[]);
+        assert_eq!(col, super::theme::warn());
+        assert_eq!(label, "Connecting");
+        assert!(text.starts_with("Connecting to relay…"), "{text}");
+        assert!(text.contains("127.0.0.1:44755"), "{text}");
+
+        let (col, label, text) = super::relay_state_badge(
+            &super::RelayState::Reconnecting {
+                attempt: 3,
+                reason: "TLS handshake failed".into(),
+            },
+            Some(44755),
+            &[],
+        );
+        assert_eq!(col, super::theme::warn());
+        assert_eq!(label, "Reconnecting");
+        assert!(text.starts_with("Relay reconnecting (#3): TLS handshake failed"), "{text}");
+        assert!(text.contains("127.0.0.1:44755"), "{text}");
+
+        let (col, label, text) = super::relay_state_badge(&super::RelayState::Connected, Some(44755), &[]);
+        assert_eq!(col, super::STUDIO_GREEN);
+        assert_eq!(label, "Connected");
+        assert!(text.contains("Connected to relay"), "{text}");
+    }
+
+    #[test]
+    fn relay_unready_warning_explains_off_and_reconnecting_states() {
+        let off = super::relay_unready_warning(false, None).expect("warning when off");
+        assert!(off.contains("MCP Server is off") && off.contains("Session not found"), "{off}");
+
+        let connecting = super::relay_unready_warning(true, Some(&super::RelayState::Connecting))
+            .expect("warning while connecting");
+        assert!(connecting.contains("Connecting to the MCP relay"), "{connecting}");
+
+        let reconnecting = super::relay_unready_warning(
+            true,
+            Some(&super::RelayState::Reconnecting {
+                attempt: 2,
+                reason: "network unreachable".into(),
+            }),
+        )
+        .expect("warning while reconnecting");
+        assert!(reconnecting.contains("retry #2: network unreachable"), "{reconnecting}");
+
+        let err = super::relay_unready_warning(true, Some(&super::RelayState::Error("capacity".into())))
+            .expect("warning on error");
+        assert!(err.contains("Relay error: capacity"), "{err}");
+
+        assert!(super::relay_unready_warning(true, Some(&super::RelayState::Connected)).is_none());
     }
 }

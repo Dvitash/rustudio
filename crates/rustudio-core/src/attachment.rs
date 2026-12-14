@@ -35,6 +35,10 @@ pub fn parent(d: &Document, r: Ref, transformed: bool) -> Option<Xform> {
             } else { identity() };
             for a in chain.into_iter().rev() { result = compose(result, local(d, a, transformed)); }
             return Some(result);
+        } else if i.class == "Camera" {
+            let mut result = frame(d, cur, "CFrame");
+            for a in chain.into_iter().rev() { result = compose(result, local(d, a, transformed)); }
+            return Some(result);
         } else {
             cur = i.parent();
         }

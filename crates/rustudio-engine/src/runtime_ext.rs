@@ -1085,7 +1085,7 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
                                     _ => {
                                         let idx = num(&cell)
                                             .ok_or_else(|| rt_err("Terrain:WriteVoxelChannels: number expected for SolidMaterialIndex"))? as i32;
-                                        m = if (0..23).contains(&idx) && idx as u8 != terrain::WATER {
+                                        m = if (0..terrain::MATERIAL_SLOTS as i32).contains(&idx) && idx as u8 != terrain::WATER {
                                             idx as u8
                                         } else {
                                             0

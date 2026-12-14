@@ -276,7 +276,11 @@ impl Editor {
     pub(crate) fn open_local_assets(&mut self) {
         self.asset_manager.navigate(Scope::Local);
         self.asset_manager.query.clear();
-        self.ui.panel_requests.push((Tab::AssetManager, Some(true)));
+        if rustudio_core::rustudio_settings::mobile_ui() {
+            self.mobile_open_drawer(crate::mobile_ui::MobileDrawer::Assets);
+        } else {
+            self.ui.panel_requests.push((Tab::AssetManager, Some(true)));
+        }
     }
 
     pub(super) fn local_upload_tick(&mut self, ctx: &egui::Context) {

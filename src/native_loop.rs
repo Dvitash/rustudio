@@ -173,6 +173,7 @@ pub fn run(
         awaiting_surface: true,
         app_handle: &app_handle,
         egui_ctx: &egui_ctx,
+        initialized: &initialized,
         root_window: None,
         wheel_received: None,
         last_wheel: None,
@@ -207,6 +208,8 @@ struct NativeLoop<'a> {
     app_handle: &'a RefCell<Option<Weak<RefCell<RustudioApp>>>>,
     /// The editor's egui context (eframe's pass count: which repaint requests it keeps).
     egui_ctx: &'a RefCell<Option<egui::Context>>,
+    /// True once `eframe` has run `resumed()` and created the app.
+    initialized: &'a Cell<bool>,
     root_window: Option<WindowId>,
     wheel_received: Option<Instant>,
     last_wheel: Option<Instant>,
@@ -437,7 +440,18 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             _ => {}
         }
         let redraw = matches!(event, WindowEvent::RedrawRequested);
-        if cfg!(any(target_os = "ios", target_os = "android")) && self.suspended && redraw {
+        if !should_forward_window_event(
+            self.initialized.get(),
+            cfg!(any(target_os = "ios", target_os = "android")) && self.suspended,
+            redraw,
+        ) {
+            #[cfg(target_os = "android")]
+            if !self.initialized.get() {
+                log::info!(
+                    target: "rustudio::android",
+                    "Ignoring pre-resumed WindowEvent before eframe initialization: {event:?}"
+                );
+            }
             return;
         }
         if redraw && self.root_window.is_none() {
@@ -765,6 +779,17 @@ fn wheel_trace_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("RUSTUDIO_INPUT_TRACE").is_some())
 }
 
+/// Whether `NativeLoop::window_event` should forward an event to `eframe`.
+///
+/// On Android, `winit` can emit `WindowEvent::Focused` or `ScaleFactorChanged`
+/// from `NativeActivity` before `MainEvent::InitWindow` delivers `Event::Resumed`.
+/// `eframe`'s `WgpuWinitApp::window_event` treats `self.running.is_none()` as
+/// shutdown and returns `Ok(EventResult::Exit)`, terminating the event loop
+/// without logging an error before the editor ever initializes.
+fn should_forward_window_event(initialized: bool, mobile_suspended: bool, redraw: bool) -> bool {
+    initialized && !(mobile_suspended && redraw)
+}
+
 fn with_plugin_deadline(flow: ControlFlow, deadline: Instant) -> ControlFlow {
     match flow {
         ControlFlow::Wait => ControlFlow::WaitUntil(deadline),
@@ -776,6 +801,17 @@ fn with_plugin_deadline(flow: ControlFlow, deadline: Instant) -> ControlFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_resumed_window_events_are_not_forwarded_to_eframe() {
+        assert!(!should_forward_window_event(false, false, false));
+        assert!(!should_forward_window_event(false, false, true));
+        assert!(!should_forward_window_event(false, true, false));
+        assert!(should_forward_window_event(true, false, false));
+        assert!(should_forward_window_event(true, false, true));
+        assert!(should_forward_window_event(true, true, false));
+        assert!(!should_forward_window_event(true, true, true));
+    }
 
     #[test]
     fn android_recovers_from_interrupted_graphics_startup() {

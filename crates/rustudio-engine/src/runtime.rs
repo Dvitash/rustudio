@@ -5007,13 +5007,24 @@ pub(crate) enum FastVal<'a> {
     Str(&'a [u8]),
 }
 
-fn joint_pose_property(class: &str, name: &str) -> bool {
+pub fn joint_pose_property(class: &str, name: &str) -> bool {
     match name {
         "Anchored" => doc::is_a(class, "BasePart"),
         "C0" | "C1" | "Enabled" | "Part0" | "Part1" => domains::world::part::poses_immediately(class),
         "Attachment0" | "Attachment1" => matches!(class, "RigidConstraint" | "AnimationConstraint"),
         _ => false,
     }
+}
+
+/// Computes rigid-joint part `CFrame` updates caused by changing `name` on `r`
+/// (given its prior value `old`), matching Roblox's immediate joint posing.
+pub fn joint_property_moves(
+    d: &Document,
+    r: Ref,
+    name: &str,
+    old: Option<&Variant>,
+) -> Vec<(Ref, rustudio_core::math::Xform)> {
+    domains::world::part::joint_property_moves(d, r, name, old)
 }
 
 fn camera_zoom_opposite(class: &str, property: &str) -> Option<&'static str> {
@@ -16104,6 +16115,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             domains::gui_input::restyle_dt(lua, dt);
             domains::gui_input::flush_style_signals(lua);
             self.dispatch();
+            // (the drawn view's CurrentCamera gets the window once the
+            // PreRender handlers ran, as a Play client's does)
+            if rendering && matches!(domains::world::render_step(lua), Ok(true)) {
+                self.dispatch();
+            }
             if let Some(mut w) = lua.app_data_mut::<World>() {
                 w.tweens_stepped_in_render = false;
             }
@@ -25217,5 +25233,113 @@ mod error_and_keycode_tests {
             .and_then(|s| s.split("  —  ").next())
             .unwrap_or("");
         assert_eq!(got, "Q LCtrl true Bksp Esc LShift true", "{:?}", w.output);
+    }
+
+    #[test]
+    fn arc_handles_touch_slop_and_edge_on_drag() {
+        use rbx_dom_weak::types::{CFrame, Matrix3};
+        let mut d = Document::new_place();
+        let ws = d.default_parent();
+        let part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity())),
+        );
+        let _arc = d.insert(
+            ws,
+            InstanceBuilder::new("ArcHandles")
+                .with_name("TestArc")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Axes", Variant::Axes(rbx_dom_weak::types::Axes::Z)),
+        );
+        // Place an interactive AlwaysOnTop BoxHandleAdornment closer to the camera
+        // covering the same screen spot (like Moon Animator's PartHandles limb boxes);
+        // HandlesBase (ArcHandles) must still win hit-testing over HandleAdornment.
+        let front_part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(8.0, 8.0, 1.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 3.0), Matrix3::identity())),
+        );
+        let _box_adorn = d.insert(
+            ws,
+            InstanceBuilder::new("BoxHandleAdornment")
+                .with_name("FrontBox")
+                .with_property("Adornee", Variant::Ref(front_part))
+                .with_property("Size", Vector3::new(8.0, 8.0, 1.0))
+                .with_property("AlwaysOnTop", true),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [800.0, 400.0];
+        w.input.device.flags.touch = true;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                workspace.CurrentCamera.CFrame = CFrame.new(0, 0, 12)
+                workspace.CurrentCamera.FieldOfView = 70
+                local arc = workspace:FindFirstChild("TestArc")
+                local front = workspace:FindFirstChild("FrontBox")
+                downs = 0
+                drags = 0
+                box_downs = 0
+                last_ang = 0
+                front.MouseButton1Down:Connect(function() box_downs += 1 end)
+                arc.MouseButton1Down:Connect(function() downs += 1 end)
+                arc.MouseDrag:Connect(function(_, ang) drags += 1 last_ang = ang end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        rt.step(1.0 / 60.0);
+
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
+        let mut cam = rustudio_render::camera::Camera::default();
+        cam.pos = glam::Vec3::new(0.0, 0.0, 12.0);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        cam.fov_deg = 70.0;
+        let radius = (glam::Vec3::splat(2.0) * 0.5).length() + 2.0;
+        // 20dp outside the Z ring at 45° — inside 28dp touch slop, outside old 0.035*dist (~10dp).
+        let ring_world = glam::Vec3::new(radius * 0.7071, radius * 0.7071, 0.0);
+        let ring_px = cam.project(rect, ring_world).unwrap();
+        let touch_down_px = ring_px + egui::vec2(20.0, 0.0);
+        let drag_px = cam.project(rect, glam::Vec3::new(0.0, radius, 0.0)).unwrap();
+
+        let _ch = crate::gui::share_channel(0);
+        {
+            let ray = cam.ray(rect, touch_down_px);
+            let mut wr = world(&rt.lua).unwrap();
+            wr.input.mouse_ray = (ray.origin, ray.dir);
+            let mut sh = crate::gui::share();
+            sh.buttons = [true, false, false];
+            sh.mouse_edges.push((1, true, false));
+        }
+        rt.step(1.0 / 60.0);
+        {
+            let ray = cam.ray(rect, drag_px);
+            let mut wr = world(&rt.lua).unwrap();
+            wr.input.mouse_ray = (ray.origin, ray.dir);
+            crate::gui::share().buttons = [true, false, false];
+        }
+        rt.step(1.0 / 60.0);
+        {
+            let mut sh = crate::gui::share();
+            sh.buttons = [false, false, false];
+            sh.mouse_edges.push((1, false, false));
+        }
+        rt.step(1.0 / 60.0);
+
+        let (downs, drags, box_downs, last_ang): (i64, i64, i64, f64) =
+            rt.lua.load("return downs, drags, box_downs, last_ang").eval().unwrap();
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(box_downs, 0, "closer BoxHandleAdornment must not steal touch from ArcHandles");
+        assert_eq!(downs, 1, "20dp touch near ArcHandles ring must trigger MouseButton1Down");
+        assert!(drags >= 1 && last_ang.abs() > 0.1, "dragging ArcHandles ring must fire MouseDrag (drags={drags}, last_ang={last_ang})");
     }
 }

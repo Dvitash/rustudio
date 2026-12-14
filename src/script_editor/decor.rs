@@ -1005,99 +1005,129 @@ pub fn draw_global_find_window(
         (screen.center().x - default_w * 0.5).max(16.0),
         (screen.center().y - default_h * 0.5 - 24.0).max(56.0),
     );
-    egui::Window::new("Find in All Scripts")
-        .id(egui::Id::new("script_global_find"))
-        .collapsible(false)
-        .resizable(true)
-        .default_pos(default_pos)
-        .default_size([default_w, default_h])
-        .min_size([400.0, 240.0])
-        .frame(frame)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let input_w = (ui.available_width() - 68.0).max(140.0);
-                let resp = egui::Frame::NONE
-                    .fill(theme::panel_dark())
-                    .stroke(Stroke::new(1.0, theme::divider()))
-                    .corner_radius(4.0)
-                    .inner_margin(egui::Margin::symmetric(8, 4))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.query)
-                                .id(egui::Id::new("script_global_find_input"))
-                                .frame(egui::Frame::NONE)
-                                .hint_text("Search across all scripts…")
-                                .desired_width(input_w - 16.0),
-                        )
-                    })
-                    .inner;
-                if state.focus {
-                    resp.request_focus();
-                    state.focus = false;
+    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+    let contents = |ui: &mut egui::Ui| {
+        ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 68.0).max(140.0);
+            let resp = egui::Frame::NONE
+                .fill(theme::panel_dark())
+                .stroke(Stroke::new(1.0, theme::divider()))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.query)
+                            .id(egui::Id::new("script_global_find_input"))
+                            .frame(egui::Frame::NONE)
+                            .hint_text("Search across all scripts…")
+                            .desired_width(input_w - 16.0),
+                    )
+                })
+                .inner;
+            if state.focus {
+                resp.request_focus();
+                state.focus = false;
+            }
+            toggle_chip(ui, "Aa", &mut state.match_case, "Match Case");
+            toggle_chip(ui, "ab", &mut state.whole_word, "Whole Word");
+        });
+
+        let key = format!("{}|{}|{}", state.query, state.match_case, state.whole_word);
+        if key != state.last_query_key {
+            state.hits = refresh_hits(&state.query, state.match_case, state.whole_word);
+            state.last_query_key = key;
+        }
+
+        ui.add_space(6.0);
+        let status = if state.query.is_empty() {
+            "Type to search every Script, LocalScript, and ModuleScript in this place.".to_string()
+        } else {
+            format!("{} match{} across scripts", state.hits.len(), if state.hits.len() == 1 { "" } else { "es" })
+        };
+        ui.label(egui::RichText::new(status).size(11.5).color(theme::text_dim()));
+        ui.add_space(4.0);
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut last_path = String::new();
+                for hit in &state.hits {
+                    if hit.script_path != last_path {
+                        if !last_path.is_empty() {
+                            ui.add_space(4.0);
+                        }
+                        ui.label(egui::RichText::new(&hit.script_path).size(12.0).strong().color(theme::text()));
+                        last_path = hit.script_path.clone();
+                    }
+                    let row_w = ui.available_width();
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, if mobile { 36.0 } else { 22.0 }), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(r, 4.0, theme::hover_bg());
+                    }
+                    let line_tag = format!("{:>4}", hit.line);
+                    ui.painter().text(
+                        Pos2::new(r.min.x + 6.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        &line_tag,
+                        FontId::monospace(11.0),
+                        theme::text_dim(),
+                    );
+                    ui.painter().text(
+                        Pos2::new(r.min.x + 42.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        &hit.preview,
+                        FontId::monospace(11.5),
+                        theme::text(),
+                    );
+                    if resp.clicked() {
+                        jump = Some((hit.script_ref, hit.line));
+                    }
                 }
-                toggle_chip(ui, "Aa", &mut state.match_case, "Match Case");
-                toggle_chip(ui, "ab", &mut state.whole_word, "Whole Word");
             });
 
-            let key = format!("{}|{}|{}", state.query, state.match_case, state.whole_word);
-            if key != state.last_query_key {
-                state.hits = refresh_hits(&state.query, state.match_case, state.whole_word);
-                state.last_query_key = key;
-            }
-
-            ui.add_space(6.0);
-            let status = if state.query.is_empty() {
-                "Type to search every Script, LocalScript, and ModuleScript in this place.".to_string()
-            } else {
-                format!("{} match{} across scripts", state.hits.len(), if state.hits.len() == 1 { "" } else { "es" })
-            };
-            ui.label(egui::RichText::new(status).size(11.5).color(theme::text_dim()));
-            ui.add_space(4.0);
-            ui.separator();
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let mut last_path = String::new();
-                    for hit in &state.hits {
-                        if hit.script_path != last_path {
-                            if !last_path.is_empty() {
-                                ui.add_space(4.0);
-                            }
-                            ui.label(egui::RichText::new(&hit.script_path).size(12.0).strong().color(theme::text()));
-                            last_path = hit.script_path.clone();
-                        }
-                        let row_w = ui.available_width();
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 22.0), Sense::click());
-                        if resp.hovered() {
-                            ui.painter().rect_filled(r, 4.0, theme::hover_bg());
-                        }
-                        let line_tag = format!("{:>4}", hit.line);
-                        ui.painter().text(
-                            Pos2::new(r.min.x + 6.0, r.center().y),
-                            Align2::LEFT_CENTER,
-                            &line_tag,
-                            FontId::monospace(11.0),
-                            theme::text_dim(),
-                        );
-                        ui.painter().text(
-                            Pos2::new(r.min.x + 42.0, r.center().y),
-                            Align2::LEFT_CENTER,
-                            &hit.preview,
-                            FontId::monospace(11.5),
-                            theme::text(),
-                        );
-                        if resp.clicked() {
-                            jump = Some((hit.script_ref, hit.line));
-                        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            esc_close = true;
+        }
+    };
+    if mobile {
+        // The script drawer occupies the foreground. Keep search above it and
+        // leave the results accessible when the landscape keyboard opens.
+        let [left, top, right, bottom] = crate::android_bridge::safe_insets_for(ctx);
+        let keyboard = crate::android_bridge::ime_height_for(ctx);
+        let safe = Rect::from_min_max(
+            screen.min + Vec2::new(left, top),
+            screen.max - Vec2::new(right, bottom.max(keyboard)),
+        );
+        let id = egui::Id::new("mobile_script_global_find");
+        let area = egui::Modal::default_area(id)
+            .anchor(Align2::CENTER_CENTER, safe.center() - screen.center());
+        let response = egui::Modal::new(id).area(area).frame(frame).show(ctx, |ui| {
+            ui.set_width((safe.width() - 40.0).clamp(220.0, 560.0));
+            ui.set_height((safe.height() - 40.0).clamp(105.0, 400.0));
+            ui.horizontal(|ui| {
+                ui.strong("Find in All Scripts");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Done").clicked() {
+                        open = false;
                     }
                 });
-
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                esc_close = true;
-            }
+            });
+            contents(ui);
         });
+        open &= !response.should_close();
+    } else {
+        egui::Window::new("Find in All Scripts")
+            .id(egui::Id::new("script_global_find"))
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(default_pos)
+            .default_size([default_w, default_h])
+            .min_size([400.0, 240.0])
+            .frame(frame)
+            .open(&mut open)
+            .show(ctx, contents);
+    }
     state.open = open && !esc_close && jump.is_none();
     jump
 }

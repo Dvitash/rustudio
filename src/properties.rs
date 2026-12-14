@@ -899,6 +899,10 @@ enum SubEdit {
     FontFamily(String),
     FontWeight(FontWeight),
     FontStyle(FontStyle),
+    CFramePos(Vec3),
+    CFramePosAxis(usize, f32),
+    CFrameOri(Vec3),
+    CFrameOriAxis(usize, f32),
 }
 
 impl SubEdit {
@@ -951,6 +955,29 @@ impl SubEdit {
                 style: *st,
                 cached_face_id: None,
             }),
+            (SubEdit::CFramePos(pos), Variant::CFrame(cf)) => {
+                let cur = Xform::from_cframe(cf);
+                Variant::CFrame(Xform { pos: *pos, rot: cur.rot }.to_cframe())
+            }
+            (SubEdit::CFramePosAxis(i, x), Variant::CFrame(cf)) => {
+                let mut cur = Xform::from_cframe(cf);
+                cur.pos[*i] = *x;
+                Variant::CFrame(cur.to_cframe())
+            }
+            (SubEdit::CFrameOri(deg), Variant::CFrame(cf)) => {
+                let cur = Xform::from_cframe(cf);
+                let mut xf = Xform::from_orientation_deg(cur.pos, *deg);
+                xf.rot = Xform::round_rotation_if_exact(xf.rot);
+                Variant::CFrame(xf.to_cframe())
+            }
+            (SubEdit::CFrameOriAxis(i, x), Variant::CFrame(cf)) => {
+                let cur = Xform::from_cframe(cf);
+                let mut deg = cur.orientation_deg();
+                deg[*i] = *x;
+                let mut xf = Xform::from_orientation_deg(cur.pos, deg);
+                xf.rot = Xform::round_rotation_if_exact(xf.rot);
+                Variant::CFrame(xf.to_cframe())
+            }
             _ => return None,
         })
     }
@@ -1920,6 +1947,7 @@ impl Editor {
                 | Some(Variant::Rect(_))
                 | Some(Variant::NumberRange(_))
                 | Some(Variant::Font(_))
+                | Some(Variant::CFrame(_))
         );
         if is_active {
             // Studio's selected row: the name cell in the selection blue.
@@ -2303,6 +2331,75 @@ impl Editor {
                         });
                     if let Some(n) = picked.filter(|n| mixed || *n != cur) {
                         edits.push(Edit::Prop(name.to_string(), Variant::Enum(Enum::from_u32(n))));
+                    }
+                }
+            }
+            Variant::CFrame(cf) => {
+                let xf = Xform::from_cframe(cf);
+                let shown = if mixed { String::new() } else { value_text(&self.game.doc, &value) };
+                if let Some(t) = self.text_cell(p, name, v, &shown, ro, clicked_value && !ro) {
+                    if let Some(nv) = parse_like(&value, &t) {
+                        edits.push(Edit::Prop(name.to_string(), nv));
+                    }
+                }
+                if open {
+                    let other_xfs: Vec<Xform> = sel
+                        .iter()
+                        .skip(1)
+                        .filter_map(|&r| {
+                            let c = self.game.doc.class_of(r)?;
+                            cf_of(self.prop_value(r, &c, name))
+                        })
+                        .collect();
+                    for (is_pos, part, comp_val) in [(true, "Position", xf.pos), (false, "Orientation", xf.orientation_deg())] {
+                        let key = format!("{name}.{part}");
+                        let (sr, sv, sresp) = Self::cells(p, &key);
+                        self.props.row_rects.insert(key.clone(), sr);
+                        let sub_open = self.props.open_rows.contains(&key);
+                        Self::name_text(p, sr, 1.0, part, color, Some(sub_open));
+                        let on_value = sresp.interact_pointer_pos().is_some_and(|q| q.x >= sv.min.x);
+                        if sresp.clicked() && !on_value {
+                            if !self.props.open_rows.remove(&key) {
+                                self.props.open_rows.insert(key.clone());
+                            }
+                        }
+                        let sub_mixed = other_xfs.iter().any(|ox| {
+                            let ov = if is_pos { ox.pos } else { ox.orientation_deg() };
+                            (ov - comp_val).abs().max_element() > 1e-4
+                        });
+                        let sub_shown = if sub_mixed { String::new() } else { fmt_v3(comp_val) };
+                        if let Some(t) = self.text_cell(p, &key, sv, &sub_shown, ro, sresp.clicked() && on_value && !ro) {
+                            if let Some(n) = parse_v3(&t) {
+                                let se = if is_pos { SubEdit::CFramePos(n) } else { SubEdit::CFrameOri(n) };
+                                edits.push(Edit::SubProp(name.to_string(), se));
+                            }
+                        }
+                        if sub_open {
+                            for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                                let akey = format!("{key}.{axis}");
+                                let (ar, av, aresp) = Self::cells(p, &akey);
+                                self.props.row_rects.insert(akey.clone(), ar);
+                                Self::name_text(p, ar, 2.0, axis, color, None);
+                                let comp_mixed = other_xfs.iter().any(|ox| {
+                                    let ov = if is_pos { ox.pos } else { ox.orientation_deg() };
+                                    (ov[i] - comp_val[i]).abs() > 1e-4
+                                });
+                                let comp_shown = if comp_mixed { String::new() } else { fmt_num(comp_val[i] as f64) };
+                                let on_sub_val = aresp.interact_pointer_pos().is_some_and(|q| q.x >= av.min.x);
+                                if let Some(t) = self.text_cell(p, &akey, av, &comp_shown, ro, aresp.clicked() && on_sub_val && !ro) {
+                                    if let Ok(x) = t.trim().parse::<f32>() {
+                                        if x.is_finite() {
+                                            let se = if is_pos {
+                                                SubEdit::CFramePosAxis(i, x)
+                                            } else {
+                                                SubEdit::CFrameOriAxis(i, x)
+                                            };
+                                            edits.push(Edit::SubProp(name.to_string(), se));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3774,7 +3871,7 @@ impl Editor {
             }
         }
         if !changes.is_empty() {
-            self.game.doc.set_props(&format!("Set {}", pick.prop), changes, None);
+            self.set_props_with_joint_pose(&format!("Set {}", pick.prop), changes, None);
             true
         } else {
             false
@@ -4051,7 +4148,7 @@ impl Editor {
                             (*r, ustr(&name), val)
                         })
                         .collect();
-                    self.game.doc.set_props(&format!("Set {name}"), changes, Some(format!("prop:{name}:{targets:?}")));
+                    self.set_props_with_joint_pose(&format!("Set {name}"), changes, Some(format!("prop:{name}:{targets:?}")));
                 }
                 Edit::SubProp(name, sub) => {
                     // A per-component edit (X / Y / Z under the row) of an
@@ -4090,7 +4187,7 @@ impl Editor {
                         }
                     }
                     if !changes.is_empty() {
-                        self.game.doc.set_props(&format!("Set {name}"), changes, None);
+                        self.set_props_with_joint_pose(&format!("Set {name}"), changes, None);
                     }
                 }
                 Edit::Frame(f, pos, ori) => self.set_frame_multi(sel, f, pos, ori),
@@ -4103,6 +4200,56 @@ impl Editor {
                 Edit::RemoveTag(t) => self.edit_tags(sel, |tags| tags.retain(|x| *x != t)),
             }
             self.follow_camera_edits(since);
+        }
+    }
+
+    /// Commits property edits and, in Edit mode, immediately applies rigid-joint
+    /// posing (`Motor6D`, `Weld`, `Snap`, `Motor`, `Glue`, `RigidConstraint`,
+    /// `BasePart.Anchored`) into the same undo step — matching Roblox Studio.
+    fn set_props_with_joint_pose(
+        &mut self,
+        label: &str,
+        changes: Vec<(Ref, rbx_dom_weak::Ustr, Variant)>,
+        merge_key: Option<String>,
+    ) {
+        let joint_edits: Vec<(Ref, String, Option<Variant>)> = if self.game.play.is_none() {
+            changes
+                .iter()
+                .filter_map(|(r, name, _)| {
+                    let c = self.game.doc.class_of(*r)?;
+                    if rustudio_engine::runtime::joint_pose_property(c.as_str(), name.as_str()) {
+                        let old = self.prop_value(*r, &c, name.as_str());
+                        Some((*r, name.as_str().to_string(), old))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let effective_key = if joint_edits.is_empty() {
+            merge_key
+        } else {
+            Some(merge_key.unwrap_or_else(|| format!("joint_pose:{label}:{}", self.game.doc.journal_end())))
+        };
+        self.game.doc.set_props(label, changes, effective_key.clone());
+        if joint_edits.is_empty() {
+            return;
+        }
+        let mut pose_changes: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
+        for (r, name, old) in joint_edits {
+            for (part, xf) in rustudio_engine::runtime::joint_property_moves(&self.game.doc, r, &name, old.as_ref()) {
+                let cf = Variant::CFrame(xf.to_cframe());
+                if let Some(slot) = pose_changes.iter_mut().find(|(p, _, _)| *p == part) {
+                    slot.2 = cf;
+                } else {
+                    pose_changes.push((part, ustr("CFrame"), cf));
+                }
+            }
+        }
+        if !pose_changes.is_empty() {
+            self.game.doc.set_props(label, pose_changes, effective_key);
         }
     }
 
@@ -4806,6 +4953,30 @@ fn parse_like(old: &Variant, raw: &str) -> Option<Variant> {
         }
         Variant::ContentId(_) => Variant::ContentId(normalize_asset_uri(t).into()),
         Variant::Content(_) => Variant::Content(rbx_dom_weak::types::Content::from(normalize_asset_uri(t))),
+        // CFrame: "x, y, z" updates Position while preserving orientation;
+        // 12 comma-separated numbers parse a full CFrame matrix (x, y, z, R00..R22).
+        Variant::CFrame(old_cf) => {
+            if let Some(n) = parse_nums(t, 12) {
+                let mut rot = glam::Mat3::from_cols(
+                    Vec3::new(n[3], n[6], n[9]),
+                    Vec3::new(n[4], n[7], n[10]),
+                    Vec3::new(n[5], n[8], n[11]),
+                );
+                let x = rot.x_axis.normalize_or_zero();
+                let y = (rot.y_axis - x * rot.y_axis.dot(x)).normalize_or_zero();
+                let z = x.cross(y);
+                if x.length_squared() > 0.5 && y.length_squared() > 0.5 && z.length_squared() > 0.5 {
+                    rot = glam::Mat3::from_cols(x, y, z);
+                } else {
+                    rot = Xform::from_cframe(old_cf).rot;
+                }
+                Variant::CFrame(Xform { pos: Vec3::new(n[0], n[1], n[2]), rot }.to_cframe())
+            } else {
+                let pos = parse_v3(t)?;
+                let cur = Xform::from_cframe(old_cf);
+                Variant::CFrame(Xform { pos, rot: cur.rot }.to_cframe())
+            }
+        }
         _ => return None,
     })
 }
@@ -5854,5 +6025,121 @@ mod tests {
         assert_eq!(sz, Vec3::new(0.001, 2048.0, 0.001));
         ed.apply_prop_edits(&[r], r, vec![super::Edit::SubProp("Size".into(), super::SubEdit::Vec3(2, 8192.0))]);
         assert_eq!(ed.game.doc.prop(r, "Size"), Some(Variant::Vector3(rv3(Vec3::new(0.001, 2048.0, 2048.0)))));
+    }
+
+    #[test]
+    fn motor6d_c0_and_c1_are_editable_cframes_and_pose_part1_in_edit_mode() {
+        use glam::{Mat3, Vec3};
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_types::Variant;
+        use rustudio_core::math::{rv3, Xform};
+
+        // Motor6D must expose writable C0 and C1 rows in Properties layout.
+        let cats = crate::props_layout::rows("Motor6D", true);
+        let data_rows = &cats.iter().find(|c| c.name == "Data").expect("Motor6D Data category").rows;
+        assert!(data_rows.contains(&crate::props_layout::Row::Prop("C0".into(), false)));
+        assert!(data_rows.contains(&crate::props_layout::Row::Prop("C1".into(), false)));
+
+        // CFrame SubEdits preserve rotation on Position edits and round exact orientations cleanly.
+        let orig_rot = Mat3::from_euler(glam::EulerRot::YXZ, 0.4, -0.25, 0.15);
+        let orig_cf = Variant::CFrame(Xform { pos: Vec3::new(1.0, 2.0, 3.0), rot: orig_rot }.to_cframe());
+        let Variant::CFrame(moved_cf) = super::SubEdit::CFramePos(Vec3::new(4.0, 5.0, 6.0)).apply(&orig_cf).unwrap() else {
+            panic!("expected CFrame");
+        };
+        let moved_xf = Xform::from_cframe(&moved_cf);
+        assert_eq!(moved_xf.pos, Vec3::new(4.0, 5.0, 6.0));
+        assert_eq!(moved_xf.rot, orig_rot, "CFramePos must not drift rotation");
+
+        let Variant::CFrame(parsed_pos) = super::parse_like(&orig_cf, "7, 8, 9").unwrap() else {
+            panic!("expected CFrame from 3-number parse");
+        };
+        assert_eq!(Xform::from_cframe(&parsed_pos).pos, Vec3::new(7.0, 8.0, 9.0));
+        assert_eq!(Xform::from_cframe(&parsed_pos).rot, orig_rot);
+
+        // Build an Edit-mode rig: Anchored Part0 + unanchored Part1 joined by Motor6D.
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+
+        let p0_xf = Xform { pos: Vec3::new(10.0, 4.0, 0.0), rot: Mat3::IDENTITY };
+        let p0 = ed.game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Root")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", Variant::Vector3(rv3(Vec3::new(2.0, 2.0, 2.0))))
+                .with_property("CFrame", Variant::CFrame(p0_xf.to_cframe())),
+        );
+        let p1 = ed.game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Limb")
+                .with_property("Anchored", Variant::Bool(false))
+                .with_property("Size", Variant::Vector3(rv3(Vec3::new(1.0, 2.0, 1.0))))
+                .with_property("CFrame", Variant::CFrame(p0_xf.to_cframe())),
+        );
+        let motor = ed.game.doc.insert(
+            p0,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Hip")
+                .with_property("Part0", Variant::Ref(p0))
+                .with_property("Part1", Variant::Ref(p1))
+                .with_property("C0", Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()))
+                .with_property("C1", Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe())),
+        );
+
+        // Editing C0.Position via SubEdit updates Motor6D.C0 and moves Part1 immediately.
+        ed.apply_prop_edits(
+            &[motor],
+            motor,
+            vec![super::Edit::SubProp("C0".into(), super::SubEdit::CFramePos(Vec3::new(0.0, 3.0, 0.0)))],
+        );
+        let c0_after = match ed.game.doc.prop(motor, "C0") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("missing C0: {other:?}"),
+        };
+        assert!((c0_after.pos - Vec3::new(0.0, 3.0, 0.0)).length() < 1e-4);
+        let p1_after_c0 = match ed.game.doc.prop(p1, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("missing Part1 CFrame: {other:?}"),
+        };
+        assert!(
+            (p1_after_c0.pos - Vec3::new(10.0, 7.0, 0.0)).length() < 1e-3,
+            "Part1 should move to Part0 * C0 = (10, 7, 0), got {:?}",
+            p1_after_c0.pos
+        );
+
+        // Editing C1.Position via SubEdit updates Motor6D.C1 and shifts Part1 by C1^-1.
+        ed.apply_prop_edits(
+            &[motor],
+            motor,
+            vec![super::Edit::SubProp("C1".into(), super::SubEdit::CFramePos(Vec3::new(0.0, 1.0, 0.0)))],
+        );
+        let p1_after_c1 = match ed.game.doc.prop(p1, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("missing Part1 CFrame: {other:?}"),
+        };
+        assert!(
+            (p1_after_c1.pos - Vec3::new(10.0, 6.0, 0.0)).length() < 1e-3,
+            "Part1 should move to Part0 * C0 * C1^-1 = (10, 6, 0), got {:?}",
+            p1_after_c1.pos
+        );
+
+        // One Undo reverts BOTH C1 and Part1's posed CFrame together.
+        assert!(ed.game.doc.undo().is_some());
+        let p1_undone = match ed.game.doc.prop(p1, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("missing Part1 CFrame after undo: {other:?}"),
+        };
+        assert!(
+            (p1_undone.pos - Vec3::new(10.0, 7.0, 0.0)).length() < 1e-3,
+            "Undo should restore Part1 to (10, 7, 0), got {:?}",
+            p1_undone.pos
+        );
     }
 }

@@ -610,3 +610,165 @@ fn live_module_preview_uses_shared_locals_and_refreshes_source() {
         );
     }
 }
+
+#[test]
+fn selected_inactive_keyframe_ghosts_respect_multi_tick_play_state_and_cap() {
+    use crate::anim_editor::model::{KeyframeValue, TrackType};
+    use crate::anim_editor::selection::{
+        select_keyframe, select_keyframes_at_tick, selected_inactive_ghost_ticks,
+    };
+    use crate::anim_editor::state::{PlayState, RigJointInfo, RigJointKind};
+    use crate::bee_animate::extras::{
+        append_onion_and_path_lines, MotionPathConfig, OnionSkinConfig,
+        MAX_SELECTED_KEYFRAME_GHOSTS,
+    };
+    use rbx_dom_weak::{InstanceBuilder, WeakDom};
+    use rustudio_core::doc::Document;
+    use rustudio_core::math::Xform;
+
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let ws = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+    let model = dom.insert(ws, InstanceBuilder::new("Model").with_name("Rig"));
+    let root_cf = Xform::from_orientation_deg(glam::Vec3::new(0.0, 3.0, 0.0), glam::Vec3::ZERO);
+    let hrp = dom.insert(
+        model,
+        InstanceBuilder::new("Part")
+            .with_name("HumanoidRootPart")
+            .with_property("CFrame", root_cf.to_cframe()),
+    );
+    let torso = dom.insert(
+        model,
+        InstanceBuilder::new("Part")
+            .with_name("UpperTorso")
+            .with_property("CFrame", root_cf.to_cframe()),
+    );
+    let head = dom.insert(
+        model,
+        InstanceBuilder::new("Part")
+            .with_name("Head")
+            .with_property("CFrame", root_cf.to_cframe()),
+    );
+    let j1 = dom.insert(torso, InstanceBuilder::new("Motor6D").with_name("Waist"));
+    let j2 = dom.insert(head, InstanceBuilder::new("Motor6D").with_name("Neck"));
+    let doc = Document::from_play_dom(dom, "ghost_test".to_string());
+
+    let mut state = test_ace_state();
+    state.rig_cache.root_ref = Some(model);
+    state.rig_cache.root_part_ref = Some(hrp);
+    state.rig_cache.root_part_name = Some("HumanoidRootPart".to_string());
+    state.rig_cache.root_cframe = Some(root_cf);
+    state.rig_cache.rig_scale = 1.0;
+    state.rig_cache.hierarchy_order = vec!["UpperTorso".into(), "Head".into()];
+    state.rig_cache.part_refs.insert("HumanoidRootPart".into(), hrp);
+    state.rig_cache.part_refs.insert("UpperTorso".into(), torso);
+    state.rig_cache.part_refs.insert("Head".into(), head);
+    state.rig_cache.joints_by_part.insert(
+        "UpperTorso".into(),
+        RigJointInfo {
+            name: "Waist".into(),
+            kind: RigJointKind::Motor6D,
+            joint_ref: j1,
+            part0_name: Some("HumanoidRootPart".into()),
+            part1_name: "UpperTorso".into(),
+            part0_ref: Some(hrp),
+            part1_ref: Some(torso),
+            c0: Xform::from_orientation_deg(glam::Vec3::new(0.0, 1.0, 0.0), glam::Vec3::ZERO),
+            c1: Xform::from_orientation_deg(glam::Vec3::ZERO, glam::Vec3::ZERO),
+        },
+    );
+    state.rig_cache.joints_by_part.insert(
+        "Head".into(),
+        RigJointInfo {
+            name: "Neck".into(),
+            kind: RigJointKind::Motor6D,
+            joint_ref: j2,
+            part0_name: Some("UpperTorso".into()),
+            part1_name: "Head".into(),
+            part0_ref: Some(torso),
+            part1_ref: Some(head),
+            c0: Xform::from_orientation_deg(glam::Vec3::new(0.0, 1.0, 0.0), glam::Vec3::ZERO),
+            c1: Xform::from_orientation_deg(glam::Vec3::ZERO, glam::Vec3::ZERO),
+        },
+    );
+
+    let id_xf = Xform::from_orientation_deg(glam::Vec3::ZERO, glam::Vec3::ZERO);
+    for t in [0, 1200, 2400] {
+        ace_ops::value_changed(
+            &mut state,
+            "Root",
+            &["UpperTorso".into()],
+            TrackType::CFrame,
+            t,
+            KeyframeValue::CFrame(id_xf),
+            false,
+        );
+        ace_ops::value_changed(
+            &mut state,
+            "Root",
+            &["Head".into()],
+            TrackType::CFrame,
+            t,
+            KeyframeValue::CFrame(id_xf),
+            false,
+        );
+    }
+
+    // Selecting a single tick across multiple tracks does NOT spawn ghosts.
+    state.playback.playhead = 0;
+    select_keyframes_at_tick(&mut state, 1200, false);
+    assert!(selected_inactive_ghost_ticks(&state, MAX_SELECTED_KEYFRAME_GHOSTS).is_empty());
+
+    // Selecting multiple ticks spawns ghosts for all inactive ones (excluding playhead).
+    select_keyframes_at_tick(&mut state, 0, true);
+    select_keyframes_at_tick(&mut state, 2400, true);
+    state.playback.playhead = 1200;
+    assert_eq!(
+        selected_inactive_ghost_ticks(&state, MAX_SELECTED_KEYFRAME_GHOSTS),
+        vec![0, 2400]
+    );
+
+    // When playhead is not on any selected tick, all selected ticks are inactive ghosts.
+    state.playback.playhead = 600;
+    assert_eq!(
+        selected_inactive_ghost_ticks(&state, MAX_SELECTED_KEYFRAME_GHOSTS),
+        vec![0, 1200, 2400]
+    );
+
+    // Skeleton line ghosts draw even when Onion Skin is disabled (when Solid is false).
+    let mut onion = OnionSkinConfig::default();
+    onion.enabled = false;
+    onion.solid = false;
+    let mut lines = Vec::new();
+    append_onion_and_path_lines(&state, &onion, &MotionPathConfig::default(), &doc, &mut lines);
+    assert!(
+        !lines.is_empty(),
+        "expected skeleton ghost lines for inactive selected keyframes even with onion skin off"
+    );
+
+    // Hide selected-keyframe ghosts during active playback.
+    state.playback.play_state = PlayState::Play;
+    assert!(selected_inactive_ghost_ticks(&state, MAX_SELECTED_KEYFRAME_GHOSTS).is_empty());
+    state.playback.play_state = PlayState::Pause;
+
+    // Large selection (25 ticks) subsamples cleanly to MAX_SELECTED_KEYFRAME_GHOSTS keeping endpoints.
+    for i in 0..25 {
+        ace_ops::value_changed(
+            &mut state,
+            "Root",
+            &["UpperTorso".into()],
+            TrackType::CFrame,
+            i * 80,
+            KeyframeValue::CFrame(id_xf),
+            false,
+        );
+    }
+    state.selected_keyframes.clear();
+    state.playback.playhead = 0;
+    for i in 0..25 {
+        select_keyframe(&mut state, "Root", &["UpperTorso".into()], i * 80, true);
+    }
+    let capped = selected_inactive_ghost_ticks(&state, MAX_SELECTED_KEYFRAME_GHOSTS);
+    assert_eq!(capped.len(), MAX_SELECTED_KEYFRAME_GHOSTS);
+    assert_eq!(*capped.first().unwrap(), 80);
+    assert_eq!(*capped.last().unwrap(), 24 * 80);
+}

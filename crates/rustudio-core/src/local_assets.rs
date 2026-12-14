@@ -43,13 +43,54 @@ enum Source {
     Path,
 }
 
+fn looks_like_local_path(id: &str) -> bool {
+    if !assets::is_local_path(id) {
+        return false;
+    }
+    if id.starts_with("file://") {
+        return true;
+    }
+    if id.contains("://") {
+        return false;
+    }
+    // Reject malformed schemes like `rbxassetid:1234` or `http:foo` while
+    // still allowing Windows drive paths like `C:\foo\bar.png` or `C:/foo.png`.
+    if let Some(colon) = id.find(':') {
+        let drive = colon == 1
+            && id.as_bytes()[0].is_ascii_alphabetic()
+            && matches!(id.as_bytes().get(2), Some(b'/' | b'\\'));
+        if !drive {
+            return false;
+        }
+    }
+    if id.contains('/') || id.contains('\\') {
+        return true;
+    }
+    // Bare filename without separators: require a non-empty stem and a file
+    // extension starting with an ASCII letter (e.g. `plate.png`, `clip.wav`).
+    let path = Path::new(id);
+    let has_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| !s.is_empty());
+    let has_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            (2..=6).contains(&e.len())
+                && e.as_bytes()[0].is_ascii_alphabetic()
+                && e.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    has_stem && has_ext
+}
+
 fn source(id: &str) -> Option<Source> {
     let id = id.trim();
     if id.starts_with("rbxtemp://") {
         Some(Source::Embedded)
     } else if id.starts_with("rbxassetid://") {
         None
-    } else if id.starts_with("file://") || (!id.contains("://") && assets::is_local_path(id)) {
+    } else if looks_like_local_path(id) {
         Some(Source::Path)
     } else {
         assets::project_content(id).map(Source::Content)
@@ -880,5 +921,35 @@ mod tests {
             assert!(locate(id, Path::new(""), None, &fallback).unwrap().is_err());
         }
         assert!(locate("rbxassetid://14?version=2", Path::new(""), None, &fallback).is_none());
+    }
+
+    #[test]
+    fn non_path_placeholder_ids_do_not_block_cloud_save() {
+        let mut d = Document::new_place();
+        for id in [
+            "random_anim",
+            "none",
+            "rbxassetid:123456",
+            "-1",
+            "12345abc",
+            "v1.05",
+            "WalkAnim",
+        ] {
+            put(&mut d, "Animation", "AnimationId", id);
+        }
+        let snap = d.save_snapshot_async();
+        validate_snapshot(&snap).unwrap();
+        assert!(scan(&snap).is_empty());
+
+        for id in [
+            "file:///tmp/a.png",
+            "/tmp/a.png",
+            "models/project/plate.png",
+            r"C:\assets\plate.png",
+            "plate.png",
+            "clip.wav",
+        ] {
+            assert!(matches!(source(id), Some(Source::Path)), "{id}");
+        }
     }
 }

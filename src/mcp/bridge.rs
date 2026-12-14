@@ -7,7 +7,10 @@
 //! The tool list is this binary's own catalogue (so it is there even before
 //! a window is open) plus two of the bridge's: `rustudio_windows` lists the
 //! open windows and `rustudio_use_window` picks one by pid. Without a pick
-//! it uses `--pid`, else the only window, else the one updated last.
+//! it uses `--pid`, else the only window, and keeps it: each client (one
+//! bridge each) stays on its window. With several windows open and none
+//! picked, a call is refused rather than sent to the one updated last, as
+//! two clients working at once then edited each other's places.
 
 use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
@@ -58,14 +61,25 @@ fn post(port: u16, token: &str, body: &J) -> Result<J, String> {
 
 impl Bridge {
     fn window(&self) -> Result<J, String> {
-        let list = sessions::list();
-        if let Some(pid) = self.pid {
+        Self::choose(self.pid, sessions::list())
+    }
+
+    /// The picked window, else the only one; never a guess between several.
+    fn choose(pid: Option<u64>, list: Vec<J>) -> Result<J, String> {
+        if let Some(pid) = pid {
             return list
                 .into_iter()
                 .find(|v| v["pid"].as_u64() == Some(pid))
                 .ok_or_else(|| format!("rustudio pid {pid} has no MCP on (closed, or MCP turned off); rustudio_windows lists the others"));
         }
-        list.into_iter().next().ok_or_else(|| "No rustudio window has MCP on. Open rustudio and turn MCP on (the MCP button in the top bar, beside Collaborate).".into())
+        match list.len() {
+            0 => Err("No rustudio window has MCP on. Open rustudio and turn MCP on (the MCP button in the top bar, beside Collaborate).".into()),
+            1 => Ok(list.into_iter().next().unwrap_or_default()),
+            n => {
+                let open: Vec<String> = list.iter().map(|v| format!("{} ({})", v["pid"], v["title"].as_str().unwrap_or("?"))).collect();
+                Err(format!("{n} rustudio windows are open: {}. Pick one with rustudio_use_window first, so this client can't edit another one's place.", open.join(", ")))
+            }
+        }
     }
 
     fn call(&mut self, name: &str, args: &J) -> J {
@@ -83,7 +97,7 @@ impl Bridge {
                 match pid {
                     None => {
                         self.pid = None;
-                        text("Using the most recently updated window", false)
+                        text("No window picked: calls go to the only window open, and are refused while several are", false)
                     }
                     Some(p) if sessions::list().iter().any(|v| v["pid"].as_u64() == Some(p)) => {
                         self.pid = Some(p);
@@ -97,6 +111,8 @@ impl Bridge {
                     Ok(w) => w,
                     Err(e) => return text(e, true),
                 };
+                // Stay on this window even if another one opens later.
+                self.pid = w["pid"].as_u64();
                 let port = w["port"].as_u64().unwrap_or(0) as u16;
                 let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
                 match post(port, &self.token, &msg) {
@@ -123,14 +139,14 @@ impl Bridge {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "rustudio", "title": "Rustudio", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Drives open Rustudio windows (a native Roblox Studio) live: the place tree, properties, scripts, Luau in edit / Play, Output, screenshots, MicroProfiler & Luau script profiling, Play / Stop, place files, asset uploading and Team Create. Calls go to one window: rustudio_windows lists them, rustudio_use_window picks one (else the only / most recent). Paths are GetFullName paths. On a live Team Create place writes reach every collaborator; script edits sync automatically in Live Scripting mode or become drafts when Collaborative Editing is enabled (team_create_commit_drafts, then team_create_wait).",
+                    "instructions": "Drives open Rustudio windows (a native Roblox Studio) live: the place tree, properties, scripts, Luau in edit / Play, Output, screenshots, MicroProfiler & Luau script profiling, Play / Stop, place files, asset uploading and Team Create. Calls go to one window: rustudio_windows lists them, rustudio_use_window picks one (else the only one, which the client then stays on). Paths are GetFullName paths. On a live Team Create place writes reach every collaborator; script edits sync automatically in Live Scripting mode or become drafts when Collaborative Editing is enabled (team_create_commit_drafts, then team_create_wait).",
                 }))
             }
             "ping" => result(&id, json!({})),
             "tools/list" => {
                 let mut tools = super::tools::list();
                 tools.push(json!({ "name": "rustudio_windows", "description": "Lists the open rustudio windows with MCP on (pid, title, place, mode, url) and which one calls go to.", "inputSchema": { "type": "object", "properties": {} }, "annotations": { "readOnlyHint": true } }));
-                tools.push(json!({ "name": "rustudio_use_window", "description": "Sends the following calls to the rustudio window with this pid (omit pid for the most recently updated one).", "inputSchema": { "type": "object", "properties": { "pid": { "type": "integer" } } }, "annotations": { "readOnlyHint": true } }));
+                tools.push(json!({ "name": "rustudio_use_window", "description": "Sends the following calls to the rustudio window with this pid  Without a pick, calls go to the only window open and stay on it; with several open, pick one first.", "inputSchema": { "type": "object", "properties": { "pid": { "type": "integer" } } }, "annotations": { "readOnlyHint": true } }));
                 result(&id, json!({ "tools": tools }))
             }
             "tools/call" => {
@@ -174,6 +190,17 @@ pub fn run(argv: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unpicked_client_never_guesses_between_windows() {
+        let w = |pid: u64| json!({ "pid": pid, "port": 44755, "title": format!("w{pid}") });
+        assert!(Bridge::choose(None, vec![]).is_err());
+        assert_eq!(Bridge::choose(None, vec![w(7)]).unwrap()["pid"], 7);
+        let two = Bridge::choose(None, vec![w(7), w(9)]).unwrap_err();
+        assert!(two.contains("2 rustudio windows") && two.contains("rustudio_use_window"), "{two}");
+        assert_eq!(Bridge::choose(Some(9), vec![w(7), w(9)]).unwrap()["pid"], 9);
+        assert!(Bridge::choose(Some(5), vec![w(7)]).is_err());
+    }
 
     #[test]
     fn the_bridge_lists_tools_without_a_window() {

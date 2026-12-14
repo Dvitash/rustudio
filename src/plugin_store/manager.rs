@@ -229,7 +229,7 @@ impl PluginManager {
             }
             self.queue_startup();
             #[cfg(not(target_arch = "wasm32"))]
-            if self.loading_on() {
+            if self.loading_on() && watcher::reload_on_change_setting() {
                 self.watcher = Some(Watcher::new(&self.store.plugins_dir));
             }
         }
@@ -253,14 +253,20 @@ impl PluginManager {
                 }
             }
         }
-        if let Some(w) = self.watcher.as_mut() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if watcher::reload_on_change_setting() && self.loading_on() {
+            let w = self
+                .watcher
+                .get_or_insert_with(|| Watcher::new(&self.store.plugins_dir));
             let changes = w.tick();
             if !changes.is_empty() {
-                let lines = watcher::apply(&self.store, self.runtime.as_mut(), &changes, watcher::reload_on_change_setting());
+                let lines = watcher::apply(&self.store, self.runtime.as_mut(), &changes, true);
                 for (level, text) in lines {
                     self.lines.push(Line { level, text });
                 }
             }
+        } else if self.watcher.is_some() {
+            self.watcher = None;
         }
         // The account: check who is signed in about once a second.
         let check = self.last_user_check.is_none_or(|t| t.elapsed().as_millis() > 1000);

@@ -257,6 +257,22 @@ impl TeamCreateStatus {
             _ => None,
         }
     }
+
+    /// Whether Team Create is enabled, inferring `Some(true)` from
+    /// `canCloudEdit` or non-manager `CanCollaborate` when Roblox's develop
+    /// `teamcreate` endpoints did not answer (`enabled == None`, e.g. for
+    /// non-manager collaborators or sub-places opened by Place ID).
+    pub fn inferred_enabled(&self) -> Option<bool> {
+        if self.enabled.is_some() {
+            return self.enabled;
+        }
+        if self.can_cloud_edit == Some(true)
+            || (self.can_collaborate == Some(true) && self.can_manage != Some(true))
+        {
+            return Some(true);
+        }
+        None
+    }
 }
 
 /// How a place opens, as Studio decides: a universe with Team Create on
@@ -886,10 +902,16 @@ impl CloudApi {
             }
         }
         let body = format!("{{\"universeId\":{universe_id}}}");
-        if let Ok((200, text)) = self.session.post_csrf(
+        let uid = self.session.profile.id.to_string();
+        let headers = [
+            ("robloxctx-authenticated-userid", uid.as_str()),
+            ("User-Agent", "RobloxStudio/WinInet"),
+        ];
+        if let Ok((200, text)) = self.session.post_csrf_with(
             &format!("{}/team-create-service/v1/GetCanCollaborate", self.ep.apis),
             "application/json",
             body.as_bytes(),
+            &headers,
         ) {
             if let Some(v) = json(&text) {
                 st.can_collaborate = v.get("CanCollaborate").and_then(|b| b.as_bool());
@@ -906,6 +928,9 @@ impl CloudApi {
         ) {
             st.can_manage = v.get("canManage").and_then(|b| b.as_bool());
             st.can_cloud_edit = v.get("canCloudEdit").and_then(|b| b.as_bool());
+        }
+        if st.enabled.is_none() {
+            st.enabled = st.inferred_enabled();
         }
         st
     }
@@ -1708,6 +1733,82 @@ mod tests {
         assert_eq!(open_mode(Some(true), true), OpenMode::Download);
         assert_eq!(open_mode(Some(false), false), OpenMode::Download);
         assert_eq!(open_mode(None, false), OpenMode::Download);
+    }
+
+    #[test]
+    fn team_create_status_infers_enabled_for_collaborators_without_overriding_false() {
+        // Explicit enabled=false is never overridden.
+        let off = TeamCreateStatus {
+            enabled: Some(false),
+            can_collaborate: Some(true),
+            can_manage: Some(false),
+            can_cloud_edit: Some(true),
+            reason: None,
+        };
+        assert_eq!(off.inferred_enabled(), Some(false));
+
+        // Collaborator with canCloudEdit=true when multiget/teamcreate returned empty.
+        let cloud_editor = TeamCreateStatus {
+            enabled: None,
+            can_collaborate: None,
+            can_manage: Some(false),
+            can_cloud_edit: Some(true),
+            reason: None,
+        };
+        assert_eq!(cloud_editor.inferred_enabled(), Some(true));
+
+        // Non-manager collaborator where only GetCanCollaborate answered true.
+        let collab_only = TeamCreateStatus {
+            enabled: None,
+            can_collaborate: Some(true),
+            can_manage: Some(false),
+            can_cloud_edit: Some(false),
+            reason: None,
+        };
+        assert_eq!(collab_only.inferred_enabled(), Some(true));
+
+        // Manager where develop teamcreate failed and canCloudEdit is false:
+        // do not force Team Create blindly.
+        let manager_unknown = TeamCreateStatus {
+            enabled: None,
+            can_collaborate: Some(true),
+            can_manage: Some(true),
+            can_cloud_edit: Some(false),
+            reason: None,
+        };
+        assert_eq!(manager_unknown.inferred_enabled(), None);
+    }
+
+    #[test]
+    fn team_create_sends_auth_userid_header_and_detects_non_manager_collaborator() {
+        let server = MockServer::start(Arc::new(|req: &MockRequest| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", p) if p.starts_with("/develop/v1/universes/multiget/teamcreate") => {
+                MockReply::json(200, r#"{"data":[]}"#)
+            }
+            ("GET", "/develop/v1/universes/777/teamcreate") => {
+                MockReply::json(403, r#"{"errors":[{"code":0,"message":"Forbidden"}]}"#)
+            }
+            ("POST", "/apis/team-create-service/v1/GetCanCollaborate") => {
+                assert_eq!(req.header("robloxctx-authenticated-userid"), Some("1"));
+                assert_eq!(req.header("user-agent"), Some("RobloxStudio/WinInet"));
+                if req.header("x-csrf-token").is_none() {
+                    return MockReply::json(403, "{}").with_header("x-csrf-token", "tc-csrf");
+                }
+                MockReply::json(200, r#"{"CanCollaborate":true,"Error":"None"}"#)
+            }
+            ("GET", "/develop/v1/universes/777/permissions") => {
+                MockReply::json(200, r#"{"canManage":false,"canCloudEdit":true}"#)
+            }
+            _ => MockReply::json(404, "{}"),
+        }))
+        .unwrap();
+        let a = api(&server, None);
+        let st = a.team_create(777);
+        assert_eq!(st.enabled, Some(true));
+        assert_eq!(st.can_collaborate, Some(true));
+        assert_eq!(st.can_manage, Some(false));
+        assert_eq!(st.can_cloud_edit, Some(true));
+        assert_eq!(open_mode(st.enabled, false), OpenMode::JoinTeamCreate);
     }
 
     #[test]

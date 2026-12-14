@@ -225,7 +225,17 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   };
 
   if (method !== "GET" && method !== "HEAD") {
-    init.body = request.body ?? (method === "POST" ? "" : undefined);
+    const ctLower = (contentType || "").toLowerCase();
+    const shouldBuffer =
+      request.body != null &&
+      (ctLower.includes("application/json") ||
+        ctLower.startsWith("text/") ||
+        ctLower.includes("application/x-www-form-urlencoded"));
+    if (shouldBuffer) {
+      init.body = await request.arrayBuffer();
+    } else {
+      init.body = request.body ?? (method === "POST" ? "" : undefined);
+    }
   }
 
   if (cacheTtl > 0) {

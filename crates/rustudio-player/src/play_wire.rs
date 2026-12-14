@@ -346,6 +346,13 @@ impl Publisher {
                         }
                     }
                     if key == "CFrame" && !authored_poses.contains(&r) {
+                        // Studio physics replication:
+                        // skip physics CFrame replication if this part's AssemblyRootPart has
+                        // not been replicated to the peer (e.g. server-only Camera CFrameLock).
+                        let asm_root = rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.root(d, r));
+                        if asm_root != r && !self.parents.contains_key(&asm_root) {
+                            continue;
+                        }
                         if let Some(Variant::CFrame(cf)) = d.dom.get_by_ref(r).and_then(|i| i.properties.get(&key)) {
                             out.push(Change::Moved(r, *cf));
                             continue;

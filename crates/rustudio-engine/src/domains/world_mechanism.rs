@@ -97,7 +97,7 @@ impl Graph {
         }
     }
 
-    pub(super) fn ownership_root(&self, d: &Document, part: Ref) -> Ref {
+    pub fn ownership_root(&self, d: &Document, part: Ref) -> Ref {
         let rigid = self.root(d, part);
         self.mechanisms(d)
             .and_then(|m| m.roots.get(&rigid).copied())

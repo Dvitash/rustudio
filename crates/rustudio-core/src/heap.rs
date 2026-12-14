@@ -59,7 +59,7 @@ pub fn trim() {
 /// `malloc_zone_pressure_relief(NULL, 0)` walk allocator arenas/zones
 /// synchronously and can stall the main thread for tens of ms whenever a burst
 /// of asset loading settles.
-fn trim_async() {
+pub fn trim_async() {
     #[cfg(any(
         all(target_os = "linux", target_env = "gnu"),
         target_os = "android",

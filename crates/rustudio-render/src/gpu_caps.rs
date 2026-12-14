@@ -17,16 +17,37 @@ static GLOBAL_DISCRETE: AtomicBool = AtomicBool::new(false);
 /// without adding a field to `GpuCaps`.
 static RGBA16F_FORMAT_FLAGS_SET: AtomicBool = AtomicBool::new(false);
 static RGBA16F_FORMAT_FLAGS: AtomicU32 = AtomicU32::new(0);
+static RGBA16F_RENDERABLE: AtomicBool = AtomicBool::new(true);
 
 pub fn record_rgba16f_format_flags(flags: wgpu::TextureFormatFeatureFlags) {
     RGBA16F_FORMAT_FLAGS.store(flags.bits(), Ordering::Relaxed);
     RGBA16F_FORMAT_FLAGS_SET.store(true, Ordering::Relaxed);
 }
 
+pub fn record_rgba16f_format_features(features: wgpu::TextureFormatFeatures) {
+    RGBA16F_RENDERABLE.store(
+        features.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
+        Ordering::Relaxed,
+    );
+    record_rgba16f_format_flags(features.flags);
+}
+
 pub fn rgba16f_format_flags() -> Option<wgpu::TextureFormatFeatureFlags> {
     RGBA16F_FORMAT_FLAGS_SET
         .load(Ordering::Relaxed)
         .then(|| wgpu::TextureFormatFeatureFlags::from_bits_truncate(RGBA16F_FORMAT_FLAGS.load(Ordering::Relaxed)))
+}
+
+/// True when the active adapter supports both rendering to and linearly
+/// sampling `Rgba16Float` textures (some Android GLES3 GPUs lack
+/// `EXT_color_buffer_half_float` or `OES_texture_half_float_linear`).
+pub fn rgba16f_renderable_and_filterable() -> bool {
+    if !RGBA16F_FORMAT_FLAGS_SET.load(Ordering::Relaxed) {
+        return true;
+    }
+    let flags = wgpu::TextureFormatFeatureFlags::from_bits_truncate(RGBA16F_FORMAT_FLAGS.load(Ordering::Relaxed));
+    RGBA16F_RENDERABLE.load(Ordering::Relaxed)
+        && flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
 }
 
 /// True when `name` identifies an Imagination PowerVR mobile GPU (legacy
@@ -70,31 +91,68 @@ pub fn adreno_model_number(name: &str) -> Option<u32> {
     None
 }
 
+/// Extracts the ARM Mali proprietary driver release number `r<N>p<M>`
+/// (e.g. `"v1.r20p0-01rel0..."` -> `Some(20)`).
+pub fn mali_driver_release(driver_info: &str) -> Option<u32> {
+    let bytes = driver_info.as_bytes();
+    for i in 0..bytes.len() {
+        if !matches!(bytes[i], b'r' | b'R') {
+            continue;
+        }
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let mut j = i + 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > i + 1 && j + 1 < bytes.len() && matches!(bytes[j], b'p' | b'P') && bytes[j + 1].is_ascii_digit() {
+            if let Ok(num) = std::str::from_utf8(&bytes[i + 1..j]).ok()?.parse::<u32>() {
+                return Some(num);
+            }
+        }
+    }
+    None
+}
+
 /// Returns a human-readable reason when an Android Vulkan adapter should be
 /// skipped in favor of the OpenGL ES fallback (`winit.rs` Vulkan -> GLES path).
 ///
-/// Qualcomm's proprietary Adreno 5xx/4xx/3xx Vulkan drivers (`qglinternal`,
-/// e.g. Adreno 505 on vivo 1906, Adreno 506 on SM-A207M / Vsmart Joy 3)
-/// exhibit severe flashing/jittering on presentation and `SIGSEGV` inside
-/// `qglinternal::vkCmdDraw` / `vkCmdDrawIndexed`, whereas their OpenGL ES 3.2
-/// drivers work cleanly. Open-source Mesa Turnip/Freedreno drivers are excluded.
+/// - Qualcomm's proprietary Adreno 5xx/4xx/3xx Vulkan drivers (`qglinternal`,
+///   e.g. Adreno 505 on vivo 1906, Adreno 506 on SM-A207M / Vsmart Joy 3)
+///   exhibit severe flashing/jittering on presentation and `SIGSEGV` inside
+///   `qglinternal::vkCmdDraw` / `vkCmdDrawIndexed`, whereas their OpenGL ES 3.2
+///   drivers work cleanly. Open-source Mesa Turnip/Freedreno drivers are excluded.
+/// - Legacy ARM Mali proprietary Vulkan drivers `r20p0` and earlier (e.g.
+///   Mali-G72 MP3 `v1.r20p0-01rel0`) return `VK_ERROR_FRAGMENTED_POOL` from
+///   `vkAllocateDescriptorSets` on identical layouts, tripping `unreachable!()`
+///   in `wgpu-hal`'s descriptor pool allocator; their OpenGL ES 3.2 drivers work.
 pub fn android_vulkan_blocklist_reason(info: &wgpu::AdapterInfo) -> Option<&'static str> {
     if info.backend != wgpu::Backend::Vulkan {
         return None;
     }
     let name_l = info.name.to_ascii_lowercase();
     let driver_l = info.driver.to_ascii_lowercase();
+    let driver_info_l = info.driver_info.to_ascii_lowercase();
     if name_l.contains("turnip")
         || name_l.contains("freedreno")
+        || name_l.contains("panvk")
         || name_l.contains("mesa")
         || driver_l.contains("turnip")
         || driver_l.contains("freedreno")
+        || driver_l.contains("panvk")
         || driver_l.contains("mesa")
     {
         return None;
     }
     if adreno_model_number(&info.name).is_some_and(|n| (300..600).contains(&n)) {
         return Some("legacy Adreno 5xx/4xx/3xx Vulkan driver has broken presentation and vkCmdDraw crashes");
+    }
+    if name_l.contains("mali") {
+        let rel = mali_driver_release(&driver_info_l).or_else(|| mali_driver_release(&driver_l));
+        if rel.is_some_and(|r| r <= 20) {
+            return Some("legacy Mali r20p0 and earlier Vulkan drivers return VK_ERROR_FRAGMENTED_POOL");
+        }
     }
     None
 }
@@ -363,10 +421,8 @@ impl GpuCaps {
                 .allowed_usages
                 .contains(wgpu::TextureUsages::STORAGE_BINDING);
         caps.vram_bytes = adapter_vram_bytes(adapter);
-        record_rgba16f_format_flags(
-            adapter
-                .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
-                .flags,
+        record_rgba16f_format_features(
+            adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float),
         );
         caps
     }
@@ -1617,6 +1673,22 @@ mod tests {
         let mut turnip = info("Turnip Adreno (TM) 530", B::Vulkan, D::IntegratedGpu);
         turnip.driver = "turnip".into();
         assert!(android_vulkan_blocklist_reason(&turnip).is_none());
+
+        // Legacy Mali r20p0 and earlier Vulkan drivers are blocklisted, while
+        // newer Mali releases (r25p0+) and GLES stay allowed.
+        assert_eq!(mali_driver_release("v1.r20p0-01rel0.5a1b26bb"), Some(20));
+        assert_eq!(mali_driver_release("v1.r32p1-01eac0"), Some(32));
+        assert_eq!(mali_driver_release("OpenGL ES 3.2"), None);
+        let mut mali_old = info("Mali-G72 MP3", B::Vulkan, D::IntegratedGpu);
+        mali_old.driver = "Mali-G72 MP3".into();
+        mali_old.driver_info = "v1.r20p0-01rel0.5a1b26bb5d6f760a7fe004c7d2efd431".into();
+        assert!(android_vulkan_blocklist_reason(&mali_old).is_some());
+        let mut mali_new = info("Mali-G52 MC2", B::Vulkan, D::IntegratedGpu);
+        mali_new.driver_info = "v1.r32p1-01eac0".into();
+        assert!(android_vulkan_blocklist_reason(&mali_new).is_none());
+        let mut mali_gl = info("Mali-G72 MP3", B::Gl, D::IntegratedGpu);
+        mali_gl.driver_info = "OpenGL ES 3.2 v1.r20p0-01rel0".into();
+        assert!(android_vulkan_blocklist_reason(&mali_gl).is_none());
 
         // Adreno 6xx/7xx/8xx, X-series, Mali, and PowerVR stay on Vulkan.
         for name in [

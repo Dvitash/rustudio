@@ -967,8 +967,7 @@ impl RustudioApp {
         if ed.game.renderer.is_none() && !ed.harness.run.no_render {
             ed.error("No wgpu renderer available; the 3D viewport is disabled.");
         }
-        let open_none =
-            open.is_none() && ed.harness.open_roblox.is_none() && ed.harness.team_create.is_none();
+        let open_local = open.is_some();
         if let Some(path) = open {
             ed.open_path(path);
         } else if demo {
@@ -1047,7 +1046,15 @@ impl RustudioApp {
             ed.game.account.restore();
         }
         if let Some((u, p)) = ed.harness.team_create { ed.open_team_create(u, p); }
-        ed.cloud.open_when_ready = ed.harness.open_roblox.map(|(p, copy)| (p, None, copy));
+        if let Some((p, copy)) = ed.harness.open_roblox {
+            ed.cloud.open_when_ready = Some((p, None, copy));
+            let mut progress = crate::join_ui::JoinProgress::opening(p, None, copy);
+            if let Some(entry) = ed.cloud.cache.recent().into_iter().find(|r| r.origin.place_id == p) {
+                progress.name = entry.origin.name;
+                progress.experience = entry.origin.experience;
+            }
+            ed.cloud.join = Some(progress);
+        }
         ed.cloud.picker_when_ready = ed.harness.roblox_picker;
         ed.cloud.settings_open = ed.harness.roblox_settings;
         #[cfg(unix)]
@@ -1069,12 +1076,15 @@ impl RustudioApp {
             // Worst case for drawing: the whole place in view.
             ed.frame_all();
         }
-        // Nothing to open: the Start Page, as Studio starts. Test and harness
+        // Nothing local already loaded: show the Start Page (including while
+        // `--open-roblox` / `--team-create` is still checking the session and
+        // downloading/joining, so the opening modal appears over the Start Page
+        // instead of flashing an empty Untitled baseplate). Test and harness
         // runs (and RUSTUDIO_NO_START_PAGE=1) go straight to the editor.
         let plain = ed.harness.plain();
         // RUSTUDIO_START_PAGE=1 forces it (screenshots of the page itself).
         let forced = std::env::var_os("RUSTUDIO_START_PAGE").is_some();
-        if !ed.harness.run.no_ui && (forced || (open_none && !demo && plain && std::env::var_os("RUSTUDIO_NO_START_PAGE").is_none())) {
+        if !ed.harness.run.no_ui && (forced || (!open_local && !demo && plain && std::env::var_os("RUSTUDIO_NO_START_PAGE").is_none())) {
             ed.show_start_page();
             let page = std::env::var("RUSTUDIO_START_PAGE").unwrap_or_default();
             ed.start.open_page(&page);
@@ -1803,6 +1813,15 @@ impl Editor {
     pub fn poll_file_dialogs(&mut self) {
         use crate::file_dialog::Purpose;
         #[cfg(target_arch = "wasm32")]
+        if self.dialogs.pending_multi_bytes_is(&Purpose::AssistantAttach) {
+            if let Some((_, files)) = self.dialogs.poll_multi_bytes() {
+                if !files.is_empty() {
+                    self.assistant_attach_bytes(files);
+                }
+                return;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
         if self.dialogs.pending_multi_bytes_is(&Purpose::ImportLocalPlugins) {
             if let Some((_, files)) = self.dialogs.poll_multi_bytes() {
                 for (name, bytes) in files {
@@ -1845,6 +1864,9 @@ impl Editor {
                     Purpose::NativePlugin { plugin_id, tag } => {
                         self.native_plugin_handle_file_bytes(&plugin_id, &tag, name, bytes);
                     }
+                    Purpose::AssistantAttach => {
+                        self.assistant_attach_bytes(vec![(name, bytes)]);
+                    }
                     _ => {}
                 }
             }
@@ -1871,6 +1893,7 @@ impl Editor {
             if !paths.is_empty() {
                 match purpose {
                     Purpose::AssetManagerImport => self.asset_manager_import_files(paths),
+                    Purpose::AssistantAttach => self.assistant_attach_files(paths),
                     Purpose::ImportLocalPlugins => {
                         let mut imported: Vec<String> = Vec::new();
                         let mut last_err: Option<String> = None;
@@ -2062,6 +2085,7 @@ impl Editor {
             Purpose::TemplateAdd | Purpose::TemplateThumb(_) | Purpose::TemplateReplace(_) => self.start_template_file(&purpose, path),
             Purpose::GameSettingsIcon => self.game_settings_picked_image(true, path),
             Purpose::GameSettingsThumbnail => self.game_settings_picked_image(false, path),
+            Purpose::AssistantAttach => self.assistant_attach_files(vec![path]),
         }
     }
 
@@ -3425,6 +3449,11 @@ impl Editor {
             return false;
         }
         // Test controls work even while typing in a script.
+        // While playing, unbind all Ctrl/Cmd shortcuts so game controls (e.g.
+        // Ctrl+WASD, Ctrl+S, Ctrl+C/V/D) don't trigger Studio actions or spam
+        // playtest warnings.
+        let suppress_ctrl = self.game.is_playing();
+        let uses_ctrl = |ks: &egui::KeyboardShortcut| ks.modifiers.command || ks.modifiers.ctrl;
         let global_bindings = self.ui.shortcuts.global_bindings().to_vec();
         let mut fired_global: Option<&'static str> = None;
         ctx.input_mut(|i| {
@@ -3433,6 +3462,9 @@ impl Editor {
             }
             for &(ks, action) in &global_bindings {
                 if action == "exit_viewport_fullscreen" {
+                    continue;
+                }
+                if suppress_ctrl && uses_ctrl(&ks) {
                     continue;
                 }
                 if i.consume_shortcut(&ks) {
@@ -3495,6 +3527,7 @@ impl Editor {
             let is_editor = crate::shortcuts::lookup_builtin(action).is_some_and(|a| a.editor_action);
             let enabled = if is_editor {
                 !(action == "delete" && block_delete)
+                    && (action != "save" || self.action_state(action).0)
             } else {
                 self.action_state(action).0
             };
@@ -3536,6 +3569,9 @@ impl Editor {
                     if !enabled {
                         continue;
                     }
+                    if suppress_ctrl && uses_ctrl(&ks) {
+                        continue;
+                    }
                     // Don't pop up menus or toggle overlays (e.g. Alt+S / Alt+W /
                     // Alt+A / Alt+D) while actively dragging a part/gizmo or flying
                     // with RMB/MMB; keep Ctrl+D duplicate working mid-drag.
@@ -3569,22 +3605,24 @@ impl Editor {
             }
             // egui turns default Ctrl+C/X/V into clipboard events.
             let paste_shift = std::mem::take(&mut self.pending_paste_into);
-            for ev in &i.events {
-                match ev {
-                    egui::Event::Copy if os_copy => triggered_editor.push("copy"),
-                    egui::Event::Cut if os_cut => triggered_editor.push("cut"),
-                    // egui-winit sends Ctrl+V and Ctrl+Shift+V as Paste (or our
-                    // raw_input_hook injects an empty Paste when the OS clipboard
-                    // holds only custom binary MIME data); Shift means Paste Into.
-                    egui::Event::Paste(_) if (i.modifiers.shift || paste_shift) && os_paste_into => {
-                        if !triggered_editor.contains(&"paste_into") {
-                            triggered_editor.push("paste_into");
+            if !suppress_ctrl {
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Copy if os_copy => triggered_editor.push("copy"),
+                        egui::Event::Cut if os_cut => triggered_editor.push("cut"),
+                        // egui-winit sends Ctrl+V and Ctrl+Shift+V as Paste (or our
+                        // raw_input_hook injects an empty Paste when the OS clipboard
+                        // holds only custom binary MIME data); Shift means Paste Into.
+                        egui::Event::Paste(_) if (i.modifiers.shift || paste_shift) && os_paste_into => {
+                            if !triggered_editor.contains(&"paste_into") {
+                                triggered_editor.push("paste_into");
+                            }
                         }
+                        egui::Event::Paste(_) if !(i.modifiers.shift || paste_shift) && os_paste => {
+                            triggered_editor.push("paste");
+                        }
+                        _ => {}
                     }
-                    egui::Event::Paste(_) if !(i.modifiers.shift || paste_shift) && os_paste => {
-                        triggered_editor.push("paste");
-                    }
-                    _ => {}
                 }
             }
         });
@@ -3617,6 +3655,9 @@ impl Editor {
                         return;
                     }
                     for (ks, cmd_id) in &addon_bindings {
+                        if suppress_ctrl && uses_ctrl(ks) {
+                            continue;
+                        }
                         if i.consume_shortcut(ks) {
                             triggered_addon.push(cmd_id.clone());
                         }
@@ -3947,10 +3988,9 @@ impl Editor {
             } else if let Some(origin) = &self.game.doc.cloud {
                 args = vec!["--open-roblox".into(), origin.place_id.to_string(), "--local-copy".into()];
             }
-            // After an update the running file was renamed: start the new one.
-            let exe = crate::update::installed_exe()
-                .or_else(|| std::env::current_exe().ok())
-                .unwrap_or_else(|| PathBuf::from("rustudio"));
+            // After an update or in-place reinstall the running file was renamed/unlinked: start the new one.
+            let exe = crate::update::launch_exe()
+                .unwrap_or_else(|_| PathBuf::from("rustudio"));
             match std::process::Command::new(&exe).args(&args).spawn() {
                 Ok(_) => std::process::exit(0),
                 Err(e) => self.error(format!("Restart failed: couldn't start {}: {e}", exe.display())),
@@ -5417,6 +5457,16 @@ impl eframe::App for RustudioApp {
                     crate::mcp::ui::MCP_NO_SCROLL_RECTS_KEY,
                 ))
             });
+            let sel_handle_rects = ctx.data(|d| {
+                let frame = d
+                    .get_temp::<u64>(egui::Id::new("rustudio_touch_sel_handles_frame"))
+                    .unwrap_or(0);
+                if ctx.cumulative_frame_nr().saturating_sub(frame) <= 2 {
+                    d.get_temp::<Vec<egui::Rect>>(egui::Id::new("rustudio_touch_sel_handles"))
+                } else {
+                    None
+                }
+            });
             let explorer_dragging = crate::explorer::explorer_drag_active(ctx);
             let desktop_dock = !rustudio_core::rustudio_settings::mobile_ui();
             let block_scroll = self.ed.mobile_ui.customize_mode
@@ -5439,6 +5489,9 @@ impl eframe::App for RustudioApp {
                     || assistant_input_rect.is_some_and(|r| r.contains(pos))
                     || anim_timeline_no_scroll.is_some_and(|r| r.contains(pos))
                     || mcp_no_scroll_rects
+                        .as_ref()
+                        .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
+                    || sel_handle_rects
                         .as_ref()
                         .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
                     || (desktop_dock
@@ -5662,6 +5715,73 @@ impl FpsCounter {
             }
         }
         self.fps
+    }
+}
+
+/// Cooldown & backoff gate for iOS low-memory trims.
+///
+/// Reacts within `2 s` when headroom is genuinely tight and drops further, but
+/// backs off (`2 s -> 6 s -> 15 s`) when consecutive trims fail to recover
+/// meaningful headroom (`< 24 MiB`), avoiding periodic stop-the-world hitches
+/// while sitting near steady-state Jetsam headroom.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+#[derive(Default)]
+struct IosTrimGate {
+    last_at: Option<std::time::Instant>,
+    last_avail_mb: Option<u64>,
+    ineffective_streak: u8,
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+impl IosTrimGate {
+    fn should_trim(
+        &mut self,
+        now: std::time::Instant,
+        os_warning: bool,
+        low_headroom: bool,
+        avail_mb: Option<u64>,
+    ) -> bool {
+        if !os_warning && !low_headroom {
+            return false;
+        }
+        let tight = avail_mb.is_none_or(|avail| avail < 450);
+        // If headroom fell sharply since the last trim, reset backoff so we react promptly.
+        if let (Some(cur), Some(prev)) = (avail_mb, self.last_avail_mb) {
+            if cur.saturating_add(48) <= prev {
+                self.ineffective_streak = 0;
+            }
+        }
+        let cooldown = if os_warning && tight {
+            match self.ineffective_streak {
+                0 => std::time::Duration::from_secs(2),
+                1 => std::time::Duration::from_secs(6),
+                _ => std::time::Duration::from_secs(15),
+            }
+        } else if low_headroom {
+            std::time::Duration::from_secs(15)
+        } else {
+            std::time::Duration::from_secs(30)
+        };
+        let due = self
+            .last_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= cooldown);
+        if due {
+            self.last_at = Some(now);
+        }
+        due
+    }
+
+    fn note_after_trim(&mut self, before_avail_mb: Option<u64>, after_avail_mb: Option<u64>) {
+        if let (Some(before), Some(after)) = (before_avail_mb, after_avail_mb) {
+            if after >= before.saturating_add(24) {
+                self.ineffective_streak = 0;
+            } else {
+                self.ineffective_streak = self.ineffective_streak.saturating_add(1).min(4);
+            }
+            self.last_avail_mb = Some(after);
+        } else {
+            self.last_avail_mb = after_avail_mb;
+        }
     }
 }
 
@@ -5902,7 +6022,7 @@ impl RustudioApp {
                     rustudio_physics::physics::clear_caches();
                     rustudio_engine::gui::clear_measured_cache();
                     rustudio_engine::runtime::domains::media::clear_pcm_cache();
-                    rustudio_core::heap::trim();
+                    rustudio_core::heap::trim_async();
                     rustudio_core::android_telemetry::flush_now();
                 }
             }
@@ -5937,11 +6057,14 @@ impl RustudioApp {
                 }
             }
             // React to UIApplicationDidReceiveMemoryWarningNotification OR
-            // proactively trim when Jetsam headroom dips below 260 MiB. When
-            // headroom is still healthy (>= 450 MiB), throttle OS warning trims
-            // to once per 30s so repeated iOS warnings don't cause 70ms hitches
-            // every 5 seconds during steady-state gameplay.
-            static LAST_TRIM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            // proactively trim when Jetsam headroom dips below 260 MiB. Back off
+            // when consecutive trims don't recover meaningful headroom so steady
+            // tight headroom never causes periodic stop-the-world hitches.
+            static TRIM_GATE: std::sync::Mutex<IosTrimGate> = std::sync::Mutex::new(IosTrimGate {
+                last_at: None,
+                last_avail_mb: None,
+                ineffective_streak: 0,
+            });
             let avail_mb = rustudio_core::platform::memory_stats_mb().map(|(_, avail)| avail);
             let os_warning = rustudio_core::platform::low_memory();
             let low_headroom = !os_warning && avail_mb.is_some_and(|avail| avail < 260);
@@ -5950,19 +6073,8 @@ impl RustudioApp {
             }
             if os_warning || low_headroom {
                 let tight = avail_mb.is_none_or(|avail| avail < 450);
-                let cooldown = if os_warning && tight {
-                    std::time::Duration::from_secs(2)
-                } else if low_headroom {
-                    std::time::Duration::from_secs(12)
-                } else {
-                    std::time::Duration::from_secs(30)
-                };
-                let should_trim = LAST_TRIM.lock().ok().is_some_and(|mut slot| {
-                    let due = slot.is_none_or(|t| t.elapsed() >= cooldown);
-                    if due {
-                        *slot = Some(std::time::Instant::now());
-                    }
-                    due
+                let should_trim = TRIM_GATE.lock().ok().is_some_and(|mut gate| {
+                    gate.should_trim(std::time::Instant::now(), os_warning, low_headroom, avail_mb)
                 });
                 if should_trim {
                     let label = if os_warning {
@@ -5998,7 +6110,11 @@ impl RustudioApp {
                         },
                         tight,
                     );
-                    rustudio_core::heap::trim();
+                    rustudio_core::heap::trim_async();
+                    let after_avail_mb = rustudio_core::platform::memory_stats_mb().map(|(_, avail)| avail);
+                    if let Ok(mut gate) = TRIM_GATE.lock() {
+                        gate.note_after_trim(avail_mb, after_avail_mb);
+                    }
                     rustudio_core::platform::log_memory(&format!("{label} (after trim)"));
                     rustudio_core::android_telemetry::flush_now();
                 }
@@ -6259,6 +6375,10 @@ impl RustudioApp {
             ed.addon_toasts_ui(&ctx);
             ed.account_window(&ctx);
             ed.cloud_windows(&ctx);
+            if ed.game.doc.id != ed.start.doc_id {
+                ed.start.visible = false;
+                ctx.request_repaint();
+            }
             ed.mcp_windows(&ctx);
             ed.mcp_tick(&ctx);
             #[cfg(not(target_arch = "wasm32"))]
@@ -6294,6 +6414,7 @@ impl RustudioApp {
             ed.number_sequence_editor_ui(&ctx);
             ed.color_sequence_editor_ui(&ctx);
             ed.insert_popup_ui(&ctx);
+            ed.script_global_find_ui(&ctx);
             ed.about_ui(&ctx);
             ed.avatar_settings_window(&ctx);
             ed.debug_report_ui(&ctx);
@@ -7821,6 +7942,175 @@ mod insert_gui_tests {
     }
 
     #[test]
+    fn ctrl_shortcuts_unbound_during_playtest() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            super::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        ed.start.visible = false;
+        let ws = ed
+            .game
+            .doc
+            .find_child(ed.game.doc.dom.root_ref(), "Workspace")
+            .expect("Workspace");
+        let part = ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Part").with_name("PlayCtrlPart"),
+        );
+        ed.game.doc.selection = vec![part];
+
+        ed.start_play(rustudio_engine::runtime::RunMode::Play);
+        assert!(ed.game.is_playing(), "playtest should be running");
+        let logs_before = ed.game.log.len();
+        let children_before = ed.game.doc.dom.get_by_ref(ws).unwrap().children().len();
+
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let run_events = |ed: &mut super::Editor, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+            let mut raw = egui::RawInput::default();
+            raw.events = std::iter::once(egui::Event::ModifiersChanged(modifiers))
+                .chain(events)
+                .collect();
+            ctx.begin_pass(raw);
+            let _ = ed.shortcuts(&ctx);
+            ctx.end_pass().textures_delta.clear();
+        };
+
+        // Ctrl+S must not fire save or spam the playtest warning.
+        run_events(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl,
+            }],
+            ctrl,
+        );
+        assert_eq!(
+            ed.game.log.len(),
+            logs_before,
+            "Ctrl+S during play must not emit playtest save warning"
+        );
+
+        // Ctrl+D must not duplicate the selection.
+        run_events(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::D,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl,
+            }],
+            ctrl,
+        );
+        assert_eq!(
+            ed.game.doc.dom.get_by_ref(ws).unwrap().children().len(),
+            children_before,
+            "Ctrl+D during play must not duplicate parts"
+        );
+
+        // Ctrl+Shift+K (global command palette alt shortcut) must not open it.
+        run_events(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::K,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl | egui::Modifiers::SHIFT,
+            }],
+            ctrl | egui::Modifiers::SHIFT,
+        );
+        assert!(
+            !ed.ui.command_palette.open,
+            "Ctrl+Shift+K during play must not open Command Palette"
+        );
+
+        // OS Copy event (Ctrl+C) must not copy selection during play.
+        ed.clipboard = None;
+        run_events(ed, vec![egui::Event::Copy], ctrl);
+        assert!(
+            ed.clipboard.is_none(),
+            "Ctrl+C during play must not copy selection"
+        );
+
+        // Non-Ctrl global shortcut (F1) still opens Command Palette while playing.
+        run_events(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::F1,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            egui::Modifiers::NONE,
+        );
+        assert!(
+            ed.ui.command_palette.open,
+            "F1 (non-Ctrl) must still work during playtest"
+        );
+        ed.ui.command_palette.open = false;
+
+        // After stopping playtest, Ctrl+Shift+K works again.
+        ed.stop_play();
+        assert!(!ed.game.is_playing());
+        run_events(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::K,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl | egui::Modifiers::SHIFT,
+            }],
+            ctrl | egui::Modifiers::SHIFT,
+        );
+        assert!(
+            ed.ui.command_palette.open,
+            "Ctrl+Shift+K should work again after playtest stops"
+        );
+    }
+
+    #[test]
+    fn inserted_block_and_wedge_parts_have_unit_height() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            super::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+        ed.insert_part(super::MeshKind::Block);
+        let block = ed.game.doc.selection[0];
+        assert_eq!(
+            ed.game.doc.prop(block, "Size"),
+            Some(rbx_dom_weak::types::Variant::Vector3(
+                rbx_dom_weak::types::Vector3::new(4.0, 1.0, 2.0)
+            ))
+        );
+        ed.insert_part(super::MeshKind::Wedge);
+        let wedge = ed.game.doc.selection[0];
+        assert_eq!(
+            ed.game.doc.prop(wedge, "Size"),
+            Some(rbx_dom_weak::types::Variant::Vector3(
+                rbx_dom_weak::types::Vector3::new(4.0, 1.0, 2.0)
+            ))
+        );
+    }
+
+    #[test]
     fn web_beforeunload_prompts_only_for_unsaved_open_place() {
         let ctx = egui::Context::default();
         let mut app = super::RustudioApp::new_in(
@@ -8723,6 +9013,25 @@ mod mobile_max_texture_side_tests {
             fps = c.record(t, 180.0, true);
         }
         assert!((fps - 5.0).abs() < 1.5, "expected ~5 fps during slow frames, got {fps}");
+    }
+
+    #[test]
+    fn ios_trim_gate_backs_off_when_tight_headroom_does_not_recover() {
+        use super::IosTrimGate;
+        use std::time::{Duration, Instant};
+        let mut gate = IosTrimGate::default();
+        let t0 = Instant::now();
+        // First tight warning fires immediately.
+        assert!(gate.should_trim(t0, true, false, Some(140)));
+        gate.note_after_trim(Some(140), Some(144));
+        // Streak 1 -> backs off to 6 s (does not fire at 2 s).
+        assert!(!gate.should_trim(t0 + Duration::from_secs(3), true, false, Some(144)));
+        assert!(gate.should_trim(t0 + Duration::from_secs(6), true, false, Some(144)));
+        gate.note_after_trim(Some(144), Some(145));
+        // Streak 2 -> backs off to 15 s.
+        assert!(!gate.should_trim(t0 + Duration::from_secs(12), true, false, Some(145)));
+        // Sharp drop (>= 48 MiB) resets backoff so it reacts at 2 s again.
+        assert!(gate.should_trim(t0 + Duration::from_secs(12), true, false, Some(90)));
     }
 }
 

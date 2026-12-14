@@ -112,6 +112,19 @@ pub struct ThinkingBlock {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ComposerAttachment {
+    pub name: String,
+    pub mime_type: String,
+    pub is_image: bool,
+    pub data_b64: String,
+    pub text_content: Option<String>,
+}
+
+const MAX_ASSISTANT_ATTACHMENTS: usize = 4;
+const MAX_ASSISTANT_TEXT_FILE_BYTES: usize = 64 * 1024;
+const MAX_ASSISTANT_IMAGE_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     pub role: String, // "user" | "assistant"
@@ -128,6 +141,10 @@ pub struct ChatMessage {
     pub model_name: Option<String>,
     #[serde(default)]
     pub context_note: Option<String>,
+    #[serde(default)]
+    pub attachment_labels: Vec<String>,
+    #[serde(skip)]
+    pub attachments: Vec<ComposerAttachment>,
     #[serde(skip)]
     pub thinking_expanded: bool,
 }
@@ -243,6 +260,16 @@ impl Thread {
             None
         };
 
+        // Also locate the latest user message that carries uploaded photo(s), so we
+        // keep vision uploads crisp without re-sending older images on every turn.
+        let latest_user_img_idx = self
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| m.role == "user" && m.attachments.iter().any(|a| a.is_image))
+            .map(|(mi, _)| mi);
+
         let mut out: Vec<ApiMessage> = Vec::new();
         for (mi, msg) in self.messages.iter().enumerate() {
             if msg.role == "user" {
@@ -252,14 +279,27 @@ impl Thread {
                         text = format!("{ctx}\n\n{text}");
                     }
                 }
+                let mut blocks: Vec<ContentBlock> = Vec::new();
+                if latest_user_img_idx == Some(mi) {
+                    for att in &msg.attachments {
+                        if att.is_image && !att.data_b64.is_empty() {
+                            blocks.push(ContentBlock::Image {
+                                mime_type: att.mime_type.clone(),
+                                data: att.data_b64.clone(),
+                            });
+                        }
+                    }
+                }
                 if !text.trim().is_empty() {
-                    let block = ContentBlock::Text { text };
+                    blocks.push(ContentBlock::Text { text });
+                }
+                if !blocks.is_empty() {
                     if out.last().is_some_and(|prev| prev.role == "user") {
-                        out.last_mut().unwrap().content.push(block);
+                        out.last_mut().unwrap().content.extend(blocks);
                     } else {
                         out.push(ApiMessage {
                             role: "user".into(),
-                            content: vec![block],
+                            content: blocks,
                         });
                     }
                 }
@@ -516,6 +556,7 @@ pub struct Assistant {
     models_tx: Option<Sender<ModelsFetchMsg>>,
     models_rx: Option<Receiver<ModelsFetchMsg>>,
     pub input: String,
+    pub pending_attachments: Vec<ComposerAttachment>,
     pub conn_state: ConnState,
     pub quota: Option<QuotaSummary>,
     pub last_error: Option<String>,
@@ -554,6 +595,7 @@ impl Default for Assistant {
             models_tx: None,
             models_rx: None,
             input: String::new(),
+            pending_attachments: Vec::new(),
             conn_state: ConnState::SignedOut,
             quota: None,
             last_error: None,
@@ -1147,11 +1189,78 @@ impl Editor {
         }
     }
 
+    /// Opens the OS file / photo picker to attach image(s) or text/code file(s)
+    /// to the AI Assistant composer.
+    pub fn assistant_pick_attachments(&mut self) {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        use rustudio_core::ios_dialog as rfd;
+
+        let d = rfd::AsyncFileDialog::new()
+            .set_title("Attach Photo or File")
+            .add_filter(
+                "Photos & Files",
+                &[
+                    "png", "jpg", "jpeg", "webp", "gif", "bmp", "luau", "lua", "txt", "md",
+                    "json", "toml", "xml", "csv", "yaml", "yml", "log",
+                ],
+            )
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+            .add_filter("Text & Scripts", &["luau", "lua", "txt", "md", "json", "toml", "xml", "csv", "log"]);
+        self.dialogs.start_multi(crate::file_dialog::Purpose::AssistantAttach, d);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn assistant_attach_files(&mut self, paths: Vec<PathBuf>) {
+        let mut files = Vec::with_capacity(paths.len());
+        for p in paths {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "attachment".into());
+            match std::fs::read(&p) {
+                Ok(bytes) => files.push((name, bytes)),
+                Err(e) => {
+                    self.assistant.last_error = Some(format!("Could not read {name}: {e}"));
+                }
+            }
+        }
+        if !files.is_empty() {
+            self.assistant_attach_bytes(files);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn assistant_attach_files(&mut self, _paths: Vec<std::path::PathBuf>) {}
+
+    pub fn assistant_attach_bytes(&mut self, files: Vec<(String, Vec<u8>)>) {
+        for (name, bytes) in files {
+            if self.assistant.pending_attachments.len() >= MAX_ASSISTANT_ATTACHMENTS {
+                self.assistant.last_error = Some(format!(
+                    "You can attach up to {MAX_ASSISTANT_ATTACHMENTS} photos/files per message."
+                ));
+                break;
+            }
+            match build_composer_attachment(&name, &bytes) {
+                Ok(att) => {
+                    self.assistant.last_error = None;
+                    self.assistant.pending_attachments.push(att);
+                }
+                Err(err) => {
+                    self.assistant.last_error = Some(err);
+                }
+            }
+        }
+    }
+
     /// Sends a new user prompt in the active thread.
     pub fn assistant_send_user_message(&mut self, raw_text: String) {
-        let text = raw_text.trim().to_string();
-        if text.is_empty() {
+        let mut text = raw_text.trim().to_string();
+        let has_attachments = !self.assistant.pending_attachments.is_empty();
+        if text.is_empty() && !has_attachments {
             return;
+        }
+        if text.is_empty() && has_attachments {
+            text = "Please inspect the attached file(s).".into();
         }
         if self.assistant.byok.provider.is_byok() {
             let prov = self.assistant.byok.provider;
@@ -1180,7 +1289,16 @@ impl Editor {
         self.assistant.cancel_active();
         self.assistant.last_error = None;
 
-        let context_note = tools::build_studio_context_reminder(self);
+        let attachments = std::mem::take(&mut self.assistant.pending_attachments);
+        let attachment_labels: Vec<String> = attachments.iter().map(|a| a.name.clone()).collect();
+        let mut context_note = tools::build_studio_context_reminder(self);
+        for att in &attachments {
+            if let Some(txt) = &att.text_content {
+                context_note.push_str(&format!("\n\n[Attached file: {}]\n```\n{}\n```", att.name, txt));
+            } else if att.is_image {
+                context_note.push_str(&format!("\n\n[User attached photo: {}]", att.name));
+            }
+        }
         let now = now_ms();
         let mode = self.assistant.mode;
         let is_first = self
@@ -1206,6 +1324,8 @@ impl Editor {
                 tool_calls: Vec::new(),
                 model_name: None,
                 context_note: Some(context_note),
+                attachment_labels,
+                attachments,
                 thinking_expanded: false,
             });
         }
@@ -1305,6 +1425,8 @@ impl Editor {
                 tool_calls: Vec::new(),
                 model_name: Some(cfg.active_model().to_string()),
                 context_note: None,
+                attachment_labels: Vec::new(),
+                attachments: Vec::new(),
                 thinking_expanded: false,
             });
             thread.updated_ms = now;
@@ -1440,6 +1562,8 @@ impl Editor {
             tool_calls: Vec::new(),
             model_name: None,
             context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         });
         thread.updated_ms = now;
@@ -1489,13 +1613,32 @@ impl Editor {
                     .stream
                     .as_ref()
                     .filter(|s| s.request_id == request_id)
-                    .map(|s| (s.thread_id.clone(), s.msg_index));
-                if let Some((thread_id, msg_index)) = stream_loc {
+                    .map(|s| (s.thread_id.clone(), s.msg_index, s.first_message, s.retry_attempt));
+                if let Some((thread_id, msg_index, first_message, retry_attempt)) = stream_loc {
                     self.assistant.stream = None;
-                    log::warn!(target: "rustudio::assistant", "Turn send error: {message}");
-                    self.assistant.last_error = Some(message);
+                    log::warn!(
+                        target: "rustudio::assistant",
+                        "Turn send error (attempt {}/{}): {message}",
+                        retry_attempt + 1,
+                        MAX_TRANSIENT_RETRIES + 1,
+                    );
                     if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
                         cleanup_failed_assistant_turn(t, msg_index);
+                    }
+                    let can_auto_retry = is_retryable_turn_send_error(&message)
+                        && retry_attempt < MAX_TRANSIENT_RETRIES
+                        && self.assistant.active_thread_id == thread_id;
+                    if can_auto_retry {
+                        let delay = Duration::from_millis(1200 * u64::from(retry_attempt + 1));
+                        self.assistant.pending_retry = Some(PendingRetry {
+                            thread_id,
+                            first_message,
+                            attempt: retry_attempt + 1,
+                            fire_at: Instant::now() + delay,
+                            reason: "request_error".into(),
+                        });
+                    } else {
+                        self.assistant.last_error = Some(message);
                     }
                     self.assistant.save_store();
                 }
@@ -3310,11 +3453,10 @@ async fn run_web_worker(
     }
 }
 
-/// Decodes a base64 PNG/image screenshot, downscales to at most 1280px wide, and
-/// re-encodes as quality-85 JPEG base64 so vision subagent uploads stay tiny (~60–100 KB) and fast.
-fn transcode_screenshot_to_jpeg(b64: &str) -> Option<(String, String)> {
-    let raw = base64_decode(b64)?;
-    let img = image::load_from_memory(&raw).ok()?;
+/// Decodes raw image bytes, downscales to at most 1280px wide, and re-encodes
+/// as quality-85 JPEG base64 so vision uploads stay tiny (~60–100 KB) and fast.
+fn transcode_image_bytes_to_jpeg(raw: &[u8]) -> Option<(String, String)> {
+    let img = image::load_from_memory(raw).ok()?;
     let (w, h) = (img.width(), img.height());
     let rgb = if w > 1280 {
         let new_h = ((h as f64 * 1280.0) / w as f64).round().max(1.0) as u32;
@@ -3327,6 +3469,57 @@ fn transcode_screenshot_to_jpeg(b64: &str) -> Option<(String, String)> {
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
     enc.encode_image(&rgb).ok()?;
     Some(("image/jpeg".to_string(), base64_encode(&out)))
+}
+
+fn transcode_screenshot_to_jpeg(b64: &str) -> Option<(String, String)> {
+    let raw = base64_decode(b64)?;
+    transcode_image_bytes_to_jpeg(&raw)
+}
+
+fn build_composer_attachment(name: &str, bytes: &[u8]) -> Result<ComposerAttachment, String> {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_image_ext = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp");
+    if is_image_ext || image::guess_format(bytes).is_ok() {
+        if bytes.len() > MAX_ASSISTANT_IMAGE_FILE_BYTES {
+            return Err(format!("Photo {name} is larger than 16 MB."));
+        }
+        let (mime_type, data_b64) = transcode_image_bytes_to_jpeg(bytes)
+            .ok_or_else(|| format!("Could not decode image {name}."))?;
+        return Ok(ComposerAttachment {
+            name: name.to_string(),
+            mime_type,
+            is_image: true,
+            data_b64,
+            text_content: None,
+        });
+    }
+    if bytes.contains(&0) {
+        return Err(format!(
+            "Unsupported binary file {name} (attach photos or text/script files)."
+        ));
+    }
+    let truncated = if bytes.len() > MAX_ASSISTANT_TEXT_FILE_BYTES {
+        let mut end = MAX_ASSISTANT_TEXT_FILE_BYTES;
+        while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
+            end -= 1;
+        }
+        let s = String::from_utf8_lossy(&bytes[..end]);
+        format!("{s}\n… [truncated to 64 KB]")
+    } else {
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| format!("File {name} is not valid UTF-8 text or a supported image."))?
+    };
+    Ok(ComposerAttachment {
+        name: name.to_string(),
+        mime_type: "text/plain".into(),
+        is_image: false,
+        data_b64: String::new(),
+        text_content: Some(truncated),
+    })
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -3480,6 +3673,44 @@ fn is_retryable_stream_error(code: &str, message: &str) -> bool {
         || msg_lc.contains("temporarily unavailable")
 }
 
+/// Returns true when a synchronous `TurnSendError` is a transient edge/proxy
+/// or transport blip (e.g. Roblox HAProxy HTML 400, 5xx gateway error, or
+/// connection reset/timeout) that is safe to automatically retry with a fresh
+/// request ID. Never retries auth, quota, API key, or JSON validation errors.
+fn is_retryable_turn_send_error(message: &str) -> bool {
+    let msg_lc = message.to_ascii_lowercase();
+    if msg_lc.contains("quota")
+        || msg_lc.contains("credit")
+        || msg_lc.contains("unauthorized")
+        || msg_lc.contains("forbidden")
+        || msg_lc.contains("api key")
+        || msg_lc.contains("http 401")
+        || msg_lc.contains("http 403")
+        || msg_lc.contains("http 422")
+        || msg_lc.contains("http 429")
+        || msg_lc.contains("sign in again")
+        || msg_lc.contains("invalid_request")
+        || msg_lc.contains("content policy")
+        || msg_lc.contains("safety")
+    {
+        return false;
+    }
+
+    msg_lc.contains("rejected by edge proxy")
+        || (msg_lc.contains("http 400")
+            && (msg_lc.contains("<html") || msg_lc.contains("your browser sent an invalid request")))
+        || msg_lc.contains("http 500")
+        || msg_lc.contains("http 502")
+        || msg_lc.contains("http 503")
+        || msg_lc.contains("http 504")
+        || msg_lc.contains("http 529")
+        || msg_lc.contains("connection reset")
+        || msg_lc.contains("broken pipe")
+        || msg_lc.contains("unexpected eof")
+        || msg_lc.contains("timed out")
+        || msg_lc.contains("roblox proxy error")
+}
+
 /// Cleans up an assistant message whose stream aborted with an error: drops any
 /// half-streamed, never-executed tool calls so they don't spin forever or
 /// poison subsequent turns, and removes the message entirely if nothing remains.
@@ -3532,6 +3763,8 @@ mod tests {
             tool_calls: Vec::new(),
             model_name: None,
             context_note: Some("<system-reminder>Edit</system-reminder>".into()),
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         });
         t.messages.push(ChatMessage {
@@ -3554,6 +3787,8 @@ mod tests {
             }],
             model_name: Some("Assistant/test".into()),
             context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         });
 
@@ -3607,6 +3842,8 @@ mod tests {
             }],
             model_name: None,
             context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         });
         let msgs = t.to_api_messages(false);
@@ -3652,6 +3889,8 @@ mod tests {
             tool_calls: Vec::new(),
             model_name: None,
             context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         });
         // Simulated mid-stream `api_status_error`: unsigned thinking + partial text
@@ -3676,6 +3915,8 @@ mod tests {
             }],
             model_name: Some("Assistant/test".into()),
             context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         });
 
@@ -3714,6 +3955,8 @@ mod tests {
             }],
             model_name: None,
             context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         });
         cleanup_failed_assistant_turn(&mut t, 2);
@@ -3733,6 +3976,8 @@ mod tests {
             tool_calls: Vec::new(),
             model_name: None,
             context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         });
         t.messages.push(ChatMessage {
@@ -3771,6 +4016,8 @@ mod tests {
             }],
             model_name: None,
             context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         });
         // Two consecutive assistant messages without a user turn in between must merge.
@@ -3784,6 +4031,8 @@ mod tests {
             tool_calls: Vec::new(),
             model_name: None,
             context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         });
         t.messages.push(ChatMessage {
@@ -3796,6 +4045,8 @@ mod tests {
             tool_calls: Vec::new(),
             model_name: None,
             context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
             thinking_expanded: false,
         });
 
@@ -3831,6 +4082,30 @@ mod tests {
     }
 
     #[test]
+    fn retryable_turn_send_error_classification() {
+        assert!(is_retryable_turn_send_error(
+            "Roblox Assistant request rejected by edge proxy (HTTP 400: 400 Bad request). Try retrying."
+        ));
+        assert!(is_retryable_turn_send_error(
+            "Roblox Assistant request failed (HTTP 400): <html><body><h1>400 Bad request</h1>\nYour browser sent an invalid request.\n</body></html>"
+        ));
+        assert!(is_retryable_turn_send_error(
+            "Roblox Assistant request failed (HTTP 502): 502 Bad Gateway"
+        ));
+        assert!(is_retryable_turn_send_error("io error: connection reset by peer"));
+        assert!(!is_retryable_turn_send_error(
+            r#"Roblox Assistant request failed (HTTP 400): {"error":"invalid_request"}"#
+        ));
+        assert!(!is_retryable_turn_send_error(
+            "Assistant authentication failed (HTTP 401): please sign in again."
+        ));
+        assert!(!is_retryable_turn_send_error("Roblox Assistant quota exceeded."));
+        assert!(!is_retryable_turn_send_error(
+            r#"Roblox Assistant request failed (HTTP 422): {"detail":[]}"#
+        ));
+    }
+
+    #[test]
     fn summarize_tool_content_avoids_duplicate_screenshot_placeholder() {
         let with_note = vec![
             json!({ "type": "image", "mimeType": "image/jpeg", "data": "abc" }),
@@ -3846,5 +4121,43 @@ mod tests {
             summarize_tool_content(&image_only),
             "Captured viewport screenshot."
         );
+    }
+
+    #[test]
+    fn composer_attachments_decode_photos_and_text_files_and_emit_image_blocks() {
+        // Text script file attachment
+        let txt = build_composer_attachment("Example.luau", b"print('hello')").expect("text file");
+        assert!(!txt.is_image);
+        assert_eq!(txt.text_content.as_deref(), Some("print('hello')"));
+
+        // Minimal 2x2 PNG photo attachment
+        let mut png_bytes = Vec::new();
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 0]));
+        img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let photo = build_composer_attachment("ref.png", &png_bytes).expect("photo");
+        assert!(photo.is_image);
+        assert_eq!(photo.mime_type, "image/jpeg");
+        assert!(!photo.data_b64.is_empty());
+
+        let mut t = Thread::new(AssistantMode::Agent);
+        t.messages.push(ChatMessage {
+            id: "u1".into(),
+            role: "user".into(),
+            text: "Look at this".into(),
+            thinking: String::new(),
+            thinking_signature: None,
+            thinking_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            model_name: None,
+            context_note: None,
+            attachment_labels: vec!["ref.png".into()],
+            attachments: vec![photo],
+            thinking_expanded: false,
+        });
+        let api = t.to_api_messages(false);
+        assert_eq!(api.len(), 1);
+        assert!(api[0].content.iter().any(|b| matches!(b, ContentBlock::Image { .. })));
+        assert!(api[0].content.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "Look at this")));
     }
 }

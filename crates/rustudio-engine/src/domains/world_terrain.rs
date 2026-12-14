@@ -324,7 +324,7 @@ fn region_transform_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) ->
 fn slot_to_mat(lua: &Lua, this: Ref, slot: i64) -> mlua::Result<u8> {
     let doc_id = world(lua)?.d().id;
     let custom = SLOTS.with(|s| s.borrow().get(&(doc_id, this)).and_then(|m| m.get(&slot)).map(|x| x.0));
-    Ok(custom.unwrap_or_else(|| if (0..23).contains(&slot) { slot as u8 } else { terrain::material_index("Grass").unwrap_or(2) }))
+    Ok(custom.unwrap_or_else(|| if (0..terrain::MATERIAL_SLOTS as i64).contains(&slot) { slot as u8 } else { terrain::material_index("Grass").unwrap_or(2) }))
 }
 
 fn mat_from_arg(v: &Value) -> mlua::Result<u8> {

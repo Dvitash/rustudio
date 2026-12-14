@@ -290,3 +290,33 @@ test("rbx_ws passes realtime upgrade through when PASSTHROUGH_AUTH_HOST matches"
   );
   assert.equal(forwarded, true);
 });
+
+test("buffers JSON POST bodies into ArrayBuffer before forwarding upstream", async () => {
+  let seenBody = null;
+  const mockFetch = async (_url, init) => {
+    seenBody = init.body;
+    return new Response("{}", {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const payload = JSON.stringify({ threadId: "t1", messages: [{ role: "user", content: [] }] });
+  const req = new Request(
+    "https://web.rustudio.org/__rbx/apis.roblox.com/studio-assistant/v1/conversation",
+    {
+      method: "POST",
+      headers: {
+        Origin: "https://web.rustudio.org",
+        "Content-Type": "application/json",
+        "x-rbx-cookie": "tok",
+        "x-csrf-token": "csrf1",
+      },
+      body: payload,
+    }
+  );
+  const res = await handleRequest(req, ENV, mockFetch);
+  assert.equal(res.status, 200);
+  assert.equal(seenBody instanceof ArrayBuffer, true);
+  assert.equal(new TextDecoder().decode(seenBody), payload);
+});

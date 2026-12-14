@@ -870,13 +870,29 @@ fn send_conversation_to(
     };
     let url = format!("{STUDIO_ASSISTANT_BASE}/{endpoint}");
     let body = serde_json::to_vec(req)?;
-    let (status, text) = session.post_csrf_with_timeout(
+    let (mut status, mut text) = session.post_csrf_with_timeout(
         &url,
         "application/json",
         &body,
         &[("User-Agent", STUDIO_USER_AGENT)],
         Some(Duration::from_secs(30)),
     )?;
+    if is_transient_conversation_error(status, &text) {
+        // Retry once on a brand-new connection pool to recover from stale/desynced
+        // keep-alive sockets or transient Roblox HAProxy/edge 400/5xx blips.
+        std::thread::sleep(Duration::from_millis(350));
+        let fresh = session.downloader().with_timeout(Duration::from_secs(30));
+        if let Ok((s2, t2)) = fresh.post_csrf_with_timeout(
+            &url,
+            "application/json",
+            &body,
+            &[("User-Agent", STUDIO_USER_AGENT), ("Connection", "close")],
+            Some(Duration::from_secs(30)),
+        ) {
+            status = s2;
+            text = t2;
+        }
+    }
     check_conversation_status(status, &text)
 }
 
@@ -982,7 +998,7 @@ async fn send_conversation_async_to(
     };
     let url = format!("{STUDIO_ASSISTANT_BASE}/{endpoint}");
     let body = serde_json::to_vec(req)?;
-    let (status, text) = session
+    let (mut status, mut text) = session
         .post_csrf_async(
             &url,
             "application/json",
@@ -990,6 +1006,21 @@ async fn send_conversation_async_to(
             &[("User-Agent", STUDIO_USER_AGENT)],
         )
         .await?;
+    if is_transient_conversation_error(status, &text) {
+        crate::web::web_http::sleep_ms(350).await;
+        if let Ok((s2, t2)) = session
+            .post_csrf_async(
+                &url,
+                "application/json",
+                &body,
+                &[("User-Agent", STUDIO_USER_AGENT)],
+            )
+            .await
+        {
+            status = s2;
+            text = t2;
+        }
+    }
     check_conversation_status(status, &text)
 }
 
@@ -1019,6 +1050,71 @@ fn parse_system_prompt_response(status: u16, text: String) -> Result<String> {
     Ok(text)
 }
 
+/// Returns true when an HTTP response body looks like an HTML error page from an
+/// edge/reverse proxy (e.g. Roblox's HAProxy `<html><body><h1>400 Bad request</h1>...`)
+/// rather than a JSON error from `studio-assistant`.
+fn is_html_error_body(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.len() < 5 {
+        return false;
+    }
+    let prefix: String = trimmed
+        .chars()
+        .take(32)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    prefix.starts_with("<!doctype html")
+        || prefix.starts_with("<html")
+        || prefix.starts_with("<body")
+        || prefix.starts_with("<head")
+}
+
+/// Extracts a concise plain-text summary from an HTML error page (preferring
+/// `<h1>` / `<title>` when present, otherwise stripping tags).
+fn summarize_html_error(html: &str) -> String {
+    for tag in ["h1", "title"] {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        let lower = html.to_ascii_lowercase();
+        if let Some(start) = lower.find(&open) {
+            if let Some(gt) = lower[start..].find('>') {
+                let content_start = start + gt + 1;
+                if let Some(end_rel) = lower[content_start..].find(&close) {
+                    let raw = &html[content_start..content_start + end_rel];
+                    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !collapsed.is_empty() {
+                        return truncate_err(&collapsed);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = String::with_capacity(html.len().min(256));
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let collapsed: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_err(&collapsed)
+}
+
+/// Returns true when a `POST /v1/conversation` failure is likely a transient
+/// edge/proxy error (Roblox HAProxy HTML 400 or 5xx gateway error) that is safe
+/// to retry once on a fresh connection.
+fn is_transient_conversation_error(status: u16, text: &str) -> bool {
+    matches!(status, 500 | 502 | 503 | 504) || (status == 400 && is_html_error_body(text))
+}
+
 fn check_conversation_status(status: u16, text: &str) -> Result<()> {
     match status {
         200 | 202 | 204 => Ok(()),
@@ -1034,6 +1130,29 @@ fn check_conversation_status(status: u16, text: &str) -> Result<()> {
                 ))
             }
         }
+        400 if is_html_error_body(text) => {
+            let summary = summarize_html_error(text);
+            let detail = if summary.is_empty() {
+                "Bad request".to_string()
+            } else {
+                summary
+            };
+            Err(Error::new(format!(
+                "Roblox Assistant request rejected by edge proxy (HTTP 400: {detail}). Try retrying."
+            )))
+        }
+        _ if is_html_error_body(text) => {
+            let summary = summarize_html_error(text);
+            if summary.is_empty() {
+                Err(Error::new(format!(
+                    "Roblox Assistant request failed (HTTP {status})."
+                )))
+            } else {
+                Err(Error::new(format!(
+                    "Roblox Assistant request failed (HTTP {status}): {summary}"
+                )))
+            }
+        }
         _ => Err(Error::new(format!(
             "Roblox Assistant request failed (HTTP {status}): {}",
             truncate_err(text)
@@ -1046,7 +1165,11 @@ fn truncate_err(s: &str) -> String {
     if trimmed.len() <= 240 {
         trimmed.to_string()
     } else {
-        format!("{}…", &trimmed[..240])
+        let mut end = 240;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &trimmed[..end])
     }
 }
 
@@ -1150,6 +1273,37 @@ mod tests {
         );
         assert_eq!(drained.len(), 1);
         assert!(matches!(&drained[0], StreamEvent::Error { code, .. } if code == "api_status_error"));
+    }
+
+    #[test]
+    fn classifies_and_summarizes_haproxy_html_errors_safely() {
+        let haproxy_400 =
+            "<html><body><h1>400 Bad request</h1>\nYour browser sent an invalid request.\n</body></html>\n";
+        assert!(is_html_error_body(haproxy_400));
+        assert!(is_transient_conversation_error(400, haproxy_400));
+        assert!(is_transient_conversation_error(502, "<html><body><h1>502 Bad Gateway</h1></body></html>"));
+        assert!(!is_transient_conversation_error(400, r#"{"error":"invalid_request"}"#));
+        assert!(!is_transient_conversation_error(422, r#"{"detail":[]}"#));
+
+        let err = check_conversation_status(400, haproxy_400).unwrap_err().to_string();
+        assert!(err.contains("edge proxy"), "unexpected error: {err}");
+        assert!(err.contains("400 Bad request"), "unexpected error: {err}");
+        assert!(!err.contains("<html>"), "raw HTML leaked: {err}");
+
+        let err_502 = check_conversation_status(
+            502,
+            "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body>Oops</body></html>",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_502.contains("502 Bad Gateway"), "unexpected error: {err_502}");
+        assert!(!err_502.contains("<html"), "raw HTML leaked: {err_502}");
+
+        // Multi-byte UTF-8 boundary truncation must never panic.
+        let utf8_long = "é".repeat(200);
+        let truncated = truncate_err(&utf8_long);
+        assert!(truncated.ends_with('…'));
+        assert!(truncated.len() <= 243);
     }
 
     #[test]

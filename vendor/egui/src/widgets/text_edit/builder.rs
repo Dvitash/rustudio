@@ -982,6 +982,127 @@ impl TextEdit<'_> {
                         });
                     }
                 }
+
+                // rustudio patch: iOS/Android-style draggable teardrop selection handles
+                // whenever a non-empty text selection is active on a touch screen
+                // (works for both editable inputs and read-only selectable boxes).
+                let touch_handles_enabled =
+                    cfg!(any(target_os = "ios", target_os = "android"))
+                        || ui.input(|i| i.has_touch_screen());
+                if touch_handles_enabled
+                    && interactive
+                    && let Some(mut cr) = state.cursor.char_range()
+                {
+                    let lo_idx = cr.primary.index.min(cr.secondary.index);
+                    let hi_idx = cr.primary.index.max(cr.secondary.index);
+                    if lo_idx < hi_idx {
+                        let to_global = ui
+                            .ctx()
+                            .layer_transform_to_global(ui.layer_id())
+                            .unwrap_or_default();
+                        let offset = galley_pos.to_vec2() - vec2(galley.rect.left(), 0.0);
+                        let vis_clip = to_global * ui.clip_rect().intersect(inner_rect.expand(4.0));
+                        let lo_rect = to_global
+                            * cursor_rect(&galley, &CCursor::new(lo_idx), row_height)
+                                .translate(offset);
+                        let hi_rect = to_global
+                            * cursor_rect(&galley, &CCursor::new(hi_idx), row_height)
+                                .translate(offset);
+                        let handle_col = Color32::from_rgb(10, 132, 255); // iOS tint blue
+                        let hit_r = 16.0_f32;
+                        let knob_r = 5.5_f32;
+                        let handles_key = crate::Id::new("rustudio_touch_sel_handles");
+                        let cur_frame = ui.ctx().cumulative_frame_nr();
+                        let handles_frame_key = crate::Id::new("rustudio_touch_sel_handles_frame");
+
+                        let mut paint_handle = |is_start: bool, caret: Rect| {
+                            if !vis_clip.intersects(caret.expand(2.0)) {
+                                return;
+                            }
+                            let knob_center = if is_start {
+                                crate::Pos2::new(caret.center().x, caret.min.y - knob_r + 0.5)
+                            } else {
+                                crate::Pos2::new(caret.center().x, caret.max.y + knob_r - 0.5)
+                            };
+                            let hit_rect = Rect::from_center_size(
+                                knob_center,
+                                Vec2::splat(hit_r * 2.0),
+                            );
+                            ui.ctx().data_mut(|d| {
+                                let prev_f = d.get_temp::<u64>(handles_frame_key).unwrap_or(0);
+                                let mut list = if prev_f == cur_frame {
+                                    d.get_temp::<Vec<Rect>>(handles_key).unwrap_or_default()
+                                } else {
+                                    d.insert_temp(handles_frame_key, cur_frame);
+                                    Vec::new()
+                                };
+                                list.push(hit_rect);
+                                d.insert_temp(handles_key, list);
+                            });
+                            let h_id = id.with(if is_start {
+                                "rustudio_sel_handle_start"
+                            } else {
+                                "rustudio_sel_handle_end"
+                            });
+                            crate::Area::new(h_id)
+                                .order(crate::Order::Foreground)
+                                .fixed_pos(hit_rect.min)
+                                .constrain(false)
+                                .show(ui.ctx(), |ui| {
+                                    let (_, h_resp) = ui.allocate_exact_size(
+                                        hit_rect.size(),
+                                        Sense::click_and_drag(),
+                                    );
+                                    let p = ui.painter();
+                                    let active = h_resp.dragged() || h_resp.is_pointer_button_down_on();
+                                    let r_draw = if active { knob_r + 1.5 } else { knob_r };
+                                    p.line_segment(
+                                        [
+                                            crate::Pos2::new(caret.center().x, caret.min.y),
+                                            crate::Pos2::new(caret.center().x, caret.max.y),
+                                        ],
+                                        crate::Stroke::new(2.0, handle_col),
+                                    );
+                                    p.circle_filled(knob_center, r_draw + 1.0, Color32::WHITE);
+                                    p.circle_filled(knob_center, r_draw, handle_col);
+                                    if active {
+                                        ui.memory_mut(|m| m.request_focus(id));
+                                        ui.output_mut(|o| o.ime = None);
+                                    }
+                                    if h_resp.dragged()
+                                        && let Some(ptr) = h_resp.interact_pointer_pos()
+                                    {
+                                        let local_ptr = to_global.inverse() * ptr;
+                                        let sample = crate::Pos2::new(
+                                            local_ptr.x,
+                                            local_ptr.y + if is_start { knob_r + row_height * 0.45 } else { -(knob_r + row_height * 0.45) },
+                                        );
+                                        let next_c = galley.cursor_from_pos(
+                                            sample - galley_pos + vec2(galley.rect.left(), 0.0),
+                                        );
+                                        let (new_lo, new_hi) = if is_start {
+                                            (next_c.index, hi_idx)
+                                        } else {
+                                            (lo_idx, next_c.index)
+                                        };
+                                        if new_lo != new_hi {
+                                            cr = if is_start {
+                                                CCursorRange::two(CCursor::new(new_lo), CCursor::new(new_hi))
+                                            } else {
+                                                CCursorRange::two(CCursor::new(new_hi), CCursor::new(new_lo))
+                                            };
+                                            state.cursor.set_char_range(Some(cr));
+                                            state.cursor_purpose = TextEditCursorPurpose::Selection;
+                                            ui.ctx().request_repaint();
+                                        }
+                                    }
+                                });
+                        };
+
+                        paint_handle(true, lo_rect);
+                        paint_handle(false, hi_rect);
+                    }
+                }
             }
         }
 
