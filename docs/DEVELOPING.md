@@ -105,6 +105,16 @@ On Wayland the window paces its frames to that presentation clock: one
 frame starts each refresh, timed to be ready mid-refresh, while the frame
 before it may still be on its way to the screen (src/present_pacing.rs;
 without the protocol, winit's frame-callback pacing).
+`WGPU_ADAPTER_NAME=NAME` (wgpu's own variable) runs rustudio, windowed or
+`--headless`, on the GPU whose name contains NAME in any case, e.g. `7700S`
+or `780M` on a hybrid laptop; `vulkaninfo --summary` lists the names.
+Without it rustudio takes a discrete GPU before an integrated one, as
+Studio does: it exports `NvOptimusEnablement` and
+`AmdPowerXpressRequestHighPerformance` so a hybrid laptop's driver gives it
+the high-performance GPU. A software rasterizer (llvmpipe, WARP) is taken
+only when no real GPU can draw, even if named; `WGPU_FORCE_FALLBACK_ADAPTER=1`
+picks it (crates/rustudio-render/src/gpu_caps.rs). The diagnostic log's
+`GPU:` line names the GPU in use.
 
 The `--bench` report (round 20) has, besides avg / 1%-low fps and the
 section timers per frame (`play_tick`, `p6b_lua`, `gui_walk`, `gui_mesh`,
