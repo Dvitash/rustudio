@@ -2240,7 +2240,14 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "FindClosestVertex" => {
             let p = v3(&a1).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            let best = m.verts.iter().map(|(id, v)| (id, v.p.distance_squared(p))).min_by(|a, b| a.1.total_cmp(&b.1));
+            // (a tie goes to the lowest slot, a reused slot's new vertex
+            // included: REE editable_mesh_queries "closest-order ... 1:2",
+            // "sorted-generations ... 9:1")
+            let best = m
+                .verts
+                .iter()
+                .map(|(id, v)| (id, v.p.distance_squared(p)))
+                .min_by(|a, b| a.1.total_cmp(&b.1).then((a.0 & 0xffff_ffff).cmp(&(b.0 & 0xffff_ffff))));
             one(Value::Number(best.map(|b| b.0).unwrap_or(0) as f64))
         }
         "FindVerticesWithinSphere" => {
