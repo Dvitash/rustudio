@@ -792,6 +792,15 @@ pub fn current(lua: &Lua) -> u8 {
     unsafe { ident_of(lua.exec_raw_lua(|raw| raw.state())) }
 }
 
+/// Whether the running thread is a Studio plugin's (a local plugin's
+/// identity, or a built-in plugin's): rules a game script meets on the
+/// wrong side of a play test (RenderStepped on a server, OnServerInvoke on
+/// a client, TextService on a play server) leave plugin code alone, which
+/// Studio loads into every play-test DataModel.
+pub fn plugin_caller(lua: &Lua) -> bool {
+    matches!(current(lua), PLUGIN_IDENT | BUILTIN_PLUGIN)
+}
+
 pub fn set_current(lua: &Lua, id: u8) {
     unsafe { set_ident(state_of(&lua.current_thread()), id) }
 }

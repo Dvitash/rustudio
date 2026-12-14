@@ -13891,7 +13891,8 @@ impl Runtime {
                             && w.mode != RunMode::Edit
                             && w.d().class_of(inst.0).is_some_and(|c| c == "RunService")
                     });
-                    if is_server_rs {
+                    // (a plugin in the play server's DataModel may: `security::plugin_caller`)
+                    if is_server_rs && !security::plugin_caller(lua) {
                         return Err(rt_err("RenderStepped event can only be used from local scripts"));
                     }
                 }
@@ -14031,7 +14032,7 @@ impl Runtime {
                             && w.mode != RunMode::Edit
                             && w.d().class_of(inst.0).is_some_and(|c| c == "RunService")
                     });
-                    if is_server_rs {
+                    if is_server_rs && !security::plugin_caller(lua) {
                         return Err(rt_err("RenderStepped event can only be used from local scripts"));
                     }
                 }
