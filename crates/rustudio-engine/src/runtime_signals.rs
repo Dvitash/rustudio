@@ -616,7 +616,9 @@ pub(crate) unsafe fn fire_bindable_direct(
             if arc.is_empty() {
                 return Some(None);
             }
-            if arc.iter().any(|c| c.id <= seq && (c.once || c.parallel)) {
+            // (a stopped script's connection goes as the event delivers: the
+            // general path purges it, runtime.rs Signals::dead)
+            if arc.iter().any(|c| c.id <= seq && (c.once || c.parallel)) || !s.dead.is_empty() {
                 return None;
             }
             let gen_arc = s.disconnect_gen.clone();
@@ -652,6 +654,7 @@ pub(crate) unsafe fn fire_bindable_direct(
                     s.conns
                         .get(&key)
                         .is_some_and(|v| v.binary_search_by_key(&c.id, |x| x.id).is_ok())
+                        && !s.dead.contains(&c.id)
                 })
                 .unwrap_or(false);
                 if !live {
