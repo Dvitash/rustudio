@@ -200,6 +200,15 @@ egui-wgpu = { path = "vendor/egui-wgpu" }
 # wraps at floor(box device px) (gui_walk.rs wrap_width), which at device
 # scale 1.5 is a third of a point, so no width rustudio passes survives the
 # rounding (RUR layout-autotext-linefit, a Roblox 0.747 client at 1.5x).
+# TextFormat::studio_advance (text_layout_types.rs StudioAdvance /
+# StudioGlyph, text_layout.rs ShapingContext::studio_px, font.rs
+# nominal_advance; marked rustudio, and its field in egui widget_text.rs):
+# a hook through which the application works out each glyph advance of a
+# Studio text job, given the glyph's hmtx and shaped advances, the face's
+# scale and its units per em, plus one i64 of state the job threads through
+# every section. rustudio puts Roblox's advance arithmetic there
+# (gui_walk.rs text_advance); without the hook a job keeps epaint's own
+# advances, and egui's UI text never sets it.
 epaint = { path = "vendor/epaint" }
 # egui_dock 0.21.1 + a pop-out button next to each tab's close × (TabViewer::
 # show_pop_out_button / on_pop_out, marked rustudio): src/panels.rs.

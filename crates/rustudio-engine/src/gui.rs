@@ -5817,6 +5817,7 @@ fn build_measure_job(
             let shaped = apply_font_ligatures(fam, &run.text);
             let mut f = egui::TextFormat::simple(egui::FontId::new(rs * *em, fam.clone()), Color32::WHITE);
             f.studio_text_size = Some(rs);
+            f.studio_advance = Some(walk::text_advance());
             f.line_height = Some(rs * line_height);
             job.append(shaped.as_ref(), 0.0, f);
         }
@@ -5825,6 +5826,7 @@ fn build_measure_job(
         let shaped = apply_font_ligatures(&fam, text);
         let mut f = egui::TextFormat::simple(egui::FontId::new(ts * em, fam), Color32::WHITE);
         f.studio_text_size = Some(ts);
+        f.studio_advance = Some(walk::text_advance());
         f.line_height = Some(ts * line_height);
         job.append(shaped.as_ref(), 0.0, f);
     }

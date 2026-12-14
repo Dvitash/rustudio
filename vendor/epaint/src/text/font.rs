@@ -586,6 +586,9 @@ pub struct FontFace {
     /// Variable fonts can vary advance widths per axis (HVAR table), so this
     /// must be re-keyed per resolved [`skrifa::instance::Location`].
     advance_width_cache: ahash::HashMap<(char, LocationHash), OrderedFloat<f32>>,
+    /// rustudio: `(glyph id, LocationHash) → hmtx advance in font units`
+    /// (`FontFace::nominal_advance`).
+    nominal_advance_cache: ahash::HashMap<(u32, LocationHash), i32>,
     glyph_alloc_cache: ahash::HashMap<GlyphCacheKey, GlyphAllocation>,
     /// Atlas generation that `glyph_alloc_cache` entries belong to; cleared on overflow.
     glyph_alloc_atlas_gen: u64,
@@ -683,6 +686,7 @@ impl FontFace {
             shape_plans: Default::default(),
             glyph_id_cache: Default::default(),
             advance_width_cache: Default::default(),
+            nominal_advance_cache: Default::default(),
             glyph_alloc_cache: Default::default(),
             glyph_alloc_atlas_gen: 0,
         })
@@ -911,6 +915,31 @@ impl FontFace {
             -((-u * y_scale + 0x8000) >> 16)
         };
         ((adv_26_6 + 32) >> 6) as f32
+    }
+
+    /// rustudio: a glyph's `hmtx` advance (with HVAR at `metrics`' location)
+    /// in font units, for [`crate::text::StudioGlyph::nominal`].
+    pub(crate) fn nominal_advance(&mut self, glyph_id: skrifa::GlyphId, metrics: &StyledMetrics) -> i32 {
+        let key = (glyph_id.to_u32(), metrics.location_hash);
+        if let Some(&advance) = self.nominal_advance_cache.get(&key) {
+            return advance;
+        }
+        let advance = self
+            .font
+            .borrow_dependent()
+            .skrifa
+            .glyph_metrics(skrifa::instance::Size::unscaled(), &metrics.location)
+            .advance_width(glyph_id)
+            .unwrap_or_default()
+            .round() as i32;
+        self.nominal_advance_cache.insert(key, advance);
+        advance
+    }
+
+    /// rustudio: head.unitsPerEm.
+    #[inline]
+    pub(crate) fn units_per_em(&self) -> i32 {
+        self.units_per_em as i32
     }
 
     pub(crate) fn shaper_data(&self) -> &harfrust::ShaperData {

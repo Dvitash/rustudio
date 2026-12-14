@@ -67,6 +67,53 @@ pub(super) fn text_bound(size: f32) -> f32 {
     if whole > 0.0 { whole } else { 0.0 }
 }
 
+/// How GUI text advances from glyph to glyph (`TextFormat::studio_advance`
+/// on every Studio text job), the way the Anime-Vanguards r-interface
+/// project measured Roblox doing it (RUR native/src/engine/text/layout.rs,
+/// Studio 0.746 and 0.747 clients). Each glyph's exact advance, in 64ths of
+/// a device px, is its hmtx advance as FreeType reads it at the face's scale
+/// (rounded to 16.16, then to 64ths), plus whatever shaping changed it by
+/// (GPOS, `kern`) at HarfBuzz's own scale, floored. So a kerned pair comes
+/// out a 64th tighter than rounding their shaped sum once would make it:
+/// "Yo" in SourceSansPro at 12 px is 10 px, not 11. The exact advances
+/// reach whole device px in one of Roblox's two text modes:
+/// - whole-pixel text (FFlagLegacyTextSubpixelRendering off), the default:
+///   each advance is rounded half up on its own. Every capture there is to
+///   compare with was taken this way: RUR's `whole` datasets (a 0.747 client,
+///   2026-11-26) and REE's text probes (0.747 clients, 2026-12-03 and -10:
+///   text_fit 232 of 238 lines this way, 120 with the pen);
+/// - quarter-pixel text (the flag on, as Studio 0.746 ran): one pen runs
+///   through the whole job, across its runs, rows and paragraphs, and each
+///   glyph advances by where that pen lands rounded half up, less where it
+///   was before: "11111" in Montserrat Bold at 18 px is 31 px, five rounded
+///   6.11 px advances would be 30.
+///
+/// `RUSTUDIO_TEXT_SUBPIXEL` set to `on`, `true` or `1` picks the pen.
+pub(super) fn text_advance() -> egui::epaint::text::StudioAdvance {
+    static PEN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("RUSTUDIO_TEXT_SUBPIXEL").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1"))
+    });
+    egui::epaint::text::StudioAdvance(if *PEN { pen_advance } else { whole_pixel_advance })
+}
+
+/// A glyph's exact advance in 64ths of a device px (`text_advance`).
+fn exact_advance(g: &egui::epaint::text::StudioGlyph) -> i64 {
+    let upem = i64::from(g.units_per_em.max(1));
+    let read = (((i64::from(g.nominal) * g.scale + 32) >> 6) + 512) >> 10;
+    let harfbuzz = (g.scale * upem + 32768) >> 16;
+    read + (i64::from(g.shaped - g.nominal) * harfbuzz).div_euclid(upem)
+}
+
+fn whole_pixel_advance(g: &egui::epaint::text::StudioGlyph, _: &mut i64) -> f32 {
+    ((exact_advance(g) + 32) >> 6) as f32
+}
+
+fn pen_advance(g: &egui::epaint::text::StudioGlyph, pen: &mut i64) -> f32 {
+    let before = (*pen + 32) >> 6;
+    *pen += exact_advance(g);
+    (((*pen + 32) >> 6) - before) as f32
+}
+
 /// The width text may take in a box `width` logical px wide, as Roblox
 /// wraps it: a line of W whole device px fits when W <= floor(box px) for
 /// plain text and TextScaled's size search, W <= ceil(box px) for rich text
@@ -2419,6 +2466,7 @@ impl Walk<'_, '_> {
                 let shaped = apply_font_ligatures(&fam, &run.text);
                 let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * em), fam), Color32::WHITE);
                 f.studio_text_size = Some(rs);
+                f.studio_advance = Some(text_advance());
                 f.line_height = Some(rs * lh);
                 job.append(shaped.as_ref(), 0.0, f);
             }
@@ -2429,6 +2477,7 @@ impl Walk<'_, '_> {
             let shaped = apply_font_ligatures(&family, &text);
             let mut f = TextFormat::simple(FontId::new(safe_font_size(size * k), family), Color32::WHITE);
             f.studio_text_size = Some(size);
+            f.studio_advance = Some(text_advance());
             f.line_height = Some(size * lh);
             job.append(shaped.as_ref(), 0.0, f);
         }
@@ -5057,6 +5106,7 @@ impl Walk<'_, '_> {
                 );
                 let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * *em), fam.clone()), color);
                 f.studio_text_size = Some(rs);
+                f.studio_advance = Some(text_advance());
                 f.line_height = Some(rs * line_height);
                 f.italics = run.italic && !*real_italic;
                 if run.underline {
@@ -5390,6 +5440,7 @@ impl Walk<'_, '_> {
                 };
                 let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * *em), fam.clone()), color);
                 f.studio_text_size = Some(rs);
+                f.studio_advance = Some(text_advance());
                 f.line_height = Some(rs * line_height);
                 f.italics = run.italic && !*real_italic;
                 f.outline = outline;
