@@ -4257,6 +4257,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (level, text, ctx): (String, String, Option<Table>)| {
             use rustudio_core::log::Level;
             let mark = STACK_MARK;
+            // (logged from a MessageOut handler: dropped, runtime_signals deliver)
+            if world(lua)?.message_out_depth > 0 {
+                return Ok(());
+            }
             let (lv, t) = match level.as_str() {
                 "warn" => (Level::Warn, text),
                 "error" => (Level::Error, text),

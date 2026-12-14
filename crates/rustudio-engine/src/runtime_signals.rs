@@ -699,7 +699,24 @@ pub(crate) unsafe fn fire_bindable_direct(
 }
 
 /// Resumes the handlers connected (and waiters waiting) when the event fired.
+/// While LogService.MessageOut's handlers run, what they log is dropped:
+/// it reaches neither MessageOut nor the history (REE logservice "nested
+/// |Hear,nested-after-call,out(MessageWarning:parity-log outer)",
+/// logservice_edit "nested history MessageWarning:parity-log outer").
 fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u64) {
+    if key.1 != rustudio_core::ukey!("MessageOut") {
+        return deliver_to(lua, key, args, seq);
+    }
+    if let Ok(mut w) = world(lua) {
+        w.message_out_depth += 1;
+    }
+    deliver_to(lua, key, args, seq);
+    if let Ok(mut w) = world(lua) {
+        w.message_out_depth -= 1;
+    }
+}
+
+fn deliver_to(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u64) {
     if key.1 == rustudio_core::ukey!("Equipped") {
         if let Ok(mut w) = world(lua) {
             w.tools_equipped.insert(key.0);

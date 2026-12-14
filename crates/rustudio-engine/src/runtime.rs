@@ -448,6 +448,13 @@ side {
     /// (used during the client render step's tween advance so `RenderStepped`/`PreRender`
     /// read stepped values while tween signals wait until after `PreRender`).
     pub hold_events: bool,
+    /// LogService.MessageOut handlers running now (runtime_signals deliver):
+    /// what they log is dropped.
+    pub message_out_depth: u32,
+    /// The script of the thread whose error is being reported (read with
+    /// its frames, `thread_frames*`): ScriptContext.Error's script when the
+    /// error names none (REE logservice "spawned-error error(...;Instance)").
+    pub errored_script: Option<Ref>,
     /// Set on client Play frames where `play.rs` stepped tweens inside the render step.
     pub tweens_stepped_in_render: bool,
     /// Waits and delays also come due by wall time, as Roblox's scheduler
@@ -2257,6 +2264,8 @@ impl World {
             structure_changed: false,
             destroyed: HashSet::new(),
             output: Vec::new(),
+            message_out_depth: 0,
+            errored_script: None,
             velocities: Default::default(),
             velocity_requests: Vec::new(),
             died: Vec::new(),
@@ -13843,6 +13852,12 @@ impl Runtime {
             })?;
         let rs_output = lua.create_function(
             |lua, (kind, msg_raw, src, line): (String, mlua::LuaString, Option<String>, Option<i64>)| {
+                // (logged from a MessageOut handler: dropped, runtime_signals deliver)
+                if matches!(kind.as_str(), "print" | "warn")
+                    && lua.app_data_ref::<World>().is_some_and(|w| w.message_out_depth > 0)
+                {
+                    return Ok(());
+                }
                 let msg = lua_text(&msg_raw);
                 if kind == "syntax_error" {
                     let first = msg.lines().next().unwrap_or(&msg);
