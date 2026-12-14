@@ -1833,6 +1833,7 @@ do
     end
     adorn_hit = function(a, o, d)
         if not a.Visible then return nil end
+        if (a.Transparency or 0) >= 0.999 then return nil end
         local cf, size = adornee_cf(a)
         if not cf then return nil end
         if a:IsA("Handles") then

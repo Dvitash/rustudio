@@ -1645,11 +1645,16 @@ impl Editor {
         if (primary_pressed || self.plugin_ui.handle_press) && sync_handle_hit {
             adorn_hot = true;
             adorn_handles = true;
-        } else if primary_pressed && is_touch && !over_adorn && !self.plugin_ui.handle_press {
-            // Clear stale touch-lift hover state when tapping empty viewport
-            // space so camera orbit is not falsely blocked.
-            adorn_hot = false;
-            adorn_handles = false;
+        } else if primary_pressed && is_touch && !self.plugin_ui.handle_press {
+            // Clear stale touch-lift hover state on a fresh tap so tapping a
+            // non-handle adornment or empty viewport never inherits an earlier
+            // handle press or falsely blocks camera orbit.
+            if !sync_handle_hit {
+                adorn_handles = false;
+            }
+            if !over_adorn {
+                adorn_hot = false;
+            }
         }
         let mut took = gui_took || over_gui || sync_handle_hit || (adorn_hot && pointer.is_some());
         let direct_plugin_control = gui_took
@@ -1804,11 +1809,18 @@ impl Editor {
                 });
                 if self.plugin_ui.view_buttons[i] && !down {
                     self.plugin_ui.view_buttons[i] = false;
-                    self.plugin_ui
-                        .queue
-                        .push(In::Mouse(if i == 0 { "Button1Up" } else { "Button2Up" }, None));
+                    if i == 0 && std::mem::take(&mut self.plugin_ui.handle_press) {
+                        self.plugin_ui.late.push(In::Mouse("Button1Up", None));
+                    } else {
+                        self.plugin_ui
+                            .queue
+                            .push(In::Mouse(if i == 0 { "Button1Up" } else { "Button2Up" }, None));
+                    }
                 }
             }
+        }
+        if !primary_down {
+            self.plugin_ui.handle_press = false;
         }
         took
     }
