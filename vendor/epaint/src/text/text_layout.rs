@@ -272,6 +272,7 @@ pub(crate) fn layout_shaped(
                 job.wrap.max_width,
                 justify_row,
                 keep_trailing,
+                trim_soft_wrap_ws,
             );
         }
     }
@@ -1314,12 +1315,29 @@ fn halign_and_justify_row(
     wrap_width: f32,
     justify: bool,
     keep_trailing_whitespace: bool,
+    studio: bool,
 ) {
     #![expect(clippy::useless_let_if_seq)] // False positive
 
     let row = Arc::make_mut(&mut placed_row.row);
 
     if row.glyphs.is_empty() {
+        return;
+    }
+
+    // rustudio: a Studio text row is as wide as Roblox's line, which the line
+    // breaker worked out (`line_break_studio`): whitespace a paragraph starts
+    // with counts, trailing whitespace as Roblox's rules have it. It is placed
+    // at that width as laid out. (A Roblox 0.747 client, RUR wrap-1x.json:
+    // "   leading spaces here" wrapped at 14 px is 103 px, its spaces counted;
+    // "trailing spaces here   " in a 10 px box is 10.)
+    if studio && !justify {
+        let width = row.size.x;
+        placed_row.pos.x = point_scale.round_to_pixel(match halign {
+            Align::LEFT => 0.0,
+            Align::Center => -width / 2.0,
+            Align::RIGHT => -width,
+        });
         return;
     }
 
