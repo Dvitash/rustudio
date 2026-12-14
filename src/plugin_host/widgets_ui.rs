@@ -1669,7 +1669,8 @@ impl Editor {
         } else if direct_plugin_control && self.mobile_ui.look_touch.is_none() {
             self.plugin_ui.adorn_or_gui_taken = true;
         }
-        if active && pointer.is_some() && !over_gui {
+        let touch_look_orbiting = self.mobile_ui.look_touch_engaged;
+        if active && pointer.is_some() && !over_gui && !touch_look_orbiting {
             let q = &mut self.plugin_ui.queue;
             let (presses, moved) = ctx.input(|i| {
                 let p: Vec<(egui::PointerButton, bool)> = i
@@ -1795,7 +1796,7 @@ impl Editor {
                 gp: false,
             });
         }
-        if !(active && pointer.is_some() && !over_gui) {
+        if !(active && pointer.is_some() && !over_gui && !touch_look_orbiting) {
             // (a release outside still ends a press the mouse had)
             for i in 0..2 {
                 let down = ctx.input(|inp| {

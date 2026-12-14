@@ -729,7 +729,13 @@ impl Editor {
             self.tool = Tool::None;
             self.trigger_promoted_plugin_button(stem);
         } else if self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID) {
-            self.tool = self.tool.toggle(tool);
+            if let Some(id) = self.plugins.active_plugin() {
+                self.plugin_bar.saved_tool = None;
+                self.plugins.trigger(Trigger::Deactivate(id));
+                self.tool = tool;
+            } else {
+                self.tool = self.tool.toggle(tool);
+            }
         }
     }
 

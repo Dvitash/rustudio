@@ -3593,7 +3593,6 @@ impl Editor {
                                 && !self.mobile_ui.suppress_look_until_no_touches
                                 && !on_selected_part
                                 && !self.plugin_ui.adorn_or_gui_taken
-                                && !exclusive_user_plugin
                             {
                                 self.mobile_ui.look_touch = Some((id, pos));
                                 self.mobile_ui.look_touch_origin = Some(pos);
@@ -3805,13 +3804,12 @@ impl Editor {
                     }
                 } else if !self.mobile_ui.joystick_active
                     && !self.mobile_ui.suppress_look_until_no_touches
-                    && !exclusive_user_plugin
+                    && !self.plugin_ui.adorn_or_gui_taken
                     && !over_ui_layer
                     && !box_select_active
                     && !long_press_fired
                     && !long_press_holding_still
                     && resp.dragged_by(PointerButton::Primary)
-                    && !press_taken
                     && self.drag.is_none()
                     && self.part_drag.is_none()
                     && self.marquee.is_none()
@@ -10403,5 +10401,98 @@ pub(crate) mod gizmo_tests {
                 egui::Event::ModifiersChanged(egui::Modifiers::NONE),
             ],
         );
+    }
+
+    #[test]
+    fn mobile_touch_look_works_during_exclusive_user_plugin_and_select_deactivates_it() {
+        struct MobileUiGuard(Option<bool>);
+        impl Drop for MobileUiGuard {
+            fn drop(&mut self) {
+                TEST_MOBILE_UI.with(|c| c.set(self.0));
+            }
+        }
+        let _guard = MobileUiGuard(TEST_MOBILE_UI.with(|c| c.replace(Some(true))));
+
+        let (mut app, _r, rect) = scale_test_editor(Vec3::new(4.0, 4.0, 4.0), Vec3::new(0.0, 4.0, 0.0));
+        let ed = &mut app.ed;
+        ed.harness.no_plugins = false;
+        let mut pdom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+        let proot = pdom.root_ref();
+        pdom.insert(
+            proot,
+            rbx_dom_weak::InstanceBuilder::new("Script")
+                .with_name("Main")
+                .with_property("Source", "plugin:Activate(true)".to_string()),
+        );
+        ed.plugins
+            .load(crate::plugin_host::PluginSource::Tree {
+                name: "user_ExclusiveTestPlugin.rbxmx".into(),
+                asset_id: None,
+                dom: std::sync::Arc::new(pdom),
+            })
+            .expect("load exclusive test plugin");
+        ed.plugins.tick(&mut ed.game.doc, 1.0 / 60.0, true, false);
+        ed.plugin_ui_sync();
+        assert!(ed.plugins.has_exclusive_user_plugin());
+        assert_eq!(ed.tool, Tool::None);
+
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+        let mut run_frame = |ed: &mut Editor, events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    ed.viewport_ui(ui);
+                });
+            });
+            out.textures_delta.clear();
+        };
+
+        run_frame(ed, vec![]);
+        let yaw_before = ed.game.cam.yaw;
+        let dev = egui::TouchDeviceId(1);
+        let tid = egui::TouchId(99);
+        let start = Pos2::new(620.0, 120.0);
+        let end = Pos2::new(720.0, 120.0);
+        run_frame(
+            ed,
+            vec![
+                egui::Event::Touch { device_id: dev, id: tid, phase: egui::TouchPhase::Start, pos: start, force: None },
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        run_frame(
+            ed,
+            vec![
+                egui::Event::Touch { device_id: dev, id: tid, phase: egui::TouchPhase::Move, pos: end, force: None },
+                egui::Event::PointerMoved(end),
+            ],
+        );
+        assert!(
+            ed.mobile_ui.look_touch_engaged && (ed.game.cam.yaw - yaw_before).abs() > 1e-4,
+            "1-finger touch drag on empty viewport space must rotate camera even while an exclusive user plugin (e.g. Moon Animator) is active"
+        );
+        run_frame(
+            ed,
+            vec![
+                egui::Event::Touch { device_id: dev, id: tid, phase: egui::TouchPhase::End, pos: end, force: None },
+                egui::Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+
+        // Selecting a native Studio tool immediately deactivates the exclusive plugin.
+        ed.trigger_dragger_or_native(Tool::Select, "SelectDragger");
+        ed.plugins.tick(&mut ed.game.doc, 1.0 / 60.0, true, false);
+        ed.plugin_ui_sync();
+        assert!(!ed.plugins.has_exclusive_user_plugin());
+        assert_eq!(ed.tool, Tool::Select);
     }
 }
