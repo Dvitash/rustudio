@@ -2891,6 +2891,14 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 }
             }
             let lookup: HashMap<u64, u64> = targets.iter().copied().collect();
+            // (a merged vertex's corners go ahead of the target's own, its
+            // oldest first: each is restamped in turn from its latest, REE
+            // editable_mesh_queries "merge-pair ... {5:2,5:1}",
+            // "merge-later-first ... {5:1,5:2}", "merge-chain ... {5:2,5:3}")
+            let moved: Vec<(u64, u64, Vec<u64>)> = targets
+                .iter()
+                .map(|&(from, to)| (from, to, m.vertex_corners_latest(from).into_iter().map(|(fid, _)| fid).collect()))
+                .collect();
             for s in m.faces.order.clone() {
                 if let Some(f) = m.faces.items[s as usize].as_mut() {
                     for v in f.v.iter_mut() {
@@ -2898,6 +2906,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                             *v = t;
                         }
                     }
+                }
+            }
+            for (from, to, fids) in moved {
+                for fid in fids {
+                    m.corner_stamps.remove(&(fid, from));
+                    m.stamp_corner(fid, to);
                 }
             }
             let mut taken: HashMap<u64, usize> = HashMap::new();
