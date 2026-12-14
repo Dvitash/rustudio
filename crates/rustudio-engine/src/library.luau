@@ -2664,8 +2664,9 @@ function M.Move(self, dir_arg, rel_arg)
         if sq <= 1e-5 then
             dir = Vector3.zero
         else
-            local v = Vector3.new(dx, dy, dz).Unit
-            dir = Vector3.new(if v.X == 0 then 0 else v.X, if v.Y == 0 then 0 else v.Y, if v.Z == 0 then 0 else v.Z)
+            -- (a zero entry keeps its sign: REE loopback/player_move "world
+            -- ok  -0 -0 -1" for -Vector3.zAxis)
+            dir = Vector3.new(dx, dy, dz).Unit
         end
     end
     local old = h.MoveDirection

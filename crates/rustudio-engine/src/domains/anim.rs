@@ -573,6 +573,13 @@ fn with_hums<R>(lua: &Lua, f: impl FnOnce(&mut HumStore) -> R) -> mlua::Result<R
     Ok(f(&mut st))
 }
 
+/// Whether a script's Health write above 0 or a step above 0 saw `hum`
+/// alive: only such a one dies at 0 (REE world/humanoid.rs "Death"). The
+/// session's NPC step reads it.
+pub fn humanoid_lived(lua: &Lua, hum: Ref) -> bool {
+    with_hums(lua, |st| st.kept.get(&hum).is_some_and(|k| k.lived)).unwrap_or(false)
+}
+
 fn hum_in_workspace(d: &rustudio_core::doc::Document, hum: Ref) -> bool {
     let Some(ws) = d.workspace() else { return false };
     let mut cur = d.dom.get_by_ref(hum).map_or(Ref::none(), |i| i.parent());
@@ -963,7 +970,9 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
         // simulation's from its first step: play_npc.rs; stepping it here
         // first made its first state change twice, REE server/humanoid_states
         // "birth, sitting")
-        let npc = side == Side::Server && free_now && health > 0.0 && {
+        // (one born at 0 Health is the NPC simulation's too; a dead one is
+        // stepped here)
+        let npc = side == Side::Server && free_now && (health > 0.0 || cur_state != "Dead") && {
             let w = world(lua)?;
             let d = w.d();
             root.is_some_and(|r| d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart"))
@@ -1009,6 +1018,12 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             continue;
         }
         let cur_state = kept_state.unwrap_or(cur_state);
+        // A server sets a dead one's Health back to 0 at every step (REE
+        // world/humanoid.rs "Death"; server/humanoid_death "dead, healed
+        // ... Changed Health 0").
+        if side == Side::Server && cur_state == "Dead" && health != 0.0 {
+            newindex(lua, h, "Humanoid", "Health", &Value::Number(0.0))?;
+        }
         let moves = owned && root.is_some();
         let mut next: Option<&'static str> = None;
         if let Some(req) = asked {
@@ -1096,12 +1111,7 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
                         if model.is_some() {
                             let joints: Vec<Ref> = {
                                 let w = world(lua)?;
-                                let d = w.d();
-                                d.dom
-                                    .descendants_of(model)
-                                    .filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "JointInstance"))
-                                    .map(|i| i.referent())
-                                    .collect()
+                                death_joint_order(w.d(), model)
                             };
                             for j in joints {
                                 if world(lua)?.d().exists(j) {
@@ -1155,6 +1165,56 @@ fn forget_world_state(lua: &Lua, hum: Ref) -> mlua::Result<()> {
 /// left the Workspace with it start again as they come back
 /// (`forget_world_state`), and a server's NPC simulation takes them up anew
 /// (`World::hums_left`).
+/// The model's JointInstances in the order a death takes them out: part by
+/// part in the model's order, each part's list (GetJoints) as it is then, a
+/// joint leaving both its parts' lists by the last taking its place (REE
+/// humanoid_death "removing RootJoint, removing Right Hip, removing Neck,
+/// ..."). A joint in no part's list (disabled, a part missing) stays, as
+/// Model:BreakJoints leaves it ("case neck off free ... end 100 Dead Neck").
+pub fn death_joint_order(d: &rustudio_core::doc::Document, model: Ref) -> Vec<Ref> {
+    use std::collections::{HashMap, HashSet};
+    let set: HashSet<Ref> = d
+        .dom
+        .descendants_of(model)
+        .filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "JointInstance"))
+        .map(|i| i.referent())
+        .collect();
+    let parts: Vec<Ref> = d
+        .dom
+        .descendants_of(model)
+        .filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "BasePart"))
+        .map(|i| i.referent())
+        .collect();
+    let mut lists: HashMap<Ref, Vec<Ref>> = super::world::part::with_graph(d, |g| {
+        parts.iter().map(|&p| (p, g.joints_of(p).into_iter().filter(|j| set.contains(j)).collect())).collect()
+    });
+    let ends = |j: Ref| {
+        ["Part0", "Part1"].map(|k| match d.prop(j, k) {
+            Some(Variant::Ref(p)) => p,
+            _ => Ref::none(),
+        })
+    };
+    let mut order: Vec<Ref> = Vec::with_capacity(set.len());
+    let mut taken: HashSet<Ref> = HashSet::new();
+    for &part in &parts {
+        let Some(list) = lists.get(&part).cloned() else { continue };
+        for j in list {
+            if !taken.insert(j) {
+                continue;
+            }
+            order.push(j);
+            for p in ends(j) {
+                if let Some(l) = lists.get_mut(&p) {
+                    if let Some(at) = l.iter().position(|&x| x == j) {
+                        l.swap_remove(at);
+                    }
+                }
+            }
+        }
+    }
+    order
+}
+
 pub fn left_workspace(lua: &Lua, old: Ref, new_parent: Ref, moved: &[Ref]) -> mlua::Result<()> {
     let kept: Vec<Ref> = {
         let mut w = world(lua)?;
@@ -1163,6 +1223,21 @@ pub fn left_workspace(lua: &Lua, old: Ref, new_parent: Ref, moved: &[Ref]) -> ml
         }
         let d = w.d();
         let in_ws = |p: Ref| p.is_some() && d.workspace().is_some_and(|ws| p == ws || d.is_ancestor(ws, p));
+        if in_ws(new_parent) && !in_ws(old) {
+            // (coming into the Workspace sets Jump false: REE
+            // world/humanoid.rs; humanoid_jump "moves storage true,
+            // workspace false", "set before")
+            let jumping: Vec<Ref> = moved
+                .iter()
+                .copied()
+                .filter(|&h| d.class_of(h).is_some_and(|c| c == "Humanoid") && matches!(d.prop(h, "Jump"), Some(Variant::Bool(true))))
+                .collect();
+            drop(w);
+            for h in jumping {
+                store_prop(lua, h, "Jump", Variant::Bool(false))?;
+            }
+            return Ok(());
+        }
         if in_ws(new_parent) || !in_ws(old) {
             return Ok(());
         }
@@ -1554,7 +1629,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 (hum_health(w.d(), r), hum_max_health(w.d(), r))
             };
             let clamped = if n.is_nan() { n } else { n.clamp(0.0, max_h) };
-            if clamped > 0.0 {
+            // (a write that changes it to above 0 has seen it alive; one of
+            // the Health it has does not: REE server/humanoid_death "case 100
+            // and 0 before the first step" lives on)
+            if clamped > 0.0 && clamped != old_h {
                 with_hums(lua, |st| {
                     st.kept.entry(r).or_insert_with(|| HumKept { fresh: true, ..Default::default() }).lived = true;
                 })?;

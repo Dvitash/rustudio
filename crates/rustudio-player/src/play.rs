@@ -6247,56 +6247,15 @@ impl Game {
     }
 
     /// The order a death breaks `joints` (the model's, in its tree order):
-    /// part by part in the tree's order, each part's joints in its list,
-    /// JointInstances before WeldConstraints, where a joint that goes takes
-    /// itself out of the other part's list by moving that list's last into
-    /// its place (REE src/world/parts.rs break_model_joints;
-    /// tools/parity/expected/loopback/humanoid_replication.txt "removing
-    /// RootJoint, Right Hip, Neck, Left Hip").
+    /// its JointInstances as Model:BreakJoints takes them, part by part from
+    /// each part's list (`anim::death_joint_order`: one in no part's list
+    /// stays), then its AnimationConstraints in tree order (REE
+    /// src/world/parts.rs break_model_joints; loopback/humanoid_replication
+    /// "removing RootJoint, Right Hip, Neck, Left Hip", server/humanoid_death
+    /// "case neck off free ... end 0 Dead Neck").
     fn death_joint_order(&self, model: Ref, joints: &[Ref]) -> Vec<Ref> {
-        let ends = |j: Ref| {
-            ["Part0", "Part1"].map(|k| match self.doc.prop(j, k) {
-                Some(Variant::Ref(p)) if p.is_some() => p,
-                _ => Ref::none(),
-            })
-        };
-        let mut lists: HashMap<Ref, Vec<Ref>> = HashMap::default();
-        for weld in [false, true] {
-            for &j in joints {
-                if self.doc.class_of(j).is_some_and(|c| c == "WeldConstraint") != weld {
-                    continue;
-                }
-                for p in ends(j).into_iter().filter(|p| p.is_some()) {
-                    let list = lists.entry(p).or_default();
-                    if !list.contains(&j) {
-                        list.push(j);
-                    }
-                }
-            }
-        }
-        let mut order = Vec::with_capacity(joints.len());
-        for part in self.doc.dom.descendants_of(model).map(|i| i.referent()) {
-            let Some(taken) = lists.get(&part).cloned() else { continue };
-            for j in taken {
-                if order.contains(&j) {
-                    continue;
-                }
-                order.push(j);
-                for p in ends(j) {
-                    if let Some(list) = lists.get_mut(&p) {
-                        if let Some(at) = list.iter().position(|&x| x == j) {
-                            list.swap_remove(at);
-                        }
-                    }
-                }
-            }
-        }
-        // (joints joined to no part of the model go last, as they were)
-        for &j in joints {
-            if !order.contains(&j) {
-                order.push(j);
-            }
-        }
+        let mut order = rustudio_engine::runtime::domains::anim::death_joint_order(&self.doc, model);
+        order.extend(joints.iter().copied().filter(|&j| !self.doc.class_of(j).is_some_and(|c| doc::is_a(&c, "JointInstance"))));
         order
     }
 

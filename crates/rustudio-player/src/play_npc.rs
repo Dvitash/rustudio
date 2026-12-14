@@ -207,13 +207,10 @@ impl Game {
             if !doc.class_of(root).is_some_and(|c| doc::is_a(&c, "BasePart")) {
                 return None;
             }
-            let health = match doc.prop(h, "Health") {
-                Some(Variant::Float32(h)) => h,
-                _ => 100.0,
-            };
-            // (Health_XML is how files store it.)
+            // (one at 0 Health from the start is born and lives on: REE
+            // server/humanoid_death "born at 0 free")
             let anchored = matches!(doc.prop(root, "Anchored"), Some(Variant::Bool(true)));
-            if health <= 0.0 || anchored {
+            if anchored {
                 return None;
             }
             // Only disqualify when the root or core torso is anchored (not an
@@ -441,17 +438,17 @@ impl Game {
             }
             s.physics.prune_humanoids(&self.doc);
         }
-        // A dead one healed and not asked another state goes back to no
-        // Health (REE server/humanoid_death "dead, healed": Changed Health 0,
-        // no Died again).
+        // A dead one healed or hurt below 0 and not asked another state goes
+        // back to no Health (REE server/humanoid_death "dead, healed":
+        // Changed Health 0, no Died again; "dead, hurt": -10 to 0).
         let healed: Vec<Ref> = self.play.as_ref().map_or_else(Vec::new, |s| {
             s.npcs
                 .dead
                 .iter()
                 .copied()
                 .filter(|&h| match self.doc.prop_key(h, rustudio_core::ukey!("Health")) {
-                    Some(Variant::Float32(v)) => v > 0.0,
-                    Some(Variant::Float64(v)) => v > 0.0,
+                    Some(Variant::Float32(v)) => v != 0.0,
+                    Some(Variant::Float64(v)) => v != 0.0,
                     _ => false,
                 })
                 .collect()
@@ -550,6 +547,13 @@ impl Game {
             } else {
                 (false, false, false)
             };
+            // (or a script's Health write above 0 saw it alive: REE
+            // server/humanoid_death "50 and 0 before the first step")
+            let lived = lived
+                || (health <= 0.0
+                    && self
+                        .with_side(Side::Server, |rt, _, _| rustudio_engine::runtime::domains::anim::humanoid_lived(&rt.lua, humanoid))
+                        .unwrap_or(false));
             if ((lived && health <= 0.0) || lost_neck) && !dead_disabled {
                 // (one asked another state in the frame it dies goes there
                 // first, and dies the frame after: REE server/humanoid_states
