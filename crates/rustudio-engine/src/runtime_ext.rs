@@ -5338,7 +5338,7 @@ fn json_write(
             out.push('}');
         }
         Value::Table(t) => {
-            // Stack-slot depth limit matching Roblox (300 max; credit roblox-engine-emulator):
+            // Stack-slot depth limit matching Roblox (300 max; credit r-engine (Anime-Vanguards)):
             // checked before cycle detection so deep rings hit the stack limit first.
             if path.len() >= 300 {
                 return Err(rt_err("Max lua stack size reached"));
