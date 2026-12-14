@@ -1269,8 +1269,13 @@ fn arg(args: &MultiValue, i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Nil)
 }
 
+/// An id argument as a number: a numeric string casts as an int64 does
+/// (REE editable_mesh_vertex_batch "vertex-face-single-string ok 2:1").
 fn idv(v: &Value) -> f64 {
-    num(v).unwrap_or(-1.0)
+    match v {
+        Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(-1.0),
+        _ => num(v).unwrap_or(-1.0),
+    }
 }
 
 fn ud<T: Clone + 'static>(v: &Value) -> Option<T> {
@@ -1642,6 +1647,9 @@ impl Mesh {
 
     fn corner(&self, v: f64, f: f64) -> mlua::Result<(u64, usize)> {
         let fid = self.check(f, K_FACE)?;
+        // (a fractional vertex id rounds half up: REE editable_mesh_vertex_batch
+        // "single-round ok 2:3 2:2 2:3" for V2 + 0.5, V2 + 0.25, V3 - 0.5)
+        let v = (v + 0.5).floor();
         let v_id = if parse(v).is_some_and(|(k, _, _)| k == K_VERTEX) { Some(v as u64) } else { None };
         let face = self.faces.get(fid).expect("checked");
         let k = v_id
