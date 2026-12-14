@@ -13502,6 +13502,66 @@ mod tests {
         check(RunMode::Run, "800 600 false false Typesetting is not enabled in this DataModel false");
     }
 
+    /// Runs `src` in a play-test World on `side` as a game script and as a
+    /// plugin, returning what each saw (`ok` or the error's message).
+    fn as_game_and_plugin(side: Side, src: &str) -> [String; 2] {
+        crate::gui::prime_text_measure();
+        [crate::runtime::security::GAME, crate::runtime::security::PLUGIN_IDENT].map(|id| {
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(Document::new_place(), RunMode::Play);
+            w.side = side;
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            crate::runtime::security::with_main_identity(&rt.lua, id, || {
+                let r: String = rt.lua.load(src).eval().unwrap();
+                r
+            })
+        })
+    }
+
+    /// A game script meets "RenderStepped event can only be used from local
+    /// scripts" on a play server (REE run_service_sides); a plugin Studio
+    /// loads into that DataModel connects (Moon Animator, RigEdit, Relight).
+    #[test]
+    fn a_plugin_connects_render_stepped_on_a_play_server() {
+        let got = as_game_and_plugin(Side::Server, r#"
+            local ok, e = pcall(function() game:GetService("RunService").RenderStepped:Connect(function() end) end)
+            return ok and "ok" or tostring(e)
+        "#);
+        assert!(got[0].contains("RenderStepped event can only be used from local scripts"), "{got:?}");
+        assert_eq!(got[1], "ok");
+    }
+
+    /// A game script on a client can't implement OnServerInvoke (REE
+    /// remote_wrong_side); a plugin in the client's DataModel can (Building
+    /// Tools' SyncAPI).
+    #[test]
+    fn a_plugin_implements_on_server_invoke_on_a_client() {
+        let got = as_game_and_plugin(Side::Client, r#"
+            local rf = Instance.new("RemoteFunction")
+            local ok, e = pcall(function() rf.OnServerInvoke = function() end end)
+            return ok and "ok" or tostring(e)
+        "#);
+        assert!(got[0].contains("OnServerInvoke can only be implemented on the server"), "{got:?}");
+        assert_eq!(got[1], "ok");
+    }
+
+    /// TextService refuses a play server's game scripts (REE text_bounds,
+    /// server) but measures for a plugin there (Rojo's notifications).
+    #[test]
+    fn a_plugin_measures_text_on_a_play_server() {
+        let got = as_game_and_plugin(Side::Server, r#"
+            local ts = game:GetService("TextService")
+            local p = Instance.new("GetTextBoundsParams")
+            p.Text = "Hello"
+            local ok, b = pcall(ts.GetTextBoundsAsync, ts, p)
+            local size = ts:GetTextSize("Hello", 18, Enum.Font.SourceSans, Vector2.new(1000, 1000))
+            return (if ok then tostring(b.X > 0) else tostring(b)) .. " " .. tostring(size.X > 0)
+        "#);
+        assert_eq!(got[0], "Typesetting is not enabled in this DataModel false");
+        assert_eq!(got[1], "true true");
+    }
+
     /// Box reads and TextBounds of undrawn objects are kept across frames
     /// (`abs_now`, `text_bounds_kept`): read again with nothing changed, or
     /// after a change elsewhere, they are not worked out again; a change on
