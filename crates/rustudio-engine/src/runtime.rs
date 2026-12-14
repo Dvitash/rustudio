@@ -11621,7 +11621,7 @@ function print(...)
 end
 function warn(...)
     local src, line = debug.info(2, "sl")
-    rs_output("warn", fmt(...), src, line)
+    rs_output("warn", fmt(warn_tostring, ...), src, line)
 end
 
 -- One module cache per identity: a command-bar require (identity 1) must
