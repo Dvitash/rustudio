@@ -903,11 +903,9 @@ pub fn decide_lowend(caps: &GpuCaps) -> bool {
 
 /// Rank for picking an adapter: a real GPU before a software one, then the
 /// one WGPU_ADAPTER_NAME names (`wanted`, lowercase), a native API before
-/// OpenGL, discrete before integrated. Studio does the same on a hybrid
-/// laptop: it exports NvOptimusEnablement and
-/// AmdPowerXpressRequestHighPerformance = 1, so the driver runs it on the
-/// high-performance GPU. With WGPU_FORCE_FALLBACK_ADAPTER=1, software
-/// adapters rank first.
+/// OpenGL, discrete before integrated: Studio runs on the high-performance
+/// GPU of a hybrid laptop (observed: it uses the discrete GPU by default).
+/// With WGPU_FORCE_FALLBACK_ADAPTER=1, software adapters rank first.
 pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool, wanted: Option<&str>) -> u32 {
     let cpu = info.device_type == wgpu::DeviceType::Cpu
         || info.name.contains("Microsoft Basic Render Driver")

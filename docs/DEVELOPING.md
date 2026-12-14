@@ -109,11 +109,11 @@ without the protocol, winit's frame-callback pacing).
 `--headless`, on the GPU whose name contains NAME in any case, e.g. `7700S`
 or `780M` on a hybrid laptop; `vulkaninfo --summary` lists the names.
 Without it rustudio takes a discrete GPU before an integrated one, as
-Studio does: it exports `NvOptimusEnablement` and
-`AmdPowerXpressRequestHighPerformance` so a hybrid laptop's driver gives it
-the high-performance GPU. A software rasterizer (llvmpipe, WARP) is taken
-only when no real GPU can draw, even if named; `WGPU_FORCE_FALLBACK_ADAPTER=1`
-picks it (crates/rustudio-render/src/gpu_caps.rs). The diagnostic log's
+Studio runs on the high-performance GPU of a hybrid laptop (observed: it
+uses the discrete GPU by default). A software rasterizer (llvmpipe, WARP)
+is taken only when no real GPU can draw, even if named;
+`WGPU_FORCE_FALLBACK_ADAPTER=1` picks it
+(crates/rustudio-render/src/gpu_caps.rs). The diagnostic log's
 `GPU:` line names the GPU in use.
 
 The `--bench` report (round 20) has, besides avg / 1%-low fps and the
