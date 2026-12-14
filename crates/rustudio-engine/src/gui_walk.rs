@@ -130,7 +130,9 @@ pub(super) fn wrap_width(width: f32, ceil: bool, pixels_per_point: f32) -> f32 {
     }
     let ppp = if pixels_per_point > 0.0 && pixels_per_point.is_finite() { pixels_per_point } else { 1.0 };
     let px = width * ppp;
-    ((if ceil { px.ceil() } else { px.floor() }).max(0.0) + 0.5) / ppp
+    // (whole px within 0.001 of a whole px count as it: a box placed far from
+    // the origin comes back 53.99998 wide, and its 54 px line wrapped)
+    ((if ceil { (px - 1e-3).ceil() } else { (px + 1e-3).floor() }).max(0.0) + 0.5) / ppp
 }
 
 /// Measures TextScaled against a canvas without laying out the same
