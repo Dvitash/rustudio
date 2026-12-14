@@ -4034,10 +4034,12 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         return Err(rt_err("Cannot change Parent of type TextFilterResult"));
     }
     if class == "RemoteFunction" {
-        if key == "OnServerInvoke" && world(lua)?.side == Side::Client && world(lua)?.mode != RunMode::Edit {
+        // (a plugin in the other side's play-test DataModel may: `security::plugin_caller`)
+        let plugin = crate::runtime::security::plugin_caller(lua);
+        if key == "OnServerInvoke" && !plugin && world(lua)?.side == Side::Client && world(lua)?.mode != RunMode::Edit {
             return Err(rt_err("OnServerInvoke can only be implemented on the server"));
         }
-        if key == "OnClientInvoke" && world(lua)?.side == Side::Server && world(lua)?.mode != RunMode::Edit {
+        if key == "OnClientInvoke" && !plugin && world(lua)?.side == Side::Server && world(lua)?.mode != RunMode::Edit {
             return Err(rt_err("OnClientInvoke can only be implemented on the client"));
         }
     }
