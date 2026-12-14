@@ -1234,6 +1234,11 @@ impl Sched {
         });
     }
 
+    /// The next due timer still wanted. A cancelled entry's slot goes to
+    /// `freed_slots_out` still taken: the caller empties its registry entry,
+    /// then frees it (`release_sched_slots`). Freed here, a thread a resumed
+    /// script made took the slot, and the caller's later clear unanchored
+    /// that live thread, which the collector then freed under its timer.
     fn pop_ready(&mut self, freed_slots_out: &mut Vec<i32>) -> Option<(u64, Timer)> {
         while let Some((id, t)) = self.ready.pop_front() {
             if t.legacy {
@@ -1241,7 +1246,6 @@ impl Sched {
             }
             if self.cancelled.remove(&id) {
                 if let Some(slot) = t.thread.slot() {
-                    self.free_slot(slot);
                     freed_slots_out.push(slot);
                 }
                 continue;
@@ -1272,6 +1276,8 @@ impl Sched {
         self.timer_heap.push(TimerHeapKey { at, id });
     }
 
+    /// The deferred threads still wanted; a cancelled one's slot goes to
+    /// `freed_slots_out` still taken, as `pop_ready`'s do.
     fn drain_deferred(&mut self, freed_slots_out: &mut Vec<i32>) -> Vec<(SchedThread, Vec<Value>, DeferPoint)> {
         if self.deferred.is_empty() {
             return Vec::new();
@@ -1280,7 +1286,6 @@ impl Sched {
         while let Some((id, th, args, point)) = self.deferred.pop_front() {
             if self.cancelled.remove(&id) {
                 if let Some(slot) = th.slot() {
-                    self.free_slot(slot);
                     freed_slots_out.push(slot);
                 }
                 continue;
@@ -9010,6 +9015,21 @@ fn clear_sched_slots(lua: &Lua, slots: &[i32]) {
     }
 }
 
+/// Empties scheduler slots' registry entries, then frees the slots, in that
+/// order: a slot freed first can be taken by a new thread before the clear,
+/// which then unanchors that live thread.
+fn release_sched_slots(lua: &Lua, slots: &[i32]) {
+    if slots.is_empty() {
+        return;
+    }
+    clear_sched_slots(lua, slots);
+    if let Ok(mut s) = sched(lua) {
+        for &slot in slots {
+            s.free_slot(slot);
+        }
+    }
+}
+
 fn retain_scheduled_states(lua: &Lua, mut keep: impl FnMut(*mut mlua::ffi::lua_State) -> bool) {
     let (mut timer_map, mut ready, mut deferred) = match lua.app_data_mut::<Sched>() {
         Some(mut s) => {
@@ -16389,7 +16409,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if outermost {
             end_budget(lua);
         }
-        clear_sched_slots(lua, &freed_slots);
+        release_sched_slots(lua, &freed_slots);
     }
 
     /// Frees unparented instances no script can reach any more, as Roblox's
@@ -16782,7 +16802,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 signal_timing::flush_immediate(lua);
             }
             let deferred = sched(lua).map(|mut s| s.drain_deferred(&mut freed_slots)).unwrap_or_default();
-            clear_sched_slots(lua, &freed_slots);
+            release_sched_slots(lua, &freed_slots);
             let events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)> = lua
                 .app_data_mut::<World>()
                 .map(|mut w| std::mem::take(&mut w.events))
@@ -20054,6 +20074,41 @@ mod tests {
         // A destroyed action's state goes.
         rt.lua.load("workspace.Ctx.Throttle:Destroy()").exec().unwrap();
         rt.step(1.0 / 60.0);
+    }
+
+    #[test]
+    fn a_delay_made_after_a_cancelled_due_one_keeps_its_thread() {
+        // B is cancelled while due; D, resumed after B in the same pass,
+        // makes a delay. The new thread must keep its own registry anchor
+        // (it took B's freed slot, then B's late clear emptied it and the
+        // collector freed a thread its timer still resumed: a segfault).
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                _G.out = {}
+                local b
+                task.delay(0, function() task.cancel(b) end)
+                b = task.delay(0, function() table.insert(_G.out, "b") end)
+                task.delay(0, function()
+                    task.delay(0.05, function() table.insert(_G.out, "late") end)
+                end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        for _ in 0..10 {
+            rt.step(1.0 / 60.0);
+        }
+        let out: String = rt.lua.load("return table.concat(_G.out, ',')").eval().unwrap();
+        assert_eq!(out, "late");
     }
 
     #[test]
