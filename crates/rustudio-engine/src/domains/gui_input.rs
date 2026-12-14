@@ -1962,7 +1962,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                             for pair in map.pairs::<mlua::String, Value>() {
                                 let (key, v) = pair?;
                                 if !key.as_bytes().contains(&b'#') {
-                                    if let Some(component) = opt_inst(&v) { components.push(component); }
+                                    // (with its instance: Play's presentation
+                                    // mirror holds no detached instance)
+                                    if let Some(component) = opt_inst(&v) {
+                                        if let Some(inst) = d.dom.get_by_ref(component) {
+                                            components.push((component, inst.clone()));
+                                        }
+                                    }
                                 }
                             }
                             modifiers.push((r, components));

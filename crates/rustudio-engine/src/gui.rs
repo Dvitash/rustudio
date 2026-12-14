@@ -305,6 +305,17 @@ pub struct StyledNode {
     // Detached UI components participate in layout and paint, not in the
     // script-visible hierarchy. Real components are considered first.
     modifiers: Vec<Ref>,
+    /// A detached component's own instance, as its host last synced: Play's
+    /// presentation mirror copies the DataModel's tree only, so the walk
+    /// reads a component it lacks (a StyleSheet's `::UIListLayout`, ...)
+    /// from here (`modifier_class`, `eff_prop`).
+    detached: Option<Arc<rbx_dom_weak::Instance>>,
+}
+
+impl StyledNode {
+    fn is_empty(&self) -> bool {
+        self.values.is_empty() && self.modifiers.is_empty() && self.detached.is_none()
+    }
 }
 
 pub(crate) fn with_style_modifiers<T>(d: &Document, host: Ref, f: impl FnOnce(&[Ref]) -> T) -> T {
@@ -313,6 +324,25 @@ pub(crate) fn with_style_modifiers<T>(d: &Document, host: Ref, f: impl FnOnce(&[
         let node = snap.as_ref().filter(|(id, _, _)| *id == d.id).and_then(|(_, _, map)| map.get(&host));
         f(node.map_or(&[], |n| n.modifiers.as_slice()))
     })
+}
+
+/// The detached style component `r` as its host last synced it, when `d`
+/// has no instance `r` (Play's presentation mirror).
+fn with_detached<T>(d: &Document, r: Ref, f: impl FnOnce(&rbx_dom_weak::Instance) -> T) -> Option<T> {
+    if d.dom.get_by_ref(r).is_some() {
+        return None;
+    }
+    ACTIVE_STYLED.with(|cell| {
+        let snap = cell.borrow();
+        let (id, _, map) = snap.as_ref()?;
+        (*id == d.id).then_some(())?;
+        map.get(&r)?.detached.as_deref().map(f)
+    })
+}
+
+/// The class of `r`, a child or a detached style component of a GUI object.
+pub(crate) fn modifier_class(d: &Document, r: Ref) -> Option<rbx_dom_weak::Ustr> {
+    d.class_of(r).or_else(|| with_detached(d, r, |i| i.class))
 }
 
 static STYLED_REV: [std::sync::atomic::AtomicU64; 3] = [
@@ -436,7 +466,7 @@ pub(crate) fn update_styled_props(
     doc_id: u64,
     sets: &[(Ref, rbx_dom_weak::Ustr, Variant)],
     dels: &[(Ref, Option<rbx_dom_weak::Ustr>)],
-    modifiers: Vec<(Ref, Vec<Ref>)>,
+    modifiers: Vec<(Ref, Vec<(Ref, rbx_dom_weak::Instance)>)>,
 ) {
     use std::sync::atomic::Ordering;
     if sets.is_empty() && dels.is_empty() && modifiers.is_empty() {
@@ -447,16 +477,15 @@ pub(crate) fn update_styled_props(
     let entry = sh.styled_by_doc.entry(doc_id).or_default();
     let map = Arc::make_mut(entry);
     for &(r, key) in dels {
-        match key {
-            Some(k) => {
-                if let Some(m) = map.get_mut(&r) {
+        if let Some(m) = map.get_mut(&r) {
+            // (all its values, or one; its components stay with their host)
+            match key {
+                Some(k) => {
                     m.values.remove(&k);
-                    if m.values.is_empty() && m.modifiers.is_empty() {
-                        map.remove(&r);
-                    }
                 }
+                None => m.values.clear(),
             }
-            None => {
+            if m.is_empty() {
                 map.remove(&r);
             }
         }
@@ -465,10 +494,26 @@ pub(crate) fn update_styled_props(
         map.entry(*r).or_default().values.insert(*k, v.clone());
     }
     for (host, components) in modifiers {
-        if components.is_empty() && map.get(&host).is_none_or(|m| m.values.is_empty()) {
-            map.remove(&host);
+        let refs: Vec<Ref> = components.iter().map(|(c, _)| *c).collect();
+        let old = map.get_mut(&host).map(|m| std::mem::replace(&mut m.modifiers, refs.clone())).unwrap_or_default();
+        // (a component the host no longer has is forgotten)
+        for gone in old.into_iter().filter(|c| !refs.contains(c)) {
+            if let Some(m) = map.get_mut(&gone) {
+                m.detached = None;
+                if m.is_empty() {
+                    map.remove(&gone);
+                }
+            }
+        }
+        for (c, inst) in components {
+            map.entry(c).or_default().detached = Some(Arc::new(inst));
+        }
+        if refs.is_empty() {
+            if map.get(&host).is_some_and(StyledNode::is_empty) {
+                map.remove(&host);
+            }
         } else {
-            map.entry(host).or_default().modifiers = components;
+            map.entry(host).or_default().modifiers = refs;
         }
     }
     let doc_has = !map.is_empty();
@@ -565,37 +610,59 @@ fn own_prop_overrides(inst: &rbx_dom_weak::Instance, name: &str) -> bool {
 /// property is unset or at its class default.
 #[inline]
 pub(crate) fn styled_override(d: &Document, r: Ref, name: &str) -> Option<Variant> {
+    match styled_read(d, r, name) {
+        Styled::Value(v) => Some(v),
+        _ => None,
+    }
+}
+
+/// What `styled_read` found for a property.
+enum Styled {
+    /// The StyleSheet's value.
+    Value(Variant),
+    /// A detached style component the document lacks: its own value.
+    Own(Option<Variant>),
+    /// Nothing styled: the document's own property.
+    Doc,
+}
+
+fn styled_read(d: &Document, r: Ref, name: &str) -> Styled {
     ACTIVE_STYLED.with(|cell| {
         let borrow = cell.borrow();
-        let (doc_id, _, map) = borrow.as_ref()?;
-        if *doc_id != d.id {
-            return None;
+        let Some((doc_id, _, map)) = borrow.as_ref() else { return Styled::Doc };
+        let Some(node) = map.get(&r).filter(|_| *doc_id == d.id) else { return Styled::Doc };
+        let key = rbx_dom_weak::Ustr::from_existing(name);
+        let styled_v = key.and_then(|k| node.values.get(&k)).or_else(|| {
+            styled_content_twin(name)
+                .and_then(rbx_dom_weak::Ustr::from_existing)
+                .and_then(|k| node.values.get(&k))
+        });
+        let (inst, own) = match d.dom.get_by_ref(r) {
+            Some(inst) => (inst, false),
+            None => match node.detached.as_deref() {
+                Some(inst) => (inst, true),
+                None => return Styled::Doc,
+            },
+        };
+        match styled_v {
+            Some(v) if !own_prop_overrides(inst, name) => Styled::Value(v.clone()),
+            _ if own => Styled::Own(key.and_then(|k| inst.properties.get(&k).cloned())),
+            _ => Styled::Doc,
         }
-        let props = &map.get(&r)?.values;
-        let styled_v = rbx_dom_weak::Ustr::from_existing(name)
-            .and_then(|k| props.get(&k))
-            .or_else(|| {
-                styled_content_twin(name)
-                    .and_then(rbx_dom_weak::Ustr::from_existing)
-                    .and_then(|k| props.get(&k))
-            })?;
-        let inst = d.dom.get_by_ref(r)?;
-        if own_prop_overrides(inst, name) {
-            return None;
-        }
-        Some(styled_v.clone())
     })
 }
 
 /// Effective property read for GUI layout & painting: returns the StyleSheet
 /// styled value when active and not overridden by a non-default own property,
-/// otherwise falls back to `d.prop(r, name)`.
+/// otherwise falls back to `d.prop(r, name)` (for a detached style component
+/// the document lacks, its own value as its host last synced).
 #[inline]
 pub(crate) fn eff_prop(d: &Document, r: Ref, name: &str) -> Option<Variant> {
-    if let Some(v) = styled_override(d, r, name) {
-        return Some(v);
+    match styled_read(d, r, name) {
+        Styled::Value(v) => Some(v),
+        Styled::Own(v) => v,
+        Styled::Doc => d.prop(r, name),
     }
-    d.prop(r, name)
 }
 
 /// Whether `(r, name)` has either an explicit DOM property or an active styled value.
@@ -1321,8 +1388,11 @@ fn children(d: &Document, r: Ref) -> Vec<Ref> {
 /// The first enabled child of a class (UI modifiers).
 pub(crate) fn child_of_class(d: &Document, r: Ref, class: &str) -> Option<Ref> {
     let enabled = |&c: &Ref| d.class_of(c).is_some_and(|k| k == class) && boolp(d, c, "Enabled", true);
+    // (a detached style component may be missing from `d`: Play's
+    // presentation mirror, `modifier_class`)
+    let styled = |&c: &Ref| modifier_class(d, c).is_some_and(|k| k == class) && boolp(d, c, "Enabled", true);
     d.dom.get_by_ref(r)?.children().iter().copied().find(enabled)
-        .or_else(|| with_style_modifiers(d, r, |mods| mods.iter().copied().find(enabled)))
+        .or_else(|| with_style_modifiers(d, r, |mods| mods.iter().copied().find(styled)))
 }
 
 fn name_of(d: &Document, r: Ref) -> String {

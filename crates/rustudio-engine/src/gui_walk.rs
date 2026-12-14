@@ -4063,7 +4063,7 @@ impl Walk<'_, '_> {
             kids
         });
         for s in strokes {
-            if d.class_of(s).is_none_or(|k| k != "UIStroke") || !boolp(d, s, "Enabled", true) {
+            if crate::gui::modifier_class(d, s).is_none_or(|k| k != "UIStroke") || !boolp(d, s, "Enabled", true) {
                 continue;
             }
             if text_class && enum_u32(eff_prop(d, s, "ApplyStrokeMode")).unwrap_or(0) == 0 {
