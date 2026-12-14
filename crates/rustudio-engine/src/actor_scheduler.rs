@@ -158,7 +158,7 @@ impl Scheduler {
                 self.run(lua, i, Serial::Message(m));
             } else {
                 // (An Actor whose scripts run in this VM.)
-                let args = m.args.iter().map(|x| x.unpack(lua)).collect::<mlua::Result<Vec<_>>>();
+                let args = m.args.iter().map(|x| super::table_copy::message_arg(lua, x)).collect::<mlua::Result<Vec<_>>>();
                 match args {
                     Ok(args) => {
                         let seq = world(lua).map(|w| w.conn_seq).unwrap_or(0);

@@ -12252,6 +12252,9 @@ pub(crate) mod table_copy {
         Raw(Value),
         Buffer(Rc<[u8]>),
         Table(Rc<Vec<(SentKey, SentVal)>>),
+        /// An Actor message's table: each handler unpacks its own copy
+        /// (REE actor_message_args "the older binding's table is its own").
+        Payload(super::actor_value::Payload),
     }
 
     #[derive(Clone)]
@@ -12451,6 +12454,7 @@ pub(crate) mod table_copy {
                 domains::web_social::user::copy_user(lua, u)
             }
             SentVal::Raw(v) => Ok(v.clone()),
+            SentVal::Payload(p) => p.unpack(lua),
             SentVal::Buffer(bytes) => Ok(Value::Buffer(lua.create_buffer(bytes.as_ref())?)),
             SentVal::Table(entries) => {
                 let t = lua.create_table()?;
@@ -12479,6 +12483,15 @@ pub(crate) mod table_copy {
             }
         }
         Ok(v.clone())
+    }
+
+    /// An Actor message's argument as its handlers get it: a table each
+    /// handler unpacks for itself, anything else unpacked once.
+    pub(crate) fn message_arg(lua: &Lua, p: &super::actor_value::Payload) -> mlua::Result<Value> {
+        if matches!(p, super::actor_value::Payload::Table(_)) {
+            return Ok(Value::UserData(lua.create_userdata(SentArg(Rc::new(SentVal::Payload(p.clone()))))?));
+        }
+        p.unpack(lua)
     }
 
     pub fn materialize_args(lua: &Lua, args: &[Value]) -> Vec<Value> {
