@@ -2763,6 +2763,12 @@ fn is_hidden_service(side: Side, name: &str) -> bool {
         || (side == Side::Client && name == "ClusterPacketCache")
 }
 
+/// A service game scripts never see: a reference to it (an ObjectValue
+/// holding it) reads nil to them (REE script_editor "game GameRef nil").
+pub(crate) fn hidden_from_game(class: &str) -> bool {
+    HIDDEN_SERVICES.binary_search(&class).is_ok()
+}
+
 fn is_starting_service(side: Side, name: &str) -> bool {
     let list = if side == Side::Client { CLIENT_STARTING_SERVICES } else { SERVER_STARTING_SERVICES };
     list.contains(&name)

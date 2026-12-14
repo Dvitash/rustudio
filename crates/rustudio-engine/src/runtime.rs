@@ -3469,7 +3469,16 @@ pub fn variant_to_lua(lua: &Lua, v: &Variant, enum_name: Option<&str>) -> mlua::
         Variant::EnumItem(e) => {
             crate::ltypes::enum_value_of(lua, &e.ty, e.value)?.unwrap_or(Value::Number(e.value as f64))
         }
-        Variant::Ref(r) => inst_value(lua, *r)?,
+        Variant::Ref(r) => {
+            if security::hides_core_services(lua)
+                && lua.try_app_data_ref::<World>().ok().flatten().is_some_and(|w| {
+                    w.d().dom.get_by_ref(*r).is_some_and(|i| domains::services::hidden_from_game(&i.class))
+                })
+            {
+                return Ok(Value::Nil);
+            }
+            inst_value(lua, *r)?
+        }
         Variant::Font(f) => Value::UserData(lua.create_userdata(LFont(f.clone()))?),
         other => crate::ltypes::variant_to_datatype(lua, other)?.unwrap_or(Value::Nil),
     })
