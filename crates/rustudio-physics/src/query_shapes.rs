@@ -3,6 +3,14 @@
 //! bounds query): a rotated brush's or a baked terrain chunk's box covers
 //! far more than the part does. Place A's nav-grid builder relies on it for its
 //! headroom probes.
+//!
+//! Portions derived from r-engine (Anime-Vanguards,
+//! <https://github.com/Anime-Vanguards/r-engine>): the wedge and corner-wedge
+//! hull's construction, ray and sphere-sweep tests (`ConvexHull`) from
+//! `src/world/convex.rs`, and the truss ray test (`ray_truss`) from
+//! `src/world/query.rs`. Copyright 2026 The r-engine authors, licensed
+//! GPL-2.0-or-later and used here under GPL-3.0; adapted to rustudio's
+//! glam/rapier types.
 
 use glam::{Mat3, Quat, Vec3};
 use rapier3d::parry;
