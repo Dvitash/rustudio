@@ -2765,8 +2765,10 @@ fn is_hidden_service(side: Side, name: &str) -> bool {
 
 /// A service game scripts never see: a reference to it (an ObjectValue
 /// holding it) reads nil to them (REE script_editor "game GameRef nil").
+/// CoreGui and CorePackages read as themselves and refuse each access
+/// instead (`runtime::check_instance_access`).
 pub(crate) fn hidden_from_game(class: &str) -> bool {
-    HIDDEN_SERVICES.binary_search(&class).is_ok()
+    HIDDEN_SERVICES.binary_search(&class).is_ok() && !crate::runtime::security::is_hidden_service_class(class)
 }
 
 fn is_starting_service(side: Side, name: &str) -> bool {
