@@ -965,6 +965,11 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
             }
         };
         let check_routes = domains::route_check_on();
+        // (a read that keeps a part's motion in its body takes the full
+        // path: world_part.rs keep_motion)
+        if matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation") && domains::world::part::bodies_kept() {
+            return -1;
+        }
         if key == "ClassName"
             && !class.is_empty()
             && !check_routes
@@ -1984,6 +1989,7 @@ unsafe fn fast_namecall(
                     ("GetPivot", 1) => {
                         let rt = route(inline_class, name, atom);
                         if matches!(rt.disp, Disp::Method("GetPivot", _))
+                            && !domains::world::part::bodies_kept()
                             && rt.method.core
                             && rt.method.domains == 0
                             && !rt.restricted

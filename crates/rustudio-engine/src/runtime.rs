@@ -4382,6 +4382,9 @@ pub(crate) fn signal(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Value> {
 /// gates first (security.rs), for members a rule names, then `index`.
 pub(crate) fn index_entry(lua: &Lua, r: Ref, key: &str, atom: i32) -> mlua::Result<Value> {
     let (class_u, parent) = inst_class(lua, r)?;
+    if matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation") && domains::world::part::bodies_kept() {
+        domains::world::part::keep_motion(&mut *world(lua)?, r);
+    }
     actor_vm::check_read(lua, class_u.as_str(), key)?;
     let rt = routes::route(class_u, key, atom);
     if rt.restricted {
@@ -4914,7 +4917,7 @@ fn joint_pose_property(class: &str, name: &str) -> bool {
     match name {
         "Anchored" => doc::is_a(class, "BasePart"),
         "C0" | "C1" | "Enabled" | "Part0" | "Part1" => domains::world::part::poses_immediately(class),
-        "Attachment0" | "Attachment1" => class == "RigidConstraint",
+        "Attachment0" | "Attachment1" => matches!(class, "RigidConstraint" | "AnimationConstraint"),
         _ => false,
     }
 }
@@ -6386,6 +6389,11 @@ fn set_parent_opts(
     for (part, xf) in snaps {
         store_prop(lua, part, "CFrame", Variant::CFrame(xf.to_cframe()))?;
     }
+    domains::anim::left_workspace(lua, old, new_parent, descendants.as_slice())?;
+    domains::world::part::parts_entered(lua, r, old, new_parent, descendants.as_slice())?;
+    if world(lua)?.mode != RunMode::Edit {
+        domains::world::groups::parts_moved(lua, r, old, new_parent, descendants.as_slice())?;
+    }
     if enters_ws {
         let mut w = world(lua)?;
         let moves = domains::world::part::entering_joint_moves(w.d(), descendants.as_slice(), pose);
@@ -7480,13 +7488,15 @@ fn store_prop_in_world(
         // between teams once Changed for it is queued (as in Roblox).
         let team_link = matches!(name, "TeamColor" | "Neutral") && class.is_some_and(|c| c == "Player" || c == "Team");
         let mark_locked = name == "RobloxLocked" && matches!(v, Variant::Bool(true));
-        // A Motor6D's or Bone's Transform fires no Changed, a script's write
-        // or an animator's (REE tools/parity/expected/animation_writes.txt).
+        // A Motor6D's, Bone's or AnimationConstraint's Transform fires no
+        // Changed, a script's write or an animator's (REE tools/parity/
+        // expected/animation_writes.txt; animation_constraints "transform
+        // at ... changed 0").
         // A member stored under another name reports the scriptable one, or
         // nothing when there is none (CHANGED_AS).
         let reported = changed_as(w.d(), r, name);
         let silent = reported == Some(None)
-            || name == "Transform" && w.d().class_of(r).is_some_and(|c| matches!(c.as_str(), "Motor6D" | "Bone"));
+            || name == "Transform" && w.d().class_of(r).is_some_and(|c| matches!(c.as_str(), "Motor6D" | "Bone" | "AnimationConstraint"));
         let name = reported.flatten().unwrap_or(name);
         // Nobody listening to this instance or to game.ItemChanged
         // (services' on_fire), telemetry off: both fires below would do nothing.
@@ -10993,6 +11003,11 @@ fn call_method_routed(
             if class == "Terrain" {
                 return Err(rt_err("Cannot Clone() Terrain"));
             }
+            // (a part copied keeps its motion first: REE assembly_reads
+            // "clone values 1 0 -4 0 1 0")
+            if domains::world::part::bodies_kept() && doc::is_a(class, "BasePart") {
+                domains::world::part::keep_motion(&mut *world(lua)?, this);
+            }
             // A service a place file keeps refuses by name, any other
             // service a script cannot create answers nil (REE starting_tree
             // "copies refused refused true {Workspace ...}", "copies nil
@@ -11302,6 +11317,22 @@ fn call_method_routed(
         }
         "GetPivot" => {
             let (class, _, _) = inst_meta(lua, this)?;
+            // (a part's, or a model's PrimaryPart's, motion is kept: REE
+            // assembly_reads "model pivot Z ... 1 0 -4")
+            if domains::world::part::bodies_kept() {
+                let mut w = world(lua)?;
+                let part = if doc::is_a(&class, "BasePart") {
+                    Some(this)
+                } else {
+                    match w.d().prop(this, "PrimaryPart") {
+                        Some(Variant::Ref(p)) if p.is_some() => Some(p),
+                        _ => None,
+                    }
+                };
+                if let Some(p) = part {
+                    domains::world::part::keep_motion(&mut w, p);
+                }
+            }
             let w = world(lua)?;
             let xf = if doc::is_a(&class, "BasePart") {
                 part_pivot(w.d(), this).unwrap_or(Xform {
