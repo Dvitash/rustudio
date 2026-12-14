@@ -312,6 +312,14 @@ fn want(id: f64, kind: u64) -> mlua::Error {
     if id == 0.0 {
         return rt_err("Invalid id");
     }
+    // (NaN is no id at all: REE editable_mesh_vertex_batch
+    // "vertex-attributes-nan ... received value that doesn't appear to be an id")
+    if id.is_nan() {
+        return rt_err(format!(
+            "Unexpected EditableMesh id type. Expected {} id, received value that doesn't appear to be an id",
+            kind_name(kind)
+        ));
+    }
     if id < 0.0 || !id.is_finite() {
         return rt_err(format!(
             "Unexpected EditableMesh id type. Expected {} id, received Unknown id",
@@ -342,6 +350,23 @@ fn want(id: f64, kind: u64) -> mlua::Error {
             kind_name(kind)
         )),
     }
+}
+
+/// `want` for RemoveFace / BatchRemove, where a zero (or a word, or a hole
+/// in the list) is no id at all (REE editable_mesh_vertex_batch "remove-zero",
+/// "remove-word", "remove-hole", "single-remove-face-zero ... received value
+/// that doesn't appear to be an id").
+fn want_removable(id: f64, kind: u64) -> mlua::Error {
+    if id == 0.0 {
+        return want(f64::NAN, kind);
+    }
+    // (a face id's slot 0 is a face that is not there: REE
+    // editable_mesh_vertex_batch "remove-index-zero ok string:Invalid faceId")
+    let raw = id as u64;
+    if id >= 1.0 && (raw >> 32) % 8 == kind && raw & 0xffff_ffff == 0 {
+        return rt_err("Invalid faceId");
+    }
+    want(id, kind)
 }
 
 // AssetService preserves FixedSize in Edit but sets a separate Edit bypass.
@@ -1930,7 +1955,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         "RemoveFace" => {
             check_fixed(lua, m)?;
             if !matches!(parse(id1), Some((K_FACE, _, _))) {
-                return Err(want(id1, K_FACE));
+                return Err(want_removable(id1, K_FACE));
             }
             let fid = id1 as u64;
             if m.faces.get(fid).is_none() {
@@ -1954,7 +1979,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 let raw: Value = t.raw_get(i)?;
                 let id = loose_id(&raw);
                 if !matches!(parse(id), Some((K_FACE, _, _))) {
-                    return Err(want(id, K_FACE));
+                    return Err(want_removable(id, K_FACE));
                 }
                 let fid = id as u64;
                 if m.faces.get(fid).is_none() {
