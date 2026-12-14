@@ -2699,6 +2699,23 @@ impl<M: AutoText> Sizer<'_, M> {
                 let tight = self.m.measure_text(d, r, squeezed, scale, clip);
                 ext.y = ext.y.max(tight.y);
             }
+            // An automatic width a UISizeConstraint caps lays unwrapped,
+            // truncated text out again at the cap and takes that text's width
+            // (a Roblox 0.747 client, RUR fixtures/layout-autosize-
+            // constraint2.luau lx_*_trunc, the rule the Anime-Vanguards
+            // r-interface project measured: "333333" with 6 + 6 px of padding
+            // under MaxSize 30 makes a label 25 wide, its TextBounds 13).
+            if auto & 1 != 0 && !boolp(d, r, "TextWrapped", false) && enum_u32(eff_prop(d, r, "TextTruncate")).unwrap_or(0) != 0 {
+                if let Some(c) = child_of_class(d, r, "UISizeConstraint") {
+                    let (min, max) = (vec2(d, c, "MinSize", [0.0, 0.0]), vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]));
+                    let cap = constraint_bound(max[0], scale) - pl - pr;
+                    if min[0] <= max[0] && cap >= 0.0 && ext.x > cap + 1e-3 {
+                        if let Some([w, _]) = crate::gui::text_bounds_now(d, r, [cap, f32::INFINITY], scale) {
+                            ext.x = w;
+                        }
+                    }
+                }
+            }
         }
         let kids: Vec<Ref> = children(d, r)
             .into_iter()
