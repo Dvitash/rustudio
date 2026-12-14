@@ -878,6 +878,16 @@ fn studio_character(
             RigType::R6 => 0.0,
             RigType::R15 => mech::R15_HIP_HEIGHT,
         });
+    // (ours takes the file's Humanoid's place among the model's children:
+    // REE loopback/character_r15 "Humanoid Humanoid" between the legs and
+    // the Head)
+    let after_old: Vec<Ref> = old_h
+        .and_then(|h| {
+            let kids = dom.get_by_ref(m)?.children();
+            let at = kids.iter().position(|&c| c == h)?;
+            Some(kids[at + 1..].to_vec())
+        })
+        .unwrap_or_default();
     if let Some(h) = old_h {
         dom.destroy(h);
     }
@@ -896,6 +906,9 @@ fn studio_character(
             .with_property("HipHeight", hip * s.height)
             .with_property("RigType", Enum::from_u32(rig_type)),
     );
+    for c in after_old {
+        dom.transfer_within(c, m);
+    }
     match rig {
         RigType::R15 => {
             // The V2 head's mesh (and cage) are served only to signed-in
