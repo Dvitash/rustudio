@@ -17444,9 +17444,25 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
     let target = {
         let Some(mut w) = lua.app_data_mut::<World>() else { return };
         if let Some((_, stack)) = &log_err {
+            // (the stack where it was thrown last: a caught one thrown again
+            // reports the error() call's line, REE logservice_methods
+            // "rethrown 4 ... Script '<probe>', Line @183"; with no frames,
+            // where LogService:Error made it)
             let mark = STACK_MARK;
-            for line in stack.lines() {
-                w.output.push((Level::Info, format!("{mark}{line}")));
+            if frames.is_empty() {
+                for line in stack.lines() {
+                    w.output.push((Level::Info, format!("{mark}{line}")));
+                }
+            } else {
+                w.output.push((Level::Info, format!("{mark}Stack Begin")));
+                for (path, line, func) in &frames {
+                    let text = match func {
+                        Some(f) => format!("Script '{path}', Line {line} - function {f}"),
+                        None => format!("Script '{path}', Line {line}"),
+                    };
+                    w.output.push((Level::Info, format!("{mark}{text}")));
+                }
+                w.output.push((Level::Info, format!("{mark}Stack End")));
             }
         } else if w.mode == RunMode::Edit {
             w.output.push((Level::Error, msg.clone()));
