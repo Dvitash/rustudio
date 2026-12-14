@@ -1394,7 +1394,86 @@ pub fn rig_root(doc: &Document, model: Ref) -> Option<Ref> {
     None
 }
 
+/// Whether a `BasePart` outside `model` may be carried rigidly by `model`'s rig:
+/// unanchored, not a seat, not inside another character model, not grounded, and
+/// this character owns the assembly root (otherwise `weld_hold` holds the
+/// character to the external assembly, e.g. welded onto a heavier vehicle).
+fn is_external_attachable(doc: &Document, model: Ref, root: Ref, r: Ref) -> bool {
+    if !doc.class_of(r).is_some_and(|k| doc::is_a(&k, "BasePart")) {
+        return false;
+    }
+    if matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))) {
+        return false;
+    }
+    if doc.class_of(r).is_some_and(|k| doc::is_a(&k, "Seat") || doc::is_a(&k, "VehicleSeat")) {
+        return false;
+    }
+    let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
+    while let Some(p) = cur.filter(|p| p.is_some()) {
+        if p == model {
+            break;
+        }
+        if doc.class_of(p).is_some_and(|k| k == "Model")
+            && doc.dom.get_by_ref(p).is_some_and(|m| {
+                m.children()
+                    .iter()
+                    .any(|&c| doc.class_of(c).is_some_and(|k| k == "Humanoid"))
+            })
+        {
+            return false;
+        }
+        cur = doc.dom.get_by_ref(p).map(|i| i.parent());
+    }
+    crate::runtime::domains::world::part::with_graph(doc, |g| {
+        if g.grounded(doc, r) {
+            return false;
+        }
+        root.is_none() || doc.is_ancestor(model, g.root(doc, root))
+    })
+}
+
+fn push_rigid_edge(
+    doc: &Document,
+    j: Ref,
+    motors: &std::collections::HashSet<Ref>,
+    seen_joints: &mut std::collections::HashSet<Ref>,
+    out: &mut Vec<(Ref, Ref, Option<Xform>)>,
+) {
+    if !seen_joints.insert(j) || motors.contains(&j) {
+        return;
+    }
+    let Some(ji) = doc.dom.get_by_ref(j) else { return };
+    let rigid = ji.class != "AnimationConstraint" && rustudio_core::body::is_rigid_joint(&ji.class);
+    if !rigid || !rustudio_core::body::joint_enabled(doc, j) {
+        return;
+    }
+    if let Some((a, b)) = rustudio_core::body::joint_parts(doc, j) {
+        let held = match ji.class.as_str() {
+            "WeldConstraint" => crate::runtime::weld_offset(doc, j),
+            "RigidConstraint" => {
+                let att = |k: &str| match doc.prop(j, k) {
+                    Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
+                    _ => None,
+                };
+                att("Attachment0")
+                    .zip(att("Attachment1"))
+                    .map(|(a0, a1)| cf_mul(&a0, &cf_inv(&a1)))
+            }
+            _ => joint_frames(doc, j).map(|(_, _, c0, c1)| cf_mul(&c0, &cf_inv(&c1))),
+        };
+        out.push((a, b, held));
+    }
+}
+
 impl Rig {
+    /// Every non-root part posed by this rig (`joints` and `attached`).
+    pub fn posed_parts(&self) -> impl Iterator<Item = Ref> + '_ {
+        self.joints
+            .iter()
+            .map(|j| j.part1)
+            .chain(self.attached.iter().map(|a| a.handle))
+    }
+
     /// Reads the Motor6Ds of a character, ordered from the root outward,
     /// and attaches accessories by matching attachment names.
     pub fn read(doc: &Document, model: Ref) -> Rig {
@@ -1426,6 +1505,11 @@ impl Rig {
                 let p0_placed = placed.contains(&motors[i].0.part0);
                 let p1_placed = placed.contains(&motors[i].0.part1);
                 if p0_placed && !p1_placed {
+                    let target = motors[i].0.part1;
+                    if !doc.is_ancestor(model, target) && !is_external_attachable(doc, model, root, target) {
+                        motors.swap_remove(i);
+                        continue;
+                    }
                     let (j, _) = motors.swap_remove(i);
                     placed.push(j.part1);
                     ordered.push(j);
@@ -1433,6 +1517,11 @@ impl Rig {
                     // Already connected by an earlier joint; drop duplicate/cycle.
                     motors.swap_remove(i);
                 } else if motors[i].1 && p1_placed && !p0_placed {
+                    let target = motors[i].0.part0;
+                    if !doc.is_ancestor(model, target) && !is_external_attachable(doc, model, root, target) {
+                        motors.swap_remove(i);
+                        continue;
+                    }
                     let (mut j, _) = motors.swap_remove(i);
                     std::mem::swap(&mut j.part0, &mut j.part1);
                     std::mem::swap(&mut j.c0, &mut j.c1);
@@ -1462,16 +1551,17 @@ impl Rig {
         self.attach_accessories(doc, model);
     }
 
-    /// Accessories, then every other part in the model a game welded to the
-    /// body (WeldConstraint, Snap, Glue, RigidConstraint …: Roblox moves them
-    /// as one assembly with it), carried from the body part they hang from
-    /// at the offset their welds hold (a WeldConstraint's CFrame0, C0 · C1⁻¹,
-    /// Attachment0 · Attachment1⁻¹; where they are now only for a weld with
-    /// no offset yet). Returns those parts, which the simulation must leave
-    /// alone (round 19: Place C welds its ship to the HumanoidRootPart; it
-    /// fell away and was destroyed). A game's hunters weld their gowns, masks
-    /// and syringes to the limbs: an NPC posed only its Motor6D parts, so
-    /// those stayed where the rig was spawned, below the standing body.
+    /// Accessories, then every other part in the model (or external unanchored
+    /// assembly carried by it) a game welded to the body (WeldConstraint, Snap,
+    /// Glue, RigidConstraint …: Roblox moves them as one assembly with it),
+    /// carried from the body part they hang from at the offset their welds hold
+    /// (a WeldConstraint's CFrame0, C0 · C1⁻¹, Attachment0 · Attachment1⁻¹;
+    /// where they are now only for a weld with no offset yet). Returns those
+    /// parts, which the simulation must leave alone (round 19: Place C welds
+    /// its ship to the HumanoidRootPart; it fell away and was destroyed). A
+    /// game's hunters weld their gowns, masks and syringes to the limbs: an NPC
+    /// posed only its Motor6D parts, so those stayed where the rig was spawned,
+    /// below the standing body.
     pub fn refresh_attached(&mut self, doc: &Document, model: Ref) -> Vec<Ref> {
         self.refresh_accessories(doc, model);
         let mut placed: std::collections::HashSet<Ref> = self
@@ -1485,29 +1575,22 @@ impl Rig {
             self.joints.iter().map(|j| j.motor).collect();
         // (Part0, Part1, Part0⁻¹ · Part1 as the joint holds it, if it says)
         let mut edges: Vec<(Ref, Ref, Option<Xform>)> = Vec::new();
+        let mut seen_joints: std::collections::HashSet<Ref> = std::collections::HashSet::new();
         for i in doc.dom.descendants_of(model) {
-            // (AnimationConstraint is the rig's own; the rest hold parts
-            // rigidly. Parts are read alias-aware: a live Team Create place
-            // keeps a WeldConstraint's as Part0Internal / Part1Internal.)
-            let j = i.referent();
-            let rigid = i.class != "AnimationConstraint" && rustudio_core::body::is_rigid_joint(&i.class);
-            if !rigid || motors.contains(&j) || !rustudio_core::body::joint_enabled(doc, j) {
-                continue;
+            push_rigid_edge(doc, i.referent(), &motors, &mut seen_joints, &mut edges);
+        }
+        // Also collect rigid joints parented outside `model` (e.g. a Weld or
+        // WeldConstraint parented to an external hitbox/prop in Workspace) that
+        // connect to any body part of this rig.
+        let ext_body_joints: Vec<Ref> = crate::runtime::domains::world::part::with_graph(doc, |g| {
+            let mut out = Vec::new();
+            for &p in &placed {
+                out.extend(g.joints_of(p));
             }
-            if let Some((a, b)) = rustudio_core::body::joint_parts(doc, j) {
-                let held = match i.class.as_str() {
-                    "WeldConstraint" => crate::runtime::weld_offset(doc, j),
-                    "RigidConstraint" => {
-                        let att = |k: &str| match doc.prop(j, k) {
-                            Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
-                            _ => None,
-                        };
-                        att("Attachment0").zip(att("Attachment1")).map(|(a0, a1)| cf_mul(&a0, &cf_inv(&a1)))
-                    }
-                    _ => joint_frames(doc, j).map(|(_, _, c0, c1)| cf_mul(&c0, &cf_inv(&c1))),
-                };
-                edges.push((a, b, held));
-            }
+            out
+        });
+        for j in ext_body_joints {
+            push_rigid_edge(doc, j, &motors, &mut seen_joints, &mut edges);
         }
         // An equipped Tool's parts follow its grip (play_game::tool_pose).
         let in_tool = |r: Ref| {
@@ -1527,22 +1610,8 @@ impl Rig {
             if doc.is_ancestor(model, r) {
                 return true;
             }
-            // External unanchored part rigidly welded to the character (e.g. a
-            // carried prop or detached HeadModel in Workspace): carry it with
-            // the body without ever swallowing anchored world geometry or seats.
-            if matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))) {
-                return false;
-            }
-            if doc.class_of(r).is_some_and(|k| doc::is_a(&k, "Seat") || doc::is_a(&k, "VehicleSeat")) {
-                return false;
-            }
-            !crate::runtime::domains::world::part::with_graph(doc, |g| g.grounded(doc, r))
+            is_external_attachable(doc, model, self.root, r)
         };
-        let mut seen_joints: std::collections::HashSet<Ref> = doc
-            .dom
-            .descendants_of(model)
-            .map(|i| i.referent())
-            .collect();
         // Which body part each carried part hangs from (through welds), and at what offset.
         let mut from: HashMap<Ref, (Ref, Xform)> = HashMap::new();
         let mut added = Vec::new();
@@ -1578,28 +1647,7 @@ impl Rig {
                         if !doc.is_ancestor(model, free) {
                             let ext_joints = crate::runtime::domains::world::part::with_graph(doc, |g| g.joints_of(free));
                             for j in ext_joints {
-                                if !seen_joints.insert(j) || motors.contains(&j) {
-                                    continue;
-                                }
-                                let Some(ji) = doc.dom.get_by_ref(j) else { continue };
-                                let rigid = ji.class != "AnimationConstraint" && rustudio_core::body::is_rigid_joint(&ji.class);
-                                if !rigid || !rustudio_core::body::joint_enabled(doc, j) {
-                                    continue;
-                                }
-                                if let Some((ja, jb)) = rustudio_core::body::joint_parts(doc, j) {
-                                    let jheld = match ji.class.as_str() {
-                                        "WeldConstraint" => crate::runtime::weld_offset(doc, j),
-                                        "RigidConstraint" => {
-                                            let att = |k: &str| match doc.prop(j, k) {
-                                                Some(Variant::Ref(x)) if x.is_some() => Some(cf_prop(doc, x, "CFrame")),
-                                                _ => None,
-                                            };
-                                            att("Attachment0").zip(att("Attachment1")).map(|(a0, a1)| cf_mul(&a0, &cf_inv(&a1)))
-                                        }
-                                        _ => joint_frames(doc, j).map(|(_, _, c0, c1)| cf_mul(&c0, &cf_inv(&c1))),
-                                    };
-                                    extra_edges.push((ja, jb, jheld));
-                                }
+                                push_rigid_edge(doc, j, &motors, &mut seen_joints, &mut extra_edges);
                             }
                         }
                     }

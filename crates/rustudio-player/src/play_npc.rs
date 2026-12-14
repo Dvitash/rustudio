@@ -27,6 +27,7 @@ pub(crate) struct Npc {
     humanoid: Ref,
     root: Ref,
     rig: rig::Rig,
+    rig_key: u64,
     r6: bool,
     shape: rustudio_physics::physics::HumShape,
     pub(crate) hum: Humanoid,
@@ -263,7 +264,7 @@ impl Game {
             if self.play.as_ref().is_some_and(|s| s.npcs.by_model.contains_key(&model)) {
                 continue;
             }
-            let parts: Vec<Ref> = self
+            let mut parts: Vec<Ref> = self
                 .doc
                 .dom
                 .descendants_of(model)
@@ -278,13 +279,20 @@ impl Game {
             }) {
                 continue;
             }
+            let rig_key = rig::joints_key(&self.doc, model);
             let rig = rig::Rig::read(&self.doc, model);
+            for r in rig.posed_parts() {
+                if !parts.contains(&r) {
+                    parts.push(r);
+                }
+            }
             let r6 = self.doc.find_named(model, "UpperTorso").is_none();
             let shape = hum_shape(&self.doc, model, 0.0);
             let npc = Npc {
                 humanoid,
                 root,
                 rig,
+                rig_key,
                 r6,
                 shape,
                 hum: Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() },
@@ -374,14 +382,24 @@ impl Game {
         }
         let models: Vec<Ref> = self.play.as_ref().map(|s| s.npcs.by_model.keys().copied().collect()).unwrap_or_default();
         let gravity = self.play.as_ref().map(|s| s.physics.gravity).unwrap_or(mech::GRAVITY);
-        // (SetNetworkOwner(nil) on their root) against the player's.
+        // (SetNetworkOwner(nil) on their root) against client-owned characters.
         {
             let s = self.play.as_mut().expect("playing");
-            let owners = s.server.as_ref().and_then(|x| x.world.as_ref()).map(|w| &w.network_owners);
-            let server: Vec<Ref> = s.npcs.by_model.iter()
-                .filter(|(_, n)| owners.and_then(|o| o.manual(n.root)) == Some(Ref::none()))
-                .map(|(m, _)| *m).collect();
-            let clients = s.all_alive_player_character_models();
+            let mut server: Vec<Ref> = s
+                .npcs
+                .by_model
+                .iter()
+                .filter(|(_, n)| s.authority.server || s.part_manual_owner(&self.doc, n.root) == Some(Ref::none()))
+                .map(|(m, _)| *m)
+                .collect();
+            let mut clients: Vec<Ref> = Vec::new();
+            for (model, root) in s.all_alive_player_characters() {
+                if s.authority.server || s.part_manual_owner(&self.doc, root) == Some(Ref::none()) {
+                    server.push(model);
+                } else {
+                    clients.push(model);
+                }
+            }
             s.physics.set_ownership_split_multi(&clients, &server);
         }
         let workspace = self.doc.workspace();
@@ -449,14 +467,44 @@ impl Game {
                 continue;
             }
             if self.play.as_ref().and_then(|s| s.npcs.by_model.get(&model)).is_some_and(|n| n.view.as_ref().is_none_or(|v| v.stale)) {
+                let rig_key = rig::joints_key(&self.doc, model);
                 if let Some(s) = self.play.as_mut() {
-                    npc_view(&self.doc, &mut s.npcs, model);
-                    // Parts welded on (or taken off) since: the rig carries
-                    // them from their limbs (Rig::refresh_attached).
+                    // Rebuild or refresh joints/attached parts BEFORE rebuilding
+                    // `npc_view`, so `view.parts` and `s.physics.skip` stay in
+                    // lockstep with every descendant and external carried part.
                     if let Some(n) = s.npcs.by_model.get_mut(&model) {
-                        n.rig.refresh_attached(&self.doc, model);
+                        if n.rig_key != rig_key {
+                            n.rig_key = rig_key;
+                            n.rig = rig::Rig::read(&self.doc, model);
+                        } else {
+                            n.rig.refresh_attached(&self.doc, model);
+                        }
                         n.rest = None;
                         n.posed_on = None;
+                    }
+                    npc_view(&self.doc, &mut s.npcs, model);
+                    if let Some(n) = s.npcs.by_model.get_mut(&model) {
+                        if let Some(view) = n.view.as_ref() {
+                            let now: HashSet<Ref> = view.parts.iter().copied().collect();
+                            let mut changed: Vec<Ref> = Vec::new();
+                            for &r in &view.parts {
+                                if s.physics.skip.insert(r) {
+                                    changed.push(r);
+                                }
+                            }
+                            for &r in &n.parts {
+                                if !now.contains(&r) {
+                                    s.physics.skip.remove(&r);
+                                    if self.doc.exists(r) {
+                                        changed.push(r);
+                                    }
+                                }
+                            }
+                            n.parts = view.parts.clone();
+                            if !changed.is_empty() {
+                                s.physics.refresh(changed);
+                            }
+                        }
                     }
                 }
             }
@@ -911,6 +959,23 @@ impl Game {
                     let tr_key = rustudio_core::ukey!("Transform");
                     let alv_key = rustudio_core::ukey!("AssemblyLinearVelocity");
                     let aav_key = rustudio_core::ukey!("AssemblyAngularVelocity");
+                    let mark_joint_endpoints = |j: Ref, dirty: &mut Vec<Ref>, dirty_players: &mut HashSet<Ref>| {
+                        if let Some((a, b)) = rustudio_core::body::joint_parts(&self.doc, j) {
+                            for ep in [a, b] {
+                                if let Some(&(model, _)) = npcs.member_of.get(&ep) {
+                                    dirty.push(model);
+                                }
+                                let mut cur = ep;
+                                while let Some(i) = self.doc.dom.get_by_ref(cur) {
+                                    if mines.contains(&cur) {
+                                        dirty_players.insert(cur);
+                                        break;
+                                    }
+                                    cur = i.parent();
+                                }
+                            }
+                        }
+                    };
                     MOTION.with(|motion| {
                         for m in list {
                             match m {
@@ -919,29 +984,45 @@ impl Game {
                                     if name == cf_key || name == tr_key || name == alv_key || name == aav_key {
                                         continue;
                                     }
+                                    let is_joint_prop = matches!(
+                                        name.as_str(),
+                                        "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Enabled" | "Attachment0" | "Attachment1"
+                                    );
                                     if let Some(&(model, part)) = npcs.member_of.get(&r) {
-                                        let relevant = if part { !motion.contains(&name) } else { name == name_key };
+                                        let relevant = if part { !motion.contains(&name) } else { name == name_key || is_joint_prop };
                                         if relevant {
                                             dirty.push(model);
                                         }
                                     }
-                                    if matches!(
-                                        name.as_str(),
-                                        "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Enabled" | "Attachment0" | "Attachment1"
-                                    ) {
+                                    if is_joint_prop {
                                         let mut cur = r;
                                         while let Some(i) = self.doc.dom.get_by_ref(cur) {
+                                            if npcs.by_model.contains_key(&cur) {
+                                                dirty.push(cur);
+                                            }
                                             if mines.contains(&cur) {
                                                 dirty_players.insert(cur);
                                                 break;
                                             }
                                             cur = i.parent();
                                         }
+                                        mark_joint_endpoints(r, &mut dirty, &mut dirty_players);
                                     }
                                 }
                                 doc::Mark::Tree(r) => {
                                     if let Some(&(model, _)) = npcs.member_of.get(&r) {
                                         dirty.push(model);
+                                    }
+                                    if self.doc.class_of(r).is_some_and(|c| rustudio_core::body::is_rigid_joint(&c)) {
+                                        mark_joint_endpoints(r, &mut dirty, &mut dirty_players);
+                                    } else if !self.doc.exists(r) {
+                                        // A removed external joint could detach a carried external part.
+                                        for (&model, n) in &npcs.by_model {
+                                            if n.parts.iter().any(|p| !self.doc.is_ancestor(model, *p)) {
+                                                dirty.push(model);
+                                            }
+                                        }
+                                        dirty_players.extend(mines.iter().copied());
                                     }
                                     // Something new under a model (or moved into one).
                                     let mut cur = r;
@@ -973,9 +1054,15 @@ impl Game {
             for idx in 0..count {
                 s.swap_client(idx);
                 if let Some(ch) = s.character.as_mut().filter(|c| dirty_players.contains(&c.model) && self.doc.exists(c.model)) {
-                    ch.rig.refresh_attached(&self.doc, ch.model);
+                    let rig_key = rig::joints_key(&self.doc, ch.model);
+                    if !ch.dead && ch.rig_key != rig_key {
+                        ch.rig_key = rig_key;
+                        ch.rig = rig::Rig::read(&self.doc, ch.model);
+                    } else {
+                        ch.rig.refresh_attached(&self.doc, ch.model);
+                    }
                     if !ch.dead {
-                        let now: HashSet<Ref> = ch.rig.attached.iter().map(|a| a.handle).collect();
+                        let now: HashSet<Ref> = ch.rig.posed_parts().collect();
                         let mut changed: Vec<Ref> = Vec::new();
                         for r in &now {
                             if !s.physics.skip.contains(r) {
@@ -1127,9 +1214,11 @@ impl Game {
                 floor
             });
             if let Some(pose) = pose {
+                let root = n.root;
                 n.transforms_dirty = false;
                 n.last_posed_root = Some(root_xf);
-                s.write_pose_to_all_clients(&pose);
+                let asm_root = rustudio_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.root(&self.doc, root));
+                s.write_pose_to_all_clients(&pose, asm_root);
                 rig::write_pose(&mut self.doc, &pose, None);
             }
             if let Some(m) = floor_changed {
@@ -1162,6 +1251,13 @@ fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
         // (A part without a pose isn't part of the body.)
         if part && rustudio_render::scene::xform_of(doc, r).is_some() {
             parts.push(r);
+        }
+    }
+    for r in n.rig.posed_parts() {
+        if !parts.contains(&r) && rustudio_render::scene::xform_of(doc, r).is_some() {
+            parts.push(r);
+            members.push(r);
+            npcs.member_of.insert(r, (model, true));
         }
     }
     if let Some(old) = n.view.take() {
@@ -1479,6 +1575,274 @@ mod tests {
                     assert(r.torso:FindFirstChild("Neck") ~= nil, 'BreakJointsOnDeath=false must keep Neck intact')
                 "#
             ),
+            None
+        );
+    }
+
+    /// Welding colliding parts onto a server-owned NPC after spawn (both inside
+    /// the NPC model and parented externally under Workspace, with the weld on
+    /// either the root or the new part) must register those parts in the NPC's
+    /// physics skip set so they do not duplicate in general physics and jitter
+    /// or stall the NPC.
+    #[test]
+    fn late_welded_colliding_parts_inside_and_outside_npc_walk_cleanly() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        assert!(game.is_playing());
+        let setup = r#"
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(200, 1, 200)
+            floor.CFrame = CFrame.new(5000, 500, 5000)
+            floor.Parent = workspace
+
+            local m = Instance.new("Model")
+            m.Name = "WeldedNpc"
+            local root = Instance.new("Part")
+            root.Name = "HumanoidRootPart"
+            root.Size = Vector3.new(2, 2, 1)
+            root.CFrame = CFrame.new(5000, 504.5, 5050)
+            root.Parent = m
+            local h = Instance.new("Humanoid")
+            h.HipHeight = 2.0
+            h.WalkSpeed = 16
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            root:SetNetworkOwner(nil)
+            _G.wn = { m = m, root = root, h = h }
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        // Let npc_scan register the NPC and settle it on the floor first.
+        tick(&mut game, 60);
+
+        // Now weld colliding parts both inside the NPC model and in workspace.
+        let attach = r#"
+            local wn = _G.wn
+            local root = wn.root
+
+            local inside_part = Instance.new("Part")
+            inside_part.Name = "InsideHitbox"
+            inside_part.Size = Vector3.new(2, 2, 2)
+            inside_part.Massless = true
+            inside_part.CanCollide = true
+            inside_part.CFrame = root.CFrame
+            inside_part.Parent = wn.m
+            local w_in = Instance.new("WeldConstraint")
+            w_in.Part0 = root
+            w_in.Part1 = inside_part
+            w_in.Parent = inside_part
+
+            local out_root_part = Instance.new("Part")
+            out_root_part.Name = "OutsideWeldOnRoot"
+            out_root_part.Size = Vector3.new(2, 2, 2)
+            out_root_part.Massless = true
+            out_root_part.CanCollide = true
+            out_root_part.CFrame = root.CFrame * CFrame.new(0, 0, -0.35)
+            out_root_part.Parent = workspace
+            local w_or = Instance.new("Weld")
+            w_or.Part0 = root
+            w_or.Part1 = out_root_part
+            w_or.C0 = CFrame.new(0, 0, -0.35)
+            w_or.Parent = root
+
+            local out_part = Instance.new("Part")
+            out_part.Name = "OutsideConstraintOnPart"
+            out_part.Size = Vector3.new(2, 2, 2)
+            out_part.Massless = true
+            out_part.CanCollide = true
+            out_part.CFrame = root.CFrame * CFrame.new(0, 0.5, 0.35)
+            out_part.Parent = workspace
+            local w_op = Instance.new("WeldConstraint")
+            w_op.Part0 = root
+            w_op.Part1 = out_part
+            w_op.Parent = out_part
+
+            wn.inside_part = inside_part
+            wn.out_root_part = out_root_part
+            wn.out_part = out_part
+            wn.z0 = root.Position.Z
+            wn.last_z = wn.z0
+            wn.back = 0
+            game:GetService("RunService").Heartbeat:Connect(function()
+                wn.h:Move(Vector3.new(0, 0, -1))
+                local z = root.Position.Z
+                if z > wn.last_z + 0.01 then
+                    wn.back += 1
+                end
+                wn.last_z = z
+            end)
+        "#;
+        assert_eq!(game.run_luau(Side::Server, attach), None);
+        tick(&mut game, 60);
+
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local wn = _G.wn
+                    local dist = wn.z0 - wn.root.Position.Z
+                    assert(wn.back == 0, string.format("NPC stepped backward %d times", wn.back))
+                    assert(dist > 14.0 and dist < 18.0,
+                        string.format("expected ~16 studs at WalkSpeed=16, got dist=%.2f vz=%.2f",
+                            dist, wn.root.AssemblyLinearVelocity.Z))
+                    for _, p in { wn.inside_part, wn.out_root_part, wn.out_part } do
+                        local d = (p.Position - wn.root.Position).Magnitude
+                        assert(d < 1.0, string.format("%s did not follow NPC root: dist=%.2f", p.Name, d))
+                    end
+                "#
+            ),
+            None
+        );
+    }
+
+    /// Studio physics replication
+    /// gates physics replication on whether the client has the assembly's
+    /// `AssemblyRootPart`. Welding a high-`RootPriority` part inside a
+    /// server-only `Camera` (Chrono's `CFrameLock` / `NATIVE_WITH_LOCK` trick)
+    /// must suppress native server->client physics CFrame updates for both
+    /// NPCs and loose parts until the locker is removed.
+    #[test]
+    fn camera_hidden_assembly_root_suppresses_physics_cframe_replication() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+
+        let setup = r#"
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(200, 1, 200)
+            floor.CFrame = CFrame.new(5000, 500, 5000)
+            floor.Parent = workspace
+
+            local function attach_locker(part)
+                local cam = Instance.new("Camera")
+                cam.Name = "__CHRONO_LOCKER"
+                cam.Parent = part
+                local locker = Instance.new("Part")
+                locker.Name = "__CHRONO_LOCKER_PART"
+                locker.Size = Vector3.zero
+                locker.CanCollide = false
+                locker.CanTouch = false
+                locker.CanQuery = false
+                locker.Massless = false
+                locker.RootPriority = 126
+                locker.CustomPhysicalProperties = PhysicalProperties.new(0.0001, 0, 0, 0, 0)
+                locker.CFrame = part.CFrame
+                locker.Parent = cam
+                local w = Instance.new("Weld")
+                w.Part0 = locker
+                w.Part1 = part
+                w.Parent = cam
+                return cam, locker
+            end
+
+            -- 1. Server NPC with Camera-hidden AssemblyRootPart
+            local m = Instance.new("Model")
+            m.Name = "LockedNpc"
+            local root = Instance.new("Part")
+            root.Name = "HumanoidRootPart"
+            root.Size = Vector3.new(2, 2, 1)
+            root.CFrame = CFrame.new(5000, 504.5, 5050)
+            root.Parent = m
+            local h = Instance.new("Humanoid")
+            h.HipHeight = 2.0
+            h.WalkSpeed = 16
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            root:SetNetworkOwner(nil)
+
+            -- 2. Loose falling part with Camera-hidden AssemblyRootPart
+            local box = Instance.new("Part")
+            box.Name = "LockedBox"
+            box.Size = Vector3.new(2, 2, 2)
+            box.CFrame = CFrame.new(5020, 550, 5050)
+            box.Parent = workspace
+            box:SetNetworkOwner(nil)
+
+            local npc_cam, npc_locker = attach_locker(root)
+            local box_cam, box_locker = attach_locker(box)
+            assert(root.AssemblyRootPart == npc_locker, "expected NPC AssemblyRootPart to be locker")
+            assert(box.AssemblyRootPart == box_locker, "expected Box AssemblyRootPart to be locker")
+
+            _G.lk = { root = root, h = h, box = box, npc_cam = npc_cam, box_cam = box_cam }
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        // Let initial creation replicate to client, then record client baseline.
+        tick(&mut game, 5);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local npc_root = workspace:WaitForChild("LockedNpc"):WaitForChild("HumanoidRootPart")
+                local box = workspace:WaitForChild("LockedBox")
+                assert(npc_root:FindFirstChild("__CHRONO_LOCKER") == nil, "Camera must not replicate to client")
+                _G.lk_c = { npc_root = npc_root, box = box, npc_z0 = npc_root.Position.Z, box_y0 = box.Position.Y }
+            "#),
+            None
+        );
+        // Walk the server NPC and let the loose box fall for 0.75 s (45 frames).
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                _G.lk.npc_z0 = _G.lk.root.Position.Z
+                _G.lk.box_y0 = _G.lk.box.Position.Y
+                _G.lk.conn = game:GetService("RunService").Heartbeat:Connect(function()
+                    _G.lk.h:Move(Vector3.new(0, 0, -1))
+                end)
+            "#),
+            None
+        );
+        tick(&mut game, 45);
+
+        // Server moved significantly; client native physics CFrames stayed suppressed!
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local l = _G.lk
+                assert(l.npc_z0 - l.root.Position.Z > 8.0, "server NPC did not walk: " .. tostring(l.npc_z0 - l.root.Position.Z))
+                assert(l.box_y0 - l.box.Position.Y > 8.0, "server box did not fall: " .. tostring(l.box_y0 - l.box.Position.Y))
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local c = _G.lk_c
+                assert(math.abs(c.npc_root.Position.Z - c.npc_z0) < 1e-3,
+                    string.format("expected locked NPC client Z suppressed at %.3f, got %.3f", c.npc_z0, c.npc_root.Position.Z))
+                assert(math.abs(c.box.Position.Y - c.box_y0) < 1e-3,
+                    string.format("expected locked Box client Y suppressed at %.3f, got %.3f", c.box_y0, c.box.Position.Y))
+            "#),
+            None
+        );
+
+        // Unlock by destroying the server-only Cameras -> native physics replication resumes.
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                _G.lk.npc_cam:Destroy()
+                _G.lk.box_cam:Destroy()
+            "#),
+            None
+        );
+        tick(&mut game, 20);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local c = _G.lk_c
+                assert(c.npc_z0 - c.npc_root.Position.Z > 10.0,
+                    string.format("expected unlocked NPC client Z to resume replicating, delta=%.3f", c.npc_z0 - c.npc_root.Position.Z))
+                assert(c.box_y0 - c.box.Position.Y > 10.0,
+                    string.format("expected unlocked Box client Y to resume replicating, delta=%.3f", c.box_y0 - c.box.Position.Y))
+            "#),
             None
         );
     }

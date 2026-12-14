@@ -1361,6 +1361,15 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
                 ) else {
                     continue;
                 };
+                // Studio physics replication:
+                // physics updates are keyed and gated by the assembly's AssemblyRootPart;
+                // if that root has not been replicated to this client (e.g. welded to a
+                // high-RootPriority part inside a server-only Camera, Chrono CFrameLock),
+                // native server->client physics CFrame replication is suppressed.
+                let asm_root = crate::runtime::domains::world::part::with_graph(server, |g| g.root(server, r));
+                if asm_root != r && !map.s2c.contains_key(&asm_root) {
+                    continue;
+                }
                 net_bytes += 4 + 12 + 6 + 12 + 12;
                 if let Some(w) = &mut world {
                     let d = w.dm();

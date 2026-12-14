@@ -1434,10 +1434,10 @@ impl Game {
         let server_authority = self.server_authority();
         for (h, target) in reqs.move_to {
             if let Some(idx) = target_client_for(h, self) {
-                if side == Side::Client && server_authority {
+                self.swap_client(idx);
+                if side == Side::Client && self.character_server_owned() {
                     continue;
                 }
-                self.swap_client(idx);
                 if let Some(s) = self.play.as_mut() {
                     s.game.move_target = Some(target);
                 }
@@ -1539,8 +1539,8 @@ impl Game {
         }
         for (h, state) in reqs.change_state {
             if let Some(idx) = target_client_for(h, self) {
-                if !(side == Side::Client && server_authority) {
-                    self.swap_client(idx);
+                self.swap_client(idx);
+                if !(side == Side::Client && self.character_server_owned()) {
                     if let Some(s) = self.play.as_mut() {
                         s.game.forced_state = Some(state);
                     }
@@ -1553,8 +1553,8 @@ impl Game {
         }
         for (seat, h) in reqs.sits {
             if let Some(idx) = target_client_for(h, self) {
-                if !(side == Side::Client && server_authority) {
-                    self.swap_client(idx);
+                self.swap_client(idx);
+                if !(side == Side::Client && self.character_server_owned()) {
                     let seat = match side {
                         Side::Client => self.server_of(seat),
                         Side::Server => Some(seat),
@@ -1567,8 +1567,8 @@ impl Game {
         }
         for (h, state, on) in reqs.state_enabled {
             if let Some(idx) = target_client_for(h, self) {
-                if !(side == Side::Client && server_authority) {
-                    self.swap_client(idx);
+                self.swap_client(idx);
+                if !(side == Side::Client && self.character_server_owned()) {
                     if let Some(s) = self.play.as_mut() {
                         if on {
                             s.game.states_off.remove(&state);
