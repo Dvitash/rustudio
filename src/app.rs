@@ -3978,10 +3978,9 @@ impl Editor {
             } else if let Some(origin) = &self.game.doc.cloud {
                 args = vec!["--open-roblox".into(), origin.place_id.to_string(), "--local-copy".into()];
             }
-            // After an update the running file was renamed: start the new one.
-            let exe = crate::update::installed_exe()
-                .or_else(|| std::env::current_exe().ok())
-                .unwrap_or_else(|| PathBuf::from("rustudio"));
+            // After an update or in-place reinstall the running file was renamed/unlinked: start the new one.
+            let exe = crate::update::launch_exe()
+                .unwrap_or_else(|_| PathBuf::from("rustudio"));
             match std::process::Command::new(&exe).args(&args).spawn() {
                 Ok(_) => std::process::exit(0),
                 Err(e) => self.error(format!("Restart failed: couldn't start {}: {e}", exe.display())),

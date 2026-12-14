@@ -334,7 +334,7 @@ impl Editor {
         }
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
-            let exe = match std::env::current_exe() {
+            let exe = match crate::update::launch_exe() {
                 Ok(exe) => exe,
                 Err(e) => {
                     self.error(format!("Can't open place {place} in a new window: {e}"));
