@@ -1073,7 +1073,7 @@ pub struct PlaySession {
     /// the server: it arrives at the server's receive point, behind the
     /// remotes the client sent before it (`receive_point`). The client slot
     /// and the server's tool (None: unequip).
-    pub(crate) server_equips: Vec<(usize, Option<Ref>)>,
+    pub(crate) server_equips: Vec<(usize, Option<Ref>, bool)>,
     /// The server's replication of a client's own tool moves it took
     /// (`server_equip`): the client slot and the positions in the server's
     /// waiting ops. That client has made the moves, and its grip, already and
@@ -4584,6 +4584,30 @@ impl Game {
         );
     }
 
+    /// Whether the client's copy of the server's tool `t` is in a Backpack.
+    fn client_copy_in_backpack(&mut self, t: Ref) -> bool {
+        self.with_side(Side::Client, |rt, _, map| {
+            let ct = map.s2c.get(&t).copied()?;
+            let w = rt.world_mut()?;
+            let d = w.d();
+            let p = d.dom.get_by_ref(ct)?.parent();
+            Some(d.class_of(p).is_some_and(|c| c == "Backpack"))
+        })
+        .flatten()
+        .unwrap_or(false)
+    }
+
+    /// Whether the active client's copy of server tool `t` is where the
+    /// server's is.
+    fn client_has_move(&mut self, t: Ref) -> bool {
+        self.with_side(Side::Client, |rt, server, map| {
+            let sp = server.and_then(|d| d.dom.get_by_ref(t)).map(|i| i.parent());
+            let cp = map.s2c.get(&t).and_then(|&ct| rt.world_mut().and_then(|w| w.d().dom.get_by_ref(ct).map(|i| i.parent())));
+            cp.is_some() && sp.and_then(|sp| map.s2c.get(&sp).copied()) == cp
+        })
+        .unwrap_or(true)
+    }
+
     /// The server's grips a client's own equip made (its waiting ops in
     /// `ops`), paired with the client's grip of that tool: the client's grip
     /// arrives with its move (REE services/tools.rs "A client's own tools"),
@@ -4969,12 +4993,22 @@ impl Game {
         if server {
             self.deliver_to_server();
             let equips = self.play.as_mut().map(|s| std::mem::take(&mut s.server_equips)).unwrap_or_default();
-            for (idx, tool) in equips {
+            for (idx, tool, by_parent) in equips {
                 self.swap_client(idx);
+                // (an EquipTool the client undid before it was sent, its
+                // UnequipTools in the same frame or the next: the client's
+                // moves reached the server themselves, and it grips nothing,
+                // REE loopback/character_client_tools "equip and unequip in
+                // a frame: both then: A Backpack, no grip")
+                if !by_parent && tool.is_some_and(|t| self.client_copy_in_backpack(t)) {
+                    continue;
+                }
                 let start = self.server_world().map_or(0, |w| w.rep.len());
-                self.server_equip(tool);
+                self.server_equip(tool, by_parent);
                 let end = self.server_world().map_or(0, |w| w.rep.len());
-                if end > start {
+                // (a move the client did not make itself, its EquipTool of a
+                // Workspace tool, reaches it as the server's)
+                if end > start && tool.is_none_or(|t| self.client_has_move(t)) {
                     self.pair_own_grips(start..end);
                     if let Some(s) = self.play.as_mut() {
                         s.own_tool_moves.push((idx, start..end));

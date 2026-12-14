@@ -1368,11 +1368,31 @@ impl Game {
     /// A client's EquipTool / UnequipTools at the server's receive point
     /// (`receive_point`), for the client in front. A client may only
     /// equip a tool from its own Backpack or straight from the Workspace.
-    pub(super) fn server_equip(&mut self, tool: Option<Ref>) {
+    pub(super) fn server_equip(&mut self, tool: Option<Ref>, by_parent: bool) {
         match tool {
             Some(t) => {
                 let p = self.doc.dom.get_by_ref(t).map(|i| i.parent());
+                // (the client dropped the tool it held: REE services/tools.rs
+                // "A client's own tools", a drop with CanBeDropped on)
+                if by_parent && p.is_some() && p == self.character_model() {
+                    if self.play.as_ref().and_then(|s| s.game.equipped.as_ref()).is_some_and(|e| e.tool == t) {
+                        self.drop_held_tool();
+                    }
+                    return;
+                }
                 if p != self.backpack() && p != self.doc.workspace() {
+                    return;
+                }
+                // (a Parent write puts a second tool in beside the one held:
+                // both stay equipped, REE services/tools.rs "Several")
+                if by_parent && self.holds_another(t) {
+                    if let Some(model) = self.character_model() {
+                        self.with_side(Side::Server, |rt, _, _| {
+                            rt.set_client_tool_move(true);
+                            rt.apply_parent(t, model);
+                            rt.set_client_tool_move(false);
+                        });
+                    }
                     return;
                 }
                 // (the client's grip of an equip from its Backpack comes with
@@ -1383,8 +1403,41 @@ impl Game {
                 // Its tool hears Equipped now with the client's PlayerMouse.
                 self.tell_client_equipped();
             }
-            None => self.unequip_tool(),
+            None => {
+                self.unequip_tool();
+                if by_parent {
+                    return;
+                }
+                // (UnequipTools takes every tool the character holds, a second
+                // one a Parent write put in too: REE services/tools.rs
+                // "Several")
+                let (Some(model), Some(pack)) = (self.character_model(), self.backpack()) else { return };
+                let rest: Vec<Ref> = self
+                    .doc
+                    .dom
+                    .get_by_ref(model)
+                    .map(|m| m.children().iter().copied().filter(|&c| self.doc.class_of(c).is_some_and(|k| k == "Tool")).collect())
+                    .unwrap_or_default();
+                if !rest.is_empty() {
+                    self.with_side(Side::Server, |rt, _, _| {
+                        rt.set_client_tool_move(true);
+                        for t in rest {
+                            rt.apply_parent(t, pack);
+                        }
+                        rt.set_client_tool_move(false);
+                    });
+                }
+            }
         }
+    }
+
+    /// Whether the character holds an equipped tool other than `tool`.
+    fn holds_another(&self, tool: Ref) -> bool {
+        let model = self.character_model();
+        self.play
+            .as_ref()
+            .and_then(|s| s.game.equipped.as_ref())
+            .is_some_and(|e| e.tool != tool && model.is_some() && self.doc.dom.get_by_ref(e.tool).map(|i| i.parent()) == model)
     }
 
     /// Tells the client tool it was equipped once it has replicated: with
@@ -1571,12 +1624,24 @@ impl Game {
                 }
             }
         }
-        for (h, tool) in reqs.equip {
+        for (h, tool, by_parent) in reqs.equip {
             let Some(idx) = target_client_for(h, self) else {
                 continue;
             };
             self.swap_client(idx);
-            if side == Side::Client {
+            // (a client's drop into the Workspace: its server drops its copy
+            // at the receive point; a client-only tool's is the client's)
+            let dropped = side == Side::Client
+                && by_parent
+                && tool.is_some_and(|t| {
+                    self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|cd| {
+                        cd.workspace().is_some() && cd.dom.get_by_ref(t).map(|i| i.parent()) == cd.workspace()
+                    })
+                });
+            if dropped && tool.is_some_and(|t| self.server_of(t).is_none()) {
+                continue;
+            }
+            if side == Side::Client && !dropped {
                 match tool {
                     Some(t) if self.server_of(t).is_none() => {
                         self.equip_client_tool(t);
@@ -1591,7 +1656,7 @@ impl Game {
                 // client sent before it: `server_equip`)
                 let tool = tool.and_then(|t| self.server_of(t));
                 if let Some(s) = self.play.as_mut() {
-                    s.server_equips.push((idx, tool));
+                    s.server_equips.push((idx, tool, by_parent));
                 }
                 continue;
             }
@@ -1601,7 +1666,7 @@ impl Game {
                 // gone, heard 6 frames on")
                 Some(t) => {
                     let model = self.doc.dom.get_by_ref(h).map(|i| i.parent());
-                    if model.is_some() && self.doc.dom.get_by_ref(t).map(|i| i.parent()) == model {
+                    if model.is_some() && self.doc.dom.get_by_ref(t).map(|i| i.parent()) == model && !(by_parent && self.holds_another(t)) {
                         self.equip_tool(t);
                     }
                 }

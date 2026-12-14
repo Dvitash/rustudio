@@ -4852,8 +4852,8 @@ fn parent_write(lua: &Lua, r: Ref, key: &str, atom: i32, p: Ref) -> Option<mlua:
 fn script_set_parent(lua: &Lua, r: Ref, p: Ref) -> mlua::Result<()> {
     let equip = ext::script_tool_move(lua, r, p)?;
     set_parent(lua, r, p)?;
-    if let Some(request) = equip {
-        world(lua)?.requests.equip.push(request);
+    if let Some((humanoid, tool)) = equip {
+        world(lua)?.requests.equip.push((humanoid, tool, true));
     }
     Ok(())
 }

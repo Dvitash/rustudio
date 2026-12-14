@@ -34,8 +34,10 @@ pub struct Requests {
     pub move_to: Vec<(Ref, Vec3)>,
     /// Humanoid.Jump = true / ChangeState(Jumping).
     pub jumps: Vec<Ref>,
-    /// Humanoid:EquipTool / UnequipTools: (humanoid, tool or None).
-    pub equip: Vec<(Ref, Option<Ref>)>,
+    /// Humanoid:EquipTool / UnequipTools: (humanoid, tool or None, whether
+    /// a script's Parent write made it: one by Parent puts the tool in beside
+    /// any other, REE services/tools.rs "Several").
+    pub equip: Vec<(Ref, Option<Ref>, bool)>,
     /// Explosions parented into Workspace.
     pub explosions: Vec<Ref>,
     /// Humanoid:ChangeState other than Jumping: (humanoid, state name).
@@ -11531,12 +11533,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if !leaves_it {
                 equip_now(lua, this, Some(tool))?;
             }
-            world(lua)?.requests.equip.push((this, Some(tool)));
+            world(lua)?.requests.equip.push((this, Some(tool), false));
             none()
         }
         "UnequipTools" => {
             equip_now(lua, this, None)?;
-            world(lua)?.requests.equip.push((this, None));
+            world(lua)?.requests.equip.push((this, None, false));
             none()
         }
         "ChangeState" => {
@@ -15321,7 +15323,7 @@ end
         };
         for side in [crate::runtime::Side::Client, crate::runtime::Side::Server] {
             let (requests, humanoid, tool) = run(side);
-            assert_eq!(requests, vec![(humanoid, Some(tool)), (humanoid, None)], "side={side:?}");
+            assert_eq!(requests, vec![(humanoid, Some(tool), true), (humanoid, None, true)], "side={side:?}");
         }
     }
 
@@ -15537,6 +15539,13 @@ pub(crate) fn script_tool_move(lua: &Lua, tool: Ref, new_parent: Ref) -> mlua::R
         return Ok(Some((h, Some(tool))));
     }
     let to_backpack = d.class_of(new_parent).is_some_and(|k| k == "Backpack");
+    // (a client's drop, out of the character into the Workspace itself,
+    // reaches its server at the receive point too: REE services/tools.rs
+    // "A client's own tools")
+    let dropped = w.side == Side::Client && d.workspace() == Some(new_parent);
+    if dropped {
+        return Ok(humanoid_of(old).map(|h| (h, Some(tool))));
+    }
     Ok(humanoid_of(old).filter(|_| to_backpack).map(|h| (h, None)))
 }
 
