@@ -849,3 +849,178 @@ test("OAuth discovery compatibility: HEAD probes, path-scoped well-knowns, /mcp 
     await srv.close();
   }
 });
+
+test("OAuth-paired sessions survive past idle eviction and restarts while unpaired sessions evict", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rsw-mcp-evict-"));
+  const stateFile = path.join(tmpDir, "mcp-state.json");
+  const pairedSession = "pairedsess12345";
+  const pairedToken = "paired-secret-token-0123456789";
+  const unpairedSession = "unpaired1234567";
+  const unpairedToken = "unpaired-secret-token-01234567";
+
+  const srv1 = await startServer({
+    stateFile,
+    sessionIdleEvictMs: 80,
+    pingIntervalMs: 30,
+    reconnectGraceMs: 40,
+  });
+  let tok;
+  try {
+    const pairedTab = await connectTab(srv1.wsUrl, {
+      session: pairedSession,
+      token: pairedToken,
+      onAuthRequest: () => true,
+    });
+    const unpairedTab = await connectTab(srv1.wsUrl, {
+      session: unpairedSession,
+      token: unpairedToken,
+    });
+
+    // Pair OAuth client on pairedSession
+    const asMeta = await (await fetch(`${srv1.base}/.well-known/oauth-authorization-server`)).json();
+    const reg = await (
+      await fetch(asMeta.registration_endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_name: "ChatGPT Connector",
+          redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+        }),
+      })
+    ).json();
+    const verifier = base64url(crypto.randomBytes(32));
+    const challenge = base64url(crypto.createHash("sha256").update(verifier).digest());
+    const authUrl = new URL(asMeta.authorization_endpoint);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", reg.client_id);
+    authUrl.searchParams.set("redirect_uri", "https://chatgpt.com/connector_platform_oauth_redirect");
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("resource", `${srv1.base}/__mcp/${pairedSession}`);
+    const html = await (await fetch(authUrl)).text();
+    const authId = /name="auth_id" value="([^"]+)"/.exec(html)[1];
+    await new Promise((r) => setTimeout(r, 50));
+    const status = await (await fetch(`${srv1.base}/__mcp_oauth/status?auth_id=${authId}`)).json();
+    const code = new URL(status.redirect).searchParams.get("code");
+    tok = await (
+      await fetch(asMeta.token_endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          code_verifier: verifier,
+          redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+        }),
+      })
+    ).json();
+    assert.ok(tok.refresh_token.startsWith("rsw_rt_"));
+
+    // Disconnect both tabs and wait well past sessionIdleEvictMs (80ms)
+    pairedTab.ws.close();
+    unpairedTab.ws.close();
+    await new Promise((r) => setTimeout(r, 200));
+
+    // Unpaired session was evicted -> 401
+    const evictedRes = await fetch(`${srv1.base}/__mcp/${unpairedSession}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${unpairedToken}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "session_info" } }),
+    });
+    assert.equal(evictedRes.status, 401);
+
+    // Paired session survived: refresh token still works
+    const refRes = await fetch(`${srv1.base}/__mcp_oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tok.refresh_token }),
+    });
+    assert.equal(refRes.status, 200);
+    const refreshed = await refRes.json();
+    assert.ok(refreshed.access_token.startsWith("rsw_at_"));
+
+    // Calling offline paired session returns 200 tool error (NOT 401 reauthentication)
+    const offlineCall = await fetch(`${srv1.base}/__mcp/${pairedSession}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${refreshed.access_token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "session_info" } }),
+    });
+    assert.equal(offlineCall.status, 200);
+    const offlineBody = await offlineCall.json();
+    assert.equal(offlineBody.result.isError, true);
+    assert.match(offlineBody.result.content[0].text, /disconnected|backgrounded/i);
+
+    // Ownership takeover is still blocked past idle eviction
+    const hijack = await new Promise((resolve) => {
+      const ws = new WebSocket(srv1.wsUrl);
+      ws.addEventListener("open", () => {
+        ws.send(JSON.stringify({ type: "register", session: pairedSession, token: "evil-token-0000" }));
+      });
+      ws.addEventListener("close", (ev) => resolve(ev.code));
+    });
+    assert.equal(hijack, 1008);
+
+    await srv1.close();
+  } catch (e) {
+    await srv1.close();
+    throw e;
+  }
+
+  // Restart relay after > sessionIdleEvictMs offline: paired session & refresh token survive reload
+  await new Promise((r) => setTimeout(r, 120));
+  const srv2 = await startServer({
+    stateFile,
+    sessionIdleEvictMs: 80,
+    pingIntervalMs: 30,
+    reconnectGraceMs: 40,
+  });
+  try {
+    const refAfterRestart = await fetch(`${srv2.base}/__mcp_oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tok.refresh_token }),
+    });
+    assert.equal(refAfterRestart.status, 200);
+    const refreshed2 = await refAfterRestart.json();
+
+    // Owner reconnects and immediately serves calls with the refreshed token
+    const tab2 = await connectTab(srv2.wsUrl, {
+      session: pairedSession,
+      token: pairedToken,
+      onRequest(req) {
+        return {
+          response: {
+            jsonrpc: "2.0",
+            id: req.message.id,
+            result: { content: [{ type: "text", text: `back online for ${req.client}` }], isError: false },
+          },
+        };
+      },
+    });
+    const liveCall = await (
+      await fetch(`${srv2.base}/__mcp/${pairedSession}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${refreshed2.access_token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "session_info" } }),
+      })
+    ).json();
+    assert.equal(liveCall.result.isError, false);
+    assert.equal(liveCall.result.content[0].text, "back online for ChatGPT Connector");
+
+    // Once revoked, disconnecting allows normal idle eviction
+    tab2.ws.send(JSON.stringify({ type: "revoke_all" }));
+    await new Promise((r) => setTimeout(r, 40));
+    tab2.ws.close();
+    await new Promise((r) => setTimeout(r, 200));
+
+    const afterRevokeEvict = await fetch(`${srv2.base}/__mcp/${pairedSession}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${pairedToken}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "session_info" } }),
+    });
+    assert.equal(afterRevokeEvict.status, 401);
+  } finally {
+    await srv2.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
