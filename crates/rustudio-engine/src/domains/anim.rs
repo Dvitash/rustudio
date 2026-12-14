@@ -959,6 +959,16 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             }
             None => false,
         };
+        // (a server's free rig with a HumanoidRootPart in a Model is its NPC
+        // simulation's from its first step: play_npc.rs; stepping it here
+        // first made its first state change twice, REE server/humanoid_states
+        // "birth, sitting")
+        let npc = side == Side::Server && free_now && health > 0.0 && {
+            let w = world(lua)?;
+            let d = w.d();
+            root.is_some_and(|r| d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart"))
+                && d.dom.get_by_ref(h).and_then(|i| d.class_of(i.parent())).is_some_and(|c| c == "Model")
+        };
         let (fresh, owned, was_healthy, lived, lost_neck, asked, kept_state, server_dead) = with_hums(lua, |st| {
             let k = st.kept.entry(h).or_insert_with(|| HumKept {
                 fresh: true,
@@ -994,6 +1004,10 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             };
             (fresh, k.owned, prev_healthy, k.lived, lost_neck, asked, k.state, k.server_dead)
         })?;
+        // (its health history kept above, for a death this step takes over)
+        if npc {
+            continue;
+        }
         let cur_state = kept_state.unwrap_or(cur_state);
         let moves = owned && root.is_some();
         let mut next: Option<&'static str> = None;
@@ -1117,6 +1131,60 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
 /// Drops a Humanoid's per-Ref runtime state (SetStateEnabled, the state
 /// machine's data): a copy Instance:Clone recycles from a rolled-back
 /// prediction (runtime.rs) keeps its Ref but starts like a fresh copy.
+/// A Humanoid out of the Workspace starts again as it comes back: a new
+/// rig's first step, its earlier requests gone (REE humanoid_states "out
+/// and in again", "upright, asked": back in, it reads Running and goes from
+/// RunningNoPhysics to Running).
+fn forget_world_state(lua: &Lua, hum: Ref) -> mlua::Result<()> {
+    {
+        let mut w = world(lua)?;
+        w.requests.change_state.retain(|(h, _)| *h != hum);
+        w.humanoid_states.remove(&hum);
+    }
+    with_hums(lua, |st| {
+        if let Some(k) = st.kept.get_mut(&hum) {
+            k.was_in_ws = false;
+            k.fresh = true;
+            k.state = None;
+            k.asked = None;
+        }
+    })
+}
+
+/// `moved` (a subtree) went from `old` to `new_parent`: the Humanoids that
+/// left the Workspace with it start again as they come back
+/// (`forget_world_state`), and a server's NPC simulation takes them up anew
+/// (`World::hums_left`).
+pub fn left_workspace(lua: &Lua, old: Ref, new_parent: Ref, moved: &[Ref]) -> mlua::Result<()> {
+    let kept: Vec<Ref> = {
+        let mut w = world(lua)?;
+        if w.mode == RunMode::Edit {
+            return Ok(());
+        }
+        let d = w.d();
+        let in_ws = |p: Ref| p.is_some() && d.workspace().is_some_and(|ws| p == ws || d.is_ancestor(ws, p));
+        if in_ws(new_parent) || !in_ws(old) {
+            return Ok(());
+        }
+        let hums: Vec<Ref> = moved.iter().copied().filter(|&h| d.class_of(h).is_some_and(|c| c == "Humanoid")).collect();
+        if hums.is_empty() {
+            return Ok(());
+        }
+        let kept = lua
+            .app_data_ref::<HumStore>()
+            .map(|st| hums.iter().copied().filter(|h| st.kept.contains_key(h)).collect())
+            .unwrap_or_default();
+        if w.side == Side::Server {
+            w.hums_left.extend(hums);
+        }
+        kept
+    };
+    for h in kept {
+        forget_world_state(lua, h)?;
+    }
+    Ok(())
+}
+
 pub fn forget_recycled(lua: &Lua, hum: Ref) {
     if let Ok(mut w) = world(lua) {
         w.states_disabled.remove(&hum);
@@ -1147,17 +1215,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                     with_hums(lua, |st| st.kept.get(&this).and_then(|k| k.unevaluated).unwrap_or("FallingDown"))?
                 } else if !hum_in_workspace(d, this) {
                     drop(w);
-                    // (a request made before it left goes with it: REE
-                    // humanoid_states "out and in again")
-                    world(lua)?.requests.change_state.retain(|(h, _)| *h != this);
-                    with_hums(lua, |st| {
-                        if let Some(k) = st.kept.get_mut(&this) {
-                            k.was_in_ws = false;
-                            k.fresh = true;
-                            k.state = None;
-                            k.asked = None;
-                        }
-                    })?;
+                    forget_world_state(lua, this)?;
                     "None"
                 } else {
                     let fallback = w.humanoid_states.get(&this).copied().unwrap_or("Running");

@@ -429,6 +429,10 @@ side {
     /// (`Runtime::set_client_tool_move`): the client's grip of the equip
     /// arrives with it.
     pub client_tool_move: bool,
+    /// Humanoids that left the Workspace since the play session last looked
+    /// (anim.rs `left_workspace`): a server's NPC simulation takes them up
+    /// anew as they come back.
+    pub hums_left: Vec<Ref>,
     /// Tools new to this linked client that arrived in a character with the
     /// server's replication, and the model: `Runtime::settle_tool_arrivals`.
     pub unsettled_tools: Vec<(Ref, Ref)>,
@@ -2178,6 +2182,7 @@ impl World {
             own_grips: HashSet::new(),
             own_grip_of: HashMap::new(),
             client_tool_move: false,
+            hums_left: Vec::new(),
             unsettled_tools: Vec::new(),
             unequipped_fired: Default::default(),
             drop_deferred: false,

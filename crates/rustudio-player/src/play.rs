@@ -567,7 +567,16 @@ impl ServerPhase {
                     };
                     fire_state_ev(h, *old, false);
                     fire_state_ev(h, *new, true);
-                    rt.fire(h, "StateChanged", vec![item(*old), item(*new)]);
+                    // (Running to Running: a new rig's birth step, from
+                    // RunningNoPhysics: play_npc.rs `born`)
+                    let from = if old == new && *old == State::Running {
+                        LEnumItem::from_name("HumanoidStateType", "RunningNoPhysics")
+                            .and_then(|e| rustudio_engine::ltypes::enum_value(&rt.lua, e).ok())
+                            .unwrap_or(Value::Nil)
+                    } else {
+                        item(*old)
+                    };
+                    rt.fire(h, "StateChanged", vec![from, item(*new)]);
                 }
                 npc::NpcEvent::Running(h, sp) => {
                     if let Some(h) = m(*h) {
