@@ -9453,27 +9453,35 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 )));
             }
         };
-        // Studio keeps even an unregistered name when assigned an empty string.
+        // Studio keeps even an unregistered name when assigned an empty
+        // string; the same name again changes nothing (REE
+        // collision_group_args "changed-empty", "changed-same", "placed-same
+        // ok ArgLate 11"). A new name in the DataModel works its id out.
         if s.is_empty() {
             return Ok(true);
         }
-        if s.len() > 100 {
-            let mut cut = 100;
-            while cut > 0 && !s.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            s.truncate(cut);
+        crate::runtime::domains::world::groups::cut_name(&mut s);
+        let same = matches!(world(lua)?.d().prop(r, "CollisionGroup"), Some(Variant::String(old)) if old == s);
+        if same {
+            return Ok(true);
         }
-        let old_id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
         store_prop(lua, r, "CollisionGroup", Variant::String(s))?;
-        let new_id = crate::runtime::domains::world::groups::part_collision_group_id(lua, r)?;
-        let mut w = world(lua)?;
-        w.fire(r, "Changed", vec![Value::String(lua.create_string("CollisionGroup")?)]);
-        w.fire(r, "Changed:CollisionGroup", vec![]);
-        if old_id != new_id {
-            w.fire(r, "Changed", vec![Value::String(lua.create_string("CollisionGroupId")?)]);
-            w.fire(r, "Changed:CollisionGroupId", vec![]);
+        crate::runtime::domains::world::groups::name_written(lua, r)?;
+        return Ok(true);
+    }
+    // (its parts take their ids from the other registry, quietly)
+    if key == "UseWorkspaceCollisionGroups" && class == "WorldModel" {
+        let Value::Boolean(b) = value else {
+            return Err(rt_err(format!(
+                "Unable to assign property UseWorkspaceCollisionGroups. bool expected, got {}",
+                crate::cmeta::type_name(value)
+            )));
+        };
+        if matches!(world(lua)?.d().prop(r, "UseWorkspaceCollisionGroups"), Some(Variant::Bool(old)) if old == *b) {
+            return Ok(true);
         }
+        store_prop(lua, r, "UseWorkspaceCollisionGroups", Variant::Bool(*b))?;
+        crate::runtime::domains::world::groups::use_workspace_changed(lua, r)?;
         return Ok(true);
     }
     if key == "DistributedGameTime" && class == "Workspace" {
