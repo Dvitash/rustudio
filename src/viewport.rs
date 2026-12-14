@@ -9504,6 +9504,7 @@ pub(crate) mod gizmo_tests {
 
     #[test]
     fn mobile_terrain_drawer_close_clears_tool_and_touch_draw_paints_voxels() {
+        let _lock = PLUGIN_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct SettingsGuard(Option<bool>);
         impl Drop for SettingsGuard {
             fn drop(&mut self) {
@@ -9902,6 +9903,7 @@ pub(crate) mod gizmo_tests {
 
     #[test]
     fn mobile_unselected_fullscreen_screengui_does_not_block_look_joystick_or_altitude_hold() {
+        let _lock = PLUGIN_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use rbx_dom_weak::InstanceBuilder;
         struct SettingsGuard(Option<bool>);
         impl Drop for SettingsGuard {
@@ -10403,8 +10405,15 @@ pub(crate) mod gizmo_tests {
         );
     }
 
+    static PLUGIN_SHARE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn mobile_touch_look_works_during_exclusive_user_plugin_and_select_deactivates_it() {
+        let _lock = PLUGIN_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let _ch = rustudio_engine::gui::share_channel(1);
+            rustudio_engine::gui::share().mouse_edges.clear();
+        }
         struct MobileUiGuard(Option<bool>);
         impl Drop for MobileUiGuard {
             fn drop(&mut self) {
@@ -10498,6 +10507,11 @@ pub(crate) mod gizmo_tests {
 
     #[test]
     fn mobile_touch_arc_handles_drag_and_stale_handle_press_recovery() {
+        let _lock = PLUGIN_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let _ch = rustudio_engine::gui::share_channel(1);
+            rustudio_engine::gui::share().mouse_edges.clear();
+        }
         struct MobileUiGuard(Option<bool>);
         impl Drop for MobileUiGuard {
             fn drop(&mut self) {
