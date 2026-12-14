@@ -2680,7 +2680,11 @@ impl<M: AutoText> Sizer<'_, M> {
             let wrap = if !boolp(d, r, "TextWrapped", false) {
                 f32::INFINITY
             } else if auto & 1 != 0 {
-                (room.x - pl - pr).max(inner.width())
+                // (the room in whole px, rounded up: an automatic label that
+                // fills its column a fraction of a px short keeps its line,
+                // as Studio's escape menu Help page "Equip/unequip tools",
+                // 119 px in a 118.67 px column)
+                (room.x - pl - pr).ceil().max(inner.width())
             } else {
                 inner.width()
             };
