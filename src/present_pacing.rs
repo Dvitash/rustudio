@@ -15,7 +15,7 @@
 //! vblank the compositor latches on, so one frame is shown each refresh.
 //! Without the protocol the window keeps winit's one-callback pacing.
 
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use eframe::egui_wgpu::{self, winit::PresentStage};
 
