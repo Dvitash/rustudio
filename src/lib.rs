@@ -46,6 +46,15 @@ pub mod app;
 mod viewport_fullscreen;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_loop;
+#[cfg(not(target_arch = "wasm32"))]
+mod present_pacing;
+#[cfg(not(target_arch = "wasm32"))]
+mod present_trace;
+#[cfg(target_arch = "wasm32")]
+mod present_trace {
+    /// (the web build has no native frame timeline)
+    pub fn mark(_: &'static str) {}
+}
 pub use rustudio_player::{account, asset_report, emote_wheel, game, game_view, keys, offscreen, run_harness, player_app, play};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod frame_watchdog;

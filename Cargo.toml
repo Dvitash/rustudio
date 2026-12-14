@@ -182,7 +182,9 @@ mlua = { path = "vendor/mlua" }
 egui = { path = "vendor/egui" }
 # egui-wgpu 0.36.2 + a Mailbox request that falls back to Fifo when the
 # surface lists no mailbox (src/winit.rs, marked rustudio): the editor's
-# interactive present mode (offscreen.rs wgpu_options).
+# interactive present mode (offscreen.rs wgpu_options). And a present
+# observer (set_present_observer) that sees the root window's acquire,
+# submit and present: src/present_pacing.rs, src/present_trace.rs.
 egui-wgpu = { path = "vendor/egui-wgpu" }
 # epaint 0.36.2 + Fonts::set_measure_only (marked rustudio): TextScaled's
 # trial sizes are laid out without rasterizing their glyphs. Rasterizing was
@@ -220,7 +222,10 @@ rapier3d = { path = "vendor/rapier3d" }
 # Android USB/Bluetooth mice and trackpads, emit WindowEvent::ModifiersChanged
 # from KeyEvent/MotionEvent meta_state, and map Ctrl+<key> control characters
 # back to logical letter keys so hardware-keyboard shortcuts (Ctrl+D/Z/C/V)
-# work on Android.
+# work on Android. And WindowExtWayland::set_max_frame_callbacks_in_flight
+# (src/platform_impl/linux/wayland/window/state.rs): a Wayland window may
+# begin a frame with two wl_surface.frame callbacks outstanding
+# (src/present_pacing.rs).
 winit = { path = "vendor/winit" }
 
 # Fast rebuilds for test runs by agents and for local iteration: release

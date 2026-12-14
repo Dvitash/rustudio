@@ -1090,6 +1090,41 @@
    "estimated": true
   },
   {
+   "name": "window frames in flight (Wayland, with presentation clock)",
+   "group": "performance",
+   "value": 2,
+   "unit": "frame callbacks",
+   "source": "measured, niri 165 Hz: one in flight ran 5 ms frames every other refresh"
+  },
+  {
+   "name": "paced frame ready phase",
+   "group": "performance",
+   "value": 0.5,
+   "unit": "refresh after a vblank",
+   "estimated": true
+  },
+  {
+   "name": "paced frame GPU margin",
+   "group": "performance",
+   "value": 1.0,
+   "unit": "ms",
+   "source": "measured: submit to GPU done p90 0.5-1.3 ms"
+  },
+  {
+   "name": "paced frame redraw estimate",
+   "group": "performance",
+   "value": [32, 0.75],
+   "unit": "frames, quantile",
+   "estimated": true
+  },
+  {
+   "name": "paced frame early tolerance",
+   "group": "performance",
+   "value": 0.5,
+   "unit": "ms",
+   "estimated": true
+  },
+  {
    "name": "script frame budget",
    "group": "scripts",
    "value": 6,

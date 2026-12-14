@@ -554,6 +554,18 @@ pub const PHYSICS_CARRY_MAX_STEPS: f32 = 3.99999;
 pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep thresholds, contact tolerances) (estimated)
 pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
 pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
+// Wayland frame pacing (src/present_pacing.rs, native_loop.rs): with the
+// compositor's presentation clock, a frame may begin before the one before it
+// is shown, and each refresh starts one frame timed to be ready this far into
+// the refresh. Measured on niri at 165 Hz (RX 7700S): niri latches a commit
+// ~0.5 ms after the vblank and frames of 5 ms ran every other refresh with
+// winit's 1 (103 fps against 201 offscreen).
+pub const PRESENT_FRAMES_IN_FLIGHT: u8 = 2; // frame callbacks a window may wait on before its next redraw (winit upstream: 1)
+pub const PRESENT_READY_PHASE: f32 = 0.5; // a paced frame aims to be ready this fraction of the refresh after a vblank: half a refresh of slack either way for frame-time jitter (estimated)
+pub const PRESENT_GPU_MARGIN_MS: f32 = 1.0; // GPU work assumed after a frame's present returns (measured: submit to GPU done p90 0.5-1.3 ms in the synthetic scenes)
+pub const PRESENT_CHAIN_SAMPLES: usize = 32; // recent frames whose redraw time estimates the next one
+pub const PRESENT_CHAIN_QUANTILE: f32 = 0.75; // the estimate is this quantile of them (estimated)
+pub const PRESENT_SLOT_EARLY_MS: f32 = 0.5; // a redraw this close to its frame start runs at once instead of waiting for it (timer wakeups and a new vblank report move the start by less) (estimated)
 pub const SCRIPT_FRAME_BUDGET_MS: f64 = 6.0; // per side: waiting scripts past this resume next frame (estimated)
 // Replication apply budget (apply_budget.rs), Roblox's client packet budget
 // [verified: matches Roblox, with its DFInt defaults named below; its

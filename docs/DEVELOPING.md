@@ -96,6 +96,15 @@ how Play behaves on a faster monitor.
 one displayed frame to the next, for finding stutter: a line for each
 displayed frame, gameplay step and worker step
 (crates/rustudio-core/src/motion_trace.rs).
+`RUSTUDIO_PRESENT_TRACE=FILE` writes the window's frame timeline, for
+finding missed refreshes: per frame, when its redraw came, the UI pass,
+the swapchain acquire, submit and present, when the GPU finished it and,
+on Wayland, when and on which vblank the compositor showed it
+(`wp_presentation`), all in CLOCK_MONOTONIC µs (src/present_trace.rs).
+On Wayland the window paces its frames to that presentation clock: one
+frame starts each refresh, timed to be ready mid-refresh, while the frame
+before it may still be on its way to the screen (src/present_pacing.rs;
+without the protocol, winit's frame-callback pacing).
 
 The `--bench` report (round 20) has, besides avg / 1%-low fps and the
 section timers per frame (`play_tick`, `p6b_lua`, `gui_walk`, `gui_mesh`,
