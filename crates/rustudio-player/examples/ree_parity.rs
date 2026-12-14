@@ -577,26 +577,12 @@ fn run_edit_probe(code: &str, opts: &ProbeOpts, limits: &Limits) -> (Vec<String>
 
     let dt = 1.0 / 60.0;
     let max_steps = 300 * 60;
-    let rs_ref = rt
-        .world_mut()
-        .and_then(|w| w.d().find_child(w.d().dom.root_ref(), "RunService"));
     for _ in 0..max_steps {
         if done || limits.expired() {
             break;
         }
         rustudio_core::sim_clock::advance();
-        rt.advance_time(dt);
-        if let Some(rs) = rs_ref {
-            rt.fire(rs, "RenderStepped", vec![mlua::Value::Number(dt)]);
-            rt.fire(rs, "PreRender", vec![mlua::Value::Number(dt)]);
-            rt.dispatch();
-            rt.fire(rs, "Heartbeat", vec![mlua::Value::Number(dt)]);
-            rt.dispatch();
-        }
-        let _ = rustudio_engine::runtime::domains::services::step(&rt.lua, dt);
-        rt.dispatch();
-        rt.step_timers_body(dt);
-        rt.dispatch();
+        rt.edit_frame(dt, true);
         collect_out(&rt, &mut out_cursor, &mut lines, &mut done);
     }
     let _ = rt.leave();

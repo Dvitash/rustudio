@@ -2459,9 +2459,10 @@ do
         local ok, clear = check_query_value(v)
         if not ok then return end
         conds_of(q)[key] = if clear then nil else v
+        -- (the pass that takes it rematches the gated rules only, no sheet
+        -- reload: REE style_edit_points "query ... Q", no S)
         query_gen += 1
         styles_dirty = true
-        sheets_dirty = true
     end
     methods["StyleQuery.SetConditions"] = function(q, t)
         if q == nil then error("Argument 1 missing or nil", 0) end
@@ -2480,7 +2481,6 @@ do
         query_conds[q] = o
         query_gen += 1
         styles_dirty = true
-        sheets_dirty = true
     end
 end
 -- Active when its size conditions hold for the given size (MinSize / MaxSize /
@@ -3203,7 +3203,10 @@ function step_styles(style_rev, w, h, hover_sig)
     end
     -- Roots whose matches may have changed since the last restyle, each
     -- with the instances under it that changed (`true`: all of them).
-    local dirty_roots, dirty_all = {}, rematch
+    -- (a query flip's pass rematches through the active queries handed to
+    -- the matcher, which restyles only the instances whose rules changed:
+    -- REE style_edit_points "query ... Q | ... g0.5 ... SG", no S)
+    local dirty_roots, dirty_all = {}, false
     local function note_dirty(changed, dr)
         if changed then links_dirty = true end
         if dr == true then dirty_all = true elseif dr then dirty_roots = dr end
@@ -3315,9 +3318,12 @@ function step_styles(style_rev, w, h, hover_sig)
         for i, e in rules do
             specs[i] = { sel = e.sel, parent = e.parent_idx, active = true, emit = false }
         end
-        local has_query = false
-        for _, e in rules do if e.query then has_query = true end end
-        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {}, has_query = has_query, kids = kids }
+        local has_query, at_query = false, false
+        for _, e in rules do
+            if e.query then has_query = true end
+            if string.find(e.sel, "@", 1, true) then at_query = true end
+        end
+        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {}, has_query = has_query, at_query = at_query, kids = kids }
         sheet_cache[sheet] = mm
         return mm
     end
@@ -3441,6 +3447,15 @@ function step_styles(style_rev, w, h, hover_sig)
                 for inst in c.node_rules do set_want(c, inst) end
                 for pk in c.pk_rules do set_want(c, pk) end
                 for inst in c.want do cand[inst] = true end
+                -- (a rule edit restyles what a query-gated selector reaches
+                -- while its query holds no match too: REE style_edit_points
+                -- "rule B1 ... S,SG", G under the inactive "@Open")
+                if mm.at_query then
+                    for q in tracked.StyleQuery do
+                        local p = q.Parent
+                        if p and (p == root or p:IsDescendantOf(root)) then cand[p] = true end
+                    end
+                end
             end
         end
     end
@@ -3732,7 +3747,10 @@ end
 function M.restyle(dt)
     if not tracking then start_tracking() end
     if not G.is_client() then rule_state.catch_up() end
-    SQ.defer = G.is_play()
+    -- (an edit frame's style signals go out after the pass too, its
+    -- StyledPropertiesChanged before IsActive's: REE style_edit_points
+    -- "both ... S,SG,Q"; runtime.rs edit_frame flushes them)
+    SQ.defer = G.is_play() or __rs_edit_frames == true
     if dt and dt > 0 then
         step_style_transitions(dt)
     end
@@ -5652,7 +5670,9 @@ local function step_all(dt)
     G.profile_step(21, step_mouse)
     if not edit then G.profile_step(22, step_prompts) end
     local has_tr = false
-    if edit then
+    -- (an edit session driven a frame at a time runs its style pass in the
+    -- render step, after the bindings: runtime.rs `Runtime::edit_frame`)
+    if edit and not __rs_edit_frames then
         has_tr = M._step_style_transitions(dt)
         G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
     end

@@ -15732,6 +15732,59 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         self.step_timers(dt, Due::Tasks);
     }
 
+    /// One frame of Studio's edit DataModel (Studio 0.748 edit session, REE
+    /// edit_points, style_edit_points). A render step (`rendering`: the view
+    /// is drawn): the BindToRenderStep callbacks one after another,
+    /// RenderStepped and PreRender queued, the tween and style steps, then
+    /// every deferred thread to the end ("B1,BL,dB1,dBL,RS,PR,S,SG,dRS,dPR",
+    /// "tween-step H B R* P c"). Then a Heartbeat step: the task waits and
+    /// delays due, the threads they deferred (one round: "from-wait c0 c1 |
+    /// c2"), Heartbeat to the handlers connected before that round
+    /// ("connected-in-pass pass-handler+1"), the rest to the end, then the
+    /// legacy queue to the end ("from-legacy-wait c0 c1 c2 ...").
+    pub fn edit_frame(&self, dt: f64, rendering: bool) {
+        let lua = &self.lua;
+        self.advance_unless_advanced(dt);
+        let rs = lua.app_data_ref::<World>().and_then(|w| {
+            let d = w.d();
+            d.find_child(d.dom.root_ref(), "RunService")
+        });
+        let d_val = || Value::Number(dt);
+        // (the style pass is this frame's, not gui_input's own step)
+        let _ = lua.globals().raw_set("__rs_edit_frames", true);
+        {
+            let _flush = crate::float_mode::FloatFlushGuard::enter();
+            if let (true, Some(rs)) = (rendering, rs) {
+                if let Ok(run_bound) = lua.globals().get::<Function>("__rs_run_render_steps") {
+                    if let Err(e) = run_bound.call::<()>(d_val()) {
+                        report(lua, &e);
+                    }
+                }
+                self.fire(rs, "RenderStepped", vec![d_val()]);
+                if let Some(mut w) = lua.app_data_mut::<World>() {
+                    w.tweens_stepped_in_render = true;
+                }
+                self.fire(rs, "PreRender", vec![d_val()]);
+                if let Err(e) = domains::anim::step_tweens_now(lua, dt) {
+                    report(lua, &e);
+                }
+            }
+            domains::gui_input::restyle_dt(lua, dt);
+            domains::gui_input::flush_style_signals(lua);
+            self.dispatch();
+            if let Some(mut w) = lua.app_data_mut::<World>() {
+                w.tweens_stepped_in_render = false;
+            }
+        }
+        self.send_grips();
+        self.step_timers(dt, Due::Tasks);
+        match rs {
+            Some(rs) => self.fire_event_now_then_dispatch(rs, "Heartbeat", vec![d_val()]),
+            None => self.dispatch(),
+        }
+        self.resume_legacy(dt);
+    }
+
     /// A Play client's own grips made in an earlier step go to its server
     /// (REE services/tools.rs `send_grips`: the server has a client's grip 2
     /// to 3 frames after the call that put the tool in, a frame later than a
