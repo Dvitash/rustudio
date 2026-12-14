@@ -6052,10 +6052,12 @@ pub(super) fn note_text_pass(ctx: &egui::Context) {
 /// EmitterSize scripts) gets the text's size, not a guess. Measured like the
 /// walk does (TextScaled fitted to the box, wrapping, UITextSizeConstraint),
 /// in the face `read_layout` picks (the walk's for this font, else Studio's
-/// own, else the default face). None before the GUI has drawn any text.
+/// own, else the default face), at the walk's pixels per point (1 before
+/// any frame: Studio lays text out for a read whether or not anything drew
+/// it, REE gui_layout_text). None with no face at all.
 pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> Option<[f32; 2]> {
     let _styled = enter_styled(d.id);
-    let ctx = TEXT_CTX.get()?;
+    let ppp = TEXT_CTX.get().map_or(1.0, |c| c.pixels_per_point());
     let font = font_of(d, r);
     let text = text_prop(d, r, "Text");
     let rich = boolp(d, r, "RichText", false);
@@ -6064,7 +6066,6 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
     let line_height = num(d, r, "LineHeight", 1.0);
     let tsc = child_of_class(d, r, "UITextSizeConstraint");
     let legacy_scale = legacy_text_scale(&font);
-    let ppp = ctx.pixels_per_point();
     let mut ts = walk::scaled_text_size(num(d, r, "TextSize", 14.0), ui_scale);
     if !scaled {
         if let Some(c) = tsc {
