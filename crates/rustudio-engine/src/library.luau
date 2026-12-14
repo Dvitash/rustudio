@@ -631,8 +631,27 @@ local function bind_message(actor, topic, fn, parallel)
     if type(fn) ~= "function" then error("Unable to cast " .. typeof(fn) .. " to Function", 0) end
     if topic == nil then error("Argument 1 missing or nil", 0) end
     topic = tostring(topic)
-    if not owns(actor) then error("rustudio: bind messages from the owning Actor", 0) end
-    return connect(actor, "ActorMessage:" .. topic, fn, false, false, parallel)
+    -- (REE actor_message_args "Calling BindToMessage on an Actor is only
+    -- allowed in scripts that are a descendent of that Actor")
+    if not owns(actor) then
+        error(`Calling {if parallel then "BindToMessageParallel" else "BindToMessage"} on an Actor is only allowed in scripts that are a descendent of that Actor`, 0)
+    end
+    -- Each binding receives its own copy of a table argument (REE
+    -- actor_message_args "the older binding's table is its own: true").
+    local handler = function(...)
+        local n = select("#", ...)
+        if n == 1 then
+            local a = ...
+            if type(a) == "table" then return fn(actor_copy(a, {})) end
+            return fn(a)
+        end
+        local args = table.pack(...)
+        for i = 1, n do
+            if type(args[i]) == "table" then args[i] = actor_copy(args[i], {}) end
+        end
+        return fn(table.unpack(args, 1, n))
+    end
+    return connect(actor, "ActorMessage:" .. topic, handler, false, false, parallel)
 end
 function M.BindToMessage(self, topic, fn) return bind_message(self, topic, fn) end
 function M.BindToMessageParallel(self, topic, fn) return bind_message(self, topic, fn, true) end
