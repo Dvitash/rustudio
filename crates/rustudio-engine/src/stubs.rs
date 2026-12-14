@@ -648,7 +648,7 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
             | ("AudioListener", "GetAudibilityFor")
             | ("AudioPlayer", "Cancel" | "GetWaveformAsync" | "Play" | "Stop")
             | ("AudioTextToSpeech", "GetWaveformAsync")
-            | ("AvatarCreationService", "AutoSetupAvatarAsync" | "GenerateAvatar2DPreviewAsync" | "GenerateAvatarAsync" | "GetBatchTokenDetailsAsync" | "LoadAvatar2DPreviewAsync" | "LoadGeneratedAvatarAsync" | "PrepareAvatarForPreviewAsync" | "PromptCreateAvatarAssetAsync" | "PromptCreateAvatarAsync" | "PromptCreateMakeupAsync" | "RequestAvatarGenerationSessionAsync" | "ValidateUGCAccessoryAsync" | "ValidateUGCBodyPartAsync" | "ValidateUGCFullBodyAsync")
+            | ("AvatarCreationService", "AutoSetupAvatarAsync" | "GenerateAvatar2DPreviewAsync" | "GenerateAvatarAsync" | "GetBatchTokenDetailsAsync" | "LoadAvatar2DPreviewAsync" | "LoadGeneratedAvatarAsync" | "PrepareAvatarForPreviewAsync" | "PromptCreateAvatarAssetAsync" | "PromptCreateAvatarAsync" | "PromptCreateMakeupAsync" | "PromptSelectAvatarGenerationImageAsync" | "RequestAvatarGenerationSessionAsync" | "ValidateUGCAccessoryAsync" | "ValidateUGCBodyPartAsync" | "ValidateUGCFullBodyAsync")
             | ("AvatarEditorService", "CheckApplyDefaultClothing" | "CheckApplyDefaultClothingAsync" | "ConformToAvatarRules" | "ConformToAvatarRulesAsync" | "GetAccessoryType" | "GetBatchItemDetails" | "GetBatchItemDetailsAsync" | "GetBundlesByAssetIdAsync" | "GetFavorite" | "GetFavoriteAsync" | "GetItemDetails" | "GetItemDetailsAsync" | "GetOutfitDetails" | "GetOutfitDetailsAsync" | "GetRecommendedAssets" | "GetRecommendedAssetsAsync" | "GetRecommendedBundles" | "GetRecommendedBundlesAsync" | "PromptCreateOutfit" | "PromptDeleteOutfit" | "PromptRenameOutfit" | "PromptSaveAvatar" | "PromptSetFavorite" | "PromptUpdateOutfit" | "SearchCatalog" | "SearchCatalogAsync")
             | ("BadgeService", "AwardBadge" | "AwardBadgeAsync" | "CheckUserBadgesAsync" | "GetBadgeInfoAsync" | "GetUserBadgesAsync" | "IsDisabled" | "IsLegal" | "UserHasBadge" | "UserHasBadgeAsync")
             | ("BasePart", "ApplyAngularImpulse" | "ApplyImpulse" | "ApplyImpulseAtPosition" | "BindToCollisionSummaries" | "CanCollideWith" | "IntersectAsync" | "Resize" | "SubtractAsync" | "UnionAsync")
@@ -831,7 +831,11 @@ pub fn prevalidate_method_args(
         )
         || (matches!(owner_class, "MarketplaceService") && member == "PromptSubscriptionPurchase")
         || member == "QueryDescendants"
-        || (matches!(owner_class, "LogService" | "Logger") && member == "GetLogger")
+        // (LogService's log methods count self among their arguments:
+        // services.luau log_call; REE logservice_methods "err error Argument 2
+        // missing or nil" for Error(), Log())
+        || (matches!(owner_class, "LogService" | "Logger")
+            && matches!(member, "GetLogger" | "Info" | "Warn" | "Output" | "Error" | "Log"))
         || (matches!(owner_class, "WorldRoot" | "Workspace" | "WorldModel")
             && matches!(
                 member,
@@ -1065,20 +1069,37 @@ pub fn validate_method_args(
             Some(t) => (t, true),
             None => (param.type_name.as_str(), false),
         };
-        let optional = param.optional || opt_suffix;
+        // (AvatarCreationService's validators refuse nil for their enum and
+        // specific-class parameters though the dump gives them defaults: REE
+        // argument_checks_members "ValidateUGCAccessoryAsync: Argument 3",
+        // "ValidateUGCFullBodyAsync: Argument 2")
+        let default_counts = !(owner_class == "AvatarCreationService"
+            && (cat == "Enum" || (cat == "Class" && ty != "Instance")));
+        let optional = (param.optional && default_counts) || opt_suffix;
         if ty == "Variant" {
             match v {
                 Some(v) => super::table_copy::validate_table(lua, v, height)?,
-                // A call with no arguments at all reports its absent Variant
-                // (REE teleport_calls SetTeleportSetting(),
-                // argument_checks_members FireEvent()); trailing Variants left
-                // off after other arguments pass (argument_checks
-                // FireInGameEconomyEvent). StarterGui:SetCore() and
-                // Translator:FormatByKey() report their first parameter
-                // (set_core_args, localization_lookup "FormatByKey nil key").
+                // A call with no arguments at all reports an absent Variant first or
+                // second parameter (REE argument_checks_members "FireEvent:
+                // Argument 2", "SetTestingValue: Argument 2", teleport_calls
+                // SetTeleportSetting()); a later Variant may be left off, so
+                // the parameter before it is the one reported
+                // (argument_checks_members "FireCustomEvent: Argument 2",
+                // "FireLogEvent: Argument 3", "Teleport: Argument 1").
+                // StarterGui:SetCore(), Translator:FormatByKey() and the
+                // style setters report their first parameter (set_core_args,
+                // localization_lookup "FormatByKey nil key",
+                // argument_checks_members "StyleRule.SetProperty: Argument 1").
                 None if !optional
+                    && pos <= 2
                     && args.len() <= 1
-                    && !matches!((class, member), ("StarterGui", "SetCore") | ("Translator", "FormatByKey")) =>
+                    && !matches!(
+                        (owner_class, member),
+                        ("StarterGui", "SetCore")
+                            | ("Translator", "FormatByKey")
+                            | ("StyleRule", "SetProperty" | "SetPropertyTransition")
+                            | ("StyleQuery", "SetCondition")
+                    ) =>
                 {
                     return Err(rt_err(format!("Argument {pos} missing or nil")));
                 }

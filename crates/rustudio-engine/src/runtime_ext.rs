@@ -10009,6 +10009,11 @@ pub(crate) fn cast_bytes_param(lua: &Lua, value: &Value, arg_idx: usize, warn_no
             let Some((src, line)) = info else { break };
             if line > 0 && !src.is_empty() && src != "[C]" {
                 let clean = src.strip_prefix('@').or_else(|| src.strip_prefix('=')).unwrap_or(&src);
+                // (an engine chunk is no script frame: REE logservice_methods
+                // "argument #1 expects a string ... Script '<probe>', Line @192")
+                if clean.starts_with("rustudio.") {
+                    continue;
+                }
                 frames.push(format!("    Script '{clean}', Line {line}"));
             }
         }

@@ -391,7 +391,8 @@ local function is_server_only()
 	return ok and rs and rs:IsServer() and not rs:IsClient()
 end
 M.GetInventoryAsync = function(self, assetTypes)
-	if is_server_only() then error("This method can only be called on the client", 0) end
+	-- (its argument is checked before the side: REE server
+	-- argument_checks_members "GetInventoryAsync: Argument 1 missing or nil")
 	cast(assetTypes, 1, "Array")
 	local cats = {}
 	for i, t in assetTypes do

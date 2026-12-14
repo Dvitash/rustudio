@@ -11489,9 +11489,17 @@ fn call_method_routed(
         "IsRunMode" => one(Value::Boolean(world(lua)?.mode == RunMode::Run)),
         "IsEdit" => one(Value::Boolean(world(lua)?.mode == RunMode::Edit)),
         "IsKeyDown" => {
-            let k = opt_ud::<LEnumItem>(&arg(&args, 1))
-                .ok_or_else(|| rt_err("Enum.KeyCode expected"))?;
-            one(Value::Boolean(world(lua)?.keys_down.contains(&k.name)))
+            // (REE argument_checks_members "UserInputService.IsKeyDown:
+            // Argument 1 missing or nil | Unable to cast string to KeyCode")
+            let a = arg(&args, 1);
+            let name = match &a {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => match opt_ud::<LEnumItem>(v) {
+                    Some(k) if k.enum_type == "KeyCode" => k.name.clone(),
+                    _ => return Err(rt_err(format!("Unable to cast {} to KeyCode", stubs::cast_value_name(lua, v)))),
+                },
+            };
+            one(Value::Boolean(world(lua)?.keys_down.contains(&name)))
         }
         _ => ext::call_routed(lua, name, this, &args, m.domains),
     }
