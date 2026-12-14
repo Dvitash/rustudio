@@ -559,6 +559,10 @@ side {
     pub freed: u64,
     /// Scripts parented (or enabled) where Roblox runs them, started at the next dispatch.
     pub to_start: Vec<Ref>,
+    /// A queued script's Source as it was queued: it runs that one though
+    /// the Source changes before it starts (REE script_stops "Bsrc start,
+    /// first source").
+    queued_sources: HashMap<Ref, String>,
     /// While Play replicates a new character (client): its LocalScripts go to
     /// `held` instead of `to_start`, for Play to start after CharacterAdded and
     /// the new GUI's scripts, in Studio's order.
@@ -789,10 +793,25 @@ impl World {
                 if self.hold_character_scripts && self.in_local_character(s) {
                     self.held.push(s);
                 } else {
-                    self.to_start.push(s);
+                    self.queue_start(s);
                 }
             }
         }
+    }
+
+    /// Queues a script's start among the deferred events: it starts in
+    /// order with the threads and events queued around it (REE
+    /// script_starts "A childadded A_s / A_s start / A defer-after").
+    fn queue_start(&mut self, s: Ref) {
+        if self.actor_owner.is_some() {
+            self.to_start.push(s);
+            return;
+        }
+        let (seq, depth) = (self.conn_seq, self.defer_depth);
+        if let Some(Variant::String(src)) = self.d().prop(s, "Source") {
+            self.queued_sources.insert(s, src);
+        }
+        self.events.push((s, ustr(START_HOOK), Vec::new(), seq, depth));
     }
 }
 
@@ -1383,6 +1402,9 @@ fn is_dyn_sig_name(name: &str) -> bool {
 
 /// What a slot name starts with (no event name does).
 const DYN_SIG_MARK: char = '\u{1}';
+
+/// The queued-event name a script's start goes by (`World::queue_start`).
+const START_HOOK: &str = "\0start";
 
 /// The slot names (`DYN_SIG_MARK` and a number, interned) the signal
 /// tables key `is_dyn_sig_name` signals by. A slot goes back to the free
@@ -2249,6 +2271,7 @@ impl World {
             orphans: HashSet::new(),
             freed: 0,
             to_start: Vec::new(),
+            queued_sources: HashMap::new(),
             hold_character_scripts: false,
             held: Vec::new(),
             client_joined: true,
@@ -6251,10 +6274,6 @@ fn set_parent_opts(
                 }
             }
         }
-        // Scripts arriving where they run start (next dispatch), as in Roblox.
-        if new_parent.is_some() {
-            w.queue_subtree_scripts(desc_slice);
-        }
         let snaps = if enters_ws {
             let (snaps, activated) = weld_snaps(w.d(), desc_slice);
             for (weld, rel) in activated {
@@ -7032,17 +7051,28 @@ fn fire_parent_signals_slice_ex(
             }
         }
     }
-    // AncestryChanged runs children first, with siblings in tree order.
-    // Skip the traversal entirely when the subtree has no listeners.
-    let ancestry = {
+    // AncestryChanged runs children first, with siblings in tree order; a
+    // script arriving where it runs queues its start right after its own
+    // AncestryChanged, so a tree's scripts start in that post-order (REE
+    // script_starts "s.AncestryChanged EvFolder / Ev start /
+    // f.AncestryChanged EvFolder", "Ta, Tb1, Tb2, Tb, Tc start").
+    // Skip the traversal entirely when the subtree has neither.
+    let is_script = |w: &World, d: Ref| {
+        w.d().dom.get_by_ref(d).is_some_and(|i| i.class == "Script" || i.class == "LocalScript")
+    };
+    let (ancestry, fires_any) = {
         let w = world(lua)?;
-        if descendants.iter().any(|d| w.listening.contains(d) && hears(lua, *d, "AncestryChanged")) {
+        let fires_any = descendants.iter().any(|d| w.listening.contains(d) && hears(lua, *d, "AncestryChanged"));
+        let starts_any = new_parent.is_some() && descendants.iter().any(|&d| is_script(&*w, d));
+        if fires_any || starts_any {
             let mut targets = Vec::new();
             let mut stack = vec![(r, false)];
             while let Some((d, visited)) = stack.pop() {
                 if visited {
-                    if w.listening.contains(&d) && hears(lua, d, "AncestryChanged") {
-                        targets.push(d);
+                    let fire = w.listening.contains(&d) && hears(lua, d, "AncestryChanged");
+                    let start = starts_any && is_script(&*w, d);
+                    if fire || start {
+                        targets.push((d, fire, start));
                     }
                 } else {
                     stack.push((d, true));
@@ -7051,21 +7081,21 @@ fn fire_parent_signals_slice_ex(
                     }
                 }
             }
-            targets
+            (targets, fires_any)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         }
     };
     let (needs_child, needs_property) = {
         let w = world(lua)?;
         (
-            !ancestry.is_empty() || w.listening.contains(&old) || w.listening.contains(&new_parent),
+            fires_any || w.listening.contains(&old) || w.listening.contains(&new_parent),
             w.item_changed || w.listening.contains(&r),
         )
     };
     let me = if needs_child { value_of(r)? } else { Value::Nil };
     let pname = if needs_property { Value::String(lua.create_string("Parent")?) } else { Value::Nil };
-    let parent = if ancestry.is_empty() { Value::Nil } else { inst_value(lua, new_parent)? };
+    let parent = if fires_any { inst_value(lua, new_parent)? } else { Value::Nil };
     domains::services::note_collection_event(lua, "move", r, Some("Parent"));
     // (a WaitForChild on the new parent for this child's name ends now)
     if sched(lua).is_ok_and(|s| !s.wfc_targets.is_empty()) {
@@ -7136,8 +7166,13 @@ fn fire_parent_signals_slice_ex(
             w.fire(tool, "Unequipped", vec![]);
         }
     }
-    for d in ancestry {
-        w.fire(d, "AncestryChanged", vec![me.clone(), parent.clone()]);
+    for (d, fire, start) in ancestry {
+        if fire {
+            w.fire(d, "AncestryChanged", vec![me.clone(), parent.clone()]);
+        }
+        if start {
+            w.queue_subtree_scripts(&[d]);
+        }
     }
     w.property_changed(r, "Parent", pname);
     drop(w);
@@ -9060,7 +9095,7 @@ fn script_enabled_here(lua: &Lua, r: Ref) -> mlua::Result<bool> {
 fn start_if_enabled(lua: &Lua, r: Ref) -> mlua::Result<()> {
     let mut w = world(lua)?;
     if !w.started.contains(&r) && w.runs_here(r) {
-        w.to_start.push(r);
+        w.queue_start(r);
     }
     Ok(())
 }
@@ -16750,7 +16785,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 let _sc = rustudio_core::bench::scope("dis_events");
                 let count = end.saturating_sub(total - events.len());
                 for (r, name, args, seq, depth) in events.by_ref().take(count) {
-                    if name.as_str() == "\0col" {
+                    if name.as_str() == START_HOOK {
+                        self.start_queued(r);
+                    } else if name.as_str() == "\0col" {
                         signal_timing::deliver_collection(lua, &args, depth);
                     } else if name.as_str().starts_with('\0') {
                         domains::anim::run_hook(lua, name.as_str(), &args);
@@ -16866,10 +16903,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             if !starting.is_empty() {
                 let _sc = rustudio_core::bench::scope("dis_start");
                 for s in starting {
-                    let still = world(lua).map(|w| w.runs_here(s)).unwrap_or(false);
-                    if still {
-                        self.run_script(s);
-                    }
+                    self.start_queued(s);
                 }
             }
             if round_cut {
@@ -16891,6 +16925,20 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
     }
 
+    /// Starts a queued script that still runs here (`World::queue_start`).
+    fn start_queued(&self, s: Ref) {
+        let still = world(&self.lua).is_ok_and(|mut w| {
+            let here = w.runs_here(s) && !w.started.contains(&s);
+            if !here {
+                w.queued_sources.remove(&s);
+            }
+            here
+        });
+        if still {
+            self.run_script(s);
+        }
+    }
+
     /// Fires an event and immediately delivers its deferred listeners before
     /// draining any remaining deferred threads/events (used for Heartbeat).
     pub fn fire_event_now_then_dispatch(&self, r: Ref, name: &str, args: Vec<Value>) {
@@ -16908,6 +16956,10 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             if prior == 0 { std::mem::take(&mut w.events) } else { w.events.split_off(prior) }
         }).unwrap_or_default();
         for (er, ename, eargs, seq, depth) in events {
+            if ename.as_str() == START_HOOK {
+                self.start_queued(er);
+                continue;
+            }
             if ename.as_str().starts_with('\0') {
                 domains::anim::run_hook(&self.lua, ename.as_str(), &eargs);
                 continue;
@@ -18205,10 +18257,13 @@ fn native_drain(lua: &Lua) {
 /// in Luau VM `vm` (`globals_parity::actor_vm`; None: the main one).
 fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Function> {
     let (source, name, core) = {
-        let w = world(lua)?;
-        let src = match w.d().prop(r, "Source") {
-            Some(Variant::String(s)) => s,
-            _ => String::new(),
+        let mut w = world(lua)?;
+        let src = match w.queued_sources.remove(&r) {
+            Some(s) => s,
+            None => match w.d().prop(r, "Source") {
+                Some(Variant::String(s)) => s,
+                _ => String::new(),
+            },
         };
         // A name with a NUL in it (an Place B script) can't be a chunk
         // name; Studio runs the script all the same.
@@ -21643,14 +21698,14 @@ mod legacy_tests {
             rt.enter(w);
             rt.bind_globals().unwrap();
             rt.apply_prop(other, "Character", Variant::Ref(character));
-            assert!(world(&rt.lua).unwrap().to_start.is_empty());
+            assert!(!world(&rt.lua).unwrap().events.iter().any(|e| e.1.as_str() == START_HOOK));
             rt.apply_prop(player, "Character", Variant::Ref(character));
             if character_first {
                 rt.apply_parent(script, character);
             }
             // Repeated replication before dispatch must still execute once.
             rt.apply_prop(player, "Character", Variant::Ref(character));
-            assert!(world(&rt.lua).unwrap().to_start.iter().all(|r| *r == script));
+            assert!(world(&rt.lua).unwrap().events.iter().filter(|e| e.1.as_str() == START_HOOK).all(|e| e.0 == script));
             rt.dispatch();
             rt.apply_prop(player, "Character", Variant::Ref(character));
             rt.dispatch();
