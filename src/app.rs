@@ -967,8 +967,7 @@ impl RustudioApp {
         if ed.game.renderer.is_none() && !ed.harness.run.no_render {
             ed.error("No wgpu renderer available; the 3D viewport is disabled.");
         }
-        let open_none =
-            open.is_none() && ed.harness.open_roblox.is_none() && ed.harness.team_create.is_none();
+        let open_local = open.is_some();
         if let Some(path) = open {
             ed.open_path(path);
         } else if demo {
@@ -1047,7 +1046,15 @@ impl RustudioApp {
             ed.game.account.restore();
         }
         if let Some((u, p)) = ed.harness.team_create { ed.open_team_create(u, p); }
-        ed.cloud.open_when_ready = ed.harness.open_roblox.map(|(p, copy)| (p, None, copy));
+        if let Some((p, copy)) = ed.harness.open_roblox {
+            ed.cloud.open_when_ready = Some((p, None, copy));
+            let mut progress = crate::join_ui::JoinProgress::opening(p, None, copy);
+            if let Some(entry) = ed.cloud.cache.recent().into_iter().find(|r| r.origin.place_id == p) {
+                progress.name = entry.origin.name;
+                progress.experience = entry.origin.experience;
+            }
+            ed.cloud.join = Some(progress);
+        }
         ed.cloud.picker_when_ready = ed.harness.roblox_picker;
         ed.cloud.settings_open = ed.harness.roblox_settings;
         #[cfg(unix)]
@@ -1069,12 +1076,15 @@ impl RustudioApp {
             // Worst case for drawing: the whole place in view.
             ed.frame_all();
         }
-        // Nothing to open: the Start Page, as Studio starts. Test and harness
+        // Nothing local already loaded: show the Start Page (including while
+        // `--open-roblox` / `--team-create` is still checking the session and
+        // downloading/joining, so the opening modal appears over the Start Page
+        // instead of flashing an empty Untitled baseplate). Test and harness
         // runs (and RUSTUDIO_NO_START_PAGE=1) go straight to the editor.
         let plain = ed.harness.plain();
         // RUSTUDIO_START_PAGE=1 forces it (screenshots of the page itself).
         let forced = std::env::var_os("RUSTUDIO_START_PAGE").is_some();
-        if !ed.harness.run.no_ui && (forced || (open_none && !demo && plain && std::env::var_os("RUSTUDIO_NO_START_PAGE").is_none())) {
+        if !ed.harness.run.no_ui && (forced || (!open_local && !demo && plain && std::env::var_os("RUSTUDIO_NO_START_PAGE").is_none())) {
             ed.show_start_page();
             let page = std::env::var("RUSTUDIO_START_PAGE").unwrap_or_default();
             ed.start.open_page(&page);
@@ -6361,6 +6371,10 @@ impl RustudioApp {
             ed.addon_toasts_ui(&ctx);
             ed.account_window(&ctx);
             ed.cloud_windows(&ctx);
+            if ed.game.doc.id != ed.start.doc_id {
+                ed.start.visible = false;
+                ctx.request_repaint();
+            }
             ed.mcp_windows(&ctx);
             ed.mcp_tick(&ctx);
             #[cfg(not(target_arch = "wasm32"))]

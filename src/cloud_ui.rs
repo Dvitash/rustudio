@@ -825,9 +825,11 @@ impl CloudUi {
         self.opening += 1;
         // A live session has no historical revision. Never silently switch
         // to the latest place when a user is recovering an old version.
-        let progress = crate::join_ui::JoinProgress::opening(place, version, as_copy);
-        let as_copy = progress.as_copy;
-        self.join = Some(progress);
+        let keep = self.join.as_ref().is_some_and(|j| j.matches_opening(place, version, as_copy));
+        let as_copy = as_copy || version.is_some();
+        if !keep {
+            self.join = Some(crate::join_ui::JoinProgress::opening(place, version, as_copy));
+        }
         let hint = self.open_hint.take().filter(|h| h.place_id == place);
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |a, tx| {

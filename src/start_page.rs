@@ -901,9 +901,10 @@ impl Editor {
                 return false;
             }
         }
-        // Signing in (or the session check finishing) fills the lists.
+        // Signing in (or the session check finishing) fills the lists, unless
+        // this window is already in the middle of opening a requested place.
         let signed = self.game.account.signed_in();
-        if signed && !self.start.loaded_signed_in {
+        if signed && !self.start.loaded_signed_in && !self.place_loading() {
             self.start.loaded_signed_in = true;
             self.start_load_all();
         }
