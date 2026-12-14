@@ -13486,12 +13486,20 @@ mod tests {
                 local l = Instance.new("TextLabel", g)
                 l.Size = UDim2.fromScale(0.5, 0.5)
                 l.Text = "Hello"
-                return string.format("%d %d %s %s", g.AbsoluteSize.X, g.AbsoluteSize.Y, tostring(l.TextBounds.X > 0), tostring(l.TextFits))
+                local ts = game:GetService("TextService")
+                local p = Instance.new("GetTextBoundsParams")
+                p.Text = "Hello"
+                local ok, b = pcall(ts.GetTextBoundsAsync, ts, p)
+                local size = ts:GetTextSize("Hello", 18, Enum.Font.SourceSans, Vector2.new(1000, 1000))
+                return string.format("%d %d %s %s %s %s", g.AbsoluteSize.X, g.AbsoluteSize.Y, tostring(l.TextBounds.X > 0), tostring(l.TextFits),
+                    if ok then tostring(b.X > 0) else tostring(b), tostring(size.X > 0))
             "#).eval().unwrap();
             assert_eq!(got, want, "{mode:?}");
         };
-        check(RunMode::Edit, "1000 700 true true");
-        check(RunMode::Run, "800 600 false false");
+        // (a plugin in Edit sizes its widgets by TextService: the Rojo
+        // plugin's notifications took no width when it refused)
+        check(RunMode::Edit, "1000 700 true true true true");
+        check(RunMode::Run, "800 600 false false Typesetting is not enabled in this DataModel false");
     }
 
     /// Box reads and TextBounds of undrawn objects are kept across frames
