@@ -505,6 +505,37 @@ impl TextFitCache {
     }
 }
 
+/// How far `r`'s border insets what it holds, `scale`d: all of its
+/// BorderSizePixel with BorderMode Inset, half with Middle, none with
+/// Outline, and none where no border is drawn (a UICorner, a Frame or
+/// button Style) — as the walk lays its children out. An automatic size
+/// counts it as padding: a Roblox 0.747 client (RUR
+/// fixtures/layout-autosize-constraint.luau fx_border_min22, the rule the
+/// Anime-Vanguards r-interface project measured) makes a frame with a 4 px
+/// Inset border and MinSize 22 holding a 10 px child 30 wide.
+fn border_inset(d: &Document, r: Ref, scale: f32) -> f32 {
+    let border = num(d, r, "BorderSizePixel", 0.0) * scale;
+    if border <= 0.0 || child_of_class(d, r, "UICorner").is_some() || enum_u32(eff_prop(d, r, "Style")).unwrap_or(0) != 0 {
+        return 0.0;
+    }
+    match enum_u32(eff_prop(d, r, "BorderMode")).unwrap_or(0) {
+        1 => border * 0.5,
+        2 => border,
+        _ => 0.0,
+    }
+}
+
+/// What an automatic size counts of `r`'s padding on each axis, `scale`d:
+/// the offsets of both sides (its Scale doesn't count, `content_size_in`)
+/// and its border's inset (`border_inset`) on both.
+fn pad_offsets(d: &Document, r: Ref, scale: f32) -> egui::Vec2 {
+    let inset = 2.0 * border_inset(d, r, scale);
+    child_of_class(d, r, "UIPadding").map_or(egui::vec2(inset, inset), |p| {
+        let o = |n: &str| udim(d, p, n)[1] * scale;
+        egui::vec2(o("PaddingLeft") + o("PaddingRight") + inset, o("PaddingTop") + o("PaddingBottom") + inset)
+    })
+}
+
 /// `rect` inside the UIPadding of `r` (a GuiObject or a LayerCollector:
 /// Studio pads a ScreenGui's children too, e.g. Laser Tag's 20 px HUD margin).
 pub(crate) fn padded(d: &Document, r: Ref, rect: Rect, scale: f32) -> Rect {
@@ -2625,7 +2656,8 @@ impl<M: AutoText> Sizer<'_, M> {
         // is 58 tall; r-engine gui/layout/pass.rs `compute_size`'s
         // `padding_offsets`); the children laid out in the size it finds
         // place it against that size (`laid_out_extent`).
-        let pad = |name: &str| child_of_class(d, r, "UIPadding").map_or(0.0, |p| udim(d, p, name)[1] * scale);
+        let inset = border_inset(d, r, scale);
+        let pad = |name: &str| child_of_class(d, r, "UIPadding").map_or(0.0, |p| udim(d, p, name)[1] * scale) + inset;
         let (pl, pr, pt, pb) = (pad("PaddingLeft"), pad("PaddingRight"), pad("PaddingTop"), pad("PaddingBottom"));
         let inner = Rect::from_min_size(
             Pos2::ZERO,
@@ -2728,11 +2760,12 @@ impl<M: AutoText> Sizer<'_, M> {
             let mut sizes: Vec<egui::Vec2> = kids
                 .iter()
                 .map(|k| {
-                    if in_room {
+                    let s = if in_room {
                         self.list_item_in_room(*k, inner, kid_room, scale, auto, depth + 1)
                     } else {
                         self.auto_child_size(*k, inner, kid_room, scale, auto, depth + 1)
-                    }
+                    };
+                    self.constraint_held(*k, s, scale, auto, depth + 1)
                 })
                 .collect();
             // A wrapping list breaks at the fill axis' extent — unless that
@@ -2934,9 +2967,16 @@ impl<M: AutoText> Sizer<'_, M> {
                 }
                 let p = udim2(d, k, "Position");
                 let anchor = anchor_point(d, k);
+                // (on an axis it grows on, a child's Position Scale counts
+                // against an empty content box while it is measured: a 10 px
+                // child at 0.5 in a Size (0, 20) frame with 6 + 6 px of
+                // padding makes it 22 wide, not 26 — a Roblox 0.747 client,
+                // RUR fixtures/layout-autosize-constraint3.luau p_*; r-engine
+                // gui/layout/pass.rs `compute_size`, the Anime-Vanguards
+                // r-interface project's rule)
                 let at = egui::vec2(
-                    p[0] * inner.width() + p[1] * scale,
-                    p[2] * inner.height() + p[3] * scale,
+                    if auto & 1 != 0 { 0.0 } else { p[0] * inner.width() } + p[1] * scale,
+                    if auto & 2 != 0 { 0.0 } else { p[2] * inner.height() } + p[3] * scale,
                 );
                 if let Some((own, text, carry)) = self.text_child_extent(k, inner, kid_room, scale, auto) {
                     s.x = own;
@@ -2949,6 +2989,7 @@ impl<M: AutoText> Sizer<'_, M> {
                     // measure on X gave it)
                     s = with_carry(s, self.m.carried(k));
                 }
+                let s = self.constraint_held(k, s, scale, auto, depth + 1);
                 ext = ext.max(at + egui::vec2(s.x * (1.0 - anchor[0]), s.y * (1.0 - anchor[1])));
             }
         }
@@ -2957,6 +2998,39 @@ impl<M: AutoText> Sizer<'_, M> {
             self.memo.insert(memo_key, out);
         }
         out
+    }
+
+    /// What a UISizeConstraint'd object `k` of size `s` counts for to an
+    /// automatic parent on the axes it grows on (`axes`): when it holds
+    /// something (children, or its text), what that comes to inside its
+    /// padding, held within the constraint's bounds, with the padding's
+    /// offsets put back on, where that is more than `s`. So a 30 px MaxSize
+    /// object with 6 + 6 px of padding counts 42 holding a 40 px child, 36
+    /// holding a 24 px one, and with MinSize 22, 34 holding a 4 px one,
+    /// whatever its own Size. A Roblox 0.747 client (RUR
+    /// fixtures/layout-autosize-constraint2.luau px_*, py_*, plist_*; the
+    /// rule the Anime-Vanguards r-interface project measured).
+    fn constraint_held(&mut self, k: Ref, s: egui::Vec2, scale: f32, axes: u32, depth: usize) -> egui::Vec2 {
+        let d = self.d;
+        if axes == 0 || depth >= 24 || child_of_class(d, k, "UIAspectRatioConstraint").is_some() {
+            return s;
+        }
+        let Some(c) = child_of_class(d, k, "UISizeConstraint") else {
+            return s;
+        };
+        let text = d.class_of(k).is_some_and(|x| matches!(x.as_str(), "TextLabel" | "TextButton" | "TextBox"));
+        if !text && !children(d, k).into_iter().any(|g| d.class_of(g).is_some_and(|x| doc::is_a(&x, "GuiObject")) && boolp(d, g, "Visible", true)) {
+            return s;
+        }
+        let (min, max) = (vec2(d, c, "MinSize", [0.0, 0.0]), vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]));
+        if !(min[0] <= max[0] && min[1] <= max[1]) {
+            return s;
+        }
+        let lo = egui::vec2(constraint_bound(min[0], scale), constraint_bound(min[1], scale));
+        let hi = egui::vec2(constraint_bound(max[0], scale), constraint_bound(max[1], scale));
+        let pads = pad_offsets(d, k, scale);
+        let held = (self.content_size_in(k, s, scale, axes, depth, s) - pads).clamp(lo, hi) + pads;
+        egui::vec2(if axes & 1 != 0 { s.x.max(held.x) } else { s.x }, if axes & 2 != 0 { s.y.max(held.y) } else { s.y })
     }
 
     /// Where what `k` holds ends, from its corner, when it is `boxed` big:
@@ -2973,7 +3047,8 @@ impl<M: AutoText> Sizer<'_, M> {
         let d = self.d;
         let pad = child_of_class(d, k, "UIPadding");
         let off = |name: &str| pad.map_or(0.0, |p| udim(d, p, name)[1] * scale);
-        let (near, far) = (egui::vec2(off("PaddingLeft"), off("PaddingTop")), egui::vec2(off("PaddingRight"), off("PaddingBottom")));
+        let inset = border_inset(d, k, scale);
+        let (near, far) = (egui::vec2(off("PaddingLeft") + inset, off("PaddingTop") + inset), egui::vec2(off("PaddingRight") + inset, off("PaddingBottom") + inset));
         let content = (boxed - near - far).max(egui::Vec2::ZERO);
         let size = udim2(d, k, "Size");
         let resolved = egui::vec2(size[0] * boxed.x + size[1] * scale, size[2] * boxed.y + size[3] * scale).max(egui::Vec2::ZERO);
@@ -2988,6 +3063,7 @@ impl<M: AutoText> Sizer<'_, M> {
             let p = udim2(d, c, "Position");
             let anchor = anchor_point(d, c);
             let corner = near + egui::vec2(p[0] * content.x + p[1] * scale - anchor[0] * s.x, p[2] * content.y + p[3] * scale - anchor[1] * s.y);
+            let s = self.constraint_held(c, s, scale, 3, depth);
             let mut reach = corner + s;
             if holds && depth < 24 && plain_holder(d, c) {
                 let inside = corner + self.held_extent(c, s, scale, depth + 1);
@@ -3348,10 +3424,7 @@ impl<M: AutoText> Sizer<'_, M> {
                     )
                 })
             });
-            let pad_offsets = child_of_class(d, r, "UIPadding").map_or(egui::Vec2::ZERO, |p| {
-                let o = |n: &str| udim(d, p, n)[1] * scale;
-                egui::vec2(o("PaddingLeft") + o("PaddingRight"), o("PaddingTop") + o("PaddingBottom"))
-            });
+            let pad_offsets = pad_offsets(d, r, scale);
             // (the padding comes off, the rest is held within the bounds, the
             // padding goes back on)
             let bound_content = |held: egui::Vec2| {
