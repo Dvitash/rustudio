@@ -295,6 +295,12 @@ pub struct Document {
     /// Rolling log of `(visual_pose_revision, ref)` notifications for local
     /// viewport renderers (`BasePart::notifyVisuallyMoved`).
     visual_pose_events: Vec<(u64, Ref)>,
+    /// Services materialized on demand in Edit mode for "Show Hidden Objects
+    /// in Explorer". While untouched (no properties and no children), they stay
+    /// out of saved place files and Play clones.
+    transient_services: rustc_hash::FxHashSet<Ref>,
+    /// Whether `ensure_explorer_hidden_services` has already run for this doc.
+    hidden_services_ensured: bool,
 }
 
 #[path = "doc_history.rs"]
@@ -1741,6 +1747,8 @@ impl Document {
             visual_facs: std::collections::HashMap::new(),
             visual_pose_revision: 0,
             visual_pose_events: Vec::new(),
+            transient_services: Default::default(),
+            hidden_services_ensured: false,
         }
     }
 
@@ -2335,7 +2343,12 @@ impl Document {
             .with_prop_map(root.properties.clone());
         let mut dom = WeakDom::new(builder);
         dom.reserve(self.dom.len());
-        let kids = root.children().to_vec();
+        let kids: Vec<Ref> = root
+            .children()
+            .iter()
+            .copied()
+            .filter(|&c| !self.is_untouched_transient_service(c))
+            .collect();
         let (copies, raw_map) = self.dom.clone_multiple_into_external_mapped(&kids, &mut dom);
         let new_root = dom.root_ref();
         for c in copies {
@@ -2354,6 +2367,17 @@ impl Document {
     /// skipping the redundant 200k-instance `clone_for_play` pass).
     pub fn into_play_doc(mut self, title: String) -> Self {
         let root_ref = self.dom.root_ref();
+        let drop_refs: Vec<Ref> = self
+            .dom
+            .root()
+            .children()
+            .iter()
+            .copied()
+            .filter(|&c| self.is_untouched_transient_service(c))
+            .collect();
+        for r in drop_refs {
+            self.dom.destroy(r);
+        }
         if let Some(root) = self.dom.get_by_ref_mut(root_ref) {
             root.name = "Game".to_string();
         }
@@ -3641,13 +3665,77 @@ impl Document {
         self.save_snapshot_async().into_materialized()
     }
 
+    /// Ensures standard hidden DataModel services (such as `UserInputService`,
+    /// `Debris`, `RunService`, `GuiService`, `Stats`, `ProximityPromptService`,
+    /// etc.) exist as children of the root so Explorer can list and inspect
+    /// their properties when "Show Hidden Objects in Explorer" is enabled.
+    ///
+    /// Newly added services are tracked as transient: they do not dirty the
+    /// place, and while they remain empty (no properties and no children) they
+    /// are excluded from saved place files and Play clones.
+    pub fn ensure_explorer_hidden_services(&mut self) -> usize {
+        if self.kind != DocKind::Place || self.hidden_services_ensured {
+            return 0;
+        }
+        self.hidden_services_ensured = true;
+        const EXTRA_SERVICES: &[&str] = &[
+            "DataStoreService",
+            "GamepadService",
+            "MemoryStoreService",
+            "MessagingService",
+            "ScriptContext",
+        ];
+        let root = self.dom.root_ref();
+        let mut added = 0usize;
+        for &class in mech::DATAMODEL_SERVICES.iter().chain(EXTRA_SERVICES.iter()) {
+            // NetworkClient / NetworkServer are Play-side-only services.
+            if matches!(class, "NetworkClient" | "NetworkServer") {
+                continue;
+            }
+            if self.find_child(root, class).is_some() {
+                continue;
+            }
+            let name = match class {
+                "RunService" => "Run Service",
+                "ScriptContext" => "Script Context",
+                "TeleportService" => "Teleport Service",
+                other => other,
+            };
+            let r = self
+                .dom
+                .insert(root, InstanceBuilder::new(class).with_name(name));
+            self.transient_services.insert(r);
+            added += 1;
+        }
+        if added > 0 {
+            self.revision = self.revision.wrapping_add(1);
+            self.tree_revision = self.tree_revision.wrapping_add(1);
+            self.structure_revision = self.structure_revision.wrapping_add(1);
+        }
+        added
+    }
+
+    fn is_untouched_transient_service(&self, r: Ref) -> bool {
+        self.transient_services.contains(&r)
+            && self
+                .dom
+                .get_by_ref(r)
+                .is_some_and(|i| i.children().is_empty() && i.properties.is_empty())
+    }
+
     pub(crate) fn save_roots(&self) -> Vec<Ref> {
         self.dom
             .root()
             .children()
             .iter()
             .copied()
-            .filter(|c| !self.dom.get_by_ref(*c).is_some_and(|i| UNSAVED_SERVICES.contains(&i.class.as_str())))
+            .filter(|&c| {
+                !self.is_untouched_transient_service(c)
+                    && !self
+                        .dom
+                        .get_by_ref(c)
+                        .is_some_and(|i| UNSAVED_SERVICES.contains(&i.class.as_str()))
+            })
             .collect()
     }
 
@@ -9553,5 +9641,75 @@ mod spill_tests {
         assert!(crate::terrain_store::stand_in_of(raw).is_none());
         let decoded = crate::terrain::Voxels::decode(raw).expect("decode voxels");
         assert_eq!(decoded.get(0, 0, 0).0, rock);
+    }
+
+    #[test]
+    fn explorer_hidden_services_are_transient_until_edited() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        assert!(doc.find_child(root, "UserInputService").is_none());
+        assert!(doc.find_child(root, "Debris").is_none());
+        assert!(doc.find_child(root, "HttpService").is_none());
+
+        let place_rev_before = doc.place_revision;
+        let tree_rev_before = doc.tree_revision;
+        let added = doc.ensure_explorer_hidden_services();
+        assert!(added > 0);
+        // Materializing hidden services for Explorer must not mark the place dirty.
+        assert_eq!(doc.place_revision, place_rev_before);
+        assert!(doc.tree_revision > tree_rev_before);
+        // Subsequent calls are a no-op.
+        assert_eq!(doc.ensure_explorer_hidden_services(), 0);
+
+        let uis = doc.find_child(root, "UserInputService").expect("UserInputService present");
+        let debris = doc.find_child(root, "Debris").expect("Debris present");
+        let http = doc.find_child(root, "HttpService").expect("HttpService present");
+        let run = doc.find_child(root, "RunService").expect("RunService present");
+        assert_eq!(doc.dom.get_by_ref(run).unwrap().name, "Run Service");
+        assert!(doc.find_child(root, "NetworkClient").is_none());
+        assert!(doc.find_child(root, "NetworkServer").is_none());
+
+        // Untouched transient services stay out of saves and Play clones.
+        let roots = doc.save_roots();
+        assert!(!roots.contains(&uis));
+        assert!(!roots.contains(&debris));
+        assert!(!roots.contains(&http));
+        let bytes = doc.encode_all(false).expect("encode");
+        let reopened = Document::from_place_bytes(&bytes, "reopen.rbxl".into()).expect("decode");
+        assert!(reopened.find_child(reopened.dom.root_ref(), "UserInputService").is_none());
+        assert!(reopened.find_child(reopened.dom.root_ref(), "Debris").is_none());
+        assert!(reopened.find_child(reopened.dom.root_ref(), "HttpService").is_none());
+
+        let play_copy = doc.clone_for_play("Play".into());
+        assert!(play_copy.find_child(play_copy.dom.root_ref(), "UserInputService").is_none());
+        assert!(play_copy.find_child(play_copy.dom.root_ref(), "Debris").is_none());
+
+        // Editing a property or adding a child promotes that service to be saved & cloned.
+        doc.set_props(
+            "enable http",
+            vec![(http, ustr("HttpEnabled"), Variant::Bool(true))],
+            None,
+        );
+        doc.insert(debris, InstanceBuilder::new("Folder").with_name("Queued"));
+
+        let roots_after = doc.save_roots();
+        assert!(roots_after.contains(&http));
+        assert!(roots_after.contains(&debris));
+        assert!(!roots_after.contains(&uis));
+
+        let bytes_after = doc.encode_all(false).expect("encode after edit");
+        let reopened_after =
+            Document::from_place_bytes(&bytes_after, "reopen2.rbxl".into()).expect("decode after edit");
+        let r_root = reopened_after.dom.root_ref();
+        let r_http = reopened_after.find_child(r_root, "HttpService").expect("edited HttpService saved");
+        assert_eq!(reopened_after.prop(r_http, "HttpEnabled"), Some(Variant::Bool(true)));
+        assert!(reopened_after.find_child(r_root, "Debris").is_some());
+        assert!(reopened_after.find_child(r_root, "UserInputService").is_none());
+
+        let play_in_place = doc.into_play_doc("PlayInPlace".into());
+        let p_root = play_in_place.dom.root_ref();
+        assert!(play_in_place.find_child(p_root, "HttpService").is_some());
+        assert!(play_in_place.find_child(p_root, "Debris").is_some());
+        assert!(play_in_place.find_child(p_root, "UserInputService").is_none());
     }
 }

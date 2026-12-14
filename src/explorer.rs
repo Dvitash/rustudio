@@ -134,6 +134,19 @@ struct DragSelect {
     active: bool,
 }
 
+/// Cache key for `ExplorerState::rows_cache`. Includes service visibility
+/// settings so toggling "Show Hidden Objects in Explorer" (or Core/Plugin GUI
+/// visibility) in Studio Settings refreshes Explorer immediately.
+#[derive(PartialEq, Eq)]
+struct ExplorerRowsKey {
+    doc_id: u64,
+    rev: u64,
+    expanded: u64,
+    filter: String,
+    prefs: crate::service_visibility::Prefs,
+    have_meta: bool,
+}
+
 #[derive(Default)]
 pub struct ExplorerState {
     pub expanded: HashSet<Ref>,
@@ -174,8 +187,8 @@ pub struct ExplorerState {
     /// Drag hover: the row and when the pointer arrived (auto-expand).
     drag_hover: Option<(Ref, Instant)>,
     /// Flattened rows and what they were built from (doc id, tree revision,
-    /// expanded-set fingerprint, filter).
-    rows_cache: Option<((u64, u64, u64, String), std::rc::Rc<Vec<(Ref, usize)>>)>,
+    /// expanded-set fingerprint, filter, service visibility prefs).
+    rows_cache: Option<(ExplorerRowsKey, std::rc::Rc<Vec<(Ref, usize)>>)>,
     /// While searching: ancestors of a match, drawn open (caret down).
     forced_open: HashSet<Ref>,
     /// Direct hits only, excluding ancestors shown for context.
@@ -742,16 +755,22 @@ impl Editor {
             self.explorer.last_filter = self.explorer.filter.clone();
         }
         ui.add_space(2.0);
-        let key = (
-            self.game.doc.id,
-            if self.explorer.filter.contains(['=', '<', '>', ':']) {
+        let prefs = crate::service_visibility::Prefs::current();
+        if prefs.show_hidden && self.game.play.is_none() {
+            self.game.doc.ensure_explorer_hidden_services();
+        }
+        let key = ExplorerRowsKey {
+            doc_id: self.game.doc.id,
+            rev: if self.explorer.filter.contains(['=', '<', '>', ':']) {
                 self.game.doc.revision
             } else {
                 self.game.doc.tree_revision
             },
-            expanded_key(&self.explorer),
-            self.explorer.filter.clone(),
-        );
+            expanded: expanded_key(&self.explorer),
+            filter: self.explorer.filter.clone(),
+            prefs,
+            have_meta: !crate::studio_panels::class_meta().is_empty(),
+        };
         let rows = match &self.explorer.rows_cache {
             Some((k, rows)) if *k == key => rows.clone(),
             _ => {
@@ -2615,5 +2634,80 @@ mod tests {
             !has_fill_covering(&disabled_shapes, disabled_center, theme::hover_bg()),
             "hovering disabled item must not paint hover_bg"
         );
+    }
+
+    #[test]
+    fn show_hidden_objects_refreshes_explorer_cache_and_lists_services() {
+        let _ui_mode =
+            rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(false));
+        let _prefs_off = crate::service_visibility::override_prefs_for_thread(Some(
+            crate::service_visibility::Prefs::default(),
+        ));
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = Document::new_place();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 640.0));
+        let run = |ed: &mut Editor, time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ed.explorer_ui(ui);
+                    });
+            });
+            out.textures_delta.clear();
+        };
+
+        // Frame 1 (Show Hidden Objects = false): populates rows_cache with default services only.
+        run(ed, 0.0);
+        let cached_classes = |ed: &Editor| -> Vec<String> {
+            ed.explorer
+                .rows_cache
+                .as_ref()
+                .map(|(_, rows)| {
+                    rows.iter()
+                        .filter_map(|(r, _)| ed.game.doc.dom.get_by_ref(*r).map(|i| i.class.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let off_classes = cached_classes(ed);
+        assert!(off_classes.iter().any(|c| c == "Workspace"));
+        assert!(!off_classes.iter().any(|c| c == "UserInputService"));
+        assert!(!off_classes.iter().any(|c| c == "Debris"));
+
+        // Frame 2 (Show Hidden Objects = true): cache must invalidate immediately and
+        // materialize standard services like UserInputService and Debris.
+        {
+            let _prefs_on = crate::service_visibility::override_prefs_for_thread(Some(
+                crate::service_visibility::Prefs {
+                    show_hidden: true,
+                    ..Default::default()
+                },
+            ));
+            run(ed, 0.05);
+            let on_classes = cached_classes(ed);
+            assert!(on_classes.iter().any(|c| c == "UserInputService"), "UserInputService should be listed");
+            assert!(on_classes.iter().any(|c| c == "Debris"), "Debris should be listed");
+            assert!(on_classes.iter().any(|c| c == "RunService"), "RunService should be listed");
+        }
+
+        // Frame 3 (Show Hidden Objects = false again): cache must immediately hide them again.
+        run(ed, 0.10);
+        let off_again = cached_classes(ed);
+        assert!(!off_again.iter().any(|c| c == "UserInputService"));
+        assert!(!off_again.iter().any(|c| c == "Debris"));
     }
 }
