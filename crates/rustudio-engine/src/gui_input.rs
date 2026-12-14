@@ -3544,17 +3544,18 @@ impl Gui {
         });
         let resp_layer = resp.layer_id;
         let touch_event_pos = raw_touches.last().map(|&(_, _, pos)| pos);
+        let raw_event_pos = btn_event_pos.or(touch_event_pos);
         let pointer = self
             .pointer_override
-            .or_else(|| resp.hover_pos())
-            .or_else(|| resp.interact_pointer_pos().filter(|p| self.pointer_layer_ok(ctx, resp_layer, *p)))
             .or_else(|| {
-                if resp.sense.interactive() {
-                    btn_event_pos
-                        .or(touch_event_pos)
-                        .filter(|p| rect.contains(*p) && self.pointer_layer_ok(ctx, resp_layer, *p))
+                if let Some(p) = raw_event_pos {
+                    ((resp.sense.interactive() || resp.hover_pos().is_some())
+                        && rect.contains(p)
+                        && self.pointer_layer_ok(ctx, resp_layer, p))
+                        .then_some(p)
                 } else {
-                    None
+                    resp.hover_pos()
+                        .or_else(|| resp.interact_pointer_pos().filter(|p| self.pointer_layer_ok(ctx, resp_layer, *p)))
                 }
             })
             .or_else(|| self.touch_id.and_then(|_| ctx.input(|i| i.pointer.latest_pos())))
@@ -4902,7 +4903,10 @@ impl Gui {
         ctx.layer_id_at(p).is_none_or(|l| {
             l == resp_layer
                 || (resp_layer.order == egui::Order::Background && l.order == egui::Order::Background)
-                || (self.pass_through_layers.contains(&l) && self.core_hit_at(p).is_some())
+                || (self.pass_through_layers.contains(&l)
+                    && (self.core_hit_at(p).is_some()
+                        || self.hit_test_handle_adorn(p, true)
+                        || self.adornment_at(p, 14.0)))
         })
     }
 

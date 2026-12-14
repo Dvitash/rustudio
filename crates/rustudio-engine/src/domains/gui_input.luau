@@ -1944,26 +1944,49 @@ local function step_adorns()
     end
     local o, d = G.mouse_ray()
     if d.Magnitude < 0.5 then return end
-    local best, ba, bp
+    local best_h, bha, bhp
+    local best_a, baa, bap, best_top, best_z
     for a in tracked.Adorn do
         if a.Parent and (a:IsA("HandlesBase") or G.adorn_interactive(a)) then
             local ok, t, part = pcall(adorn_hit, a, o, d)
-            if ok and t and (not best or t < best) then
-                local hidden = false
-                if not (a:IsA("HandlesBase") or a.AlwaysOnTop) then
-                    local params = RaycastParams.new()
-                    params.FilterType = Enum.RaycastFilterType.Exclude
-                    local ex = {}
-                    local p = local_player()
-                    if p and p.Character then table.insert(ex, p.Character) end
-                    if a.Adornee then table.insert(ex, a.Adornee) end
-                    params.FilterDescendantsInstances = ex
-                    local r = workspace:Raycast(o, d * t, params)
-                    hidden = r ~= nil and r.Distance < t - 0.01
+            if ok and t then
+                if a:IsA("HandlesBase") then
+                    if not best_h or t < best_h then
+                        best_h, bha, bhp = t, a, part
+                    end
+                else
+                    local hidden = false
+                    if not a.AlwaysOnTop then
+                        local params = RaycastParams.new()
+                        params.FilterType = Enum.RaycastFilterType.Exclude
+                        local ex = {}
+                        local p = local_player()
+                        if p and p.Character then table.insert(ex, p.Character) end
+                        if a.Adornee then table.insert(ex, a.Adornee) end
+                        params.FilterDescendantsInstances = ex
+                        local r = workspace:Raycast(o, d * t, params)
+                        hidden = r ~= nil and r.Distance < t - 0.01
+                    end
+                    if not hidden then
+                        local top_a = a.AlwaysOnTop and 1 or 0
+                        local z_a = a.ZIndex or 0
+                        if not best_a
+                            or top_a > best_top
+                            or (top_a == best_top and z_a > best_z)
+                            or (top_a == best_top and z_a == best_z and t < best_a)
+                        then
+                            best_a, baa, bap, best_top, best_z = t, a, part, top_a, z_a
+                        end
+                    end
                 end
-                if not hidden then best, ba, bp = t, a, part end
             end
         end
+    end
+    local ba, bp
+    if bha then
+        ba, bp = bha, bhp
+    else
+        ba, bp = baa, bap
     end
     if ba ~= hover_a or bp ~= hover_part then
         if hover_a and hover_a.Parent then adorn_fire(hover_a, "MouseLeave", hover_part) end

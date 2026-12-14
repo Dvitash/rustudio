@@ -21702,6 +21702,23 @@ mod error_and_keycode_tests {
                 .with_property("Adornee", Variant::Ref(part))
                 .with_property("Axes", Variant::Axes(rbx_dom_weak::types::Axes::Z)),
         );
+        // Place an interactive AlwaysOnTop BoxHandleAdornment closer to the camera
+        // covering the same screen spot (like Moon Animator's PartHandles limb boxes);
+        // HandlesBase (ArcHandles) must still win hit-testing over HandleAdornment.
+        let front_part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(8.0, 8.0, 1.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, 3.0), Matrix3::identity())),
+        );
+        let _box_adorn = d.insert(
+            ws,
+            InstanceBuilder::new("BoxHandleAdornment")
+                .with_name("FrontBox")
+                .with_property("Adornee", Variant::Ref(front_part))
+                .with_property("Size", Vector3::new(8.0, 8.0, 1.0))
+                .with_property("AlwaysOnTop", true),
+        );
         let rt = Runtime::new().unwrap();
         let mut w = World::new(d, RunMode::Play);
         w.side = Side::Client;
@@ -21715,9 +21732,12 @@ mod error_and_keycode_tests {
                 workspace.CurrentCamera.CFrame = CFrame.new(0, 0, 12)
                 workspace.CurrentCamera.FieldOfView = 70
                 local arc = workspace:FindFirstChild("TestArc")
+                local front = workspace:FindFirstChild("FrontBox")
                 downs = 0
                 drags = 0
+                box_downs = 0
                 last_ang = 0
+                front.MouseButton1Down:Connect(function() box_downs += 1 end)
                 arc.MouseButton1Down:Connect(function() downs += 1 end)
                 arc.MouseDrag:Connect(function(_, ang) drags += 1 last_ang = ang end)
                 "#,
@@ -21763,10 +21783,11 @@ mod error_and_keycode_tests {
         }
         rt.step(1.0 / 60.0);
 
-        let (downs, drags, last_ang): (i64, i64, f64) =
-            rt.lua.load("return downs, drags, last_ang").eval().unwrap();
+        let (downs, drags, box_downs, last_ang): (i64, i64, i64, f64) =
+            rt.lua.load("return downs, drags, box_downs, last_ang").eval().unwrap();
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(box_downs, 0, "closer BoxHandleAdornment must not steal touch from ArcHandles");
         assert_eq!(downs, 1, "20dp touch near ArcHandles ring must trigger MouseButton1Down");
         assert!(drags >= 1 && last_ang.abs() > 0.1, "dragging ArcHandles ring must fire MouseDrag (drags={drags}, last_ang={last_ang})");
     }

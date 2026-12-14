@@ -1531,18 +1531,14 @@ impl Editor {
                             || self.plugin_ui.core_adornment_at(p, 14.0)))
             })
         };
-        let pointer = resp
-            .hover_pos()
-            .or_else(|| resp.interact_pointer_pos().filter(|p| on_vp_layer(*p)))
-            .or_else(|| {
-                if resp.sense.interactive() {
-                    btn_or_touch_pos.filter(|p| rect.contains(*p) && on_vp_layer(*p))
-                } else {
-                    None
-                }
-            })
-            .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
-            .filter(|p| rect.contains(*p));
+        let pointer = if let Some(p) = btn_or_touch_pos {
+            (resp.sense.interactive() && rect.contains(p) && on_vp_layer(p)).then_some(p)
+        } else {
+            resp.hover_pos()
+                .or_else(|| resp.interact_pointer_pos().filter(|p| on_vp_layer(*p)))
+                .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
+                .filter(|p| rect.contains(*p))
+        };
         // Fire UserInputService.WindowFocused / WindowFocusReleased on OS
         // focus transitions, and re-fire WindowFocused when returning to the
         // 3D viewport after a DockWidgetPluginGui released focus (plugins like
