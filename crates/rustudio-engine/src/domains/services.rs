@@ -862,6 +862,10 @@ struct State {
     pending_msg_out: Vec<(String, u32, Option<mlua::RegistryKey>)>,
     /// True while `LogService.MessageOut` handlers are running (lines they log do not re-trigger `MessageOut`).
     in_msg_out: bool,
+    /// The last LogService:Error / Log(MessageError) error tables (address,
+    /// message, stack text): an uncaught one is reported by its stack
+    /// alone, its message already logged (`log_error_at`).
+    log_errors: std::collections::VecDeque<(usize, String, String)>,
 }
 
 /// A WebStreamClient: its connection (`stream` module) and state.
@@ -2106,6 +2110,27 @@ pub fn deliver_client_msg_out(lua: &Lua, limit: Option<usize>) {
 pub fn set_in_msg_out(lua: &Lua, active: bool) {
     if let Some(mut st) = lua.app_data_mut::<State>() {
         st.in_msg_out = active;
+    }
+}
+
+/// The message and stack text of the LogService error table an uncaught
+/// error's text names ("<table 0x…>", mlua's text for a table value).
+pub(crate) fn log_error_at(lua: &Lua, text: &str) -> Option<(String, String)> {
+    let hex = text.strip_prefix("<table 0x")?.strip_suffix('>')?;
+    let ptr = usize::from_str_radix(hex, 16).ok()?;
+    let st = lua.try_app_data_ref::<State>().ok().flatten()?;
+    st.log_errors.iter().rev().find(|(p, _, _)| *p == ptr).map(|(_, m, s)| (m.clone(), s.clone()))
+}
+
+fn note_log_error(lua: &Lua, err: &Table) {
+    let (Ok(message), Ok(stack)) = (err.raw_get::<String>("message"), err.raw_get::<String>("stack")) else {
+        return;
+    };
+    if let Ok(mut st) = state(lua) {
+        if st.log_errors.len() >= 64 {
+            st.log_errors.pop_front();
+        }
+        st.log_errors.push_back((err.to_pointer() as usize, message, stack));
     }
 }
 
@@ -4249,6 +4274,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 _ => return Err(rt_err("fire: event name expected")),
             };
             world(lua)?.fire(r, &name, it.collect());
+            Ok(())
+        })?,
+    )?;
+    rs.set(
+        "note_log_error",
+        lua.create_function(|lua, err: Table| {
+            note_log_error(lua, &err);
             Ok(())
         })?,
     )?;

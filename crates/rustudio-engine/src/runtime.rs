@@ -17166,6 +17166,7 @@ fn thread_frames(lua: &Lua, th: &Thread) -> Vec<(String, u32, Option<String>)> {
     // a stopped thread. Read it directly so reporting an error never calls
     // a Lua global or converts the thread through a second Lua invocation.
     let _scope = rustudio_core::bench::scope("script_traceback");
+    note_errored_script(lua, th.state());
     // SAFETY: exec_raw puts the supplied Thread on the protected call's
     // stack. The native formatter leaves its result above that argument.
     let tb = unsafe {
@@ -17203,7 +17204,17 @@ fn thread_frames_state(lua: &Lua, thread: *mut mlua::ffi::lua_State) -> Vec<(Str
             mlua::ffi::luaL_traceback_(state, thread, std::ptr::null(), level);
         })
     };
+    note_errored_script(lua, thread);
     tb.map(|s| s.lines().filter_map(parse_frame).collect()).unwrap_or_default()
+}
+
+/// Notes the script owning a thread whose frames an error report reads
+/// (`World::errored_script`).
+fn note_errored_script(lua: &Lua, thread: *mut mlua::ffi::lua_State) {
+    let script = unsafe { security::script_of_state(lua, thread) };
+    if let Ok(Some(mut w)) = lua.try_app_data_mut::<World>() {
+        w.errored_script = script;
+    }
 }
 
 /// Whether this is an Actor's VM (actor_vm.rs): its threads resume
@@ -17296,6 +17307,10 @@ fn parse_frame(l: &str) -> Option<(String, u32, Option<String>)> {
 }
 
 fn report(lua: &Lua, e: &mlua::Error) {
+    // (no thread's frames: no thread's script either)
+    if let Ok(Some(mut w)) = lua.try_app_data_mut::<World>() {
+        w.errored_script = None;
+    }
     report_frames(lua, e, Vec::new());
 }
 
@@ -17306,6 +17321,15 @@ fn report(lua: &Lua, e: &mlua::Error) {
 fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Option<String>)>) {
     let _scope = rustudio_core::bench::scope("script_error_report");
     let raw_msg = describe_error(e);
+    // A LogService:Error table: its message is logged already, at the call;
+    // uncaught, its stack follows as MessageInfo lines and ScriptContext.Error
+    // gets its message (REE logservice_methods "uncaught 4", "rethrown 4";
+    // logservice_edit "log-error ... error(parity-log log error;...").
+    let log_err = domains::services::log_error_at(lua, &raw_msg);
+    let raw_msg = match &log_err {
+        Some((m, _)) => m.clone(),
+        None => raw_msg,
+    };
     let msg = if raw_msg.is_empty()
         || matches!(raw_msg.as_str(), "nil" | "true" | "false" | "<nil>")
         || raw_msg.starts_with("table: 0x")
@@ -17331,10 +17355,20 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
             frames.push((path, line, None));
         }
     }
-    let fallback_script = security::current_script(lua);
+    let fallback_script = lua
+        .try_app_data_mut::<World>()
+        .ok()
+        .flatten()
+        .and_then(|mut w| w.errored_script.take())
+        .or_else(|| security::current_script(lua));
     let target = {
         let Some(mut w) = lua.app_data_mut::<World>() else { return };
-        if w.mode == RunMode::Edit {
+        if let Some((_, stack)) = &log_err {
+            let mark = STACK_MARK;
+            for line in stack.lines() {
+                w.output.push((Level::Info, format!("{mark}{line}")));
+            }
+        } else if w.mode == RunMode::Edit {
             w.output.push((Level::Error, msg.clone()));
             let mark = STACK_MARK;
             w.output.push((Level::Info, format!("{mark}Stack Begin")));

@@ -380,7 +380,9 @@ local function log_call(self, kind, a, b, c)
 		local text, ctx = emit(nil, mtype, tmpl, c)
 		if mtype == Enum.MessageType.MessageError then
 			local err = { message = text, stack = stack_text(3), template = tmpl, context = ctx }
-			error(setmetatable(err, { __tostring = log_error_tostring }), 0)
+			setmetatable(err, { __tostring = log_error_tostring })
+			rs.note_log_error(err)
+			error(err, 0)
 		end
 		return
 	end
@@ -389,7 +391,11 @@ local function log_call(self, kind, a, b, c)
 	local text, ctx = emit(nil, mtype, tmpl, b)
 	if kind == "Error" then
 		local err = { message = text, stack = stack_text(3), template = tmpl, context = ctx }
-		error(setmetatable(err, { __tostring = log_error_tostring }), 0)
+		setmetatable(err, { __tostring = log_error_tostring })
+		-- (uncaught, it reports its stack alone: runtime.rs report_frames;
+		-- REE logservice_methods "uncaught 4 ... MessageInfo[Stack Begin]")
+		rs.note_log_error(err)
+		error(err, 0)
 	end
 end
 
