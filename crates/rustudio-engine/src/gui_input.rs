@@ -2642,45 +2642,58 @@ impl Gui {
                 Target::Billboard(..) => Some(billboard_origin),
                 Target::Surface { .. } => None,
             };
-            for h in &lhits {
-                let corners = [
-                    h.rect.left_top(),
-                    h.rect.right_top(),
-                    h.rect.right_bottom(),
-                    h.rect.left_bottom(),
-                ]
-                .map(|p| h.aff.apply(p));
-                let project_quad = |[a, b, c, d]: [Pos2; 4]| Some([map(a)?, map(b)?, map(c)?, map(d)?]);
-                let Some(quad) = project_quad(corners) else { continue };
-                let clip = h.clip.and_then(|c| {
-                    project_quad([c.left_top(), c.right_top(), c.right_bottom(), c.left_bottom()])
-                });
-                let inv_aff = screen_or_bb_origin.and_then(|origin| {
-                    let shift = Aff::translate(-origin.to_vec2());
-                    let to_canvas = if bb_scale.x != 1.0 || bb_scale.y != 1.0 {
-                        shift.then(&Aff::scale(1.0 / bb_scale.x, 1.0 / bb_scale.y))
-                    } else {
-                        shift
-                    };
-                    h.aff.inverse().map(|inv| to_canvas.then(&inv))
-                });
-                self.hits.push(Hit {
-                    r: h.r,
-                    quad,
-                    clip,
-                    corner: h.corner,
-                    local_rect: h.rect,
-                    inv_aff,
-                    button: h.button,
-                    textbox: h.textbox,
-                    sink: h.sink,
-                    scrolling: h.scrolling,
-                    scroll_left: h.scroll_left,
-                    scroll_thickness: h.scroll_thickness,
-                    page_layout: h.page_layout,
-                    drag: h.drag,
-                    painted: h.painted,
-                });
+            let interactive_root = match target {
+                Target::Screen(_) => true,
+                Target::Billboard(..) => {
+                    (!inp.playing && !matches!(inp.roots, Roots::CoreGui))
+                        || boolp(d, g, "Active", false)
+                }
+                Target::Surface { .. } => {
+                    (!inp.playing && !matches!(inp.roots, Roots::CoreGui))
+                        || boolp(d, g, "Active", true)
+                }
+            };
+            if interactive_root {
+                for h in &lhits {
+                    let corners = [
+                        h.rect.left_top(),
+                        h.rect.right_top(),
+                        h.rect.right_bottom(),
+                        h.rect.left_bottom(),
+                    ]
+                    .map(|p| h.aff.apply(p));
+                    let project_quad = |[a, b, c, d]: [Pos2; 4]| Some([map(a)?, map(b)?, map(c)?, map(d)?]);
+                    let Some(quad) = project_quad(corners) else { continue };
+                    let clip = h.clip.and_then(|c| {
+                        project_quad([c.left_top(), c.right_top(), c.right_bottom(), c.left_bottom()])
+                    });
+                    let inv_aff = screen_or_bb_origin.and_then(|origin| {
+                        let shift = Aff::translate(-origin.to_vec2());
+                        let to_canvas = if bb_scale.x != 1.0 || bb_scale.y != 1.0 {
+                            shift.then(&Aff::scale(1.0 / bb_scale.x, 1.0 / bb_scale.y))
+                        } else {
+                            shift
+                        };
+                        h.aff.inverse().map(|inv| to_canvas.then(&inv))
+                    });
+                    self.hits.push(Hit {
+                        r: h.r,
+                        quad,
+                        clip,
+                        corner: h.corner,
+                        local_rect: h.rect,
+                        inv_aff,
+                        button: h.button,
+                        textbox: h.textbox,
+                        sink: h.sink,
+                        scrolling: h.scrolling,
+                        scroll_left: h.scroll_left,
+                        scroll_thickness: h.scroll_thickness,
+                        page_layout: h.page_layout,
+                        drag: h.drag,
+                        painted: h.painted,
+                    });
+                }
             }
             drop(hit_scope);
             if let Some(mut c) = reuse {
@@ -3950,6 +3963,11 @@ impl Gui {
                         }
                     }
                 }
+            }
+        }
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            if let Some((d, _, _)) = self.dragging.take() {
+                super::share().drags.push((d, 2, lx, ly));
             }
         }
         // Single-finger touch-drag scrolling for `ScrollingFrame`s in Edit-mode
@@ -8664,5 +8682,85 @@ mod image_waiter_tests {
         assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == row)));
         assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "InputEnded", _) if *r == row)));
         assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::GuiStateChanged(r) if *r == row)));
+    }
+
+    #[test]
+    fn core_gui_inactive_billboard_does_not_block_hits() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, UDim, UDim2, Vector3};
+        let mut d = Document::new_place();
+        let core = d.find_child(d.dom.root_ref(), "CoreGui").unwrap_or_else(|| {
+            d.insert(d.dom.root_ref(), InstanceBuilder::new("CoreGui"))
+        });
+        let ws = d.default_parent();
+        let part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, -10.0), Matrix3::identity())),
+        );
+        let bb = d.insert(
+            core,
+            InstanceBuilder::new("BillboardGui")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 60)))
+                .with_property("AlwaysOnTop", true)
+                .with_property("Active", false),
+        );
+        let _btn = d.insert(
+            bb,
+            InstanceBuilder::new("TextButton")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
+                .with_property("Active", true),
+        );
+
+        let mut cam = Camera::default();
+        cam.pos = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut store = AssetStore::default();
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+
+        let mut run_draw = |d: &mut Document, gui: &mut Gui| {
+            gui.sync_plugin(d, &doc::Marks::All);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                let painter = ui.painter();
+                gui.draw(
+                    &ctx,
+                    painter,
+                    DrawIn {
+                        render_state: None,
+                        doc: d,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: false,
+                        fixed_step: false,
+                        roots: Roots::CoreGui,
+                    },
+                );
+            });
+            out.textures_delta.clear();
+        };
+
+        run_draw(&mut d, &mut gui);
+        assert!(
+            gui.core_hit_at(rect.center()).is_none(),
+            "inactive CoreGui BillboardGui must not capture input hits"
+        );
+
+        d.dom
+            .get_by_ref_mut(bb)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("Active"), Variant::Bool(true));
+        d.revision += 1;
+        run_draw(&mut d, &mut gui);
+        assert!(
+            gui.core_hit_at(rect.center()).is_some(),
+            "Active=true CoreGui BillboardGui should capture input hits"
+        );
     }
 }

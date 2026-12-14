@@ -1739,8 +1739,31 @@ do
         Y = { Vector3.xAxis, Vector3.zAxis },
         Z = { Vector3.xAxis, Vector3.yAxis },
     }
-    local function handle_radius(dist, base)
-        return math.max(base or HANDLE_R, math.max(dist or 0, 0) * 0.035)
+    local function world_per_px(dist)
+        local dd = math.max(dist or 0, 0)
+        local _, vh = G.view()
+        local cam = workspace.CurrentCamera
+        local fov = cam and cam.FieldOfView or 70
+        if vh and vh > 1 then
+            return 2 * dd * math.tan(math.rad(fov) * 0.5) / vh
+        end
+        return dd * 0.0035
+    end
+    local function is_touch_device()
+        local uis = svc("UserInputService")
+        return uis ~= nil and uis.TouchEnabled == true
+    end
+    local function handle_radius(dist, base, add_base)
+        local dd = math.max(dist or 0, 0)
+        local slop_px = is_touch_device() and 28 or 12
+        local wpp = world_per_px(dd)
+        local b = base or HANDLE_R
+        local screen_r = add_base and (b + slop_px * wpp) or math.max(b, slop_px * wpp)
+        return math.max(screen_r, dd * 0.035)
+    end
+    local function touch_adorn_slop(dist)
+        if not is_touch_device() then return 0 end
+        return 14 * world_per_px(dist)
     end
     local function ray_segment(o, d, a, b, base_r)
         local v = b - a
@@ -1821,7 +1844,7 @@ do
                     local base_p = cf:PointToWorldSpace(n * (half + 0.15))
                     local tip_c = cf:PointToWorldSpace(n * (half + 2))
                     local seg_end = is_move and cf:PointToWorldSpace(n * (half + 2.85)) or tip_c
-                    local tip_r = handle_radius((tip_c - o).Magnitude, HANDLE_R)
+                    local tip_r = handle_radius((tip_c - o).Magnitude, HANDLE_R, true)
                     local t = ray_sphere(o, d, tip_c, tip_r)
                     local ts = ray_segment(o, d, base_p, seg_end, HANDLE_R * 0.75)
                     if ts and (not t or ts < t) then t = ts end
@@ -1842,7 +1865,7 @@ do
                     local t = ray_ring(o, d, center, axis_w, u_w, v_w, radius, HANDLE_R * 0.75)
                     for _, n in spots do
                         local sp = cf:PointToWorldSpace(n * radius)
-                        local ts = ray_sphere(o, d, sp, handle_radius((sp - o).Magnitude, HANDLE_R))
+                        local ts = ray_sphere(o, d, sp, handle_radius((sp - o).Magnitude, HANDLE_R, true))
                         if ts and (not t or ts < t) then t = ts end
                     end
                     if t and (not best or t < best) then best, which = t, name end
@@ -1851,23 +1874,31 @@ do
             return best, which
         end
         local base = cf * CFrame.new(size * a.SizeRelativeOffset / 2) * a.CFrame
-        if a:IsA("SphereHandleAdornment") then return ray_sphere(o, d, base.Position, a.Radius) end
+        local pad = touch_adorn_slop((base.Position - o).Magnitude)
+        if a:IsA("SphereHandleAdornment") then return ray_sphere(o, d, base.Position, a.Radius + pad) end
         if a:IsA("BoxHandleAdornment") or a:IsA("ImageHandleAdornment") then
             local s = a.Size
             if a:IsA("ImageHandleAdornment") then s = Vector3.new(s.X, s.Y, 0.05) end
+            if pad > 0 then s = s + Vector3.new(pad * 2, pad * 2, pad * 2) end
             return ray_box(o, d, base, s)
         end
         if a:IsA("CylinderHandleAdornment") then
-            return ray_cylinder(o, d, base, a.Radius, a.InnerRadius, a.Height, a.Angle)
+            local inner = pad > 0 and math.max(0, (a.InnerRadius or 0) - pad) or a.InnerRadius
+            return ray_cylinder(o, d, base, a.Radius + pad, inner, a.Height + pad * 2, a.Angle)
         end
         if a:IsA("ConeHandleAdornment") then
-            return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Radius * 2, a.Radius * 2, a.Height))
+            local r = a.Radius + pad
+            local h = a.Height + pad * 2
+            return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(r * 2, r * 2, h))
         end
         if a:IsA("PyramidHandleAdornment") then
-            return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(a.Size, a.Size, a.Height))
+            local s = a.Size + pad * 2
+            local h = a.Height + pad * 2
+            return ray_box(o, d, base * CFrame.new(0, 0, -a.Height / 2), Vector3.new(s, s, h))
         end
         if a:IsA("LineHandleAdornment") then
-            return ray_box(o, d, base * CFrame.new(0, 0, -a.Length / 2), Vector3.new(0.2, 0.2, a.Length))
+            local th = 0.2 + pad * 2
+            return ray_box(o, d, base * CFrame.new(0, 0, -a.Length / 2), Vector3.new(th, th, a.Length + pad * 2))
         end
         return nil
     end
@@ -1892,10 +1923,18 @@ local function along_axis(o, d, p, n)
 end
 local function ring_point(o, d, c, n)
     local dn = d:Dot(n)
-    if math.abs(dn) < 1e-6 then return nil end
-    local t = (c - o):Dot(n) / dn
-    if t < 0 then return nil end
-    return o + d * t
+    if math.abs(dn) > 0.05 then
+        local t = (c - o):Dot(n) / dn
+        if t >= 0 then
+            return o + d * t
+        end
+    end
+    -- Grazing / edge-on ring fallback: project closest ray point to `c` onto the ring plane.
+    local tc = math.max(0, (c - o):Dot(d))
+    local p = o + d * tc
+    local proj = p - n * ((p - c):Dot(n))
+    if (proj - c).Magnitude < 1e-5 then return nil end
+    return proj
 end
 local function step_adorns()
     if next(tracked.Adorn) == nil then
