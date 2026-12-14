@@ -119,6 +119,11 @@ fn active(lua: &Lua, r: Ref, class: &str) -> mlua::Result<bool> {
     {
         return Ok(crate::runtime::domains::world::part::with_graph(d, |g| g.is_rigid_active(d, r)));
     }
+    // (one that is not kinematic links nothing and is not simulated: REE
+    // animation_constraints "not kinematic true L active false")
+    if class == "AnimationConstraint" {
+        return Ok(false);
+    }
     if !could_act(d, r, class) {
         return Ok(false);
     }

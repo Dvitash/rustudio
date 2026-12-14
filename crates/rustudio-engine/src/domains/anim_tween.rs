@@ -442,6 +442,13 @@ fn create(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
     }
     let list = validated_goals;
     let target_ref = target.unwrap_or_else(Ref::none);
+    // (Create reads the part's motion, which keeps it in its body: REE
+    // assembly_reads "tween create Z ... 1 0 -4")
+    if crate::runtime::domains::world::part::bodies_kept()
+        && list.iter().any(|(k, _)| matches!(k.as_str(), "Velocity" | "RotVelocity" | "AssemblyAngularVelocity" | "CFrame" | "Position" | "Orientation" | "Rotation"))
+    {
+        crate::runtime::domains::world::part::keep_motion(&mut *world(lua)?, target_ref);
+    }
     let r = super::super::super::ext::create_any(lua, "Tween")?;
     let (time, style, dir, repeats, reverses, delay) = (
         ti.time,

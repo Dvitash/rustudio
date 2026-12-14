@@ -4019,8 +4019,45 @@ pub(crate) fn keep_motion(w: &mut World, r: Ref) {
             })
             .collect::<Vec<_>>()
     };
+    keep_bodies(w, &kept);
+}
+
+/// A simulation step keeps an anchored moving assembly's motion in each of
+/// its parts' bodies, as a read does along a path (REE assembly_reads
+/// "conveyor frame Y root=Y velocity=1 0 -2 rotvelocity=0 0.5 0").
+pub fn step_kept_motion(w: &mut World) {
+    if !bodies_kept() {
+        return;
+    }
+    let roots: Vec<Ref> = BODIES.with(|b| b.borrow().iter().copied().collect());
+    let kept: Vec<(Ref, Vec3, Vec3)> = {
+        let d = w.d();
+        let mut kept = Vec::new();
+        for root in roots {
+            if !anchored(d, root) || world_root_of(d, root).is_none() {
+                continue;
+            }
+            let v_root = v3p(d, root, "Velocity").unwrap_or(Vec3::ZERO);
+            let spin = v3p(d, root, "RotVelocity").or_else(|| v3p(d, root, "AssemblyAngularVelocity")).unwrap_or(Vec3::ZERO);
+            if v_root == Vec3::ZERO && spin == Vec3::ZERO {
+                continue;
+            }
+            let members = with_graph(d, |g| (g.root(d, root) == root).then(|| g.assembly(root)).unwrap_or_default());
+            let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+            for p in members.into_iter().filter(|&p| p != root) {
+                let pos = xf(d, p, "CFrame").map_or(root_pos, |x| x.pos);
+                kept.push((p, v_root + spin.cross(pos - root_pos), spin));
+            }
+        }
+        kept
+    };
+    keep_bodies(w, &kept);
+}
+
+/// Each part's body takes the motion given, quietly.
+fn keep_bodies(w: &mut World, kept: &[(Ref, Vec3, Vec3)]) {
     let v3 = |v: Vec3| Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.x, v.y, v.z));
-    for &(p, lin, spin) in &kept {
+    for &(p, lin, spin) in kept {
         if let Some(i) = w.dm().dom.get_by_ref_mut(p) {
             i.properties.insert(ustr("Velocity"), v3(lin));
             i.properties.insert(ustr("AssemblyLinearVelocity"), v3(lin));

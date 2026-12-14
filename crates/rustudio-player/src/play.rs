@@ -8102,6 +8102,9 @@ impl Game {
                 phase.fire_touches(rt, None);
                 phase.fire_humanoid_all(rt, None, false);
                 // Server NPC events already fired in PreAnimation right after npc_pre.
+                if let Some(mut w) = rt.world_mut() {
+                    rustudio_engine::runtime::domains::world::part::step_kept_motion(&mut w);
+                }
                 rt.advance_distributed_game_time();
                 if let Some(rs) = run_service {
                     if let Some(sim_dt) = post_simulation_dt(sim_frames, dt) {
@@ -8959,6 +8962,9 @@ impl Game {
 
             // Finish the simulation half of the frame: PostSimulation -> task step -> Heartbeat.
             let d_val = || Value::Number(dt as f64);
+            if let Some(mut w) = rt.world_mut() {
+                rustudio_engine::runtime::domains::world::part::step_kept_motion(&mut w);
+            }
             rt.advance_distributed_game_time();
             if let Some(rs) = crs {
                 if let Some(sim_dt) = post_simulation_dt(phase.sim_frames, dt) {
