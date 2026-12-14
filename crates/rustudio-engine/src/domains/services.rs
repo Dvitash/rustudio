@@ -853,6 +853,9 @@ struct State {
     play_session: bool,
     /// True once CollectionService:CreateCollection has created a CollectionHandle.
     has_collections: bool,
+    /// Instances with a tag hook queued (`note_collection_event` "tag",
+    /// taken as it runs): a move hook ahead of it leaves the instance to it.
+    col_tag_pending: HashMap<Ref, u32>,
     /// `World::conn_seq` at each instance's last move or tag change while a
     /// collection lived (`note_collection_event`).
     col_touched: HashMap<Ref, u64>,
@@ -5021,6 +5024,9 @@ pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) 
                     }
                 }
                 st.col_touched.insert(r, seq);
+                if kind == "tag" {
+                    *st.col_tag_pending.entry(r).or_default() += 1;
+                }
             }
             false
         }
@@ -5051,9 +5057,39 @@ pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) 
 }
 
 /// Dispatches a queued `"\0col"` deferred CollectionHandle hook inside `Runtime::dispatch`.
+/// A move's hook leaves its instance to a tag hook queued after it: the
+/// collection counts the instance as of the tag change (REE
+/// collection_handles "added signal E 3": E, parented and then tagged,
+/// isn't counted yet when InstanceAdded's handler runs ahead of the tag's
+/// own update).
 pub fn run_collection_hook(lua: &Lua, args: &[Value]) {
+    let kind = match args.first() {
+        Some(Value::String(s)) => s.as_bytes().to_vec(),
+        _ => Vec::new(),
+    };
+    let mut later_tag = false;
+    if let (Some(r), Ok(mut st)) = (args.get(2).and_then(crate::runtime::opt_inst), state(lua)) {
+        if let Some(n) = st.col_tag_pending.get_mut(&r) {
+            match kind.as_slice() {
+                b"tag" => {
+                    *n -= 1;
+                    if *n == 0 {
+                        st.col_tag_pending.remove(&r);
+                    }
+                }
+                b"move" => later_tag = true,
+                _ => {}
+            }
+        }
+    }
     if let Ok(f) = impl_fn(lua, "collections_hook") {
-        let mv: MultiValue = args.iter().cloned().collect();
+        let mut mv: MultiValue = args.iter().cloned().collect();
+        if later_tag {
+            while mv.len() < 5 {
+                mv.push_back(Value::Nil);
+            }
+            mv.push_back(Value::Boolean(true));
+        }
         let _ = f.call::<()>(mv);
     }
 }

@@ -992,7 +992,7 @@ local function col_refresh_one(entry, inst)
 	end
 end
 
-function M.collections_hook(kind, id, inst, extra, parent)
+function M.collections_hook(kind, id, inst, extra, parent, later_tag)
 	if kind == "first_added" then
 		local entry = col_list[id]
 		if not entry or entry.dead then return end
@@ -1053,7 +1053,9 @@ function M.collections_hook(kind, id, inst, extra, parent)
 			-- a move made since to that move's hook: REE collection_moves
 			-- "write then out A1.Changed(Name) OnRemoved(A1)")
 			local moved = (kind == "prop" or kind == "attr") and inst.Parent ~= parent
-			if not moved then col_refresh_one(entry, inst) end
+			-- (a move with a tag change queued after it leaves the instance to
+			-- that tag's hook: run_collection_hook)
+			if not moved and not later_tag then col_refresh_one(entry, inst) end
 			if not entry.dead then
 				if inside and (kind == "move" or kind == "prop") and entry.cbs.OnChanged and extra ~= nil then
 					if entry.members[inst] and inst:IsDescendantOf(entry.root) and rs.query_matches(entry.root, entry.query, inst) then
