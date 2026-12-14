@@ -67,7 +67,7 @@ impl crate::app::Editor {
         let live = self.cloud.live.as_ref()?;
         Some(LiveActivity {
             joined: live.document_id == Some(self.game.doc.id),
-            last_sent: live.sent.back().map(|(at, _)| *at),
+            last_sent: live.sent.last_sent(),
             pending_commits: live.script_commits.len(),
             unsynced: live.unsynced.len(),
             sync_failed: live.sync_failed,
@@ -128,7 +128,7 @@ impl crate::app::Editor {
             .values()
             .map(|(id, at, _, _)| json!({ "script": live.labels.get(id).cloned().or_else(|| live.model.reference(*id).map(path)).unwrap_or_else(|| format!("server #{id}")), "seconds": at.elapsed().as_secs_f32() }))
             .collect();
-        let recent: Vec<&String> = live.sent.iter().filter(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW).map(|(_, l)| l).collect();
+        let recent = live.sent.recent(Instant::now(), UNCONFIRMED_WINDOW);
         json!({
             "state": state,
             "universe_id": live.universe,
@@ -140,7 +140,7 @@ impl crate::app::Editor {
             "sync_failed": live.sync_failed,
             "unsynced": live.unsynced.iter().map(|u| &u.message).collect::<Vec<_>>(),
             "sent_last_10s": recent,
-            "seconds_since_last_send": live.sent.back().map(|(at, _)| at.elapsed().as_secs_f32()),
+            "seconds_since_last_send": live.sent.last_sent().map(|at| at.elapsed().as_secs_f32()),
             "drafts": drafts,
             "pending_commits": commits,
             "save_pending": live.save_pending.is_some(),

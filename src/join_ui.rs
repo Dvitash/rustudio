@@ -20,6 +20,7 @@ pub struct JoinProgress {
     pub place: u64,
     version: Option<u64>,
     pub(crate) as_copy: bool,
+    pub(crate) hint: Option<crate::start_page::CloudOpenHint>,
     pub universe: u64,
     pub name: String,
     pub experience: String,
@@ -50,6 +51,7 @@ impl JoinProgress {
             place,
             version,
             as_copy: as_copy || version.is_some(),
+            hint: None,
             universe: 0,
             name: String::new(),
             experience: String::new(),
@@ -214,6 +216,7 @@ impl Editor {
         let retry_place = j.place;
         let retry_version = j.version;
         let retry_copy = j.as_copy;
+        let retry_hint = j.hint.clone();
         let mut open_copy = false;
         let mut cancel = false;
         let mut retry = false;
@@ -364,6 +367,7 @@ impl Editor {
         }
         if retry || open_copy {
             self.cloud.join = None;
+            self.cloud.open_hint = retry_hint;
             self.perform_open_cloud(retry_place, retry_version, retry_copy || open_copy);
         } else if cancel {
             self.cancel_join();

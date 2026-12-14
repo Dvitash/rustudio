@@ -1994,6 +1994,18 @@ pub mod cloud {
                 _ => None,
             }
         }
+
+        pub fn inferred_enabled(&self) -> Option<bool> {
+            if self.enabled.is_some() {
+                return self.enabled;
+            }
+            if self.can_cloud_edit == Some(true)
+                || (self.can_collaborate == Some(true) && self.can_manage != Some(true))
+            {
+                return Some(true);
+            }
+            None
+        }
     }
 
     pub(crate) fn json(text: &str) -> Option<Value> {
@@ -2458,13 +2470,18 @@ pub mod cloud {
                 }
             }
             let body = format!("{{\"universeId\":{universe_id}}}");
+            let uid = self.session.profile.id.to_string();
+            let headers = [
+                ("robloxctx-authenticated-userid", uid.as_str()),
+                ("User-Agent", "RobloxStudio/WinInet"),
+            ];
             if let Ok((200, text)) = self
                 .session
                 .post_csrf_async(
                     &format!("{}/team-create-service/v1/GetCanCollaborate", self.ep.apis),
                     "application/json",
                     body.as_bytes(),
-                    &[],
+                    &headers,
                 )
                 .await
             {
@@ -2486,6 +2503,9 @@ pub mod cloud {
             {
                 st.can_manage = v.get("canManage").and_then(|b| b.as_bool());
                 st.can_cloud_edit = v.get("canCloudEdit").and_then(|b| b.as_bool());
+            }
+            if st.enabled.is_none() {
+                st.enabled = st.inferred_enabled();
             }
             st
         }

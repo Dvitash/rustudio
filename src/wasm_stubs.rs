@@ -1338,7 +1338,10 @@ impl Editor {
         match self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate) {
             rustudio_core::doc::Marks::All => {
                 live.sync_failed = true;
-                live.unsynced.push("a burst of edits too large for the change journal".into());
+                let entry = "a burst of edits too large for the change journal".to_string();
+                if !live.unsynced.contains(&entry) {
+                    live.unsynced.push(entry);
+                }
                 self.error("Team Create: too many edits at once for the change journal");
             }
             rustudio_core::doc::Marks::Some(marks) if !marks.is_empty() => {
@@ -1353,12 +1356,16 @@ impl Editor {
                 });
                 for (_, msg) in plan.unsynced {
                     live.sync_failed = true;
-                    self.error(format!("Team Create: {msg}"));
-                    live.unsynced.push(msg);
+                    if !live.unsynced.contains(&msg) {
+                        self.error(format!("Team Create: {msg}"));
+                        live.unsynced.push(msg);
+                    }
                 }
                 for (_, msg) in plan.skipped {
-                    self.warn(format!("Team Create: {msg}"));
-                    live.unsynced.push(msg);
+                    if !live.unsynced.contains(&msg) {
+                        self.warn(format!("Team Create: {msg}"));
+                        live.unsynced.push(msg);
+                    }
                 }
                 for op in plan.ops {
                     match op {
@@ -2511,8 +2518,11 @@ impl Editor {
                         .cloned()
                         .or_else(|| reference.map(|r| crate::live_sync::path(&self.game.doc, r)))
                         .unwrap_or_else(|| format!("instance {id:#x}"));
-                    self.error(format!("Team Create: {what} did not reach the server: {error}"));
-                    live.unsynced.push(format!("{what}: {error}"));
+                    let entry = format!("{what}: {error}");
+                    if !live.unsynced.contains(&entry) {
+                        self.error(format!("Team Create: {what} did not reach the server: {error}"));
+                        live.unsynced.push(entry);
+                    }
                 }
                 LiveEvent::PropertySkipped { id, name, reason } => {
                     let reference = live.model.reference(id);
@@ -2522,8 +2532,15 @@ impl Editor {
                         .cloned()
                         .or_else(|| reference.map(|r| crate::live_sync::path(&self.game.doc, r)))
                         .unwrap_or_else(|| format!("instance {id:#x}"));
-                    self.warn(format!("Team Create: {what} was created without {name}: {reason}"));
-                    live.unsynced.push(format!("{what}.{name}: {reason}"));
+                    if reason.ends_with("is not replicated by this server") {
+                        log::debug!("Team Create: skipped non-replicated {what}.{name}: {reason}");
+                    } else {
+                        let entry = format!("{what}.{name}: {reason}");
+                        if !live.unsynced.contains(&entry) {
+                            self.warn(format!("Team Create: {what} was created without {name}: {reason}"));
+                            live.unsynced.push(entry);
+                        }
+                    }
                 }
                 LiveEvent::Notice(msg) => self.warn(format!("Team Create: {msg}")),
                 LiveEvent::Error(e) => {
@@ -4423,7 +4440,9 @@ impl Editor {
         let cancel = self.cloud.open_cancel.clone();
         self.cloud.open_jobs += 1;
         if !copy {
-            self.cloud.join = Some(crate::join_ui::JoinProgress::new(place_id));
+            let mut progress = crate::join_ui::JoinProgress::new(place_id);
+            progress.hint = hint.clone();
+            self.cloud.join = Some(progress);
         }
         self.info(format!("Opening place {place_id} from Roblox…"));
         wasm_bindgen_futures::spawn_local(async move {
@@ -4498,6 +4517,13 @@ impl Editor {
                 }
             };
 
+            let mut tc_status = None;
+            if !copy && origin.team_create.is_none() && origin.universe_id != 0 {
+                let st = api.team_create_async(origin.universe_id).await;
+                origin.team_create = st.enabled.or_else(|| st.inferred_enabled());
+                tc_status = Some(st);
+            }
+
             if !copy && origin.team_create == Some(true) && origin.universe_id != 0 {
                 let _ = tx.send(cloud_ui::CloudOpenMsg::TeamCreateFound(origin));
                 let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
@@ -4513,7 +4539,21 @@ impl Editor {
                     }
                 }
                 Err(e) => {
-                    if !cancel.load(Ordering::Acquire) {
+                    let refused = e.0.contains("won't give") || e.0.contains("denied downloading");
+                    let can_tc = tc_status.as_ref().is_some_and(|st| {
+                        st.enabled != Some(false)
+                            && (st.can_collaborate == Some(true) || st.can_cloud_edit == Some(true))
+                    });
+                    if !cancel.load(Ordering::Acquire)
+                        && !copy
+                        && ver.is_none()
+                        && origin.universe_id != 0
+                        && refused
+                        && can_tc
+                    {
+                        origin.team_create = Some(true);
+                        let _ = tx.send(cloud_ui::CloudOpenMsg::TeamCreateFound(origin));
+                    } else if !cancel.load(Ordering::Acquire) {
                         let _ = tx.send(cloud_ui::CloudOpenMsg::Failed(e.0));
                     }
                 }
