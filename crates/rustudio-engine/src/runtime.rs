@@ -12576,6 +12576,9 @@ pub fn luau_flags() {
             "LuauPcallErrorContinuationReentry",
             "LuauSandboxFreezesVectorMetatable",
             "LuauSkipDebugLocked",
+            // (coroutine.finally: REE require_alias_configs "coroutine keys:
+            // ... close,create,finally,isyieldable,...")
+            "LuauCoroutineFinally",
         ] {
             if Lua::set_fflag(f, true).is_err() {
                 eprintln!("rustudio: Luau flag {f} missing");
