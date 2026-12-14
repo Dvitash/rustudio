@@ -1000,6 +1000,10 @@ pub struct Gui {
     /// frame (used for immediate touch hit-testing of plugin 3D gizmos on
     /// frame 1 before mobile camera look-touch claims the finger).
     pub(crate) adorn_screen_rects: Vec<Rect>,
+    /// Recorded 2D screen-space geometry for visible `Handles` and `ArcHandles`
+    /// drawn this frame (owned per-`Gui` so dropped instances never leak hits
+    /// across reused allocations).
+    pub(crate) handle_hits: adorn::HandleAdornHits,
     /// True once the viewport has collected depth-tested 3D adornments for GPU `AdornPass`,
     /// so the 2D `egui` adornment pass skips overdrawing `AlwaysOnTop = false` 3D shapes.
     pub(crate) depth_tested_adorn_gpu: bool,

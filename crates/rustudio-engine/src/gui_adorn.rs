@@ -8,9 +8,6 @@
 //! Drawn over the world without depth (Studio draws AlwaysOnTop ones so;
 //! the others it depth-tests).
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-
 use egui::{Pos2, Shape, Stroke};
 use glam::{Mat3, Vec3};
 
@@ -26,7 +23,7 @@ const HANDLE_HIT_SLOP_MOUSE: f32 = 12.0;
 /// drawn in the most recent `Gui::draw_adornments` call, enabling synchronous
 /// frame-1 touch/click hit testing without giant bounding-box false positives.
 #[derive(Default)]
-struct HandleAdornHits {
+pub(super) struct HandleAdornHits {
     /// 2D screen segments `(a, b, half_width)` for `Handles` shafts/cones and
     /// `ArcHandles` ring polylines.
     segments: Vec<(Pos2, Pos2, f32)>,
@@ -38,10 +35,6 @@ struct HandleAdornHits {
 }
 
 impl HandleAdornHits {
-    fn is_empty(&self) -> bool {
-        self.segments.is_empty() && self.discs.is_empty() && self.rects.is_empty()
-    }
-
     fn hit_test(&self, p: Pos2, slop: f32) -> bool {
         for &(center, radius) in &self.discs {
             let r = radius + slop;
@@ -62,11 +55,6 @@ impl HandleAdornHits {
         }
         false
     }
-}
-
-fn handle_hits_map() -> &'static Mutex<HashMap<usize, HandleAdornHits>> {
-    static MAP: OnceLock<Mutex<HashMap<usize, HandleAdornHits>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[inline]
@@ -471,9 +459,7 @@ impl Gui {
         } else {
             HANDLE_HIT_SLOP_MOUSE
         };
-        let key = self as *const Self as usize;
-        let map = handle_hits_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&key).is_some_and(|hits| hits.hit_test(p, slop))
+        self.handle_hits.hit_test(p, slop)
     }
 
     /// Collects depth-tested (`AlwaysOnTop == false`) 3D adornments for GPU `AdornPass`,
@@ -1285,16 +1271,7 @@ impl Gui {
                 }
             }
         }
-        let key = self as *const Self as usize;
-        let mut map = handle_hits_map().lock().unwrap_or_else(|e| e.into_inner());
-        if handle_hits.is_empty() {
-            map.remove(&key);
-        } else {
-            if map.len() > 64 && !map.contains_key(&key) {
-                map.clear();
-            }
-            map.insert(key, handle_hits);
-        }
+        self.handle_hits = handle_hits;
     }
 }
 
@@ -1438,6 +1415,39 @@ mod tests {
         assert!(
             !gui.hit_test_handle_adorn(diag_px, true),
             "empty space between +X and +Y movement arrows must not falsely hit"
+        );
+    }
+
+    #[test]
+    fn dropped_gui_does_not_leak_handle_hits_to_fresh_gui_at_same_slot() {
+        let (d, _part, adorn) = make_part_and_adorn(
+            "ArcHandles",
+            Vec3::splat(2.0),
+            vec![("Axes", Variant::Axes(rbx_dom_weak::types::Axes::Z))],
+        );
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0.0, 0.0, 12.0);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let ctx = egui::Context::default();
+        let radius = (Vec3::splat(2.0) * 0.5).length() + 2.0;
+        let ring_px = cam
+            .project(rect, Vec3::new(radius * 0.7071, radius * 0.7071, 0.0))
+            .expect("ring point projects");
+
+        let mut slot = Gui::default();
+        slot.adorn_roots.insert(adorn);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            slot.draw_adornments(&d, &cam, rect, ui.painter(), None);
+        });
+        out.textures_delta.clear();
+        assert!(slot.hit_test_handle_adorn(ring_px, true));
+
+        // Replacing `slot` in-place reuses the exact same `Gui` address; the fresh
+        // instance must start with empty handle hits without drawing adornments.
+        slot = Gui::default();
+        assert!(
+            !slot.hit_test_handle_adorn(ring_px, true),
+            "fresh Gui reusing a dropped Gui's address must not inherit stale handle hits"
         );
     }
 }
