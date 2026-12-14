@@ -190,6 +190,11 @@ fn player_signal(rt: &Runtime, owner: Ref, signal: PlayerSignal, arg: Ref) {
     rt.fire(owner, signal.name(), vec![rt.inst(arg)]);
 }
 
+/// `parent`'s first child named `name`.
+fn named_child(doc: &Document, parent: Ref, name: &str) -> Option<Ref> {
+    doc.dom.get_by_ref(parent)?.children().iter().copied().find(|&c| doc.dom.get_by_ref(c).is_some_and(|i| i.name == name))
+}
+
 /// How far a model's HumanoidRootPart is above the lowest point of its
 /// parts' boxes, as the model stands.
 fn model_root_above_lowest(doc: &Document, model: Ref) -> Option<f32> {
@@ -3561,10 +3566,11 @@ impl Game {
         true
     }
 
-    /// In multi-client sessions (`client_count > 1`), completes server/peer
-    /// cleanup when a player is kicked via `Player:Kick()` (firing
-    /// `PlayerRemoving` on surviving peers, failing pending `InvokeClient`
-    /// calls, and unparenting the kicked `Player` from `Players`).
+    /// In multi-client sessions (`client_count > 1`), completes a kicked
+    /// player's leave: it leaves Players as any leaving player does
+    /// (players_chat.rs player_leaving: CharacterRemoving, PlayerRemoving,
+    /// the waiting `InvokeClient` calls failing, the other clients'
+    /// PlayerRemoving with their copy of the move).
     fn finalize_kicked_multi_clients(&mut self) {
         let Some((client_count, prev_active)) = self.play.as_ref().map(|s| (s.client_count, s.active_client)) else {
             return;
@@ -3594,49 +3600,28 @@ impl Game {
             self.swap_client(prev_active);
             return;
         }
-        let players_svc = self.doc.find_child(self.doc.dom.root_ref(), "Players");
-        for (kicked_idx, player, pname) in to_remove {
+        for (_, player, pname) in to_remove {
             // The leave: PlayerRemoving, the waiting InvokeClient calls fail,
             // and the Player leaves Players, its handlers running after, so
             // they find it out of GetPlayers (REE
             // tools/parity/expected/loopback/clients_leave.txt "server:
             // removing 2 players 2").
+            // (the leave as any leaving player's: players_chat.rs
+            // player_leaving; its waiting InvokeClient calls fail at the
+            // replication below)
             let listed = self.doc.exists(player);
             self.with_side(Side::Server, |rt, _, _| {
-                if let Some(ps) = players_svc {
-                    let reason = rt
-                        .lua
-                        .load("return Enum.PlayerExitReason.CreatorKick")
-                        .eval::<Value>()
-                        .unwrap_or(Value::Nil);
-                    rt.fire(ps, "PlayerRemoving", vec![rt.inst(player), reason]);
-                }
-                rt.fail_invokes_for_player(
-                    player,
-                    &format!("Player {pname} disconnected during remote call"),
-                );
                 if listed {
-                    rt.apply_parent(player, Ref::none());
+                    if let Err(e) = rustudio_engine::runtime::set_parent(&rt.lua, player, Ref::none()) {
+                        rt.report_error(&e);
+                    }
+                } else {
+                    rt.fail_invokes_for_player(player, &format!("Player {pname} disconnected during remote call"));
                 }
                 rt.dispatch();
             });
-            if let Some(ps) = players_svc {
-                for other_idx in 0..client_count {
-                    if other_idx == kicked_idx {
-                        continue;
-                    }
-                    self.swap_client(other_idx);
-                    let pair = self.play.as_ref().and_then(|s| {
-                        Some((s.map.s2c.get(&ps).copied()?, s.map.s2c.get(&player).copied()?))
-                    });
-                    if let Some((cps, cp)) = pair {
-                        self.with_side(Side::Client, |rt, _, _| {
-                            player_signal(rt, cps, PlayerSignal::PlayerRemoving, cp);
-                            rt.dispatch();
-                        });
-                    }
-                }
-            }
+            // (the other clients' PlayerRemoving comes with their copy of the
+            // move: `World::players_leaving`)
             self.close_server_connection(player);
         }
         self.swap_client(prev_active);
@@ -4720,6 +4705,20 @@ impl Game {
                     rt.fail_invokes_for_player(p, &format!("Player {name} disconnected during remote call"));
                 }
             });
+            // (each client's copy of the move fires PlayerRemoving)
+            let (count, at) = self.play.as_ref().map_or((0, 0), |s| (s.client_count, s.active_client));
+            for idx in 0..count {
+                self.swap_client(idx);
+                let mine: Vec<Ref> = self
+                    .play
+                    .as_ref()
+                    .map(|s| left.iter().filter_map(|p| s.map.s2c.get(p).copied()).collect())
+                    .unwrap_or_default();
+                if let Some(w) = self.client_world() {
+                    w.players_leaving.extend(mine);
+                }
+            }
+            self.swap_client(at);
         }
         let (mut ops, mut requests, trees) = match self.server_world() {
             Some(w) => (
@@ -5548,6 +5547,19 @@ impl Game {
                     ));
                 }
                 self.dress_character(m);
+                // (a load without the appearance has no Body Colors and no
+                // OriginalPosition on the root's RootAttachment: both come
+                // with the appearance; REE rigs.luau R15 body and Dress,
+                // loopback/character_r15, character_r15_motors)
+                if !self.takes_appearance(player) {
+                    let colors = self.doc.find_child(m, "BodyColors");
+                    let original = named_child(&self.doc, m, "HumanoidRootPart")
+                        .and_then(|r| named_child(&self.doc, r, "RootAttachment"))
+                        .and_then(|a| named_child(&self.doc, a, "OriginalPosition"));
+                    for x in [colors, original].into_iter().flatten() {
+                        self.doc.dom.destroy(x);
+                    }
+                }
                 // The avatar's equipped emotes and spawn effect (Humanoid:PlayEmote,
                 // /e, emote wheel, and Studio 0.750 playSpawnEffect read them from here).
                 if let Some(look) = self
@@ -6161,7 +6173,7 @@ impl Game {
         let Some(starter) = self
             .doc
             .find_child(root, "StarterPlayer")
-            .and_then(|sp| self.doc.find_child(sp, "StarterHumanoid"))
+            .and_then(|sp| named_child(&self.doc, sp, "StarterHumanoid"))
             .filter(|h| self.doc.class_of(*h).is_some_and(|c| c == "Humanoid"))
         else {
             return;
@@ -6449,6 +6461,10 @@ impl Game {
         if already_dead {
             return;
         }
+        // (the engine's own step reads it Dead from now on, and takes no
+        // second death: REE server/humanoid_death "50 and 0 before the first
+        // step free" dies once)
+        self.with_side(Side::Server, |rt, _, _| rustudio_engine::runtime::domains::anim::npc_died(&rt.lua, humanoid));
         let eval_on = !matches!(
             self.doc.prop(humanoid, "EvaluateStateMachine"),
             Some(Variant::Bool(false))

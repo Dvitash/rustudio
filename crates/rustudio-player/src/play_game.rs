@@ -935,8 +935,11 @@ impl Game {
                         rt.dispatch();
                     }
                 });
+                // (with other clients the leave fires CharacterRemoving:
+                // `finalize_kicked_multi_clients`)
                 let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
-                if let Some(m) = model {
+                let multi = self.play.as_ref().is_some_and(|s| s.client_count > 1);
+                if let Some(m) = model.filter(|_| !multi) {
                     self.fire_character_removing(m);
                 }
                 let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");

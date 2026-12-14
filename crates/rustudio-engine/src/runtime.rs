@@ -449,6 +449,11 @@ side {
     /// Players.DescendantRemoving went first, and PlayerRemoving goes before
     /// its ChildRemoved (players_chat.rs player_leaving).
     pub leaving_player: Ref,
+    /// On a client: the players (its refs) whose server took them out of
+    /// Players this frame; the replicated move fires PlayerRemoving before
+    /// its ChildRemoved (REE services/players.rs "What a client sees of
+    /// another player leaving"; loopback/own_leave "PlayerRemoving me").
+    pub players_leaving: HashSet<Ref>,
     /// Tools new to this linked client that arrived in a character with the
     /// server's replication, and the model: `Runtime::settle_tool_arrivals`.
     pub unsettled_tools: Vec<(Ref, Ref)>,
@@ -2269,6 +2274,7 @@ impl World {
             players_left: Vec::new(),
             left_players: HashSet::new(),
             leaving_player: Ref::none(),
+            players_leaving: HashSet::new(),
             unsettled_tools: Vec::new(),
             unequipped_fired: Default::default(),
             drop_deferred: false,
@@ -6120,6 +6126,12 @@ fn set_parent_opts(
         moved?;
         return domains::players_chat::player_left(lua, r);
     }
+    if world(lua).is_ok_and(|mut w| w.side == Side::Client && w.players_leaving.remove(&r)) {
+        world(lua)?.leaving_player = r;
+        let moved = set_parent_opts(lua, r, new_parent, replicate, stop_scripts, pose, destroy_detach);
+        world(lua)?.leaving_player = Ref::none();
+        return moved;
+    }
     let (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds, tool_equip, tool_unequip) = {
         let mut w = world(lua)?;
         let old = w
@@ -7134,10 +7146,15 @@ fn fire_parent_signals_slice_ex(
     let mut fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
     let mut add_fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
     let busy = !old_listen.is_empty() || !new_listen.is_empty() || !tag_map.is_empty();
-    let leaving = r.is_some() && world(lua)?.leaving_player == r;
+    let (leaving, server) = {
+        let w = world(lua)?;
+        (r.is_some() && w.leaving_player == r, w.side == Side::Server)
+    };
     for &d in if busy { nodes } else { &[] } {
         for a in &old_listen {
-            if leaving && d == r && *a == old {
+            // (a server's leave fired the player's Players.DescendantRemoving
+            // first: players_chat.rs player_leaving)
+            if leaving && server && d == r && *a == old {
                 continue;
             }
             fires.push((*a, "DescendantRemoving".into(), value_of(d)?));

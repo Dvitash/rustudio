@@ -580,6 +580,21 @@ pub fn humanoid_lived(lua: &Lua, hum: Ref) -> bool {
     with_hums(lua, |st| st.kept.get(&hum).is_some_and(|k| k.lived)).unwrap_or(false)
 }
 
+/// The session's NPC simulation killed `hum`: here it is Dead too, born
+/// already (the step that takes it up from now on starts no new life).
+pub fn npc_died(lua: &Lua, hum: Ref) {
+    if let Ok(mut w) = world(lua) {
+        w.humanoid_states.insert(hum, "Dead");
+    }
+    let _ = with_hums(lua, |st| {
+        let k = st.kept.entry(hum).or_default();
+        k.state = Some("Dead");
+        k.fresh = false;
+        k.was_in_ws = true;
+        k.lived = true;
+    });
+}
+
 fn hum_in_workspace(d: &rustudio_core::doc::Document, hum: Ref) -> bool {
     let Some(ws) = d.workspace() else { return false };
     let mut cur = d.dom.get_by_ref(hum).map_or(Ref::none(), |i| i.parent());
@@ -1161,10 +1176,6 @@ fn forget_world_state(lua: &Lua, hum: Ref) -> mlua::Result<()> {
     })
 }
 
-/// `moved` (a subtree) went from `old` to `new_parent`: the Humanoids that
-/// left the Workspace with it start again as they come back
-/// (`forget_world_state`), and a server's NPC simulation takes them up anew
-/// (`World::hums_left`).
 /// The model's JointInstances in the order a death takes them out: part by
 /// part in the model's order, each part's list (GetJoints) as it is then, a
 /// joint leaving both its parts' lists by the last taking its place (REE
@@ -1215,6 +1226,10 @@ pub fn death_joint_order(d: &rustudio_core::doc::Document, model: Ref) -> Vec<Re
     order
 }
 
+/// `moved` (a subtree) went from `old` to `new_parent`: the Humanoids that
+/// left the Workspace with it start again as they come back
+/// (`forget_world_state`), and a server's NPC simulation takes them up anew
+/// (`World::hums_left`).
 pub fn left_workspace(lua: &Lua, old: Ref, new_parent: Ref, moved: &[Ref]) -> mlua::Result<()> {
     let kept: Vec<Ref> = {
         let mut w = world(lua)?;

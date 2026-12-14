@@ -194,9 +194,12 @@ impl Game {
         });
         let by_model = self.play.as_ref().map(|s| &s.npcs.by_model);
         let dead = self.play.as_ref().map(|s| &s.npcs.dead);
+        // (and one the engine's own step killed before the NPC simulation
+        // took it up: born at 0 and seen alive)
+        let engine_states = self.play.as_ref().and_then(|s| s.server.as_ref()?.world.as_ref()).map(|w| &w.humanoid_states);
         let drivable = |h: Ref| -> Option<(Ref, Ref, Ref)> {
             // (a dead one stays Dead, healed too, until asked another state)
-            if dead.is_some_and(|d| d.contains(&h)) {
+            if dead.is_some_and(|d| d.contains(&h)) || engine_states.is_some_and(|st| st.get(&h) == Some(&"Dead")) {
                 return None;
             }
             let model = doc.dom.get_by_ref(h)?.parent();
@@ -388,6 +391,9 @@ impl Game {
             // a new rig: REE server/humanoid_states "out and in again")
             let left = s.server.as_mut().and_then(|x| x.world.as_mut()).map(|w| std::mem::take(&mut w.hums_left)).unwrap_or_default();
             if !left.is_empty() {
+                // (a dead one too: back in, it starts over as Running and
+                // dies again at 0, REE server/humanoid_death "dead, out and in")
+                s.npcs.dead.retain(|h| !left.contains(h));
                 let models: Vec<Ref> = s.npcs.by_model.iter().filter(|(_, n)| left.contains(&n.humanoid)).map(|(&m, _)| m).collect();
                 if !models.is_empty() {
                     s.npcs.scan_in = 0;

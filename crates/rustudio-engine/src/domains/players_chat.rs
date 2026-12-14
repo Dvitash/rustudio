@@ -1440,6 +1440,10 @@ pub fn player_leaving(lua: &Lua, player: Ref, new_parent: Ref) -> mlua::Result<b
         if parent.is_some() {
             crate::runtime::set_parent(lua, character, Ref::none())?;
         }
+        // (a client sees CharacterRemoving with the Character change, as for
+        // a script's write: REE "What a client sees of another player
+        // leaving")
+        world(lua)?.record(RepOp::Event(player, "CharacterWrite"));
         store_prop(lua, player, "Character", Variant::Ref(Ref::none()))?;
         if let Ok(f) = lua.globals().get::<Function>("__rs_character_retire") {
             f.call::<()>(inst_value(lua, character)?)?;
