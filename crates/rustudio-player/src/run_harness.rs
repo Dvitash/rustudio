@@ -372,10 +372,12 @@ impl RunHarness {
         }
         // A script ended the run (StudioTestService:EndTest), or --seconds.
         if self.end_value.is_some() {
+            self.report_held_luau(game);
             return Some("EndTest");
         }
         if let (Some(end), Some(now)) = (self.end_after, self.now()) {
             if now >= end {
+                self.report_held_luau(game);
                 return Some("seconds");
             }
         }
@@ -389,31 +391,36 @@ impl RunHarness {
                 return Some("playtest-failed");
             }
         }
-        // Timed Luau (`--luau`), once Play runs.
+        // Timed Luau (`--luau`), once Play runs, in the order given: each
+        // step once its time has come and its client has joined (a parallel
+        // Play client joins a few frames after the server starts). A step
+        // waiting for its client holds the steps after it, so they keep
+        // their order across sides.
         let t = self.now()?;
         if game.is_playing() {
-            let due: Vec<(Option<usize>, String)> = self.input
-                .actions
-                .iter()
-                .filter_map(|(at, a)| match a {
-                    HarnessAction::Luau(true, code) if *at <= t => Some((None, code.clone())),
-                    HarnessAction::Luau(false, code) if *at <= t => Some((Some(1), code.clone())),
-                    HarnessAction::LuauClient(idx, code) if *at <= t => Some((Some(*idx), code.clone())),
-                    _ => None,
-                })
-                .collect();
-            if !due.is_empty() {
-                self.input.actions.retain(|(at, a)| {
-                    !(matches!(a, HarnessAction::Luau(..) | HarnessAction::LuauClient(..)) && *at <= t)
-                });
-                for (client_idx, code) in due {
-                    let res = match client_idx {
-                        None => game.run_luau(rustudio_engine::runtime::Side::Server, &code),
-                        Some(idx) => game.run_luau_client(idx.saturating_sub(1), &code),
-                    };
-                    if let Some(e) = res {
-                        game.error(format!("--luau: {e}"));
-                    }
+            let mut i = 0;
+            while let Some((at, action)) = self.input.actions.get(i) {
+                let Some(target) = action.luau_target() else {
+                    i += 1;
+                    continue;
+                };
+                if *at > t {
+                    i += 1;
+                    continue;
+                }
+                if target.is_some_and(|idx| game.play_client_joining(idx)) {
+                    break;
+                }
+                let (_, HarnessAction::Luau(_, code) | HarnessAction::LuauClient(_, code)) = self.input.actions.remove(i)
+                else {
+                    unreachable!("a --luau step")
+                };
+                let res = match target {
+                    None => game.run_luau(rustudio_engine::runtime::Side::Server, &code),
+                    Some(idx) => game.run_luau_client(idx, &code),
+                };
+                if let Some(e) = res {
+                    game.error(format!("--luau: {e}"));
                 }
             }
         }
@@ -449,6 +456,26 @@ impl RunHarness {
             return 0;
         }
         (rustudio_core::sim_clock::skipped().as_secs_f64() * 60.0).ceil() as u64
+    }
+
+    /// At the end of a run: an error for the due `--luau` steps that never
+    /// ran because their client (or the client of a step before them) had
+    /// not joined Play yet.
+    fn report_held_luau(&self, game: &mut Game) {
+        let Some(t) = self.now() else { return };
+        let mut due = self
+            .input
+            .actions
+            .iter()
+            .filter(|(at, a)| *at <= t && a.luau_target().is_some())
+            .skip_while(|(_, a)| !a.luau_target().flatten().is_some_and(|idx| game.play_client_joining(idx)));
+        let Some((_, first)) = due.next() else { return };
+        let idx = first.luau_target().flatten().unwrap_or_default();
+        game.error(format!(
+            "--luau: client:{} had not joined Play when the run ended; {} due step(s) did not run",
+            idx + 1,
+            due.count() + 1
+        ));
     }
 
     pub fn tick_shots(
@@ -784,6 +811,17 @@ pub fn parse_harness_key(spec: &str) -> Option<(egui::Key, egui::Modifiers)> {
 }
 
 impl HarnessAction {
+    /// A `--luau` step's side: `Some(None)` the server, `Some(Some(i))`
+    /// client i (0-based); None for other actions.
+    fn luau_target(&self) -> Option<Option<usize>> {
+        match self {
+            HarnessAction::Luau(true, _) => Some(None),
+            HarnessAction::Luau(false, _) => Some(Some(0)),
+            HarnessAction::LuauClient(n, _) => Some(Some(n.saturating_sub(1))),
+            _ => None,
+        }
+    }
+
     /// Parses the target side of `--luau server|client[:N] FILE@S`.
     pub fn parse_luau(side: &str, code: String) -> Result<HarnessAction, String> {
         if let Some(rest) = side.strip_prefix("client:") {
