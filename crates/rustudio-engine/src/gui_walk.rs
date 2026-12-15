@@ -4910,15 +4910,8 @@ impl Walk<'_, '_> {
         let col = |p: Pos2| if grad.is_some() { Color32::WHITE } else { paint(p) };
         let mut meshes: Vec<Mesh> = Vec::new();
         // ScaleType: Stretch 0, Slice 1, Tile 2, Fit 3, Crop 4.
+        // Native GPU mipmaps in egui-wgpu handle trilinear minification automatically.
         let scale_type = enum_u32(eff_prop(d, r, "ScaleType")).unwrap_or(0);
-        // Minified Stretch / Fit / Crop images sample a mip copy (skipped for Pixelated).
-        let tex = if !pixelated && matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
-            let ppp = self.ctx.pixels_per_point();
-            let m = (src_w.abs() / (rect.width() * ppp)).min(src_h.abs() / (rect.height() * ppp));
-            self.gui.mip(&id, tex, m)
-        } else {
-            tex
-        };
         let corner_arr = corner.unwrap_or([0.0; 4]);
         let has_corner = corner_arr.iter().any(|&rad| rad >= 0.5);
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);

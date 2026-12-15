@@ -22,6 +22,8 @@ pub use wgpu;
 mod renderer;
 /// rustudio: textures made ahead of need (see the module).
 pub mod prewarm;
+/// rustudio: shared GPU mipmap generator (render-pass polyphase box filter).
+pub mod mipgen;
 
 mod setup;
 

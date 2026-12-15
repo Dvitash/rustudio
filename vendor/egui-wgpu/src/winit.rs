@@ -866,6 +866,9 @@ impl Painter {
                 for id in textures_delta.free.drain() {
                     renderer.free_texture(&id);
                 }
+                if uploaded {
+                    renderer.flush_pending_mips(&render_state.device, &render_state.queue);
+                }
             }
             if uploaded {
                 render_state.queue.submit([]);

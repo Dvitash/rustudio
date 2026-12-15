@@ -808,9 +808,8 @@ enum FxImg {
     Failed,
 }
 
-/// An image's pixels and its mip levels (`half_image` each), or None when
-/// it doesn't decode.
-type DecodedImage = (String, Option<(egui::ColorImage, Vec<egui::ColorImage>)>);
+/// An image's decoded pixels, or None when it doesn't decode.
+type DecodedImage = (String, Option<egui::ColorImage>);
 
 /// Box-filter downscale decoded RGBA8 pixels by powers of two until both
 /// dimensions fit within `max_dim` (avoids exhausting VRAM on 2 GiB GPUs when
@@ -851,7 +850,15 @@ fn downscale_rgba(mut img: rustudio_core::texture::Rgba, max_dim: u32) -> rustud
     img
 }
 
-fn decode_gui_image(bytes: &[u8], max_dim: u32, max_mips: usize) -> Option<(egui::ColorImage, Vec<egui::ColorImage>)> {
+fn gui_texture_options(want_mips: bool) -> egui::TextureOptions {
+    if want_mips {
+        egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))
+    } else {
+        egui::TextureOptions::LINEAR
+    }
+}
+
+fn decode_gui_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
     // Keep GUI spritesheets crisp up to 512px on mobile AND preserve the
     // original image dimensions in `source_size` so `ImageRectOffset`,
     // `ImageRectSize`, and 9-slice `SliceCenter` stay aligned even when
@@ -861,13 +868,7 @@ fn decode_gui_image(bytes: &[u8], max_dim: u32, max_mips: usize) -> Option<(egui
     let size = [img.width as usize, img.height as usize];
     let mut base = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
     base.source_size = egui::vec2(orig_w as f32, orig_h as f32);
-    let mut levels = Vec::new();
-    let mut cur = base.clone();
-    while levels.len() < max_mips && (cur.size[0] >= 8 || cur.size[1] >= 8) {
-        cur = half_image(&cur);
-        levels.push(cur.clone());
-    }
-    Some((base, levels))
+    Some(base)
 }
 
 /// Decodes an image for 3D effects (particles, sparkles, beams, trails) as
@@ -1024,11 +1025,6 @@ pub struct Gui {
     /// EditableImage textures (runtime/editable.rs) by id without the
     /// generation: the generation shown (updated in place when it moves on).
     editable_gens: HashMap<String, u64>,
-    /// Smaller copies of each GUI image (halving, premultiplied box filter):
-    /// egui-wgpu makes no mipmaps, Roblox samples GUI images with them, so a
-    /// 256 px icon drawn at 48 px was point-sampled (Laser Tag's ammo and
-    /// hotbar icons). `mip` picks one by the drawn minification.
-    mips: HashMap<String, Vec<egui::TextureHandle>>,
     /// Font file → egui family name, once added to egui.
     fonts: HashMap<String, String>,
     /// Last `FONT_RESET_GEN` observed by `self.fonts` (cleared when `set_fonts` wipes dynamic families).
@@ -3735,10 +3731,9 @@ impl Gui {
             let icon = (!texture.is_empty())
                 .then(|| self.texture(ctx, store, doc_dir, texture))
                 .flatten();
-            if let Some((tex, [tw, th])) = icon {
-                let minify = (tw as f32 / (ICON * 0.8)).min(th as f32 / (ICON * 0.8)) * ctx.pixels_per_point().recip();
+            if let Some((tex, _)) = icon {
                 painter.image(
-                    self.mip(texture, tex, minify),
+                    tex,
                     Rect::from_min_size(r.min + egui::vec2(ICON * 0.1, ICON * 0.1), egui::vec2(ICON * 0.8, ICON * 0.8)),
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
@@ -3842,22 +3837,7 @@ impl Gui {
         let mut freed = 0usize;
         let mut evicted_gui = false;
 
-        // Pass 1: Drop optional GUI mipmap copies first (zero missing images).
-        if !self.mips.is_empty() {
-            evicted_gui = true;
-            self.mips.clear();
-            for img in self.images.values_mut() {
-                if let Img::Ready { mip_bytes, .. } = img {
-                    if *mip_bytes > 0 {
-                        self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(*mip_bytes);
-                        freed = freed.saturating_add(*mip_bytes);
-                        *mip_bytes = 0;
-                    }
-                }
-            }
-        }
-
-        // Pass 2: Evict least-recently-used cold textures (never those used on
+        // Pass 1: Evict least-recently-used cold textures (never those used on
         // the current frame, and never EditableImages).
         let need_evict = (budget < usize::MAX && self.gui_vram_bytes > target) || force_oom_trim;
         if need_evict {
@@ -3886,8 +3866,10 @@ impl Gui {
             }
             // Oldest first; break ties by largest allocation first.
             candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-            for (_, bytes, is_fx, key) in candidates {
-                if budget < usize::MAX && self.gui_vram_bytes <= target {
+            let idle_cut = cur.saturating_sub(120);
+            for (last_used, bytes, is_fx, key) in candidates {
+                let still_over = budget < usize::MAX && self.gui_vram_bytes > target;
+                if !still_over && !(force_oom_trim && last_used <= idle_cut) {
                     break;
                 }
                 if is_fx {
@@ -3897,7 +3879,6 @@ impl Gui {
                     self.images.remove(&key);
                     self.images_nearest.remove(&key);
                     self.images_cpu.remove(&key);
-                    self.mips.remove(&key);
                 }
                 self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(bytes);
                 freed = freed.saturating_add(bytes);
@@ -3937,7 +3918,6 @@ impl Gui {
                     self.images.remove(&key);
                     self.images_nearest.remove(&key);
                     self.images_cpu.remove(&key);
-                    self.mips.remove(&key);
                 }
                 self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(bytes);
                 freed = freed.saturating_add(bytes);
@@ -4064,13 +4044,12 @@ impl Gui {
             }
         };
         self.sync_oom_pressure();
-        let (max_dim, max_mips) = self.gui_image_limits();
+        let (max_dim, _max_mips) = self.gui_image_limits();
         // Fixed-step runs decode here, so captures don't depend on the
-        // host's timing; otherwise the decode and mip levels are made on
-        // the decode threads and the image shows from the frame they land
-        // (as while it downloads).
+        // host's timing; otherwise the decode is done on the decode threads
+        // and GPU mipmaps are generated when egui-wgpu uploads the texture.
         if rustudio_core::sim_clock::on() {
-            let decoded = decode_gui_image(&bytes, max_dim, max_mips);
+            let decoded = decode_gui_image(&bytes, max_dim);
             return self.finish_image(ctx, id, decoded);
         }
         if self.images_decoding.len() + self.images_ready.len() >= GUI_DECODES_IN_FLIGHT {
@@ -4083,7 +4062,7 @@ impl Gui {
         let repaint = ctx.clone();
         let name = id.to_string();
         decode_off_thread(Box::new(move || {
-            let decoded = decode_gui_image(&bytes, max_dim, max_mips);
+            let decoded = decode_gui_image(&bytes, max_dim);
             let _ = tx.send((name, decoded));
             repaint.request_repaint();
         }));
@@ -4164,7 +4143,7 @@ impl Gui {
         let mut budget: usize = 8 << 20;
         let mut first = true;
         while let Some((_, decoded)) = self.images_ready.front() {
-            let bytes = decoded.as_ref().map_or(0, |(base, _)| base.pixels.len() * 4 * 4 / 3);
+            let bytes = decoded.as_ref().map_or(0, |base| base.pixels.len() * 4);
             if !first && bytes > budget {
                 ctx.request_repaint();
                 break;
@@ -4177,27 +4156,29 @@ impl Gui {
         }
     }
 
-    /// An image's textures (mip levels first, then the image, as they were
-    /// always made) from its decoded pixels.
+    /// Uploads a decoded GUI image into egui (with native GPU mipmaps when
+    /// within VRAM budget).
     fn finish_image(
         &mut self,
         ctx: &egui::Context,
         id: &str,
-        decoded: Option<(egui::ColorImage, Vec<egui::ColorImage>)>,
+        decoded: Option<egui::ColorImage>,
     ) -> Option<(egui::TextureId, [usize; 2])> {
-        let Some((mut base, mut levels)) = decoded else {
+        let Some(mut base) = decoded else {
             self.images.insert(id.to_string(), Img::Failed);
             return None;
         };
         let oom_changed = self.sync_oom_pressure();
         let oom = rustudio_render::gpu_health::oom_seen();
         let budget = rustudio_render::gpu_caps::gui_vram_budget();
+        let (_, max_mips) = self.gui_image_limits();
         let mut base_bytes = base.pixels.len() * 4;
-        let mut mip_bytes: usize = levels.iter().map(|l| l.pixels.len() * 4).sum();
+        let mut want_mips = !oom && max_mips > 0 && (base.size[0] > 1 || base.size[1] > 1);
+        let mut mip_bytes = if want_mips { base_bytes / 3 } else { 0 };
         if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(base_bytes + mip_bytes) > budget) {
-            // Drop optional mip levels first and reclaim LRU textures so the
+            // Drop optional mipmaps first and reclaim LRU textures so the
             // image still loads instead of disappearing.
-            levels.clear();
+            want_mips = false;
             mip_bytes = 0;
             self.reclaim_vram(base_bytes, oom_changed);
             if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(base_bytes) > budget) {
@@ -4212,14 +4193,6 @@ impl Gui {
                 }
             }
         }
-        let levels = levels
-            .into_iter()
-            .enumerate()
-            .map(|(i, level)| ctx.load_texture(format!("gui:{id}#{}", i + 1), level, egui::TextureOptions::LINEAR))
-            .collect::<Vec<_>>();
-        if !levels.is_empty() {
-            self.mips.insert(id.to_string(), levels);
-        }
         // Report the original pre-downscale source dimensions so ImageRectOffset,
         // ImageRectSize, and 9-slice SliceCenter divide by the texture's authored
         // pixel coordinates even when downsampled on mobile or low-VRAM GPUs.
@@ -4232,7 +4205,7 @@ impl Gui {
             base.size
         };
         let cpu_copy = (base.pixels.len() <= 1024 * 1024).then(|| Arc::new(base.clone()));
-        let handle = ctx.load_texture(format!("gui:{id}"), base, egui::TextureOptions::LINEAR);
+        let handle = ctx.load_texture(format!("gui:{id}"), base, gui_texture_options(want_mips));
         let added_bytes = base_bytes.saturating_add(mip_bytes);
         self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(added_bytes);
         let tid = handle.id();
@@ -4316,7 +4289,13 @@ impl Gui {
                 None => FxImg::Failed,
                 Some(mut img) => {
                     let mut b = img.pixels.len() * 4;
-                    if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(b) > budget) {
+                    let mut want_mips = !oom
+                        && rustudio_render::gpu_caps::world_gui_mips_budget() > 0
+                        && (img.size[0] > 1 || img.size[1] > 1);
+                    let mut mip_b = if want_mips { b / 3 } else { 0 };
+                    if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(b + mip_b) > budget) {
+                        want_mips = false;
+                        mip_b = 0;
                         self.reclaim_vram(b, oom_changed);
                         let cap = if budget < usize::MAX && self.gui_vram_bytes.saturating_add(b) > budget {
                             64
@@ -4328,9 +4307,13 @@ impl Gui {
                             b = img.pixels.len() * 4;
                         }
                     }
-                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(b);
-                    let handle = ctx.load_texture(format!("fx:{name}"), img, egui::TextureOptions::LINEAR);
-                    FxImg::Ready { handle, bytes: b, last_used: self.vram_frame }
+                    let total_b = b.saturating_add(mip_b);
+                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(total_b);
+                    let handle = ctx.load_texture(format!("fx:{name}"), img, gui_texture_options(want_mips));
+                    if want_mips {
+                        egui_wgpu::mipgen::mark_straight_alpha(handle.id());
+                    }
+                    FxImg::Ready { handle, bytes: total_b, last_used: self.vram_frame }
                 }
             };
             self.fx_images.insert(name, entry);
@@ -4383,16 +4366,26 @@ impl Gui {
                 None => FxImg::Failed,
                 Some(mut img) => {
                     let mut b = img.pixels.len() * 4;
-                    if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(b) > budget) {
+                    let mut want_mips = !oom
+                        && rustudio_render::gpu_caps::world_gui_mips_budget() > 0
+                        && (img.size[0] > 1 || img.size[1] > 1);
+                    let mut mip_b = if want_mips { b / 3 } else { 0 };
+                    if oom || (budget < usize::MAX && self.gui_vram_bytes.saturating_add(b + mip_b) > budget) {
+                        want_mips = false;
+                        mip_b = 0;
                         self.reclaim_vram(b, oom_changed);
                         if budget < usize::MAX && self.gui_vram_bytes.saturating_add(b) > budget {
                             img = Self::compact_color_image(img, 64);
                             b = img.pixels.len() * 4;
                         }
                     }
-                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(b);
-                    let handle = ctx.load_texture(format!("fx:{id}"), img, egui::TextureOptions::LINEAR);
-                    FxImg::Ready { handle, bytes: b, last_used: self.vram_frame }
+                    let total_b = b.saturating_add(mip_b);
+                    self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(total_b);
+                    let handle = ctx.load_texture(format!("fx:{id}"), img, gui_texture_options(want_mips));
+                    if want_mips {
+                        egui_wgpu::mipgen::mark_straight_alpha(handle.id());
+                    }
+                    FxImg::Ready { handle, bytes: total_b, last_used: self.vram_frame }
                 }
             };
             let tid = match &entry {
@@ -4417,19 +4410,6 @@ impl Gui {
         }));
         self.fx_images_decoding.insert(id.to_string());
         None
-    }
-
-    /// The texture to draw image `id` with when `minify` texels of its level
-    /// 0 fall on each drawn pixel: level floor(log2(minify)), or `base`.
-    pub(crate) fn mip(&self, id: &str, base: egui::TextureId, minify: f32) -> egui::TextureId {
-        if !(minify >= 2.0) {
-            return base;
-        }
-        let level = minify.log2().floor() as usize;
-        match self.mips.get(id) {
-            Some(l) if !l.is_empty() => l[level.min(l.len()) - 1].id(),
-            _ => base,
-        }
     }
 
 }
@@ -5028,11 +5008,9 @@ mod tests {
         let mut gui = Gui::default();
         gui.vram_frame = 1;
 
-        // Frame 1: load a cold GUI texture with mip levels and a cold FX texture.
+        // Frame 1: load a cold GUI texture (native GPU mips) and a cold FX texture.
         let big = egui::ColorImage::filled([256, 256], Color32::from_rgba_premultiplied(200, 100, 50, 255));
-        let mip = egui::ColorImage::filled([128, 128], Color32::from_rgba_premultiplied(200, 100, 50, 255));
-        assert!(gui.finish_image(&ctx, "cold_gui", Some((big.clone(), vec![mip]))).is_some());
-        assert!(gui.mips.contains_key("cold_gui"));
+        assert!(gui.finish_image(&ctx, "cold_gui", Some(big.clone())).is_some());
         let cold_fx_h = ctx.load_texture("fx:cold_fx", big.clone(), egui::TextureOptions::LINEAR);
         let cold_fx_bytes = big.pixels.len() * 4;
         gui.gui_vram_bytes += cold_fx_bytes;
@@ -5052,10 +5030,13 @@ mod tests {
         let before = gui.gui_vram_bytes;
         assert!(before > 0);
 
-        // Force OOM reclamation: drops optional mips + cold LRU entries,
+        // Force OOM reclamation: evicts cold LRU entries,
         // keeps the active current-frame FX texture alive.
+        gui.vram_frame = 200;
+        if let Some(FxImg::Ready { last_used, .. }) = gui.fx_images.get_mut("active_fx") {
+            *last_used = 200;
+        }
         gui.reclaim_vram(0, true);
-        assert!(gui.mips.is_empty(), "optional GUI mips should be purged under pressure");
         assert!(gui.gui_vram_bytes < before, "reclaim_vram should free tracked bytes");
         assert!(matches!(gui.fx_images.get("active_fx"), Some(FxImg::Ready { .. })));
 

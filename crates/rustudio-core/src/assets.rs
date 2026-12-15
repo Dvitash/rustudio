@@ -4817,9 +4817,9 @@ pub struct Composite {
 }
 
 impl Composite {
-    /// A plain composite image, its mip chain made here (on the worker).
+    /// A plain composite image (mips are generated on the GPU at upload).
     pub fn new(image: Rgba) -> Self {
-        Composite { mips: texture::mip_chain_for(&image), image, mask: None, packed: None }
+        Composite { mips: None, image, mask: None, packed: None }
     }
 }
 
@@ -5031,8 +5031,8 @@ impl TextureCache {
             Some(result) => match result {
                 Ok((img, mips, _waiting)) => {
                     let t0 = crate::time::Instant::now();
-                    // (the chain holds level 0 too; made in add_texture otherwise)
-                    self.upload_bytes += mips.as_ref().map_or(img.pixels.len() * 4 / 3, |m| m.len());
+                    // Level 0 bytes uploaded; GPU generates mips asynchronously.
+                    self.upload_bytes += mips.as_ref().map_or(img.pixels.len(), |m| m.len());
                     let index = crate::texture::with_mips(&img.pixels, mips, || upload(&img, None));
                     self.upload_ms += t0.elapsed().as_secs_f32() * 1000.0;
                     let t = LoadedTexture { index, width: img.width, height: img.height };
@@ -5380,7 +5380,7 @@ impl TextureCache {
 
     fn upload_composite(&mut self, mut c: Composite, reuse: Option<u32>, upload: &mut CompositeUpload) -> u32 {
         let t0 = crate::time::Instant::now();
-        self.upload_bytes += c.mips.as_ref().map_or(c.image.pixels.len() * 4 / 3, |m| m.len())
+        self.upload_bytes += c.mips.as_ref().map_or(c.image.pixels.len(), |m| m.len())
             + c.packed.as_ref().map_or(0, |p| p.2.len())
             + c.mask.as_ref().map_or(0, |m| m.pixels.len());
         let mips = c.mips.take();

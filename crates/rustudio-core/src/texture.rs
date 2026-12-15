@@ -913,9 +913,8 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
                     let mut large = false;
                     let r = decode(&bytes).map(|img| {
                         large = img.width.max(img.height) > 256;
-                        let mips = mip_chain_for(&img);
-                        let waiting = Waiting::new(img.pixels.len() + mips.as_ref().map_or(0, |m| m.len()));
-                        (img, mips, Some(waiting))
+                        let waiting = Waiting::new(img.pixels.len());
+                        (img, None, Some(waiting))
                     });
                     let _ = done.send((id, r));
                     batch_count += 1;
@@ -959,9 +958,8 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
                 }
                 let _p = crate::profiler::scope("tex_decode", crate::profiler::Cat::Assets);
                 let r = decode(&bytes).map(|img| {
-                    let mips = mip_chain_for(&img);
-                    let waiting = Waiting::new(img.pixels.len() + mips.as_ref().map_or(0, |m| m.len()));
-                    (img, mips, Some(waiting))
+                    let waiting = Waiting::new(img.pixels.len());
+                    (img, None, Some(waiting))
                 });
                 let _ = done.send((id, r));
             });
@@ -989,11 +987,21 @@ pub fn mip_chain_for(img: &Rgba) -> Option<Vec<u8>> {
 /// An RGBA8 data image (normal / roughness / metalness: no sRGB) followed
 /// by its mip levels, 2×2 texels averaged as stored.
 pub fn data_mip_chain(mut w: u32, mut h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut out = rgba.to_vec();
-    let mut prev = rgba.to_vec();
+    let mut total = rgba.len();
+    let (mut cw, mut ch) = (w, h);
+    while cw > 1 || ch > 1 {
+        (cw, ch) = ((cw / 2).max(1), (ch / 2).max(1));
+        total += (cw * ch * 4) as usize;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(rgba);
+    let mut prev_start = 0usize;
     while w > 1 || h > 1 {
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut next = vec![0; (nw * nh * 4) as usize];
+        let next_start = out.len();
+        out.resize(next_start + (nw * nh * 4) as usize, 0);
+        let (head, next) = out.split_at_mut(next_start);
+        let prev = &head[prev_start..];
         for y in 0..nh { for x in 0..nw { for c in 0..4 {
             let mut sum = 0u16;
             for (dx, dy) in [(0,0), (1,0), (0,1), (1,1)] {
@@ -1001,8 +1009,7 @@ pub fn data_mip_chain(mut w: u32, mut h: u32, rgba: &[u8]) -> Vec<u8> {
             }
             next[((y*nw+x)*4) as usize+c] = ((sum+2)/4) as u8;
         }}}
-        out.extend_from_slice(&next);
-        prev = next;
+        prev_start = next_start;
         w = nw; h = nh;
     }
     out
@@ -1052,10 +1059,13 @@ pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(rgba);
     let (mut cw, mut ch) = (w, h);
-    let mut prev = rgba.to_vec();
+    let mut prev_start = 0usize;
     while cw > 1 || ch > 1 {
         let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
-        let mut next = vec![0u8; (nw * nh * 4) as usize];
+        let next_start = out.len();
+        out.resize(next_start + (nw * nh * 4) as usize, 0);
+        let (head, next) = out.split_at_mut(next_start);
+        let prev = &head[prev_start..];
         for y in 0..nh {
             for x in 0..nw {
                 let mut acc = [0f32; 4];
@@ -1075,8 +1085,7 @@ pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
                 next[o + 3] = (acc[3] * 0.25 + 0.5) as u8;
             }
         }
-        out.extend_from_slice(&next);
-        prev = next;
+        prev_start = next_start;
         cw = nw;
         ch = nh;
     }
