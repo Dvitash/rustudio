@@ -672,6 +672,7 @@ impl RepMap {
         self.c2s.insert(c, s);
         if let Some(state) = &mut self.streaming {
             state.part_mapping_changed(s);
+            state.on_mapped(s);
         }
         if self.pending_refs.contains_key(&s) {
             self.arrived.push(s);
@@ -1502,7 +1503,7 @@ pub fn update_streaming(
         }
         let arrivals = {
             let _sc = rustudio_core::bench::scope("rep_str_arr");
-            map.streaming.as_ref().unwrap().arrivals_unseen(&map.s2c, &map.queued_arrivals)
+            map.streaming.as_mut().unwrap().take_arrivals_unseen(&map.s2c, &map.queued_arrivals)
         };
         for r in arrivals {
             if map.queued_arrivals.insert(r) {

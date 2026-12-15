@@ -69,6 +69,7 @@ pub struct Streaming {
     pub departures: Vec<Ref>,
     pub collider_revision: u64,
     visible: Vec<bool>,
+    whole: Vec<bool>,
     pub parked: FxHashMap<Ref, Ref>,
     pub parked_client: FxHashMap<Ref, Ref>,
     pub persistence: FxHashMap<Ref, FxHashSet<Ref>>,
@@ -88,10 +89,18 @@ pub struct Streaming {
     target_at: Option<f64>,
     target_started: bool,
     topology_dirty: bool,
-    has_assembly_joints: bool,
-    has_mechanical_joints: bool,
+    assembly_joint_count: usize,
+    mechanical_joint_count: usize,
     assemblies_dirty: bool,
     selection_dirty: bool,
+    incremental_changed: bool,
+    moved_previous: Vec<Ref>,
+    pending_arrivals: FxHashSet<usize>,
+    select_spatial: Vec<bool>,
+    select_distance: Vec<f32>,
+    select_persistent: Vec<bool>,
+    select_included: Vec<bool>,
+    select_whole: Vec<bool>,
     focus_dirty: bool,
     focus: Option<Vec3>,
     // Additional centers belong only to this map's player. Keep the part
@@ -171,8 +180,13 @@ impl FocusGeometry {
 struct Node {
     id: Ref,
     parent: Option<usize>,
-    depth: usize,
+    first_child: Option<usize>,
+    next_sibling: Option<usize>,
+    prev_sibling: Option<usize>,
     part: bool,
+    unanchored: bool,
+    assembly_joint: bool,
+    mechanical_joint: bool,
     // None for classes outside the Model streaming rules.
     mode: Option<u32>,
 }
@@ -323,6 +337,7 @@ impl Streaming {
             departures: Vec::new(),
             collider_revision: 0,
             visible: Vec::new(),
+            whole: Vec::new(),
             parked: FxHashMap::default(),
             parked_client: FxHashMap::default(),
             persistence: FxHashMap::default(),
@@ -341,10 +356,18 @@ impl Streaming {
             target_at: None,
             target_started: false,
             topology_dirty: false,
-            has_assembly_joints: false,
-            has_mechanical_joints: false,
+            assembly_joint_count: 0,
+            mechanical_joint_count: 0,
             assemblies_dirty: false,
             selection_dirty: false,
+            incremental_changed: false,
+            moved_previous: Vec::new(),
+            pending_arrivals: FxHashSet::default(),
+            select_spatial: Vec::new(),
+            select_distance: Vec::new(),
+            select_persistent: Vec::new(),
+            select_included: Vec::new(),
+            select_whole: Vec::new(),
             focus_dirty: false,
             focus: None,
             extra_foci: FxHashMap::default(),
@@ -377,6 +400,54 @@ impl Streaming {
         state
     }
 
+    #[inline]
+    fn has_assembly_joints(&self) -> bool {
+        self.assembly_joint_count > 0
+    }
+
+    #[inline]
+    fn has_mechanical_joints(&self) -> bool {
+        self.mechanical_joint_count > 0
+    }
+
+    #[inline]
+    fn classify_class(class: &str) -> (bool, bool, bool, bool) {
+        (
+            class != "Terrain" && doc::is_a(class, "BasePart"),
+            doc::is_a(class, "Model"),
+            assembly_joint(class),
+            matches!(class, "Rotate" | "RotateP" | "RotateV")
+                || (class != "RigidConstraint" && doc::is_a(class, "Constraint")),
+        )
+    }
+
+    #[inline]
+    fn link_child(&mut self, parent: usize, child: usize) {
+        let old_first = self.nodes[parent].first_child;
+        self.nodes[child].parent = Some(parent);
+        self.nodes[child].prev_sibling = None;
+        self.nodes[child].next_sibling = old_first;
+        if let Some(first) = old_first {
+            self.nodes[first].prev_sibling = Some(child);
+        }
+        self.nodes[parent].first_child = Some(child);
+    }
+
+    #[inline]
+    fn unlink_child(&mut self, idx: usize) {
+        let Some(parent) = self.nodes[idx].parent.take() else { return };
+        let prev = self.nodes[idx].prev_sibling.take();
+        let next = self.nodes[idx].next_sibling.take();
+        if let Some(p) = prev {
+            self.nodes[p].next_sibling = next;
+        } else if self.nodes[parent].first_child == Some(idx) {
+            self.nodes[parent].first_child = next;
+        }
+        if let Some(n) = next {
+            self.nodes[n].prev_sibling = prev;
+        }
+    }
+
     fn index(&mut self, d: &Document) -> Vec<Ref> {
         let _scope = rustudio_core::bench::scope("rep_stream_index");
         let previous = self.nodes.iter().zip(self.visible.drain(..))
@@ -384,43 +455,52 @@ impl Streaming {
             .collect();
         self.collider_revision += 1;
         self.nodes.clear();
+        self.whole.clear();
+        self.priority.clear();
         self.indices.clear();
+        self.pending_arrivals.clear();
         self.dead_nodes = 0;
         self.parts.clear();
         self.cells.clear();
         self.large.clear();
-        self.has_assembly_joints = false;
-        self.has_mechanical_joints = false;
+        self.assembly_joint_count = 0;
+        self.mechanical_joint_count = 0;
         let mut classes = FxHashMap::default();
         self.topology_dirty = false;
-        let mut stack = vec![(self.workspace, None, 0)];
-        while let Some((id, parent, depth)) = stack.pop() {
+        let mut stack = vec![(self.workspace, None)];
+        while let Some((id, parent)) = stack.pop() {
             let Some(i) = d.dom.get_by_ref(id) else {
                 continue;
             };
-            let (part, model, joint, mechanical) = *classes.entry(i.class).or_insert_with(|| {
-                let class = i.class.as_str();
-                (
-                    class != "Terrain" && doc::is_a(class, "BasePart"),
-                    doc::is_a(class, "Model"),
-                    assembly_joint(class),
-                    matches!(class, "Rotate" | "RotateP" | "RotateV")
-                        || (class != "RigidConstraint" && doc::is_a(class, "Constraint")),
-                )
-            });
-            self.has_assembly_joints |= joint;
-            self.has_mechanical_joints |= mechanical;
+            let (part, model, joint, mechanical) = *classes
+                .entry(i.class)
+                .or_insert_with(|| Self::classify_class(i.class.as_str()));
+            if joint {
+                self.assembly_joint_count += 1;
+            }
+            if mechanical {
+                self.mechanical_joint_count += 1;
+            }
+            let unanchored = part && !matches!(d.prop(id, "Anchored"), Some(Variant::Bool(true)));
             let index = self.nodes.len();
             self.indices.insert(id, index);
             let mode = (id != self.workspace && model).then(|| enum_property(d, id, "ModelStreamingMode"));
             self.nodes.push(Node {
                 id,
-                parent,
-                depth,
+                parent: None,
+                first_child: None,
+                next_sibling: None,
+                prev_sibling: None,
                 part,
+                unanchored,
+                assembly_joint: joint,
+                mechanical_joint: mechanical,
                 mode,
             });
-            stack.extend(i.children().iter().rev().map(|&child| (child, Some(index), depth + 1)));
+            if let Some(p) = parent {
+                self.link_child(p, index);
+            }
+            stack.extend(i.children().iter().rev().map(|&child| (child, Some(index))));
             if part {
                 self.update_part(d, id);
             }
@@ -434,7 +514,7 @@ impl Streaming {
         self.focus_geometry = None;
         self.assemblies_dirty = false;
         self.assemblies.clear();
-        if self.has_assembly_joints {
+        if self.has_assembly_joints() {
             crate::runtime::domains::world::part::with_graph(d, |graph| {
                 self.assemblies.extend(graph.ungrounded_assemblies().map(<[Ref]>::to_vec));
             });
@@ -442,29 +522,294 @@ impl Streaming {
     }
 
     fn remove_tree(&mut self, r: Ref) {
+        self.remove_tree_inner(r, false);
+    }
+
+    fn remove_tree_inner(&mut self, r: Ref, keep_previous: bool) {
         let Some(&start) = self.indices.get(&r) else { return };
-        let depth = self.nodes[start].depth;
-        let mut end = start + 1;
-        while end < self.nodes.len() && self.nodes[end].depth > depth {
-            end += 1;
-        }
-        // Keep the surviving nodes in preorder and their parent indices
-        // stable. Compact on the next full rebuild or when holes accumulate.
-        for index in start..end {
-            let id = std::mem::replace(&mut self.nodes[index].id, Ref::none());
+        self.unlink_child(start);
+        let mut stack = vec![start];
+        let mut selection_affected = keep_previous;
+        let mut assemblies_affected = false;
+        let mut removed_part = false;
+        while let Some(index) = stack.pop() {
+            let mut child = self.nodes[index].first_child.take();
+            while let Some(c) = child {
+                let next = self.nodes[c].next_sibling.take();
+                self.nodes[c].prev_sibling = None;
+                self.nodes[c].parent = None;
+                stack.push(c);
+                child = next;
+            }
+            let node = &mut self.nodes[index];
+            let id = std::mem::replace(&mut node.id, Ref::none());
             if id.is_none() {
                 continue;
+            }
+            let was_visible = self.visible.get(index).copied().unwrap_or(false);
+            if keep_previous && was_visible {
+                self.moved_previous.push(id);
+            }
+            if let Some(v) = self.visible.get_mut(index) {
+                *v = false;
+            }
+            if let Some(w) = self.whole.get_mut(index) {
+                *w = false;
+            }
+            if let Some(p) = self.priority.get_mut(index) {
+                *p = f32::INFINITY;
+            }
+            self.pending_arrivals.remove(&index);
+            if node.assembly_joint {
+                self.assembly_joint_count = self.assembly_joint_count.saturating_sub(1);
+                assemblies_affected = true;
+            }
+            if node.mechanical_joint {
+                self.mechanical_joint_count = self.mechanical_joint_count.saturating_sub(1);
+            }
+            if node.part {
+                if node.unanchored {
+                    assemblies_affected = true;
+                }
+                selection_affected = true;
+                removed_part = true;
+            } else if node.mode.is_some()
+                || id == self.character
+                || self.persistence.contains_key(&id)
+            {
+                selection_affected = true;
             }
             self.indices.remove(&id);
             if let Some(bounds) = self.parts.remove(&id) {
                 self.remove_part_cells(id, bounds.cells());
+                self.selected.remove(&id);
+                self.outside_until.remove(&id);
             }
             self.dead_nodes += 1;
         }
-        self.topology_dirty |= self.dead_nodes > self.nodes.len() / 4;
+        if self.dead_nodes > self.nodes.len() / 4 && self.dead_nodes > 4096 {
+            self.topology_dirty = true;
+        }
+        if selection_affected {
+            self.selection_dirty = true;
+        }
+        if assemblies_affected {
+            self.assemblies_dirty = true;
+        }
+        if removed_part {
+            self.collider_revision += 1;
+        }
+    }
+
+    fn part_interest_dist(&self, d: &Document, b: Bounds) -> Option<f32> {
+        let min = radius(d, self.workspace, "StreamingMinRadius", 64.0);
+        let target = if self.target_started && !self.low_memory {
+            radius(d, self.workspace, "StreamingTargetRadius", 1024.0).max(min)
+        } else {
+            min
+        };
+        let target_rings = (target / CELL).floor() * CELL;
+        let min_rings = (min / CELL).floor() * CELL;
+        let mut best = f32::INFINITY;
+        let mut check = |center: CellKey, max_dist: f32| {
+            let dist = b.region_distance(center);
+            if dist <= max_dist {
+                best = best.min(dist * dist);
+            }
+        };
+        if let Some(center) = self.evaluated_cell {
+            check(center, target_rings);
+        }
+        for &center in self.extra_foci.values().flatten() {
+            check(center, target_rings);
+        }
+        for &center in self.request_holds.keys() {
+            check(center, min_rings);
+        }
+        best.is_finite().then_some(best)
+    }
+
+    fn ancestors_have_model(&self, mut idx: usize) -> bool {
+        while let Some(p) = self.nodes[idx].parent {
+            if self.nodes[idx].mode.is_some() {
+                return true;
+            }
+            idx = p;
+        }
+        self.nodes[idx].mode.is_some()
+    }
+
+    fn insert_subtree(&mut self, d: &Document, root: Ref, parent_idx: usize, force_select: bool) {
+        let mut relocated = force_select;
+        let mut has_part = false;
+        let mut has_model_or_special = false;
+        let mut assemblies_affected = false;
+        let mut inserted_part = false;
+        let mut inserted: Vec<usize> = Vec::new();
+        let mut stack = vec![(root, parent_idx)];
+        while let Some((id, p_idx)) = stack.pop() {
+            if self.indices.contains_key(&id) {
+                self.remove_tree_inner(id, true);
+                relocated = true;
+            }
+            let Some(i) = d.dom.get_by_ref(id) else {
+                continue;
+            };
+            let (part, model, joint, mechanical) = Self::classify_class(i.class.as_str());
+            if joint {
+                self.assembly_joint_count += 1;
+                assemblies_affected = true;
+            }
+            if mechanical {
+                self.mechanical_joint_count += 1;
+            }
+            let unanchored = part && !matches!(d.prop(id, "Anchored"), Some(Variant::Bool(true)));
+            if unanchored {
+                assemblies_affected = true;
+            }
+            let mode = (id != self.workspace && model).then(|| enum_property(d, id, "ModelStreamingMode"));
+            if part {
+                has_part = true;
+                inserted_part = true;
+            }
+            if mode.is_some() || id == self.character || self.persistence.contains_key(&id) {
+                has_model_or_special = true;
+            }
+            let index = self.nodes.len();
+            self.indices.insert(id, index);
+            self.nodes.push(Node {
+                id,
+                parent: None,
+                first_child: None,
+                next_sibling: None,
+                prev_sibling: None,
+                part,
+                unanchored,
+                assembly_joint: joint,
+                mechanical_joint: mechanical,
+                mode,
+            });
+            self.visible.push(false);
+            self.whole.push(false);
+            self.priority.push(f32::INFINITY);
+            self.link_child(p_idx, index);
+            inserted.push(index);
+            stack.extend(i.children().iter().rev().map(|&child| (child, index)));
+            if part {
+                self.insert_part_bounds(d, id);
+            }
+        }
+        if inserted_part {
+            self.collider_revision += 1;
+        }
+        if assemblies_affected && self.has_assembly_joints() {
+            self.assemblies_dirty = true;
+        }
+        if inserted.is_empty() {
+            return;
+        }
+        let parent_whole = self.whole.get(parent_idx).copied().unwrap_or(false);
+        let parent_visible = self.visible.get(parent_idx).copied().unwrap_or(false);
+        let can_fast = !relocated && !self.selection_dirty && !self.topology_dirty && !self.assemblies_dirty;
+        if can_fast && !has_part && !has_model_or_special {
+            for idx in inserted {
+                self.visible[idx] = parent_visible;
+                self.whole[idx] = parent_whole;
+                self.priority[idx] = f32::INFINITY;
+                if parent_visible {
+                    self.pending_arrivals.insert(idx);
+                    self.incremental_changed = true;
+                }
+            }
+            return;
+        }
+        if can_fast && parent_whole && !has_model_or_special {
+            for idx in inserted {
+                let id = self.nodes[idx].id;
+                let dist = self
+                    .parts
+                    .get(&id)
+                    .and_then(|&b| self.part_interest_dist(d, b));
+                if let Some(sq) = dist {
+                    self.selected.insert(id, sq);
+                    self.priority[idx] = sq;
+                }
+                self.visible[idx] = true;
+                self.whole[idx] = true;
+                self.pending_arrivals.insert(idx);
+                self.incremental_changed = true;
+            }
+            return;
+        }
+        if can_fast
+            && !has_model_or_special
+            && parent_visible
+            && self.joined
+            && !self.ancestors_have_model(parent_idx)
+        {
+            for idx in inserted {
+                let node = &self.nodes[idx];
+                if node.part {
+                    let id = node.id;
+                    if let Some(sq) = self.parts.get(&id).and_then(|&b| self.part_interest_dist(d, b)) {
+                        self.selected.insert(id, sq);
+                        self.visible[idx] = true;
+                        self.priority[idx] = sq;
+                        self.pending_arrivals.insert(idx);
+                        self.incremental_changed = true;
+                    }
+                } else {
+                    let p = node.parent.unwrap_or(parent_idx);
+                    let pv = self.visible[p];
+                    self.visible[idx] = pv;
+                    self.whole[idx] = self.whole[p];
+                    if pv {
+                        self.pending_arrivals.insert(idx);
+                        self.incremental_changed = true;
+                    }
+                }
+            }
+            return;
+        }
         self.selection_dirty = true;
-        self.assemblies_dirty |= self.has_assembly_joints;
-        self.collider_revision += 1;
+        if has_part {
+            self.focus_dirty = true;
+        }
+    }
+
+    fn ensure_indexed(&mut self, d: &Document, target: Ref) -> Option<usize> {
+        if let Some(&idx) = self.indices.get(&target) {
+            return Some(idx);
+        }
+        let mut cur = target;
+        let mut top = target;
+        let parent_idx = loop {
+            let p = d.dom.get_by_ref(cur)?.parent();
+            if let Some(&idx) = self.indices.get(&p) {
+                break idx;
+            }
+            if p.is_none() {
+                return None;
+            }
+            top = p;
+            cur = p;
+        };
+        self.insert_subtree(d, top, parent_idx, false);
+        self.indices.get(&target).copied()
+    }
+
+    fn insert_part_bounds(&mut self, d: &Document, r: Ref) {
+        let Some(next) = bounds(d, r) else { return };
+        let range = next.cells();
+        self.parts.insert(r, next);
+        let (lo, hi) = range;
+        if cell_count(lo, hi) > 64 {
+            self.large.insert(r);
+        } else {
+            for key in cells(lo, hi) {
+                self.cells.entry(key).or_default().insert(r);
+            }
+        }
     }
 
     fn remove_part_cells(&mut self, r: Ref, (lo, hi): (CellKey, CellKey)) {
@@ -522,6 +867,19 @@ impl Streaming {
         }
     }
 
+    /// When a container arrives on the client, any visible direct children
+    /// become eligible for arrival without scanning all Workspace nodes.
+    pub fn on_mapped(&mut self, r: Ref) {
+        let Some(&idx) = self.indices.get(&r) else { return };
+        let mut child = self.nodes[idx].first_child;
+        while let Some(c) = child {
+            if self.visible.get(c).copied().unwrap_or(false) && self.nodes[c].id.is_some() {
+                self.pending_arrivals.insert(c);
+            }
+            child = self.nodes[c].next_sibling;
+        }
+    }
+
     pub fn allowed(&self, r: Ref) -> bool {
         self.indices.get(&r).is_none_or(|&index| self.visible[index])
     }
@@ -532,7 +890,7 @@ impl Streaming {
             geometry
         } else {
             if self.focus_geometry.as_ref().is_none_or(|g| g.focus != part) {
-                self.focus_geometry = FocusGeometry::build(d, part, self.has_assembly_joints);
+                self.focus_geometry = FocusGeometry::build(d, part, self.has_assembly_joints());
             }
             let g = self.focus_geometry.as_ref()?;
             (g.root, g.local_center, g.radius)
@@ -547,7 +905,7 @@ impl Streaming {
     fn mechanism_bounds(
         &self, server: &Document, client: &Document, c2s: &rustudio_core::RefMap, focus: Ref, occupied: Bounds,
     ) -> Bounds {
-        if !self.has_mechanical_joints {
+        if !self.has_mechanical_joints() {
             return occupied;
         }
         let mut lo = occupied.center - occupied.half;
@@ -658,22 +1016,38 @@ impl Streaming {
         for op in ops {
             match op {
                 RepOp::Parent(r) | RepOp::ParentTo(r, ..) => {
-                    if let Some(&index) = self.indices.get(r) {
+                    if self.topology_dirty {
+                        continue;
+                    }
+                    if !self.in_workspace(d, *r) {
+                        self.remove_tree(*r);
+                    } else if let Some(&index) = self.indices.get(r) {
                         if let Some(parent) = self.nodes[index].parent {
                             let new_parent = d.dom.get_by_ref(*r).map_or(Ref::none(), |i| i.parent());
                             if self.nodes[parent].id != new_parent {
-                                if self.in_workspace(d, *r) {
-                                    self.topology_dirty = true;
+                                if let Some(new_p_idx) = self.ensure_indexed(d, new_parent) {
+                                    if index > new_p_idx {
+                                        self.unlink_child(index);
+                                        self.link_child(new_p_idx, index);
+                                        self.selection_dirty = true;
+                                    } else {
+                                        self.remove_tree_inner(*r, true);
+                                        self.insert_subtree(d, *r, new_p_idx, true);
+                                    }
                                 } else {
-                                    self.remove_tree(*r);
+                                    self.topology_dirty = true;
                                 }
                             }
                         }
-                    } else {
-                        self.topology_dirty |= self.in_workspace(d, *r);
+                    } else if self.ensure_indexed(d, *r).is_none() {
+                        self.topology_dirty = true;
                     }
                 }
-                RepOp::Destroy(r) => self.remove_tree(*r),
+                RepOp::Destroy(r) => {
+                    if !self.topology_dirty {
+                        self.remove_tree(*r);
+                    }
+                }
                 RepOp::Prop(r, name)
                     if *r == self.workspace
                         && matches!(
@@ -699,16 +1073,23 @@ impl Streaming {
                         }
                     }
                 }
-                RepOp::Prop(r, name)
-                    if self.has_assembly_joints
-                        && matches!(name.as_str(), "Anchored" | "Part0" | "Part1" | "Enabled" | "Attachment0" | "Attachment1") =>
-                {
-                    self.assemblies_dirty |= self.indices.get(r).is_some_and(|&index| {
-                        if name == "Anchored" {
-                            self.nodes[index].part
-                        } else {
-                            d.dom.get_by_ref(*r).is_some_and(|i| assembly_joint(i.class.as_str()))
+                RepOp::Prop(r, name) if name == "Anchored" => {
+                    if let Some(&index) = self.indices.get(r) {
+                        if self.nodes[index].part {
+                            self.nodes[index].unanchored =
+                                !matches!(d.prop(*r, "Anchored"), Some(Variant::Bool(true)));
+                            if self.has_assembly_joints() {
+                                self.assemblies_dirty = true;
+                            }
                         }
+                    }
+                }
+                RepOp::Prop(r, name)
+                    if self.has_assembly_joints()
+                        && matches!(name.as_str(), "Part0" | "Part1" | "Enabled" | "Attachment0" | "Attachment1") =>
+                {
+                    self.assemblies_dirty |= self.indices.get(r).is_some_and(|_| {
+                        d.dom.get_by_ref(*r).is_some_and(|i| assembly_joint(i.class.as_str()))
                     });
                 }
                 RepOp::Prop(_, name) if name == "SmoothGrid" => self.terrain_dirty = true,
@@ -784,10 +1165,17 @@ impl Streaming {
     }
 
     fn select(&mut self, d: &Document, previous: Vec<Ref>) {
+        let n = self.nodes.len();
         let improved = enum_property(d, self.workspace, "ModelStreamingBehavior") == 2;
-        let mut spatial = vec![false; self.nodes.len()];
-        let mut distance = vec![f32::INFINITY; self.nodes.len()];
-        let mut persistent = vec![false; self.nodes.len()];
+        let mut spatial = std::mem::take(&mut self.select_spatial);
+        spatial.clear();
+        spatial.resize(n, false);
+        let mut distance = std::mem::take(&mut self.select_distance);
+        distance.clear();
+        distance.resize(n, f32::INFINITY);
+        let mut persistent = std::mem::take(&mut self.select_persistent);
+        persistent.clear();
+        persistent.resize(n, false);
         for (&r, &dist) in &self.selected {
             if let Some(&index) = self.indices.get(&r) {
                 distance[index] = dist;
@@ -812,8 +1200,12 @@ impl Streaming {
             }
         }
         self.departures.clear();
-        let mut included = vec![false; self.nodes.len()];
-        let mut whole = vec![false; self.nodes.len()];
+        let mut included = std::mem::take(&mut self.select_included);
+        included.clear();
+        included.resize(n, false);
+        let mut whole = std::mem::take(&mut self.select_whole);
+        whole.clear();
+        whole.resize(n, false);
         for (idx, node) in self.nodes.iter().enumerate() {
             if node.id.is_none() {
                 continue;
@@ -830,12 +1222,18 @@ impl Streaming {
                 node.part || (spatial[idx] && (atomic || (improved && node.mode.is_some())));
             included[idx] = parent && (all || !gated || hit || persistent[idx]);
             whole[idx] = included[idx] && (all || own || (atomic && (hit || persistent[idx])));
-            if !included[idx] && self.visible.get(idx).copied().unwrap_or(false) {
+            let was_visible = self.visible.get(idx).copied().unwrap_or(false);
+            if !included[idx] && was_visible {
                 self.departures.push(node.id);
+            } else if included[idx] && !was_visible {
+                self.pending_arrivals.insert(idx);
             }
         }
-        self.priority = distance;
-        self.visible = included;
+        self.select_spatial = spatial;
+        self.select_persistent = persistent;
+        self.select_distance = std::mem::replace(&mut self.priority, distance);
+        self.select_included = std::mem::replace(&mut self.visible, included);
+        self.select_whole = std::mem::replace(&mut self.whole, whole);
         self.departures.extend(previous.into_iter().filter(|r| {
             self.indices.get(r).is_some_and(|&index| !self.visible[index])
         }));
@@ -917,14 +1315,13 @@ impl Streaming {
         let rebuilt = self.topology_dirty;
         let assemblies_changed = self.assemblies_dirty;
         let selection_changed = std::mem::take(&mut self.selection_dirty);
-        let previous = if rebuilt {
-            self.index(d)
-        } else {
-            if assemblies_changed {
-                self.index_assemblies(d);
-            }
-            Vec::new()
-        };
+        let incremental = std::mem::take(&mut self.incremental_changed);
+        let mut previous = std::mem::take(&mut self.moved_previous);
+        if rebuilt {
+            previous.extend(self.index(d));
+        } else if assemblies_changed {
+            self.index_assemblies(d);
+        }
         let character = ref_property(d, self.player, "Character");
         let focus = ref_property(d, self.player, "ReplicationFocus");
         let primary = ref_property(d, character, "PrimaryPart");
@@ -996,11 +1393,11 @@ impl Streaming {
             || request_changed;
         if !invalidated && !(moved && jumped) {
             if time < self.next_step {
-                return false;
+                return incremental;
             }
             if !moved && !self.focus_dirty {
                 if self.outside_until.is_empty() && self.terrain_outside_until.is_empty() {
-                    return false;
+                    return incremental;
                 }
                 // With stable interest, only an expired grace period can
                 // change the selection. Keep the same rescan cadence.
@@ -1011,7 +1408,7 @@ impl Streaming {
                     .all(|&until| time < until)
                 {
                     self.next_step = time + INTERVAL;
-                    return false;
+                    return incremental;
                 }
             }
         }
@@ -1087,7 +1484,7 @@ impl Streaming {
             self.select(d, previous);
         }
         self.update_terrain(d, target, min, retain, time, &removed_foci);
-        dirty
+        dirty || incremental
     }
 
     fn update_terrain(
@@ -1234,6 +1631,34 @@ impl Streaming {
         let mut order = Vec::new();
         for (index, node) in self.nodes.iter().enumerate() {
             if !self.visible[index] || mapped.contains_key(&node.id) || queued.contains(&node.id) {
+                continue;
+            }
+            let Some(parent) = node.parent else { continue };
+            if mapped.contains_key(&self.nodes[parent].id) {
+                order.push((self.priority[index], node.id));
+            }
+        }
+        order.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        order.into_iter().map(|(_, r)| r).collect()
+    }
+
+    pub fn take_arrivals_unseen(
+        &mut self,
+        mapped: &rustudio_core::RefMap,
+        queued: &FxHashSet<Ref>,
+    ) -> Vec<Ref> {
+        if self.pending_arrivals.is_empty() {
+            return Vec::new();
+        }
+        let mut order = Vec::new();
+        let pending = std::mem::take(&mut self.pending_arrivals);
+        for index in pending {
+            let Some(node) = self.nodes.get(index) else { continue };
+            if node.id.is_none()
+                || !self.visible.get(index).copied().unwrap_or(false)
+                || mapped.contains_key(&node.id)
+                || queued.contains(&node.id)
+            {
                 continue;
             }
             let Some(parent) = node.parent else { continue };
