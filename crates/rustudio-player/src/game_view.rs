@@ -5870,10 +5870,19 @@ impl Game {
                     }
                     if !egui_wants_kb && win.gui.focus.is_none() {
                         for e in &i.raw.events {
-                            if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = e {
+                            if let egui::Event::Key {
+                                key,
+                                physical_key,
+                                pressed: true,
+                                repeat: false,
+                                modifiers,
+                                ..
+                            } = e
+                            {
                                 if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
-                                    win.pending_key_taps.push((*key, modifiers.shift));
-                                    taps.push(*key);
+                                    let phys = physical_key.unwrap_or(*key);
+                                    win.pending_key_taps.push((phys, false));
+                                    taps.push(phys);
                                 }
                             }
                         }
@@ -6402,12 +6411,14 @@ impl Game {
         //    render in effects.rs.)
         let _ = (flashes, now);
         let native = !core_scripts && self.show_core_gui;
-        // Without CoreScripts no script hears Escape: it is the menu's key.
-        if focused && !core_scripts && taps.contains(&egui::Key::Escape) {
+        // Without CoreScripts (or while Core UI is hidden) no script hears
+        // Escape: it is the menu's key, and hidden Core UI must not open
+        // SettingsHub unseen and hold the character.
+        if focused && (!core_scripts || !self.show_core_gui) && taps.contains(&egui::Key::Escape) {
             if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
                 win.pending_key_taps.retain(|&(k, _)| k != egui::Key::Escape);
             }
-            if self.show_core_gui && menu_here {
+            if !core_scripts && self.show_core_gui && menu_here {
                 if crate::emote_wheel::is_open() {
                     crate::emote_wheel::close();
                 } else {
@@ -6415,6 +6426,7 @@ impl Game {
                 }
             }
         }
+
         if focused && menu_here && self.show_core_gui && taps.contains(&egui::Key::Period) {
             crate::emote_wheel::toggle();
         }

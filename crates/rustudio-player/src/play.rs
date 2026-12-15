@@ -15066,4 +15066,129 @@ mod autoplay_sound_tests {
             None
         );
     }
+
+    #[test]
+    fn multi_window_azerty_physical_keys_no_double_bind() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        {
+            let s = game.play.as_mut().unwrap();
+            s.multi_window = true;
+            s.focused_client = Some(0);
+            s.client_windows = vec![ClientWindowState::new(1, "Client".into())];
+        }
+        let started = rustudio_core::sim_clock::now();
+        let step_window = |game: &mut Game, events: Vec<egui::Event>| -> PlayKeys {
+            let raw = egui::RawInput {
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+                });
+            });
+            out.textures_delta.clear();
+            let (kb, phys, taps) = {
+                let s = game.play.as_mut().unwrap();
+                let w = &mut s.client_windows[0];
+                (
+                    w.pending_keyboard.take().unwrap_or_else(PlayKeyboard::unfocused),
+                    w.phys.clone(),
+                    std::mem::take(&mut w.pending_key_taps),
+                )
+            };
+            game.phys = phys;
+            game.play.as_mut().unwrap().game.key_taps.extend(taps);
+            game.capture_play_keys(&kb)
+        };
+
+        // AZERTY physical KeyA (logical Q): must report ONLY "A", never "Q".
+        let pk = step_window(
+            &mut game,
+            vec![egui::Event::Key {
+                key: egui::Key::Q,
+                physical_key: Some(egui::Key::A),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(pk.keys.contains("A"), "expected physical A held: {:?}", pk.keys);
+        assert!(!pk.keys.contains("Q"), "logical Q must not leak: {:?}", pk.keys);
+        assert_eq!(pk.began, vec![("A".to_string(), false)]);
+
+        // Release physical KeyA (logical Q).
+        let pk = step_window(
+            &mut game,
+            vec![egui::Event::Key {
+                key: egui::Key::Q,
+                physical_key: Some(egui::Key::A),
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(pk.keys.is_empty());
+        assert_eq!(pk.ended, vec!["A".to_string()]);
+
+        // AZERTY physical KeyQ (logical A): must report ONLY "Q", never "A".
+        let pk = step_window(
+            &mut game,
+            vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: Some(egui::Key::Q),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(pk.keys.contains("Q"), "expected physical Q held: {:?}", pk.keys);
+        assert!(!pk.keys.contains("A"), "logical A must not leak: {:?}", pk.keys);
+        assert_eq!(pk.began, vec![("Q".to_string(), false)]);
+
+        // Release physical KeyQ (logical A).
+        let _ = step_window(
+            &mut game,
+            vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: Some(egui::Key::Q),
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        // Same-frame tap on physical KeyA (logical Q): must report ONLY "A" began/ended.
+        let pk = step_window(
+            &mut game,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::Q,
+                    physical_key: Some(egui::Key::A),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::Q,
+                    physical_key: Some(egui::Key::A),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(pk.began, vec![("A".to_string(), false)]);
+        assert_eq!(pk.ended, vec!["A".to_string()]);
+
+        game.stop_play(&mut ());
+    }
 }
