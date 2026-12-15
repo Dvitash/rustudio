@@ -187,6 +187,7 @@ impl Game {
 
     /// Guest-side DragDetector input: fires client events locally and emits
     /// `GuestAction::Drag*` for the host server.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn guest_drag_detectors(
         &mut self,
         buttons: &[(u8, bool)],
@@ -206,6 +207,7 @@ impl Game {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn guest_drag_step(
         &mut self,
         pointer: Option<super::game::Pointer>,
@@ -278,6 +280,7 @@ impl Game {
     }
 
     /// Host-side execution of a guest's DragDetector actions on the server VM.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn apply_peer_drag_start(
         &mut self,
         wire_part: Ref,
@@ -314,6 +317,7 @@ impl Game {
         });
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn apply_peer_drag_continue(&mut self, origin: Vec3, dir: Vec3, view: Xform, mode: bool) {
         if !(origin.is_finite() && dir.is_finite() && view.pos.is_finite() && view.rot.is_finite()) {
             return;
@@ -326,6 +330,7 @@ impl Game {
         });
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn apply_peer_drag_end(&mut self) {
         self.with_side(Side::Server, |rt, _, _| {
             let _ = drag::end(&rt.lua);

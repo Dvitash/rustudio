@@ -1172,6 +1172,7 @@ impl Game {
     /// Keeps `s.game.slots` on a Guest synchronized with the replicated
     /// `LocalPlayer.Backpack` and `LocalPlayer.Character` tools, preserving
     /// any local drag-reordering (`slot_moves`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn sync_guest_hotbar_slots(&mut self) {
         let Some(s) = self.play.as_mut().filter(|s| s.server.is_none()) else {
             return;
@@ -1203,6 +1204,7 @@ impl Game {
 
     /// Fires client-side `Tool.Equipped(mouse)` / `Unequipped` on a Guest when
     /// a replicated tool enters or leaves `LocalPlayer.Character`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn sync_guest_equipped_events(&mut self, last_equipped: &mut Option<Ref>) {
         let current = self.play.as_ref().and_then(|s| {
             let cd = s.other_doc.as_ref()?;
@@ -1243,6 +1245,7 @@ impl Game {
     /// fires local `PlayerMouse` / `ClickDetector` / `DragDetector` / `Tool` /
     /// `Chat` / `Idled` events, and collects server-side `GuestAction`s to send
     /// over `ToHost::Action`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn guest_game_inputs(&mut self, out_actions: &mut Vec<super::network::wire::GuestAction>) {
         use super::network::wire::GuestAction;
         self.sync_guest_hotbar_slots();
@@ -1491,6 +1494,7 @@ impl Game {
 
     /// Host-side execution of validated `GuestAction`s sent by a connected peer
     /// (called with `server_front()` and `swap_client(slot)` already active).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn apply_peer_actions(&mut self, actions: Vec<super::network::wire::GuestAction>) {
         use super::network::wire::GuestAction;
         for action in actions {
