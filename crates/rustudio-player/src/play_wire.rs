@@ -121,11 +121,53 @@ fn blob<S: serde::Serializer>(v: &[u8], serializer: S) -> Result<S::Ok, S::Error
     serializer.serialize_bytes(v)
 }
 
+/// First byte of a compressed frame: MessagePack never uses it, so no plain
+/// frame starts with it.
+const COMPRESSED: u8 = 0xc1;
+/// Frames from this size go compressed: a join snapshot of a big place is
+/// many times the link's message limit as plain MessagePack.
+const COMPRESS_FROM: usize = 64 * 1024;
+/// Largest frame a compressed one may expand to.
+const MAX_FRAME_BYTES: usize = 1024 * 1024 * 1024;
+
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    rmp_serde::to_vec(value).map_err(|e| format!("Cannot encode Play frame: {e}"))
+    let plain = rmp_serde::to_vec(value).map_err(|e| format!("Cannot encode Play frame: {e}"))?;
+    if plain.len() < COMPRESS_FROM {
+        return Ok(plain);
+    }
+    let bound = zstd::zstd_safe::compress_bound(plain.len());
+    let mut out = Vec::with_capacity(1 + bound);
+    out.push(COMPRESSED);
+    out.resize(1 + bound, 0);
+    let n = zstd::bulk::compress_to_buffer(&plain, &mut out[1..], 1).map_err(|e| format!("Cannot compress Play frame: {e}"))?;
+    if 1 + n >= plain.len() {
+        return Ok(plain);
+    }
+    out.truncate(1 + n);
+    Ok(out)
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, String> {
+    decode_within(data, MAX_FRAME_BYTES)
+}
+
+/// Decodes a frame that may expand to at most `limit` bytes.
+pub(super) fn decode_within<T: serde::de::DeserializeOwned>(data: &[u8], limit: usize) -> Result<T, String> {
+    let plain;
+    let data = match data.split_first() {
+        Some((&COMPRESSED, z)) => {
+            let size = zstd::zstd_safe::get_frame_content_size(z)
+                .ok()
+                .flatten()
+                .ok_or("Invalid Play frame: compressed frame without its size")?;
+            if size > limit as u64 {
+                return Err(format!("Invalid Play frame: expands to {size} bytes, limit {limit}"));
+            }
+            plain = zstd::bulk::decompress(z, size as usize).map_err(|e| format!("Invalid Play frame: {e}"))?;
+            plain.as_slice()
+        }
+        _ => data,
+    };
     let mut codec = rmp_serde::Deserializer::from_read_ref(data);
     codec.set_max_depth(128);
     T::deserialize(&mut codec).map_err(|e| format!("Invalid Play frame: {e}"))
@@ -918,18 +960,20 @@ mod tests {
         let changes = publisher.changes(&mut d);
         assert!(matches!(changes.as_slice(), [Change::Terrain(r, keys, _)] if *r == id && keys == &[[-1,0,0]]));
         let frame = encode(&changes).unwrap();
-        let whole = encode(&[Change::Set(
+        // (Sizes before compression: what the delta saves, not zstd.)
+        let whole = rmp_serde::to_vec(&[Change::Set(
             id,
             "SmoothGrid".into(),
             Some(Variant::BinaryString(shared.read(Voxels::encode).into())),
         )])
         .unwrap();
+        let frame_plain = rmp_serde::to_vec(&changes).unwrap();
         eprintln!(
             "one edit in 256 chunks, whole {} bytes, delta {} bytes",
             whole.len(),
-            frame.len()
+            frame_plain.len()
         );
-        assert!(frame.len() * 100 < whole.len());
+        assert!(frame_plain.len() * 100 < whole.len());
         let delta = apply(&mut mirror, decode(&frame).unwrap(), &mut terrain).unwrap();
         assert!(matches!(delta.ops.as_slice(), [RepOp::Prop(r,k)] if *r == id && k == "SmoothGrid"));
         same(&mirror, &shared);

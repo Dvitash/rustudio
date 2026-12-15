@@ -22,7 +22,12 @@ mod streams;
 mod simulation;
 #[path = "play_wire.rs"]
 mod wire;
-use wire::{decode, encode, Call, CallKind, Motion, ToHost, Update};
+use wire::{decode, decode_within, encode, Call, CallKind, Motion, ToHost, Update};
+
+/// Largest frame a guest may send, compressed or not; a compressed one may
+/// not expand past `MAX_GUEST_FRAME_BYTES`.
+const MAX_GUEST_PACKET_BYTES: usize = 1024 * 1024;
+const MAX_GUEST_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) enum Network {
     Host(Listener, Vec<Peer>),
@@ -320,7 +325,7 @@ impl Peer {
         let mut bytes = 0;
         for _ in 0..32 {
             let Some(data) = self.link.recv()? else { break };
-            if !self.joined || data.len() > 1024 * 1024 {
+            if !self.joined || data.len() > MAX_GUEST_PACKET_BYTES {
                 return Err("invalid client packet".into());
             }
             bytes += data.len();
@@ -330,7 +335,7 @@ impl Peer {
                 .and_then(|c| c.world.as_mut())
                 .ok_or("missing player world")?;
             let doc = s.other_doc.as_ref().ok_or("missing client replica")?;
-            match decode::<ToHost>(&data)? {
+            match decode_within::<ToHost>(&data, MAX_GUEST_FRAME_BYTES)? {
                 ToHost::Collected(ids) => s.map.release_parked(&ids),
                 ToHost::TouchInterest(ids) => {
                     // A guest can request overlap tests for visible objects.
@@ -886,6 +891,22 @@ mod pressure_tests {
     use super::*;
     use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn large_frames_go_compressed_and_guest_frames_cannot_expand_past_their_limit() {
+        let ids: Vec<u64> = (0..2_000_000u64).map(|i| i % 97 * 1_000_003).collect();
+        let packet = encode(&ids).unwrap();
+        let plain = rmp_serde::to_vec(&ids).unwrap();
+        assert!(packet.len() * 10 < plain.len(), "{} vs {}", packet.len(), plain.len());
+        assert_eq!(decode::<Vec<u64>>(&packet).unwrap(), ids);
+        assert!(packet.len() <= MAX_GUEST_PACKET_BYTES && plain.len() > MAX_GUEST_PACKET_BYTES);
+        let small = encode(&vec![1u64, 2, 3]).unwrap();
+        assert_eq!(small, rmp_serde::to_vec(&vec![1u64, 2, 3]).unwrap());
+        let bomb = encode(&vec![7u8; MAX_GUEST_FRAME_BYTES]).unwrap();
+        assert!(bomb.len() <= MAX_GUEST_PACKET_BYTES);
+        assert!(decode_within::<Vec<u8>>(&bomb, MAX_GUEST_FRAME_BYTES).is_err());
+        assert_eq!(decode::<Vec<u8>>(&bomb).unwrap().len(), MAX_GUEST_FRAME_BYTES);
+    }
 
     #[test]
     fn guest_pressure_accepts_only_a_boolean() {
