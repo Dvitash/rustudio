@@ -2388,11 +2388,15 @@ impl Editor {
         let joy_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_joystick_area"));
         let alt_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
         let mobile_ui_on = rustudio_core::rustudio_settings::mobile_ui();
+        let dock_sep_dragging = egui_dock::is_dragging_separator(&ctx);
         let is_viewport_layer = |ed: &Editor, p: Pos2| -> bool {
             if modal_open && !immersive {
                 return false;
             }
             if !rect.contains(p) {
+                return false;
+            }
+            if dock_sep_dragging || egui_dock::point_hits_separator(&ctx, p) {
                 return false;
             }
             match ctx.layer_id_at(p) {
@@ -2653,7 +2657,8 @@ impl Editor {
         // unified virtual cursor engine knows when RMB over the 3D viewport
         // should lock cursor position for 3D camera orbit.
         let vm_rect = self.virtual_mouse.active_rect();
-        let vm_active = crate::virtual_mouse::is_virtual_mouse_active();
+        let vm_active = crate::virtual_mouse::is_virtual_mouse_active()
+            || crate::virtual_mouse::is_physical_mouse_active();
         {
             let mut vm_blocked = Vec::new();
             if let Some(r) = vm_rect {
@@ -2769,7 +2774,9 @@ impl Editor {
         };
 
         self.game.sync_view_draws(&ctx);
-        self.sync_bee_preview(immersive);
+        let anim_showcase =
+            rustudio_core::rustudio_settings::mobile_ui() && self.mobile_anim_showcase_active();
+        self.sync_bee_preview(immersive || anim_showcase);
         let mut lines: Vec<LineVertex> = Vec::new();
         // (RUSTUDIO_NO_GRID hides it for lighting comparisons with Studio;
         // Studio's Play view has none, tools/fidelity demo shots.)
@@ -2783,7 +2790,9 @@ impl Editor {
             scene::grid_lines_at(&mut lines, self.ui.grid_size, [self.game.cam.pos.x, self.game.cam.pos.z]);
         }
         if !immersive {
-            self.native_plugins_viewport_lines(&mut lines);
+            if !anim_showcase {
+                self.native_plugins_viewport_lines(&mut lines);
+            }
             if !self.clean_view && !driving {
                 self.append_light_guide_lines(&mut lines);
                 self.append_explosion_guide_lines(&mut lines);
@@ -3000,6 +3009,7 @@ impl Editor {
         // Alt normally bypasses plugin picking. Let a keyboard-only pose
         // reset reach the rig without changing Alt-click selection.
         let native_plugin_dragging = !in_game
+            && !anim_showcase
             && (!alt || (resp.hovered()
                 && !ctx.input(|i| i.pointer.any_down())
                 && crate::anim_editor::shortcuts::reset_pressed(&ctx)
@@ -3109,6 +3119,8 @@ impl Editor {
                     egui::TouchPhase::Start => {
                         let pad_busy = self.mobile_ui.joystick_active || self.mobile_ui.altitude_touch.is_some();
                         if !rect.contains(pos)
+                            || dock_sep_dragging
+                            || egui_dock::point_hits_separator(&ctx, pos)
                             || self.plugin_ui.core_gui_at(pos)
                             || self.plugin_ui.core_adornment_at(pos, 14.0)
                             || self.gui_gizmo_wants_pointer(rect, pos)
@@ -3536,6 +3548,13 @@ impl Editor {
             {
                 self.mobile_ui.two_finger_tap.invalidate();
             }
+            if dock_sep_dragging {
+                self.mobile_ui.look_touch = None;
+                self.mobile_ui.look_touch_origin = None;
+                self.mobile_ui.look_touch_engaged = false;
+                self.mobile_ui.viewport_touches.clear();
+                self.mobile_ui.two_finger_tap.invalidate();
+            }
             for &(id, phase, pos) in &raw_touch_events {
                 if pad_ids.contains(&Some(id))
                     || self.virtual_mouse.is_touch_owned(id)
@@ -3650,7 +3669,7 @@ impl Editor {
                     }
                 }
             }
-            if two_finger_undo_fired && !in_game && !driving && !customizing {
+            if two_finger_undo_fired && !in_game && !driving && !customizing && !anim_showcase {
                 if self.mobile_anim_split_active() {
                     self.anim_history_step(true);
                 } else {
@@ -3718,7 +3737,8 @@ impl Editor {
                 self.mobile_ui.context_popover = None;
                 let t1 = self.mobile_ui.viewport_touches[0];
                 let t2 = self.mobile_ui.viewport_touches[1];
-                let can_pinch_scale = self.tool == Tool::Scale && self.has_selected_parts();
+                let can_pinch_scale =
+                    self.tool == Tool::Scale && self.has_selected_parts() && !anim_showcase;
                 let matches_existing = can_pinch_scale
                     && self
                         .pinch_scale
@@ -6034,6 +6054,10 @@ impl Editor {
                 (screen.max.x - insets[2].max(4.0) - drawer_w).max(screen.min.x + 160.0),
                 screen.max.y - insets[3].max(4.0),
             ];
+            if let Some(view) = self.mobile_ui.panel_view() {
+                let size = (view.height()*0.21).clamp(36.0, 74.0);
+                return Rect::from_min_size(egui::pos2(view.right()-size-4.0, view.top()+2.0), Vec2::splat(size));
+            }
             if let Some(w) = self.mobile_ui.layout.widget("view_cube") {
                 let pl = w.placement(portrait);
                 let base_sz = match w.kind {

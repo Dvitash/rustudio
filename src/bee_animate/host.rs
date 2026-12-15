@@ -14,7 +14,7 @@ use rustudio_render::render::LineVertex;
 
 use crate::anim_editor::host::AnimationEditorPlugin;
 use crate::anim_editor::ops as ace_ops;
-use crate::anim_editor::state::{ActiveDialog, EditorMode};
+use crate::anim_editor::state::{ActiveDialog, EditorMode, PlayState};
 use crate::anim_editor::ui_curve_editor::fit_curve_view;
 use crate::bee_animate::extras::{
     add_selected_prop, append_onion_and_path_lines, draw_camera_fx_overlays, draw_motion_path_dots,
@@ -260,6 +260,68 @@ impl BeeAnimatePlugin {
                 c.fov_deg = ec.fov_deg;
             }
         }
+    }
+
+    /// Advances playback without rendering the editor drawer (e.g. while Mobile
+    /// Studio's eye toggle hides the HUD for clean animation showcase viewing).
+    /// Returns `true` when playback advanced or remains active and needs another frame.
+    pub(crate) fn advance_headless_playback(
+        &mut self,
+        ctx: &mut NativeHostCtx<'_>,
+        dt: f32,
+    ) -> bool {
+        if ctx.is_playing {
+            return false;
+        }
+        self.inner
+            .state
+            .event_preview
+            .get_or_insert_with(Default::default)
+            .prepare(ctx.doc, false);
+
+        if self.project.overview {
+            let end = self.end_tick();
+            let from = self.inner.state.playback.playhead.clamp(0, end);
+            if let Some(next) = self.step_scene_playback(from, dt) {
+                self.inner.state.playback.playhead = next;
+                self.step_all(ctx.doc, Some(ctx.cam));
+                self.dispatch_previews(ctx);
+                return true;
+            }
+            return false;
+        }
+
+        if self.extras.collapse_mode == CollapseMode::MiniBar {
+            if self.inner.state.animation_data.is_none() {
+                return false;
+            }
+            let stepped = crate::anim_editor::playback::step_playback(&mut self.inner.state, dt);
+            if stepped {
+                self.step_all(ctx.doc, Some(ctx.cam));
+            }
+            self.dispatch_previews(ctx);
+            return stepped
+                || matches!(
+                    self.inner.state.playback.play_state,
+                    PlayState::Play | PlayState::Reverse
+                );
+        }
+
+        if self.inner.state.rig_cache.root_ref.is_none()
+            || self.inner.state.animation_data.is_none()
+        {
+            return false;
+        }
+        let advanced = crate::anim_editor::ui_main::advance_playback(&mut self.inner.state, dt);
+        if advanced {
+            self.step_all(ctx.doc, Some(ctx.cam));
+        }
+        self.dispatch_previews(ctx);
+        advanced
+            || matches!(
+                self.inner.state.playback.play_state,
+                PlayState::Play | PlayState::Reverse
+            )
     }
 }
 
@@ -632,7 +694,10 @@ impl NativePlugin for BeeAnimatePlugin {
                 Ok(b) => self.project.confirm_load = Some(b),
                 Err(e) => self.project.message = e.to_string(),
             },
-            _ => self.inner.on_file_dialog(tag, path, ctx),
+            _ => {
+                self.project.overview = false;
+                self.inner.on_file_dialog(tag, path, ctx);
+            }
         }
     }
 
@@ -646,6 +711,7 @@ impl NativePlugin for BeeAnimatePlugin {
         if tag == super::project::OPEN {
             self.project.confirm_load = Some(bytes)
         } else {
+            self.project.overview = false;
             self.inner.on_file_dialog_bytes(tag, name, bytes, ctx);
         }
     }

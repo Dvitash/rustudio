@@ -625,6 +625,43 @@ impl Editor {
         self.apply_native_plugin_requests(Some(native_id), reqs);
     }
 
+    /// Advances Animation Editor / Clip Editor+ playback while its mobile UI
+    /// drawer is hidden by the eye button for clean showcase viewing.
+    pub(crate) fn step_hidden_anim_playback(&mut self, native_id: &str, dt: f32) -> bool {
+        let mut reqs = Vec::new();
+        let is_playing = self.game.is_playing();
+        let play_side = self.native_play_side_label();
+        let interactive = self.harness.plain();
+        let mut active = false;
+        if let Some(hosted) = self.plugins.native_mut().find_mut(native_id) {
+            if let Some(anim) = hosted
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<crate::anim_editor::host::AnimationEditorPlugin>()
+            {
+                active = anim.advance_headless_playback(&mut self.game.doc, dt);
+            } else if let Some(bee) = hosted
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<crate::bee_animate::host::BeeAnimatePlugin>()
+            {
+                let mut ctx = NativeHostCtx {
+                    doc: &mut self.game.doc,
+                    cam: &mut self.game.cam,
+                    is_playing,
+                    play_side,
+                    interactive,
+                    requests: &mut reqs,
+                };
+                active = bee.advance_headless_playback(&mut ctx, dt);
+            }
+        }
+        if !reqs.is_empty() {
+            self.apply_native_plugin_requests(Some(native_id), reqs);
+        }
+        active
+    }
+
     /// Routes a completed file dialog back to the modular native plugin that
     /// requested it.
     pub fn native_plugin_handle_file(&mut self, plugin_id: &str, tag: &str, path: PathBuf) {

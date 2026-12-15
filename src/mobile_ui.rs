@@ -12,6 +12,8 @@
 //!   Long-Press Quick Context Popover (part actions or empty-space Insert Here).
 //! - Native Android haptic feedback (`Tick`, `Click`, `Heavy`, `Double`).
 
+mod workspace;
+
 use std::collections::HashMap;
 
 use egui::{
@@ -1385,6 +1387,7 @@ pub struct MobileUiState {
     pub layout: MobileLayoutConfig,
     pub layout_undo: Option<MobileLayoutConfig>,
     pub open_drawer: Option<MobileDrawer>,
+    workspace: workspace::Workspace,
     pub menu_open: bool,
     pub menu_tab: MobileMenuTab,
     pub insert_open: bool,
@@ -1393,6 +1396,10 @@ pub struct MobileUiState {
     /// (except the bottom-right eye toggle); invisible joystick + look still work,
     /// while altitude buttons are disabled.
     pub hud_hidden: bool,
+    /// Animation editor drawer (and whether it was in Split View) kept alive in
+    /// the background while `hud_hidden` is true so a playing clip continues
+    /// seamlessly for clean showcase viewing, and restores when unhiding.
+    pub hud_hidden_anim_drawer: Option<(MobileDrawer, bool)>,
     /// When true, the full Mobile Editor HUD is revealed over the live Mobile Playtest.
     pub play_editor_ui_open: bool,
     /// Camera fly movement vector this frame (x = right, y = up, z = forward).
@@ -1517,6 +1524,10 @@ pub struct MobileUiState {
 }
 
 impl MobileUiState {
+    pub(crate) fn panel_view(&self) -> Option<Rect> {
+        self.workspace.view
+    }
+
     /// Currently open drawer, or the drawer still animating closed.
     pub fn active_or_closing_drawer(&self) -> Option<MobileDrawer> {
         self.open_drawer.or(self.anims.last_drawer)
@@ -1575,11 +1586,13 @@ impl Default for MobileUiState {
             layout,
             layout_undo: None,
             open_drawer: None,
+            workspace: Default::default(),
             menu_open: false,
             menu_tab: MobileMenuTab::Place,
             insert_open: false,
             show_fly_pad: true,
             hud_hidden: false,
+            hud_hidden_anim_drawer: None,
             play_editor_ui_open: false,
             fly_vec: Vec3::ZERO,
             joystick_active: false,
@@ -2042,6 +2055,43 @@ fn has_hardware_keyboard() -> bool {
     }
 }
 
+/// Inset a viewport-bound touch zone (such as the dynamic fly joystick area)
+/// away from overhanging `egui_dock` separator hit strips and touch grab
+/// notches along the viewport edges so the `Order::Middle` fly area never
+/// sits over a dock separator and steals frame-0 resize touches.
+pub(crate) fn trim_zone_for_dock_separators(mut zone: Rect, viewport: Rect, sep_rects: &[Rect]) -> Rect {
+    const MIN_KEEP: f32 = 40.0;
+    const EDGE_TOL: f32 = 4.0;
+    const CLEAR_PAD: f32 = 1.0;
+    for sep in sep_rects {
+        if !zone.intersects(*sep) {
+            continue;
+        }
+        if sep.min.x <= viewport.min.x + EDGE_TOL && sep.max.x < viewport.center().x {
+            let edge = sep.max.x + CLEAR_PAD;
+            if zone.max.x - edge >= MIN_KEEP {
+                zone.min.x = zone.min.x.max(edge);
+            }
+        } else if sep.max.x >= viewport.max.x - EDGE_TOL && sep.min.x > viewport.center().x {
+            let edge = sep.min.x - CLEAR_PAD;
+            if edge - zone.min.x >= MIN_KEEP {
+                zone.max.x = zone.max.x.min(edge);
+            }
+        } else if sep.max.y >= viewport.max.y - EDGE_TOL && sep.min.y > viewport.center().y {
+            let edge = sep.min.y - CLEAR_PAD;
+            if edge - zone.min.y >= MIN_KEEP {
+                zone.max.y = zone.max.y.min(edge);
+            }
+        } else if sep.min.y <= viewport.min.y + EDGE_TOL && sep.max.y < viewport.center().y {
+            let edge = sep.max.y + CLEAR_PAD;
+            if zone.max.y - edge >= MIN_KEEP {
+                zone.min.y = zone.min.y.max(edge);
+            }
+        }
+    }
+    zone
+}
+
 impl Editor {
     /// Resets per-frame touch fly state and draws the Edit-mode dynamic fly
     /// joystick + right-thumb Up/Down altitude buttons.
@@ -2157,6 +2207,16 @@ impl Editor {
                 (rect.max.y - pad).max(rect.center().y),
             ]
         };
+        if mobile_on && !customizing {
+            if let Some(view) = self.mobile_ui.workspace.view {
+                if view.width() < 205.0 || view.height() < 145.0 {
+                    self.mobile_ui.joystick_touch = None;
+                    self.mobile_ui.altitude_touch = None;
+                    return;
+                }
+                bounds = [view.left(), view.top(), view.right(), view.bottom()];
+            }
+        }
         // When Animation Editor is open as a bottom sheet, lift the fly joystick
         // and altitude rocker cleanly above the timeline so camera movement stays
         // available while posing the rig in the upper 3D viewport.
@@ -2254,7 +2314,15 @@ impl Editor {
 
         let mut j_pl = j_pl;
         let mut a_pl = a_pl;
-        let tight_anim = anim_lifted && (bounds[3] - bounds[1]) < 240.0;
+        let workspace = mobile_on && self.mobile_ui.workspace.view.is_some();
+        if workspace {
+            j_pl.offset_x = j_pl.offset_x.min(10.0);
+            a_pl.offset_x = a_pl.offset_x.min(10.0);
+            let lift = if self.game.doc.selection.is_empty() {10.0} else {56.0};
+            j_pl.offset_y = lift;
+            a_pl.offset_y = lift;
+        }
+        let tight_anim = (workspace || anim_lifted) && (bounds[3] - bounds[1]) < 260.0;
         let lift_scale = if tight_anim { 0.78 } else { 1.0 };
         if anim_lifted {
             j_pl.offset_y = j_pl.offset_y.min(10.0);
@@ -2269,7 +2337,7 @@ impl Editor {
         // Basic sanity guards only: allow shrinking small or scaling up to fit the viewport.
         let max_pad_r = (rect.width().min(rect.height()) * 0.48).max(32.0);
         // 1:1 Roblox Playtest CoreScript DynamicThumbstick.lua:468 — scaleFactor = 2 if min(w,h) > 500 else 1.
-        let dyn_base_scale = if rect.width().min(rect.height()) > 500.0 {
+        let dyn_base_scale = if !workspace && rect.width().min(rect.height()) > 500.0 {
             2.0
         } else {
             1.0
@@ -2294,7 +2362,7 @@ impl Editor {
         let ring_size = [pad_r * 2.0, pad_r * 2.0];
         let [jx, jy] = j_pl.resolve_top_left(bounds, ring_size);
         let default_rest_center = Pos2::new(jx + pad_r, jy + pad_r);
-        let rest_center = if fly_ov.joy_pos_x.is_some() || fly_ov.joy_pos_y.is_some() {
+        let rest_center = if !workspace && (fly_ov.joy_pos_x.is_some() || fly_ov.joy_pos_y.is_some()) {
             let cx = fly_ov
                 .joy_pos_x
                 .map_or(default_rest_center.x, |nx| rect.min.x + nx * rect.width());
@@ -2335,7 +2403,7 @@ impl Editor {
             [alt_btn_sz, alt_btn_sz * 2.0]
         };
         let [ax_def, ay_def] = a_pl.resolve_top_left(bounds, alt_size);
-        let [ax, ay] = if fly_ov.alt_pos_x.is_some() || fly_ov.alt_pos_y.is_some() {
+        let [ax, ay] = if !workspace && (fly_ov.alt_pos_x.is_some() || fly_ov.alt_pos_y.is_some()) {
             let def_cx = ax_def + alt_size[0] * 0.5;
             let def_cy = ay_def + alt_size[1] * 0.5;
             let cx = fly_ov
@@ -2387,7 +2455,9 @@ impl Editor {
         self.mobile_ui.widget_rects.insert("altitude".into(), alt_rect);
         self.mobile_ui.widget_rects.insert("altitude_zone".into(), alt_zone);
 
-        let stick_zone = if let Some(z) = fly_ov.joy_zone {
+        let dock_sep_rects = egui_dock::separator_hit_rects(ctx);
+        let dock_sep_dragging = egui_dock::is_dragging_separator(ctx);
+        let raw_stick_zone = if let Some(z) = fly_ov.joy_zone {
             let zr = fly_zone_to_rect(z, rect);
             if anim_lifted {
                 Rect::from_min_max(
@@ -2425,6 +2495,11 @@ impl Editor {
                 .min(y1 - min_zone_h)
                 .max(rect.min.y);
             Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
+        };
+        let stick_zone = if !customizing && !dock_sep_rects.is_empty() {
+            trim_zone_for_dock_separators(raw_stick_zone, rect, &dock_sep_rects)
+        } else {
+            raw_stick_zone
         };
         self.mobile_ui.widget_rects.insert("joystick_zone".into(), stick_zone);
         let paint_clip = if mobile_on { screen } else { rect };
@@ -2488,13 +2563,17 @@ impl Editor {
             }
             (pp, tp)
         });
+        let ptr_on_dock_sep = dock_sep_dragging
+            || ptr_pos.is_some_and(|p| dock_sep_rects.iter().any(|r| r.contains(p)))
+            || touch_pos.is_some_and(|p| dock_sep_rects.iter().any(|r| r.contains(p)));
         let ptr_on_gui = ptr_pos
             .is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p) || plugin_wants_pos(p))
             || touch_pos
                 .is_some_and(|p| self.gui_gizmo_wants_pointer(rect, p) || plugin_wants_pos(p));
         let gui_overlaps_stick = selected_gui_bounds.is_some_and(|b| b.intersects(stick_zone));
-        let joy_interactable =
-            !customizing && (joy_active_already || (!gui_editing && !gui_overlaps_stick && !ptr_on_gui));
+        let joy_interactable = !customizing
+            && (joy_active_already
+                || (!gui_editing && !gui_overlaps_stick && !ptr_on_gui && !ptr_on_dock_sep));
 
         let joy_layer_id = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_joystick_area"));
         let alt_layer_id = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
@@ -2571,6 +2650,9 @@ impl Editor {
         }
         if (j_vis || a_vis) && !customizing && !gui_editing {
             let can_start_at = |ed: &Editor, pos: Pos2, allow_alt: bool| -> bool {
+                if dock_sep_dragging || dock_sep_rects.iter().any(|r| r.contains(pos)) {
+                    return false;
+                }
                 if allow_alt && alt_covered_by_ui {
                     return false;
                 }
@@ -2766,13 +2848,15 @@ impl Editor {
                             let origin_ok = self.mobile_ui.joystick_mouse_origin.is_some()
                                 || press_origin.is_none_or(|o| stick_hit.contains(o));
                             let press_on_gui = self.mobile_ui.joystick_mouse_origin.is_none()
-                                && press_origin
-                                    .or(interact_pos)
-                                    .is_some_and(|p| {
-                                        self.gui_gizmo_wants_pointer(rect, p)
-                                            || self.plugin_ui.core_object_at(p).is_some()
-                                            || self.plugin_ui.core_adornment_at(p, 14.0)
-                                    });
+                                && (dock_sep_dragging
+                                    || press_origin
+                                        .or(interact_pos)
+                                        .is_some_and(|p| {
+                                            dock_sep_rects.iter().any(|r| r.contains(p))
+                                                || self.gui_gizmo_wants_pointer(rect, p)
+                                                || self.plugin_ui.core_object_at(p).is_some()
+                                                || self.plugin_ui.core_adornment_at(p, 14.0)
+                                        }));
                             if origin_ok && !press_on_gui {
                                 if let Some(p) = interact_pos {
                                     let is_new_mouse_drag = self.mobile_ui.joystick_mouse_origin.is_none();
@@ -3049,7 +3133,11 @@ impl Editor {
                     {
                         let (press_origin, interact_pos) = ctx.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()));
                         let alt_hit = draw_alt_zone.union(draw_alt_rect).expand(6.0);
-                        if press_origin.is_none_or(|o| alt_hit.contains(o)) {
+                        let on_dock_sep = dock_sep_dragging
+                            || press_origin
+                                .or(interact_pos)
+                                .is_some_and(|p| dock_sep_rects.iter().any(|r| r.contains(p)));
+                        if !on_dock_sep && press_origin.is_none_or(|o| alt_hit.contains(o)) {
                             interact_pos.map_or(0.0, |p| {
                                 let v = alt_vel_at(p);
                                 if v == 0.0 {
@@ -3728,7 +3816,7 @@ impl Editor {
             return true;
         }
         if self.mobile_ui.hud_hidden {
-            self.mobile_ui.hud_hidden = false;
+            self.set_mobile_hud_hidden(false);
             return true;
         }
         if self.mobile_ui.insert_open {
@@ -3775,6 +3863,7 @@ impl Editor {
         }
         if std::mem::take(&mut self.switch_to_viewport) {
             self.mobile_ui.open_drawer = None;
+            self.mobile_ui.hud_hidden_anim_drawer = None;
             self.mobile_ui.menu_open = false;
             self.mobile_ui.insert_open = false;
             self.mobile_ui.open_dropdown = None;
@@ -3868,17 +3957,27 @@ impl Editor {
             }
         }
 
+        if playing
+            || self.mobile_ui.customize_mode
+            || !self.mobile_ui.hud_hidden
+            || self.mobile_ui.open_drawer.is_some()
+        {
+            self.mobile_ui.hud_hidden_anim_drawer = None;
+        }
+
         // Keep the modular Animation Editor native plugin's open state synced
-        // with `MobileDrawer::Anim` before drawing the 3D viewport so joint
-        // picking, rig draggers, and floor grid lines activate immediately.
-        let want_anim = !playing && self.mobile_ui.open_drawer == Some(MobileDrawer::Anim);
+        // with `MobileDrawer::Anim` (and preserved across eye-button HUD hiding)
+        // before drawing the 3D viewport so joint picking, rig draggers, floor
+        // grid lines, and showcase playback stay active seamlessly.
+        let active_anim_drawer = self.mobile_anim_drawer_effective();
+        let want_anim = active_anim_drawer == Some(MobileDrawer::Anim);
         self.plugins
             .native_mut()
             .set_widget_open(crate::anim_editor::host::PLUGIN_ID, want_anim);
         self.plugins
             .native_mut()
             .note_widget_open(crate::anim_editor::host::PLUGIN_ID, want_anim);
-        let want_bee = !playing && self.mobile_ui.open_drawer == Some(MobileDrawer::BeeAnimate);
+        let want_bee = active_anim_drawer == Some(MobileDrawer::BeeAnimate);
         self.plugins
             .native_mut()
             .set_widget_open(crate::bee_animate::host::PLUGIN_ID, want_bee);
@@ -3890,7 +3989,12 @@ impl Editor {
         // drawer is closed (or Client Play starts) so normal single-finger viewport
         // look-around and selection resume immediately instead of staying
         // trapped in terrain brush mode.
-        if (client_playing || self.mobile_ui.open_drawer != Some(MobileDrawer::Terrain))
+        let terrain_open = self.mobile_ui.open_drawer == Some(MobileDrawer::Terrain)
+            || (self.mobile_ui.open_drawer.is_none()
+                && !self.mobile_ui.hud_hidden
+                && !self.mobile_ui.customize_mode
+                && self.mobile_ui.workspace.is_open(MobileDrawer::Terrain));
+        if (client_playing || !terrain_open)
             && (self.terrain_ed.tool.is_some()
                 || self.terrain_ed.stroke_active()
                 || self.terrain_ed.hover.is_some())
@@ -3904,6 +4008,45 @@ impl Editor {
             self.mobile_virtual_keyboard_ui(ctx, screen, insets, portrait);
             self.hud.status_drawn = true;
             return;
+        }
+
+        // Advance Animation Editor / Clip Editor+ playback headlessly while
+        // the eye button hides the UI so clips continue playing cleanly for
+        // unobstructed showcase viewing (skipping while the drawer itself is
+        // still sliding out and rendering the plugin widget).
+        if let Some((anim_drawer, _)) = self
+            .mobile_ui
+            .hud_hidden_anim_drawer
+            .filter(|_| self.mobile_anim_showcase_active())
+        {
+            let drawer_rendering_anim = self.mobile_ui.anims.drawer > 0.005
+                && matches!(
+                    self.mobile_ui.open_drawer.or(self.mobile_ui.anims.last_drawer),
+                    Some(MobileDrawer::Anim | MobileDrawer::BeeAnimate)
+                );
+            if !drawer_rendering_anim {
+                let dt = ctx.input(|i| i.stable_dt).min(0.1);
+                let plugin_id = match anim_drawer {
+                    MobileDrawer::BeeAnimate => crate::bee_animate::host::PLUGIN_ID,
+                    _ => crate::anim_editor::host::PLUGIN_ID,
+                };
+                if self.step_hidden_anim_playback(plugin_id, dt) {
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        let show_workspace = !playing && !self.mobile_ui.customize_mode
+            && !self.mobile_ui.hud_hidden && self.mobile_ui.open_drawer.is_none()
+            && self.mobile_ui.anims.drawer <= 0.005;
+        self.mobile_ui.workspace.prepare(ctx, screen, insets, ime_h, show_workspace);
+
+        if let Some(view) = self.mobile_ui.workspace.view {
+            // As with animation split view, frame the scene between the panels.
+            let center = view.center() - screen.center();
+            self.game.cam.ndc_offset = glam::vec2(
+                2.0 * center.x / screen.width(), -2.0 * center.y / screen.height(),
+            );
         }
 
         // 1. Full-bleed 3D viewport!
@@ -4000,6 +4143,7 @@ impl Editor {
                     let _ = android_bridge::take_input_blurred();
                 }
             }
+            self.mobile_workspace(ctx, screen, insets, ime_h);
             if self.mobile_ui.box_select_mode || self.mobile_ui.anims.box_select > 0.005 {
                 self.mobile_box_select_banner(ctx, screen, insets);
             }
@@ -4118,6 +4262,74 @@ impl Editor {
                 Some(MobileDrawer::Anim | MobileDrawer::BeeAnimate)
             )
             && self.mobile_ui.anim_split_view
+    }
+
+    /// Returns the active mobile animation drawer, including when kept alive
+    /// behind the eye toggle (`hud_hidden`) for clean showcase viewing.
+    pub fn mobile_anim_drawer_effective(&self) -> Option<MobileDrawer> {
+        if self.game.is_playing() || self.mobile_ui.customize_mode {
+            return None;
+        }
+        match self.mobile_ui.open_drawer {
+            Some(d @ (MobileDrawer::Anim | MobileDrawer::BeeAnimate)) => Some(d),
+            None if self.mobile_ui.hud_hidden => {
+                self.mobile_ui.hud_hidden_anim_drawer.map(|(d, _)| d)
+            }
+            _ => None,
+        }
+    }
+
+    /// True while Mobile Studio's eye toggle is hiding the HUD over an active
+    /// Animation Editor / Clip Editor+ session so the clip can play cleanly
+    /// without editor overlays or gizmos.
+    pub fn mobile_anim_showcase_active(&self) -> bool {
+        !self.game.is_playing()
+            && !self.mobile_ui.customize_mode
+            && self.mobile_ui.hud_hidden
+            && self.mobile_ui.hud_hidden_anim_drawer.is_some()
+    }
+
+    /// Toggles Mobile Studio's clean-view eye mode. When hiding the UI while
+    /// the Animation Editor or Clip Editor+ is open, preserves the active
+    /// animation session so the clip keeps playing unobstructed and restores
+    /// the drawer (and Split View state) when toggled back off.
+    pub fn set_mobile_hud_hidden(&mut self, hidden: bool) {
+        self.mobile_ui.hud_hidden = hidden;
+        if hidden {
+            let preserve_anim = match self.mobile_ui.open_drawer {
+                Some(d @ (MobileDrawer::Anim | MobileDrawer::BeeAnimate))
+                    if !self.game.is_playing() && !self.mobile_ui.customize_mode =>
+                {
+                    Some((d, self.mobile_ui.anim_split_view))
+                }
+                _ => None,
+            };
+            self.mobile_ui.hud_hidden_anim_drawer = preserve_anim;
+            if preserve_anim.is_some_and(|(_, split)| split) {
+                self.mobile_ui.anims.drawer = 0.0;
+                self.mobile_ui.anims.last_drawer = None;
+            }
+            self.mobile_ui.open_drawer = None;
+            self.mobile_ui.anim_split_view = false;
+            self.mobile_ui.wide_drawer_fullscreen = false;
+            self.mobile_ui.menu_open = false;
+            self.mobile_ui.insert_open = false;
+            self.mobile_ui.open_dropdown = None;
+            self.mobile_ui.context_popover = None;
+            self.mobile_ui.box_select_mode = false;
+            self.mobile_ui.multi_select_add = false;
+            self.mobile_ui.altitude_touch = None;
+            self.mobile_ui.long_press = None;
+        } else if let Some((drawer, split)) = self.mobile_ui.hud_hidden_anim_drawer.take() {
+            if !self.game.is_playing() && !self.mobile_ui.customize_mode {
+                self.mobile_ui.open_drawer = Some(drawer);
+                self.mobile_ui.anim_split_view = split;
+                if !split {
+                    self.mobile_ui.anims.drawer = self.mobile_ui.anims.drawer.max(0.08);
+                    self.mobile_ui.anims.last_drawer = Some(drawer);
+                }
+            }
+        }
     }
 
     fn anim_controls_use_bee(&self) -> bool {
@@ -4711,12 +4923,13 @@ impl Editor {
             });
 
         // 3. Minimal corner camera pill inside the unobstructed 3D half:
-        //    1-finger Orbit/Pan toggle + Focus Pivot on selected joint/rig.
+        //    1-finger Orbit/Pan toggle + Focus Pivot + Eye (Hide UI for showcase).
+        let mut hide_ui = false;
         if open_3d_rect.is_positive() {
             let mut toggle_mode = false;
             let mut do_focus = false;
             let pill_pos = Pos2::new(
-                (open_3d_rect.max.x - insets[2].max(10.0) - 96.0).max(open_3d_rect.min.x + 8.0),
+                (open_3d_rect.max.x - insets[2].max(10.0) - 116.0).max(open_3d_rect.min.x + 8.0),
                 (open_3d_rect.max.y - insets[3].max(10.0) - 42.0).max(open_3d_rect.min.y + 8.0),
             );
             egui::Area::new(egui::Id::new("mobile_anim_split_cam_pill"))
@@ -4747,6 +4960,18 @@ impl Editor {
                             .clicked()
                             {
                                 do_focus = true;
+                            }
+                            if icon_pill(
+                                ui,
+                                "eye",
+                                28.0,
+                                false,
+                                theme::text(),
+                                "Hide Editor UI",
+                            )
+                            .clicked()
+                            {
+                                hide_ui = true;
                             }
                         });
                     });
@@ -4808,6 +5033,10 @@ impl Editor {
             self.plugins
                 .native_mut()
                 .note_widget_open(crate::bee_animate::host::PLUGIN_ID, false);
+            ctx.request_repaint();
+        } else if hide_ui {
+            android_bridge::haptic(HapticKind::Tick);
+            self.set_mobile_hud_hidden(true);
             ctx.request_repaint();
         } else if go_fullscreen {
             android_bridge::haptic(HapticKind::Tick);
@@ -4884,7 +5113,32 @@ impl Editor {
             .copied()
             .filter(|r| r.width() > r.height() && r.max.y > screen.max.y - insets[3] - 120.0);
         let has_bottom_dock = portrait || bottom_dock_rect.is_some();
-        let eye_y = if has_bottom_dock {
+        let portrait_anim = portrait
+            && !self.mobile_ui.hud_hidden
+            && !self.mobile_ui.wide_drawer_fullscreen
+            && matches!(
+                self.mobile_ui.open_drawer,
+                Some(MobileDrawer::Anim | MobileDrawer::BeeAnimate)
+            );
+        let eye_y = if portrait_anim {
+            let sheet_top = self
+                .mobile_ui
+                .widget_rects
+                .get("mobile_drawer_sheet")
+                .filter(|r| r.is_positive())
+                .map(|r| r.min.y)
+                .unwrap_or(screen.center().y);
+            let alt_top = self
+                .mobile_ui
+                .widget_rects
+                .get("altitude")
+                .copied()
+                .filter(|r| r.is_positive() && r.center().x > screen.center().x && r.max.y <= sheet_top + 4.0)
+                .map(|r| r.min.y);
+            alt_top.unwrap_or(sheet_top) - hit_sz - 8.0
+        } else if let Some(view) = self.mobile_ui.workspace.view.filter(|_| portrait && !self.mobile_ui.hud_hidden) {
+            view.top() + 54.0
+        } else if has_bottom_dock {
             let bar_top = bottom_dock_rect
                 .map(|r| r.min.y)
                 .unwrap_or(screen.max.y - insets[3].max(4.0) - 56.0);
@@ -4918,7 +5172,7 @@ impl Editor {
         // HUD is hidden so the user can unhide it.
         if !self.mobile_ui.hud_hidden
             && self.mobile_ui.open_drawer.is_some_and(|drawer| {
-                portrait
+                (portrait && !matches!(drawer, MobileDrawer::Anim | MobileDrawer::BeeAnimate))
                     || !drawer.is_wide_bottom_in_landscape()
                     || self.mobile_ui.wide_drawer_fullscreen
                     || self
@@ -4966,18 +5220,7 @@ impl Editor {
                     .clicked();
                 if clicked {
                     android_bridge::haptic(HapticKind::Tick);
-                    self.mobile_ui.hud_hidden = !self.mobile_ui.hud_hidden;
-                    if self.mobile_ui.hud_hidden {
-                        self.mobile_ui.open_drawer = None;
-                        self.mobile_ui.menu_open = false;
-                        self.mobile_ui.insert_open = false;
-                        self.mobile_ui.open_dropdown = None;
-                        self.mobile_ui.context_popover = None;
-                        self.mobile_ui.box_select_mode = false;
-                        self.mobile_ui.multi_select_add = false;
-                        self.mobile_ui.altitude_touch = None;
-                        self.mobile_ui.long_press = None;
-                    }
+                    self.set_mobile_hud_hidden(!self.mobile_ui.hud_hidden);
                     ctx.request_repaint();
                 }
             });
@@ -5302,6 +5545,7 @@ impl Editor {
             self.mobile_ui.play_editor_ui_open = !self.mobile_ui.play_editor_ui_open;
             if self.mobile_ui.play_editor_ui_open {
                 self.mobile_ui.hud_hidden = false;
+                self.mobile_ui.hud_hidden_anim_drawer = None;
             } else {
                 self.mobile_ui.open_drawer = None;
                 self.close_mobile_transient_popups();
@@ -5416,6 +5660,7 @@ impl Editor {
     pub(crate) fn mobile_open_drawer(&mut self, drawer: MobileDrawer) {
         let prev = self.mobile_ui.open_drawer;
         self.mobile_ui.open_drawer = Some(drawer);
+        self.mobile_ui.hud_hidden_anim_drawer = None;
         if drawer == MobileDrawer::Controller {
             self.device_sim.controller = true;
         } else if prev == Some(MobileDrawer::Controller) {
@@ -6299,6 +6544,14 @@ impl Editor {
             | MobileAction::DrawerController => {
                 if let Some(d) = MobileDrawer::from_action(action) {
                     android_bridge::haptic(HapticKind::Tick);
+                    if !self.game.is_playing() && self.mobile_ui.workspace.toggle(d, ctx) {
+                        self.mobile_ui.open_drawer = None;
+                        self.mobile_ui.open_dropdown = None;
+                        self.mobile_ui.menu_open = false;
+                        self.mobile_ui.insert_open = false;
+                        ctx.request_repaint();
+                        return;
+                    }
                     let prev = self.mobile_ui.open_drawer;
                     let next = if prev == Some(d) { None } else { Some(d) };
                     self.mobile_ui.open_drawer = next;
@@ -6463,7 +6716,8 @@ impl Editor {
             }
             MobileAction::CustomizeUi => self.mobile_ui.customize_mode,
             MobileAction::ManagePlugins => self.plugin_store.ui.open,
-            other => MobileDrawer::from_action(other).is_some_and(|d| self.mobile_ui.open_drawer == Some(d)),
+            other => MobileDrawer::from_action(other).is_some_and(|d| self.mobile_ui.open_drawer == Some(d)
+                || (self.mobile_ui.workspace.view.is_some() && self.mobile_ui.workspace.is_open(d))),
         }
     }
 
@@ -6587,6 +6841,7 @@ impl Editor {
         }
         self.mobile_ui.customize_mode = true;
         self.mobile_ui.hud_hidden = false;
+        self.mobile_ui.hud_hidden_anim_drawer = None;
         self.mobile_ui.menu_open = false;
         self.mobile_ui.insert_open = false;
         self.mobile_ui.open_drawer = None;
@@ -7050,7 +7305,12 @@ impl Editor {
                         x = (x - (sw_pill_w + sw_gap) * 0.5).max(use_bounds[0]);
                     }
 
-                    let sel_label = if *only_when_selected {
+                    let selection_view = self.mobile_ui.workspace.view.filter(|_| *only_when_selected && horizontal);
+                    if let Some(view) = selection_view {
+                        x = (view.center().x - est[0] * 0.5).max(view.left()+4.0);
+                        y = (view.bottom() - est[1] - 6.0).max(view.top());
+                    }
+                    let sel_label = if *only_when_selected && selection_view.is_none_or(|v|v.width() >= 420.0) {
                         let n = self.game.doc.selection.len();
                         if n == 0 {
                             Some("Selection".to_string())
@@ -7224,7 +7484,7 @@ impl Editor {
                                                 if use_scrollable_dock {
                                                     let enabled = self.is_mobile_action_enabled(*action);
                                                     let tint = Self::mobile_action_tint(*action, enabled);
-                                                    let clicked = if dock_show_labels {
+                                                    let resp = if dock_show_labels {
                                                         portrait_dock_tab(
                                                             ui,
                                                             act_icon,
@@ -7235,7 +7495,6 @@ impl Editor {
                                                             tint,
                                                             act_tip,
                                                         )
-                                                        .clicked()
                                                     } else {
                                                         icon_pill(
                                                             ui,
@@ -7245,9 +7504,31 @@ impl Editor {
                                                             tint,
                                                             act_tip,
                                                         )
-                                                        .clicked()
                                                     };
-                                                    if clicked && enabled {
+                                                    if !active
+                                                        && self.mobile_ui.workspace.view.is_some()
+                                                        && MobileDrawer::from_action(*action)
+                                                            .is_some_and(|d| {
+                                                                self.mobile_ui
+                                                                    .workspace
+                                                                    .is_docked_collapsed(d)
+                                                            })
+                                                    {
+                                                        let r = resp.rect;
+                                                        let bar = if horizontal {
+                                                            Rect::from_center_size(
+                                                                Pos2::new(r.center().x, r.top() + 2.0),
+                                                                Vec2::new(14.0, 2.5),
+                                                            )
+                                                        } else {
+                                                            Rect::from_center_size(
+                                                                Pos2::new(r.left() + 2.0, r.center().y),
+                                                                Vec2::new(2.5, 14.0),
+                                                            )
+                                                        };
+                                                        ui.painter().rect_filled(bar, 1.5, theme::accent());
+                                                    }
+                                                    if resp.clicked() && enabled {
                                                         pending_action = Some(*action);
                                                     }
                                                 } else if use_labels {
@@ -7611,7 +7892,15 @@ impl Editor {
                                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                         ui.set_min_height(tile_h);
                                         ui.spacing_mut().item_spacing = Vec2::new(if use_icon_labels { 2.0 } else { 3.0 }, 0.0);
-                                        render_items(ui);
+                                        if let Some(view) = selection_view.filter(|v| v.width()<310.0) {
+                                            egui::ScrollArea::horizontal()
+                                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                                                .max_width((view.width()-24.0).max(80.0))
+                                                .max_height(tile_h)
+                                                .show(ui,|ui|ui.horizontal(|ui|render_items(ui)));
+                                        } else {
+                                            render_items(ui);
+                                        }
                                     });
                                 } else {
                                     ui.vertical(|ui| {
@@ -8423,6 +8712,7 @@ impl Editor {
         let mut close = false;
         let mut run_act: Option<MobileAction> = None;
         let mut save_sel_to_roblox = false;
+        let mut reupload_sel_anims = false;
         let mut insert_cls: Option<&'static str> = None;
 
         egui::Area::new(egui::Id::new("mobile_touch_context_popover"))
@@ -8531,6 +8821,18 @@ impl Editor {
                             .corner_radius(9.0);
                             if ui.add_sized([210.0, 30.0], save_roblox_btn).clicked() {
                                 save_sel_to_roblox = true;
+                                close = true;
+                            }
+                            ui.add_space(6.0);
+                            let reupload_anims_btn = egui::Button::new(
+                                RichText::new("Re-upload Animations…")
+                                    .size(12.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(glass_ink(20))
+                            .corner_radius(9.0);
+                            if ui.add_sized([210.0, 30.0], reupload_anims_btn).clicked() {
+                                reupload_sel_anims = true;
                                 close = true;
                             }
                         }
@@ -8653,6 +8955,10 @@ impl Editor {
         if save_sel_to_roblox {
             android_bridge::haptic(HapticKind::Click);
             self.save_selection_to_roblox();
+        }
+        if reupload_sel_anims {
+            android_bridge::haptic(HapticKind::Click);
+            self.open_reupload_animations_selection();
         }
         if let Some(cls) = insert_cls {
             if cls == "__box_select__" {
@@ -10017,20 +10323,19 @@ impl Editor {
                         let mut script_header_keep_focus = false;
                         if !compact_script_chrome {
                         ui.horizontal(|ui| {
-                            if drawer == MobileDrawer::Explorer
+                            let title_text = if drawer == MobileDrawer::Explorer
                                 && self.explorer.multi_select
                                 && !self.game.doc.selection.is_empty()
                             {
-                                ui.label(
-                                    RichText::new(format!("{} ({})", drawer.title(), self.game.doc.selection.len()))
-                                        .size(13.5)
-                                        .strong()
-                                        .color(theme::text()),
-                                );
+                                format!("{} ({})", drawer.title(), self.game.doc.selection.len())
+                            } else if drawer == MobileDrawer::Output && ui.available_width() < 290.0 {
+                                "Output".to_owned()
                             } else {
-                                ui.label(RichText::new(drawer.title()).size(13.5).strong().color(theme::text()));
-                            }
+                                drawer.title().to_owned()
+                            };
+                            self.mobile_drawer_drag_handle(ui, drawer, sheet_rect, &title_text);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
                                 if icon_pill(ui, "x", 26.0, false, theme::text(), "Close").clicked() {
                                     if drawer == MobileDrawer::Controller {
                                         self.device_sim.controller = false;
@@ -10039,6 +10344,13 @@ impl Editor {
                                     self.mobile_ui.wide_drawer_fullscreen = false;
                                     self.mobile_ui.anim_split_view = false;
                                 }
+                                let show_dock_label = inner.x
+                                    >= if drawer == MobileDrawer::Explorer {
+                                        295.0
+                                    } else {
+                                        230.0
+                                    };
+                                self.mobile_dock_button(ui, drawer, show_dock_label);
                                 if wide_bottom {
                                     let icon = if self.mobile_ui.wide_drawer_fullscreen { "minimize" } else { "maximize" };
                                     let tip = if self.mobile_ui.wide_drawer_fullscreen { "Restore Size" } else { "Fullscreen" };
@@ -10248,6 +10560,11 @@ impl Editor {
                                     {
                                         android_bridge::haptic(HapticKind::Tick);
                                         self.output_view.touch_select = !self.output_view.touch_select;
+                                        if self.output_view.touch_select {
+                                            ui.memory_mut(|m| {
+                                                m.request_focus(egui::Id::new("output_text"))
+                                            });
+                                        }
                                     }
                                 }
                                 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -10378,32 +10695,9 @@ impl Editor {
                             |ui| {
                             ui.set_clip_rect(body_rect);
                             match drawer {
-                                MobileDrawer::Explorer => self.explorer_ui(ui),
-                                MobileDrawer::Properties => self.properties_ui(ui),
-                                MobileDrawer::Output => {
-                                    let cmd_h = 34.0;
-                                    let out_h = (ui.available_height() - cmd_h - 6.0).max(60.0);
-                                    ui.allocate_ui(Vec2::new(ui.available_width(), out_h), |ui| {
-                                        self.output_ui(ui);
-                                    });
-                                    ui.separator();
-                                    ui.horizontal(|ui| {
-                                        let te = ui.add_sized(
-                                            [ui.available_width() - 48.0, 26.0],
-                                            egui::TextEdit::singleline(&mut self.mobile_ui.cmd_input)
-                                                .id(egui::Id::new("mobile_output_cmd"))
-                                                .hint_text("Run Luau command…"),
-                                        );
-                                        let submit = (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                                            || ui.button("Run").clicked();
-                                        if submit {
-                                            let code = std::mem::take(&mut self.mobile_ui.cmd_input);
-                                            self.run_command_bar_luau(&code);
-                                        }
-                                    });
-                                }
-                                MobileDrawer::Toolbox => self.toolbox_ui(ui),
-                                MobileDrawer::Terrain => self.terrain_editor_ui(ui),
+                                MobileDrawer::Explorer | MobileDrawer::Properties | MobileDrawer::Output
+                                | MobileDrawer::Toolbox | MobileDrawer::Terrain | MobileDrawer::Assets
+                                | MobileDrawer::Assistant => self.mobile_panel_body(drawer, ui),
                                 MobileDrawer::Scripts => self.mobile_scripts_body(
                                     ui,
                                     compact_script_chrome,
@@ -10423,8 +10717,7 @@ impl Editor {
                                     );
                                 }
                                 MobileDrawer::Plugins => self.mobile_plugins_body(ctx, ui),
-                                MobileDrawer::Assets => self.asset_manager_ui(ui),
-                                MobileDrawer::Assistant => self.assistant_ui(ui),
+
                                 MobileDrawer::Rigs => self.character_builder_drawer_ui(ctx, ui),
                                 MobileDrawer::Profiler => {
                                     let rect = ui.available_rect_before_wrap();
@@ -10447,6 +10740,46 @@ impl Editor {
             });
         if rendered_sheet_rect.is_positive() {
             self.mobile_ui.widget_rects.insert("mobile_drawer_sheet".into(), rendered_sheet_rect);
+        }
+    }
+
+    fn mobile_panel_body(&mut self, drawer: MobileDrawer, ui: &mut egui::Ui) {
+        match drawer {
+            MobileDrawer::Explorer => self.explorer_ui(ui),
+            MobileDrawer::Properties => self.properties_ui(ui),
+            MobileDrawer::Output => {
+                // Keep the command row reachable even when Output's scroll
+                // area requests more height than a short dock can give it.
+                let mut log = ui.available_rect_before_wrap();
+                let mut command = log;
+                command.min.y = (log.bottom() - 28.0).max(log.top());
+                log.max.y = command.top() - 6.0;
+                if log.height() > 0.0 {
+                    let mut output = ui.new_child(egui::UiBuilder::new().max_rect(log));
+                    output.shrink_clip_rect(log);
+                    self.output_ui(&mut output);
+                }
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(command));
+                ui.horizontal(|ui| {
+                    let te = ui.add_sized(
+                        [ui.available_width() - 48.0, 26.0],
+                        egui::TextEdit::singleline(&mut self.mobile_ui.cmd_input)
+                            .id(egui::Id::new("mobile_output_cmd"))
+                            .hint_text("Run Luau command…"),
+                    );
+                    let submit = (te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || ui.button("Run").clicked();
+                    if submit {
+                        let code = std::mem::take(&mut self.mobile_ui.cmd_input);
+                        self.run_command_bar_luau(&code);
+                    }
+                });
+            }
+            MobileDrawer::Toolbox => self.toolbox_ui(ui),
+            MobileDrawer::Terrain => self.terrain_editor_ui(ui),
+            MobileDrawer::Assets => self.asset_manager_ui(ui),
+            MobileDrawer::Assistant => self.assistant_ui(ui),
+            _ => unreachable!("specialized drawer has its own editor"),
         }
     }
 
@@ -10728,8 +11061,9 @@ impl Editor {
         let max_w = (safe.width() - 8.0).max(200.0);
         let max_h = (safe.height() - 8.0).max(160.0);
 
-        let anim_open = !self.game.is_playing() && self.mobile_ui.open_drawer == Some(MobileDrawer::Anim);
-        let bee_open = !self.game.is_playing() && self.mobile_ui.open_drawer == Some(MobileDrawer::BeeAnimate);
+        let active_anim_drawer = self.mobile_anim_drawer_effective();
+        let anim_open = active_anim_drawer == Some(MobileDrawer::Anim);
+        let bee_open = active_anim_drawer == Some(MobileDrawer::BeeAnimate);
         if anim_open {
             if let Some(slot) = anim_slot {
                 still_open.insert(slot);
@@ -12296,6 +12630,7 @@ impl Editor {
                                 let mut close = false;
                                 let mut enter_custom = false;
                                 let mut save_selection_to_roblox = false;
+                                let mut reupload_animations = false;
                                 let gap = 6.0;
                                 let col_w = ((inner_w - gap) / 2.0).floor().max(110.0);
 
@@ -12336,6 +12671,13 @@ impl Editor {
                                                 #[cfg(not(target_arch = "wasm32"))]
                                                 if menu_tile(ui, col_w, th, "cloud-download", "Open Roblox…") {
                                                     action = Some("open_roblox");
+                                                    close = true;
+                                                }
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                if menu_tile(ui, inner_w, th, "file-plus", "Import File / Animation…") {
+                                                    action = Some("import_model");
                                                     close = true;
                                                 }
                                             });
@@ -12386,6 +12728,12 @@ impl Editor {
                                         ui.add_enabled_ui(has_sel, |ui| {
                                             if menu_tile(ui, inner_w, th, "cloud-upload", "Save Selection to Roblox…") {
                                                 save_selection_to_roblox = true;
+                                                close = true;
+                                            }
+                                        });
+                                        ui.add_enabled_ui(edit, |ui| {
+                                            if menu_tile(ui, inner_w, th, "refresh", "Re-upload Animations…") {
+                                                reupload_animations = true;
                                                 close = true;
                                             }
                                         });
@@ -13080,6 +13428,10 @@ impl Editor {
                                 if save_selection_to_roblox {
                                     android_bridge::haptic(HapticKind::Click);
                                     self.save_selection_to_roblox();
+                                }
+                                if reupload_animations {
+                                    android_bridge::haptic(HapticKind::Click);
+                                    self.open_reupload_animations_place();
                                 }
                                 if let Some(a) = action {
                                     self.ui_action(ctx, a);
@@ -13851,5 +14203,308 @@ mod tests {
             ActiveDialog::ChangeDuration { .. }
         ));
         assert_eq!(bee.extras.collapse_mode, CollapseMode::Standard);
+    }
+
+    #[test]
+    fn trim_zone_for_dock_separators_clears_overhanging_notches() {
+        let viewport = Rect::from_min_max(Pos2::new(250.0, 120.0), Pos2::new(750.0, 480.0));
+        let stick_zone = Rect::from_min_max(Pos2::new(250.0, 300.0), Pos2::new(430.0, 480.0));
+        let left_notch = Rect::from_min_max(Pos2::new(234.0, 274.0), Pos2::new(266.0, 326.0));
+        let bottom_notch = Rect::from_min_max(Pos2::new(474.0, 464.0), Pos2::new(526.0, 496.0));
+        let bottom_strip = Rect::from_min_max(Pos2::new(250.0, 475.5), Pos2::new(750.0, 484.5));
+
+        let trimmed = super::trim_zone_for_dock_separators(
+            stick_zone,
+            viewport,
+            &[left_notch, bottom_notch, bottom_strip],
+        );
+        assert!(
+            (trimmed.min.x - 267.0).abs() < 1e-3,
+            "left edge should clear 16dp notch overhang + 1dp pad, got {}",
+            trimmed.min.x
+        );
+        assert!(
+            (trimmed.max.y - 474.5).abs() < 1e-3,
+            "bottom edge should clear bottom separator strip + 1dp pad, got {}",
+            trimmed.max.y
+        );
+        assert!(!trimmed.intersects(left_notch));
+        assert!(!trimmed.intersects(bottom_strip));
+    }
+
+    #[test]
+    fn mobile_eye_toggle_keeps_anim_editor_clip_playing_and_restores_drawer() {
+        use crate::anim_editor::host::{AnimationEditorPlugin, PLUGIN_ID};
+        use crate::anim_editor::state::PlayState;
+        use crate::app::{Harness, RustudioApp};
+        use crate::mobile_ui::MobileDrawer;
+
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut harness = Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.start.visible = false;
+        ed.plugins.load_native(PLUGIN_ID).unwrap();
+
+        let root_ref = ed.game.doc.dom.root_ref();
+        {
+            let hosted = ed.plugins.native_mut().find_mut(PLUGIN_ID).unwrap();
+            hosted.widget_open = true;
+            hosted.last_notified_open = true;
+            let anim = hosted
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<AnimationEditorPlugin>()
+                .unwrap();
+            anim.state.active = true;
+            anim.state.rig_cache.root_ref = Some(root_ref);
+            crate::anim_editor::ops::create_new_animation(&mut anim.state, "Showcase".into());
+            let data = anim.state.animation_data.as_mut().unwrap();
+            data.metadata.end_tick = 2400;
+            data.metadata.looping = true;
+            anim.state.playback.playhead = 0;
+            anim.state.playback.set_play_state(PlayState::Play);
+        }
+        ed.mobile_ui.open_drawer = Some(MobileDrawer::Anim);
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(844.0, 390.0));
+        let mut time = 0.0_f64;
+        let mut step_frame = |ed: &mut crate::app::Editor| {
+            time += 0.025;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.025,
+                focused: true,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                ed.mobile_editor_ui(ui, &ctx);
+                ed.mobile_plugin_widgets_ui(&ctx);
+            });
+            ed.native_plugins_tick();
+            out.textures_delta.clear();
+        };
+
+        step_frame(ed);
+        // Press the eye button to hide UI for clean showcase viewing.
+        ed.set_mobile_hud_hidden(true);
+        assert!(ed.mobile_ui.hud_hidden);
+        assert!(ed.mobile_ui.open_drawer.is_none());
+        assert!(ed.mobile_anim_showcase_active());
+
+        // Advance well past the drawer slide-out animation so headless playback takes over.
+        for _ in 0..20 {
+            step_frame(ed);
+        }
+        let playhead_mid = {
+            let hosted = ed.plugins.native().find(PLUGIN_ID).unwrap();
+            assert!(
+                hosted.widget_open,
+                "Animation Editor plugin must stay open while eye hides HUD"
+            );
+            let anim = hosted
+                .plugin
+                .as_any()
+                .downcast_ref::<AnimationEditorPlugin>()
+                .unwrap();
+            assert!(anim.state.active, "Animation Editor session must stay active");
+            assert_eq!(
+                anim.state.playback.play_state,
+                PlayState::Play,
+                "Clip must keep playing when eye hides HUD"
+            );
+            anim.state.playback.playhead
+        };
+        assert!(playhead_mid > 0, "Playhead should advance during showcase");
+
+        // Advance more frames with drawer completely hidden (headless playback).
+        for _ in 0..6 {
+            step_frame(ed);
+        }
+        let playhead_later = ed
+            .plugins
+            .native()
+            .find(PLUGIN_ID)
+            .unwrap()
+            .plugin
+            .as_any()
+            .downcast_ref::<AnimationEditorPlugin>()
+            .unwrap()
+            .state
+            .playback
+            .playhead;
+        assert_ne!(
+            playhead_later, playhead_mid,
+            "Headless showcase playback must continue advancing playhead after drawer finishes sliding out"
+        );
+
+        // Press the eye button again to restore the Animation Editor drawer.
+        ed.set_mobile_hud_hidden(false);
+        assert!(!ed.mobile_ui.hud_hidden);
+        assert_eq!(ed.mobile_ui.open_drawer, Some(MobileDrawer::Anim));
+        assert!(!ed.mobile_anim_showcase_active());
+        step_frame(ed);
+        let anim = ed
+            .plugins
+            .native()
+            .find(PLUGIN_ID)
+            .unwrap()
+            .plugin
+            .as_any()
+            .downcast_ref::<AnimationEditorPlugin>()
+            .unwrap();
+        assert_eq!(anim.state.playback.play_state, PlayState::Play);
+    }
+
+    #[test]
+    fn mobile_eye_toggle_preserves_bee_animate_split_view_and_scene_playback() {
+        use crate::anim_editor::state::PlayState;
+        use crate::app::{Harness, RustudioApp};
+        use crate::bee_animate::{BeeAnimatePlugin, PLUGIN_ID};
+        use crate::mobile_ui::MobileDrawer;
+
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut harness = Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.start.visible = false;
+        ed.plugins.load_native(PLUGIN_ID).unwrap();
+
+        let root_ref = ed.game.doc.dom.root_ref();
+        {
+            let hosted = ed.plugins.native_mut().find_mut(PLUGIN_ID).unwrap();
+            hosted.widget_open = true;
+            hosted.last_notified_open = true;
+            let bee = hosted
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<BeeAnimatePlugin>()
+                .unwrap();
+            bee.inner.state.active = true;
+            bee.inner.state.rig_cache.root_ref = Some(root_ref);
+            crate::anim_editor::ops::create_new_animation(&mut bee.inner.state, "BeeClip".into());
+            let data = bee.inner.state.animation_data.as_mut().unwrap();
+            data.metadata.end_tick = 2400;
+            data.metadata.looping = true;
+            bee.inner.state.playback.playhead = 0;
+            bee.inner.state.playback.set_play_state(PlayState::Play);
+        }
+        ed.mobile_ui.open_drawer = Some(MobileDrawer::BeeAnimate);
+        ed.mobile_ui.anim_split_view = true;
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(844.0, 390.0));
+        let mut time = 0.0_f64;
+        let mut step_frame = |ed: &mut crate::app::Editor| {
+            time += 0.025;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.025,
+                focused: true,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                ed.mobile_editor_ui(ui, &ctx);
+                ed.mobile_plugin_widgets_ui(&ctx);
+            });
+            ed.native_plugins_tick();
+            out.textures_delta.clear();
+        };
+
+        step_frame(ed);
+        assert!(ed.mobile_anim_split_active());
+
+        // Hide UI from Split View -> enters clean showcase mode immediately.
+        ed.set_mobile_hud_hidden(true);
+        assert!(ed.mobile_anim_showcase_active());
+        assert!(!ed.mobile_anim_split_active());
+        assert_eq!(ed.mobile_ui.anims.drawer, 0.0);
+
+        let before = ed
+            .plugins
+            .native()
+            .find(PLUGIN_ID)
+            .unwrap()
+            .plugin
+            .as_any()
+            .downcast_ref::<BeeAnimatePlugin>()
+            .unwrap()
+            .inner
+            .state
+            .playback
+            .playhead;
+        for _ in 0..5 {
+            step_frame(ed);
+        }
+        let after = {
+            let hosted = ed.plugins.native().find(PLUGIN_ID).unwrap();
+            assert!(hosted.widget_open);
+            let bee = hosted
+                .plugin
+                .as_any()
+                .downcast_ref::<BeeAnimatePlugin>()
+                .unwrap();
+            assert_eq!(bee.inner.state.playback.play_state, PlayState::Play);
+            bee.inner.state.playback.playhead
+        };
+        assert_ne!(after, before, "BeeAnimate clip must keep advancing while hidden");
+
+        // Also test Scene Overview playback (`project.overview && project.playing`).
+        {
+            let bee = ed
+                .plugins
+                .native_mut()
+                .find_mut(PLUGIN_ID)
+                .unwrap()
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<BeeAnimatePlugin>()
+                .unwrap();
+            bee.project.overview = true;
+            bee.project.playing = true;
+            bee.project.looping = true;
+            bee.project.clock = 0.0;
+            bee.inner.state.playback.playhead = 0;
+        }
+        for _ in 0..4 {
+            step_frame(ed);
+        }
+        let overview_tick = ed
+            .plugins
+            .native()
+            .find(PLUGIN_ID)
+            .unwrap()
+            .plugin
+            .as_any()
+            .downcast_ref::<BeeAnimatePlugin>()
+            .unwrap()
+            .inner
+            .state
+            .playback
+            .playhead;
+        assert!(
+            overview_tick > 0,
+            "BeeAnimate Scene Overview playback must advance while hidden"
+        );
+
+        // Toggle eye off -> restores BeeAnimate Split View directly.
+        ed.set_mobile_hud_hidden(false);
+        assert_eq!(ed.mobile_ui.open_drawer, Some(MobileDrawer::BeeAnimate));
+        assert!(ed.mobile_anim_split_active());
+
+        // Non-animation drawers should NOT be preserved across eye hide.
+        ed.mobile_ui.open_drawer = Some(MobileDrawer::Explorer);
+        ed.mobile_ui.anim_split_view = false;
+        ed.set_mobile_hud_hidden(true);
+        assert!(!ed.mobile_anim_showcase_active());
+        ed.set_mobile_hud_hidden(false);
+        assert!(ed.mobile_ui.open_drawer.is_none());
     }
 }

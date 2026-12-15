@@ -864,7 +864,25 @@ impl AnimationEditorPlugin {
         }
     }
 
-    fn handle_menu_cmd(&mut self, cmd: MenuCommand, ctx: &mut NativeHostCtx<'_>) {
+    /// Advances playback without rendering the editor panel (e.g. while Mobile
+    /// Studio's eye toggle hides the HUD for clean animation showcase viewing).
+    /// Returns `true` when playback advanced or remains active and needs another frame.
+    pub(crate) fn advance_headless_playback(&mut self, doc: &mut Document, dt: f32) -> bool {
+        if self.state.rig_cache.root_ref.is_none() || self.state.animation_data.is_none() {
+            return false;
+        }
+        let advanced = ui_main::advance_playback(&mut self.state, dt);
+        if advanced {
+            self.step_rig(doc);
+        }
+        advanced
+            || matches!(
+                self.state.playback.play_state,
+                PlayState::Play | PlayState::Reverse
+            )
+    }
+
+    pub(crate) fn handle_menu_cmd(&mut self, cmd: MenuCommand, ctx: &mut NativeHostCtx<'_>) {
         match cmd {
             MenuCommand::LoadSaved(anim_ref) => {
                 clear_recovery_backup(ctx.doc, &self.state.rig_cache.root_name);
