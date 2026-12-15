@@ -1587,8 +1587,9 @@ struct TagCache {
     doc_id: u64,
     cursor: Option<u64>,
     valid: bool,
-    /// tag → (instances in tag-add order, membership). Removals only drop
-    /// from the set; the order list is compacted when read.
+    /// tag → (instances in tag-add order, membership, removed since the
+    /// list was compacted). Removals only drop from the set; the order list
+    /// is compacted when read after one.
     by_tag: HashMap<String, (Vec<Ref>, rustc_hash::FxHashSet<Ref>, bool)>,
     /// instance → its tags as indexed.
     of: rustc_hash::FxHashMap<Ref, Vec<String>>,
@@ -1604,7 +1605,30 @@ fn tags_in(v: Option<&Variant>) -> Vec<String> {
     }
 }
 
+/// Drops what left `set`, or the DataModel, from a dirty tag's `list`
+/// (once each: an instance tagged again after leaving is in it twice).
+fn compact_tag(d: &Document, list: &mut Vec<Ref>, set: &mut rustc_hash::FxHashSet<Ref>, dirty: &mut bool, of: &mut rustc_hash::FxHashMap<Ref, Vec<String>>) {
+    if !std::mem::take(dirty) {
+        return;
+    }
+    let root = d.dom.root_ref();
+    let mut seen = rustc_hash::FxHashSet::default();
+    list.retain(|r| {
+        let keep = set.contains(r) && d.dom.get_by_ref(*r).is_some() && (*r == root || d.is_ancestor(root, *r));
+        if !keep && set.remove(r) {
+            of.remove(r);
+        }
+        keep && seen.insert(*r)
+    });
+}
+
 impl TagCache {
+    /// An instance left the DataModel and its subtree can no longer be
+    /// read: every tag's list is checked when next read.
+    fn all_dirty(&mut self) {
+        self.by_tag.values_mut().for_each(|e| e.2 = true);
+    }
+
     fn set(&mut self, r: Ref, tags: Vec<String>) {
         let old = self.of.remove(&r).unwrap_or_default();
         if old == tags {
@@ -1701,6 +1725,9 @@ fn sync_tag_cache<'a>(
     } else {
         for r in tree_marks {
             let inside = in_dm(d, r);
+            if !inside && d.class_of(r).is_none() {
+                c.all_dirty();
+            }
             for x in d.subtree(r) {
                 if inside {
                     let t = d
@@ -1738,22 +1765,11 @@ pub(crate) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
     let skip_core = !w.core_scripts_tagged && !w.core_scripts.modules.is_empty();
     let mut c = sync_tag_cache(lua, &mut w, skip_core)?;
     let d = w.d();
-    let root = d.dom.root_ref();
     let c = &mut *c;
     Ok(match c.by_tag.get_mut(tag) {
-        Some(e) => {
-            // Drop instances freed or detached/destroyed out of the DataModel.
-            let (list, set, _) = e;
-            let of = &mut c.of;
-            list.retain(|r| {
-                let keep = set.contains(r) && d.dom.get_by_ref(*r).is_some() && (*r == root || d.is_ancestor(root, *r));
-                if !keep && set.remove(r) {
-                    of.remove(r);
-                }
-                keep
-            });
-            e.2 = false;
-            e.0.clone()
+        Some((list, set, dirty)) => {
+            compact_tag(d, list, set, dirty, &mut c.of);
+            list.clone()
         }
         None => Vec::new(),
     })
@@ -1765,19 +1781,11 @@ pub(super) fn all_tags(lua: &Lua) -> mlua::Result<Vec<String>> {
     let skip_core = !w.core_scripts_tagged && !w.core_scripts.modules.is_empty();
     let mut c = sync_tag_cache(lua, &mut w, skip_core)?;
     let d = w.d();
-    let root = d.dom.root_ref();
     let c = &mut *c;
     let of = &mut c.of;
     let mut out: Vec<String> = Vec::new();
     c.by_tag.retain(|tag, (list, set, dirty)| {
-        list.retain(|r| {
-            let keep = set.contains(r) && d.dom.get_by_ref(*r).is_some() && (*r == root || d.is_ancestor(root, *r));
-            if !keep && set.remove(r) {
-                of.remove(r);
-            }
-            keep
-        });
-        *dirty = false;
+        compact_tag(d, list, set, dirty, of);
         if !list.is_empty() {
             out.push(tag.clone());
             true
