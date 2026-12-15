@@ -13,7 +13,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use egui::Rect;
 use rbx_dom_weak::types::Ref;
