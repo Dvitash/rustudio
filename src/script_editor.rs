@@ -3718,12 +3718,18 @@ impl Editor {
                         }
                     }
 
-                    // Touch long-press word select in scroll mode: holding stationary for
-                    // 0.42s selects the word under the finger (and preserves that selection
-                    // on finger lift) so Android/iOS users can highlight & copy without even
-                    // switching to Text Select mode first.
+                    // Touch long-press word select in scroll mode: holding stationary
+                    // selects the word under the finger (and preserves that selection on
+                    // finger lift). On native iOS when the editor is already focused,
+                    // Apple's official UIKit `UITextInteraction` owns long-press loupe
+                    // and double-tap selection so we avoid running a competing timer.
                     let mut long_press_suppress_ime = false;
-                    if touch_scroll_mode && buf.color_picker.is_none() && !buf.autocomplete.open {
+                    let native_ios_owns_long_press = cfg!(target_os = "ios") && script_had_focus;
+                    if touch_scroll_mode
+                        && !native_ios_owns_long_press
+                        && buf.color_picker.is_none()
+                        && !buf.autocomplete.open
+                    {
                         let (primary_down, press_origin, cur_pos) = ui.input(|i| {
                             (
                                 i.pointer.primary_down(),
@@ -3835,6 +3841,17 @@ impl Editor {
                         ui.ctx().output_mut(|o| o.ime = None);
                         ui.ctx().data_mut(|d| {
                             d.insert_temp(egui::Id::new(SCRIPT_IME_SUPPRESSED_FRAME_KEY), frame_nr);
+                            if touch_editor && self.mobile_ui.script_touch_select {
+                                let snap_key = egui::Id::new(
+                                    egui::widgets::text_edit::RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY,
+                                );
+                                if let Some(mut snap) = d.get_temp::<egui::widgets::text_edit::RustudioFocusedTextSnapshot>(snap_key) {
+                                    if snap.frame == frame_nr && snap.widget_id == editor_id {
+                                        snap.keep_selection_responder = true;
+                                        d.insert_temp(snap_key, snap);
+                                    }
+                                }
+                            }
                         });
                     }
 
@@ -4438,13 +4455,19 @@ impl Editor {
 
         // Floating Touch Selection & Clipboard Bar on touch devices:
         // - Desktop UI (iPad / desktop-mode phones) when the keyboard toolbar isn't shown
-        // - Mobile UI (iPhone) whenever text is actively selected and the keyboard is hidden,
-        //   giving an iOS-style Copy / Cut / Paste / All callout right above the selection.
+        // - Mobile UI (iPhone/Android) whenever text is actively selected and the keyboard is hidden
+        // On native iOS, Apple's official UIKit edit callout menu (`Cut | Copy | Paste | Select All`)
+        // is shown natively by `UITextInteraction`, so only show this custom bar on iOS when
+        // explicit Text Select mode is active (for its `Done` button).
         buf.touch_clipboard_rect = None;
         let show_touch_clipboard = !web_dom_mode
             && touch_editor
             && !show_desktop_touch_bar
-            && (has_selection || (desktop_touch_chrome && self.mobile_ui.script_touch_select))
+            && if cfg!(target_os = "ios") {
+                desktop_touch_chrome && self.mobile_ui.script_touch_select
+            } else {
+                has_selection || (desktop_touch_chrome && self.mobile_ui.script_touch_select)
+            }
             && (desktop_touch_chrome || ime_h <= 0.0)
             && buf.color_picker.is_none()
             && !buf.autocomplete.open
@@ -4539,6 +4562,36 @@ impl Editor {
                         });
                 });
             buf.touch_clipboard_rect = Some(bar_out.response.rect);
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let mut ios_overlays = Vec::new();
+            if let Some(r_pill) = buf.top_right_pill_rect {
+                ios_overlays.push(r_pill);
+            }
+            if let Some(r_clip) = buf.touch_clipboard_rect {
+                ios_overlays.push(r_clip);
+            }
+            if buf.autocomplete.open {
+                if let Some(r_ac) = buf.autocomplete.popup_rect {
+                    ios_overlays.push(r_ac);
+                }
+            }
+            if !ios_overlays.is_empty() {
+                ui.ctx().data_mut(|d| {
+                    let f_key = egui::Id::new("rustudio_ios_text_overlay_rects_frame");
+                    let r_key = egui::Id::new("rustudio_ios_text_overlay_rects");
+                    let mut list = if d.get_temp::<u64>(f_key) == Some(frame_nr) {
+                        d.get_temp::<Vec<egui::Rect>>(r_key).unwrap_or_default()
+                    } else {
+                        d.insert_temp(f_key, frame_nr);
+                        Vec::new()
+                    };
+                    list.extend(ios_overlays);
+                    d.insert_temp(r_key, list);
+                });
+            }
         }
 
         // Collapsible Bottom Problems Drawer (above status footer — never shifts the top of code!)

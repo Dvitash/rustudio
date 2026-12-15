@@ -1026,6 +1026,12 @@ impl Editor {
                                                         .desired_width(f32::INFINITY)
                                                         .hint_text("Type an answer…"),
                                                 );
+                                                if q_resp.has_focus() {
+                                                    crate::android_bridge::mark_autocorrect_enabled_for_frame(ui.ctx());
+                                                    if q_resp.clicked() && !q_resp.gained_focus() {
+                                                        crate::android_bridge::keep_keyboard_alive();
+                                                    }
+                                                }
                                                 assistant_text_edit_long_press_menu(
                                                     ui,
                                                     &q_resp,
@@ -1767,6 +1773,10 @@ impl Editor {
                             });
                         }
                         if focused {
+                            crate::android_bridge::mark_autocorrect_enabled_for_frame(ui.ctx());
+                            if input_resp.clicked() && !input_resp.gained_focus() {
+                                crate::android_bridge::keep_keyboard_alive();
+                            }
                             ensure_assistant_ime_output(ui.ctx(), input_resp.rect, input_clip);
                         }
                         ui.data_mut(|d| d.insert_temp(focus_id, focused));
@@ -1780,6 +1790,7 @@ impl Editor {
                             }
                             if !busy && (!self.assistant.input.trim().is_empty() || !self.assistant.pending_attachments.is_empty()) {
                                 *send_prompt = Some(std::mem::take(&mut self.assistant.input));
+                                crate::android_bridge::keep_keyboard_alive();
                             }
                         }
 
@@ -1871,6 +1882,7 @@ impl Editor {
                                     );
                                     if resp.clicked() && has_text {
                                         *send_prompt = Some(std::mem::take(&mut self.assistant.input));
+                                        crate::android_bridge::keep_keyboard_alive();
                                     }
                                 }
 

@@ -574,6 +574,11 @@ pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<
 /// command or a harness run (`src/main.rs` calls this).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run() -> eframe::Result<()> {
+    #[cfg(target_os = "ios")]
+    rustudio_engine::mouse_lock::install_capture(|want| {
+        let engage = want && crate::virtual_mouse::is_physical_mouse_active();
+        rustudio_core::ios_ffi::set_pointer_capture(engage);
+    });
     // `rustudio mcp`: the stdio MCP bridge to the open windows (src/mcp/
     // bridge.rs). No window, nothing else on stdout.
     {

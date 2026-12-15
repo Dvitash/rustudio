@@ -15,7 +15,7 @@ use objc2_ui_kit::{
 use super::app_state::{self, EventWrapper};
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
-use crate::event::{ElementState, Event, Force, KeyEvent, Touch, TouchPhase, WindowEvent};
+use crate::event::{ElementState, Event, Force, KeyEvent, MouseButton, Touch, TouchPhase, WindowEvent};
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKeyCode, PhysicalKey};
 use crate::platform_impl::platform::DEVICE_ID;
 use crate::platform_impl::KeyEventExtra;
@@ -31,6 +31,8 @@ pub struct WinitViewState {
     rotation_last_delta: Cell<CGFloat>,
     pinch_last_delta: Cell<CGFloat>,
     pan_last_delta: Cell<CGPoint>,
+    /// rustudio: held indirect-pointer mouse button mask (bit 0 = Left, bit 1 = Right).
+    mouse_buttons: Cell<u8>,
 }
 
 declare_class!(
@@ -149,23 +151,23 @@ declare_class!(
         }
 
         #[method(touchesBegan:withEvent:)]
-        fn touches_began(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            self.handle_touches(touches)
+        fn touches_began(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            self.handle_touches(touches, event)
         }
 
         #[method(touchesMoved:withEvent:)]
-        fn touches_moved(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            self.handle_touches(touches)
+        fn touches_moved(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            self.handle_touches(touches, event)
         }
 
         #[method(touchesEnded:withEvent:)]
-        fn touches_ended(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            self.handle_touches(touches)
+        fn touches_ended(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            self.handle_touches(touches, event)
         }
 
         #[method(touchesCancelled:withEvent:)]
-        fn touches_cancelled(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            self.handle_touches(touches)
+        fn touches_cancelled(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            self.handle_touches(touches, event)
         }
 
         #[method(pinchGesture:)]
@@ -368,6 +370,7 @@ impl WinitView {
             rotation_last_delta: Cell::new(0.0),
             pinch_last_delta: Cell::new(0.0),
             pan_last_delta: Cell::new(CGPoint { x: 0.0, y: 0.0 }),
+            mouse_buttons: Cell::new(0),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
 
@@ -474,13 +477,93 @@ impl WinitView {
         }
     }
 
-    fn handle_touches(&self, touches: &NSSet<UITouch>) {
+    fn handle_touches(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
         let window = self.window().unwrap();
         let mut touch_events = Vec::new();
         let os_supports_force = app_state::os_capabilities().force_touch;
+        // iOS 13.4+ UIEvent.buttonMask (bit 0 = Primary/Left, bit 1 = Secondary/Right).
+        let event_button_mask: u8 = event
+            .map(|ev| {
+                let raw: isize = unsafe { msg_send![ev, buttonMask] };
+                (raw as usize & 0b11) as u8
+            })
+            .unwrap_or(0);
         for touch in touches {
             let logical_location = touch.locationInView(None);
             let touch_type = touch.r#type();
+            let phase = touch.phase();
+            let phase = match phase {
+                UITouchPhase::Began => TouchPhase::Started,
+                UITouchPhase::Moved => TouchPhase::Moved,
+                // 2 is UITouchPhase::Stationary and is not expected here
+                UITouchPhase::Ended => TouchPhase::Ended,
+                UITouchPhase::Cancelled => TouchPhase::Cancelled,
+                _ => panic!("unexpected touch phase: {phase:?}"),
+            };
+
+            let physical_location = {
+                let scale_factor = self.contentScaleFactor();
+                PhysicalPosition::from_logical::<(f64, f64), f64>(
+                    (logical_location.x as _, logical_location.y as _),
+                    scale_factor as f64,
+                )
+            };
+
+            // rustudio: route iPadOS/iOS Bluetooth mouse & Magic Keyboard
+            // indirect pointer clicks (`UITouchTypeIndirectPointer` == 3) as
+            // genuine `CursorMoved` + `MouseInput` instead of fake finger
+            // touches so left/right click, context menus, and RMB camera orbit
+            // work natively.
+            if touch_type.0 == 3 {
+                touch_events.push(EventWrapper::StaticEvent(Event::WindowEvent {
+                    window_id: RootWindowId(window.id()),
+                    event: WindowEvent::CursorMoved {
+                        device_id: DEVICE_ID,
+                        position: physical_location,
+                    },
+                }));
+                let prev = self.ivars().mouse_buttons.get();
+                let next = match phase {
+                    TouchPhase::Started => {
+                        if event_button_mask != 0 {
+                            event_button_mask
+                        } else {
+                            // Trackpad tap-to-click can report buttonMask == 0 on Began.
+                            prev | 1
+                        }
+                    }
+                    TouchPhase::Moved => {
+                        if event_button_mask != 0 {
+                            event_button_mask
+                        } else {
+                            prev
+                        }
+                    }
+                    TouchPhase::Ended => event_button_mask,
+                    TouchPhase::Cancelled => 0,
+                };
+                self.ivars().mouse_buttons.set(next);
+                for (bit, button) in [(1u8, MouseButton::Left), (2u8, MouseButton::Right)] {
+                    let was = (prev & bit) != 0;
+                    let now = (next & bit) != 0;
+                    if was != now {
+                        touch_events.push(EventWrapper::StaticEvent(Event::WindowEvent {
+                            window_id: RootWindowId(window.id()),
+                            event: WindowEvent::MouseInput {
+                                device_id: DEVICE_ID,
+                                state: if now {
+                                    ElementState::Pressed
+                                } else {
+                                    ElementState::Released
+                                },
+                                button,
+                            },
+                        }));
+                    }
+                }
+                continue;
+            }
+
             let force = if os_supports_force {
                 let trait_collection = self.traitCollection();
                 let touch_capability = trait_collection.forceTouchCapability();
@@ -508,23 +591,6 @@ impl WinitView {
                 None
             };
             let touch_id = touch as *const UITouch as u64;
-            let phase = touch.phase();
-            let phase = match phase {
-                UITouchPhase::Began => TouchPhase::Started,
-                UITouchPhase::Moved => TouchPhase::Moved,
-                // 2 is UITouchPhase::Stationary and is not expected here
-                UITouchPhase::Ended => TouchPhase::Ended,
-                UITouchPhase::Cancelled => TouchPhase::Cancelled,
-                _ => panic!("unexpected touch phase: {phase:?}"),
-            };
-
-            let physical_location = {
-                let scale_factor = self.contentScaleFactor();
-                PhysicalPosition::from_logical::<(f64, f64), f64>(
-                    (logical_location.x as _, logical_location.y as _),
-                    scale_factor as f64,
-                )
-            };
             touch_events.push(EventWrapper::StaticEvent(Event::WindowEvent {
                 window_id: RootWindowId(window.id()),
                 event: WindowEvent::Touch(Touch {

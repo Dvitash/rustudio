@@ -5267,18 +5267,20 @@ fn finish_mobile_ime_and_clipboard(ctx: &egui::Context) {
         ))
     }) == Some(ctx.cumulative_frame_nr());
     crate::android_bridge::set_native_keyboard_accessory_hidden(custom_accessory);
+    let autocorrect = crate::android_bridge::is_autocorrect_enabled_for_frame(ctx);
+    crate::android_bridge::set_keyboard_autocorrect(autocorrect);
     #[cfg(target_os = "android")]
     crate::android_bridge::sync_android_keyboard(ctx);
-    #[cfg(target_os = "ios")]
-    crate::android_bridge::track_ios_ime_telemetry(ctx);
     #[cfg(any(target_os = "ios", target_os = "android"))]
-    lift_for_keyboard(ctx);
-    #[cfg(target_os = "android")]
-    // Android soft keyboard is owned exclusively by `RustudioActivity`'s
-    // `ImeBridgeView` via `sync_android_keyboard`. Clearing `o.ime` here
-    // prevents `egui-winit` from calling `winit`'s `set_ime_allowed` on
-    // `DecorView` (which uses `SHOW_IMPLICIT`/`HIDE_IMPLICIT_ONLY` with no
-    // debounce and dismisses the keyboard on 1-frame transitions).
+    let lift_delta = lift_for_keyboard(ctx);
+    #[cfg(target_os = "ios")]
+    crate::android_bridge::sync_ios_keyboard_and_selection(ctx, lift_delta);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    // Mobile soft keyboard is owned exclusively by `RustudioActivity`'s
+    // `ImeBridgeView` (Android) and `RustudioIosTextInputView` (iOS) via
+    // `sync_android_keyboard` / `sync_ios_keyboard_and_selection`. Clearing
+    // `o.ime` here prevents `egui-winit` from calling `winit`'s `set_ime_allowed`
+    // with zero debounce or `should_interrupt_composition` hide/show flickers.
     ctx.output_mut(|o| o.ime = None);
     #[cfg(any(target_os = "ios", target_os = "android"))]
     flush_mobile_clipboard_commands(ctx);
@@ -5451,7 +5453,7 @@ impl eframe::App for RustudioApp {
         #[cfg(target_os = "android")]
         drain_android_ime_events(raw);
         #[cfg(target_os = "ios")]
-        let ios_paste_hydrated = drain_ios_input_events(raw);
+        let ios_paste_hydrated = drain_ios_input_events(ctx, raw);
         #[cfg(target_os = "android")]
         let ios_paste_hydrated = false;
         // Mobile soft keyboards (iOS UIKit, some Android IMEs, mobile web) often
@@ -5589,7 +5591,9 @@ impl eframe::App for RustudioApp {
                     }
                 )
             });
-            raw.events.retain(|event| !matches!(event, egui::Event::PointerGone));
+            if !crate::virtual_mouse::is_physical_mouse_active() {
+                raw.events.retain(|event| !matches!(event, egui::Event::PointerGone));
+            }
             if let (Some(pos), false) = (cancelled_pos, has_primary_release) {
                 raw.events.push(egui::Event::PointerButton {
                     pos,
@@ -5602,7 +5606,8 @@ impl eframe::App for RustudioApp {
                 options.input_options.max_click_dist = options.input_options.max_click_dist.max(20.0);
                 options.input_options.max_click_duration = options.input_options.max_click_duration.max(1.2);
             });
-            ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 3600.0);
+            let tip_delay = if crate::virtual_mouse::is_physical_mouse_active() { 0.5 } else { 3600.0 };
+            ctx.all_styles_mut(|style| style.interaction.tooltip_delay = tip_delay);
             let viewport = self.ed.game.viewport_rect;
             let viewport_layer = self.ed.hud.viewport_layer;
             let ribbon = self.ed.hud.ribbon_rect;
@@ -8736,6 +8741,79 @@ fn ios_logical_char_to_egui_key(s: &str) -> Option<egui::Key> {
 /// Returns `Some(shift)` when a paste action was processed.
 #[cfg(any(target_os = "ios", test))]
 fn apply_ios_input_event(ev: &str, events: &mut Vec<egui::Event>) -> Option<bool> {
+    if ev == "PG" {
+        events.push(egui::Event::PointerGone);
+        return None;
+    }
+    if let Some(rest) = ev.strip_prefix("PM:") {
+        let mut parts = rest.splitn(2, ':');
+        let (Some(x), Some(y)) = (
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+        ) else {
+            return None;
+        };
+        if x.is_finite() && y.is_finite() {
+            events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
+        }
+        return None;
+    }
+    if let Some(rest) = ev.strip_prefix("PW:") {
+        let mut parts = rest.splitn(2, ':');
+        let (Some(dx), Some(dy)) = (
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+        ) else {
+            return None;
+        };
+        if dx.is_finite() && dy.is_finite() {
+            events.push(egui::Event::MouseWheel {
+                phase: egui::TouchPhase::Move,
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(dx, dy),
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        return None;
+    }
+    if let Some(rest) = ev.strip_prefix("MD:") {
+        let mut parts = rest.splitn(2, ':');
+        let (Some(dx), Some(dy)) = (
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+        ) else {
+            return None;
+        };
+        if dx.is_finite() && dy.is_finite() {
+            events.push(egui::Event::MouseMoved(egui::vec2(dx, dy)));
+        }
+        return None;
+    }
+    if let Some(rest) = ev.strip_prefix("MB:") {
+        let mut parts = rest.splitn(4, ':');
+        let btn = match parts.next() {
+            Some("1") => egui::PointerButton::Primary,
+            Some("2") => egui::PointerButton::Secondary,
+            Some("3") => egui::PointerButton::Middle,
+            _ => return None,
+        };
+        let pressed = parts.next() == Some("1");
+        let (Some(x), Some(y)) = (
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+        ) else {
+            return None;
+        };
+        if x.is_finite() && y.is_finite() {
+            events.push(egui::Event::PointerButton {
+                pos: egui::pos2(x, y),
+                button: btn,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        return None;
+    }
     if let Some(rest) = ev.strip_prefix("P:") {
         let mut parts = rest.splitn(2, ':');
         let shift = parts.next() == Some("1");
@@ -8824,21 +8902,127 @@ fn apply_ios_input_event(ev: &str, events: &mut Vec<egui::Event>) -> Option<bool
     None
 }
 
+#[cfg(any(target_os = "ios", test))]
+fn parse_ios_native_text_command(
+    ev: &str,
+) -> Option<egui::widgets::text_edit::RustudioNativeTextCommand> {
+    use egui::widgets::text_edit::RustudioNativeTextCommand;
+    if let Some(rest) = ev.strip_prefix("S:") {
+        let mut parts = rest.splitn(3, ':');
+        let widget_id_raw = parts.next()?.parse::<u64>().ok()?;
+        let start_char = parts.next()?.parse::<usize>().ok()?;
+        let end_char = parts.next()?.parse::<usize>().ok()?;
+        return Some(RustudioNativeTextCommand::SetSelection {
+            widget_id_raw,
+            start_char,
+            end_char,
+        });
+    }
+    if let Some(rest) = ev.strip_prefix("R:") {
+        let mut parts = rest.splitn(4, ':');
+        let widget_id_raw = parts.next()?.parse::<u64>().ok()?;
+        let start_char = parts.next()?.parse::<usize>().ok()?;
+        let end_char = parts.next()?.parse::<usize>().ok()?;
+        let text = parts.next()?.to_owned();
+        return Some(RustudioNativeTextCommand::ReplaceRange {
+            widget_id_raw,
+            start_char,
+            end_char,
+            text,
+        });
+    }
+    None
+}
+
+/// Partitions a chronological batch of iOS bridge events into events that can
+/// run in the current frame (`ready`) and any tail that must wait for the next
+/// frame (`deferred`) so `R:`/`S:` native text commands (which `TextEdit`
+/// applies before `raw.events`) never execute ahead of earlier text-mutating
+/// events from the same frame.
+#[cfg(any(target_os = "ios", test))]
+fn partition_ios_input_events(
+    events: impl IntoIterator<Item = String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut ready = Vec::new();
+    let mut deferred = Vec::new();
+    let mut saw_text_mutating_event = false;
+    let mut iter = events.into_iter();
+    while let Some(ev) = iter.next() {
+        let is_native_text_cmd = ev.starts_with("R:") || ev.starts_with("S:");
+        if is_native_text_cmd && saw_text_mutating_event {
+            deferred.push(ev);
+            deferred.extend(iter);
+            break;
+        }
+        if !is_native_text_cmd
+            && (ev.starts_with("T:")
+                || ev.starts_with("B:")
+                || ev.starts_with("K:")
+                || ev.starts_with("A:")
+                || ev.starts_with("P:"))
+        {
+            saw_text_mutating_event = true;
+        }
+        ready.push(ev);
+    }
+    (ready, deferred)
+}
+
 #[cfg(target_os = "ios")]
-fn drain_ios_input_events(raw: &mut egui::RawInput) -> bool {
+fn drain_ios_input_events(ctx: &egui::Context, raw: &mut egui::RawInput) -> bool {
+    use std::sync::Mutex;
+
     static LAST_MOD_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static DEFERRED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
     let mask = rustudio_core::ios_ffi::modifier_flags();
     let prev = LAST_MOD_MASK.swap(mask, std::sync::atomic::Ordering::Relaxed);
     if mask != prev {
         raw.events.push(egui::Event::ModifiersChanged(ios_mods_from_mask(mask)));
     }
 
+    let mut incoming = DEFERRED
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    incoming.extend(rustudio_core::ios_ffi::take_input_events());
+
+    let (ready, deferred) = partition_ios_input_events(incoming);
+    if !deferred.is_empty() {
+        if let Ok(mut q) = DEFERRED.lock() {
+            *q = deferred;
+        }
+        ctx.request_repaint();
+    }
+
     let mut paste_hydrated = false;
-    for ev in rustudio_core::ios_ffi::take_input_events() {
+    let mut saw_mouse = false;
+    let mut native_text_cmds = Vec::new();
+    for ev in ready {
+        if let Some(cmd) = parse_ios_native_text_command(&ev) {
+            native_text_cmds.push(cmd);
+            continue;
+        }
+        if ev.starts_with("PM:") || ev.starts_with("PW:") || ev.starts_with("MB:") || ev.starts_with("MD:") {
+            saw_mouse = true;
+        }
         if let Some(shift) = apply_ios_input_event(&ev, &mut raw.events) {
             crate::os_clipboard::note_paste_key(shift);
             paste_hydrated = true;
         }
+    }
+    if !native_text_cmds.is_empty() {
+        let key = egui::Id::new(egui::widgets::text_edit::RUSTUDIO_NATIVE_TEXT_CMDS_KEY);
+        ctx.data_mut(|d| {
+            let mut existing = d
+                .get_temp::<Vec<egui::widgets::text_edit::RustudioNativeTextCommand>>(key)
+                .unwrap_or_default();
+            existing.extend(native_text_cmds);
+            d.insert_temp(key, existing);
+        });
+    }
+    if saw_mouse && !crate::virtual_mouse::is_physical_mouse_active() {
+        crate::virtual_mouse::on_hardware_mouse_detected(true);
     }
     paste_hydrated
 }
@@ -8933,7 +9117,7 @@ fn dock_tab_bar_contains(dock: &egui_dock::DockState<Tab>, pos: egui::Pos2) -> b
 /// enough to uncover it — without pushing tall editors (like Script Editor) off
 /// the top of the screen.
 #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
-fn lift_for_keyboard(ctx: &egui::Context) {
+fn lift_for_keyboard(ctx: &egui::Context) -> f32 {
     let keyboard = crate::android_bridge::ime_height_for(ctx);
     let was_open_id = egui::Id::new("ios_keyboard_was_open");
     let was_open = ctx.data(|d| d.get_temp::<bool>(was_open_id)).unwrap_or(false);
@@ -8994,7 +9178,7 @@ fn lift_for_keyboard(ctx: &egui::Context) {
         ctx.request_repaint();
     }
     if next == 0.0 && current == 0.0 {
-        return;
+        return 0.0;
     }
     let transform = if next == 0.0 {
         egui::emath::TSTransform::IDENTITY
@@ -9005,6 +9189,7 @@ fn lift_for_keyboard(ctx: &egui::Context) {
     for layer in layers {
         ctx.set_transform_layer(layer, transform);
     }
+    next - current
 }
 
 /// The place's name during Play: the session document's title without its
@@ -9593,6 +9778,54 @@ mod mobile_max_texture_side_tests {
     }
 
     #[test]
+    fn ios_native_mouse_hover_wheel_button_and_delta_events() {
+        use super::apply_ios_input_event;
+        let mut events = Vec::new();
+
+        assert_eq!(apply_ios_input_event("PM:120.5:240.25", &mut events), None);
+        assert_eq!(apply_ios_input_event("PW:4.0:-36.0", &mut events), None);
+        assert_eq!(apply_ios_input_event("MD:12.5:-7.5", &mut events), None);
+        assert_eq!(apply_ios_input_event("MB:2:1:120.5:240.25", &mut events), None);
+        assert_eq!(apply_ios_input_event("MB:3:0:120.5:240.25", &mut events), None);
+        assert_eq!(apply_ios_input_event("PG", &mut events), None);
+        // Non-finite or malformed payloads are safely ignored.
+        assert_eq!(apply_ios_input_event("PM:NaN:10.0", &mut events), None);
+        assert_eq!(apply_ios_input_event("MB:9:1:0:0", &mut events), None);
+
+        assert_eq!(events.len(), 6);
+        assert!(matches!(events[0], egui::Event::PointerMoved(p) if p == egui::pos2(120.5, 240.25)));
+        assert!(matches!(
+            events[1],
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                phase: egui::TouchPhase::Move,
+                ..
+            } if delta == egui::vec2(4.0, -36.0)
+        ));
+        assert!(matches!(events[2], egui::Event::MouseMoved(d) if d == egui::vec2(12.5, -7.5)));
+        assert!(matches!(
+            events[3],
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                ..
+            } if pos == egui::pos2(120.5, 240.25)
+        ));
+        assert!(matches!(
+            events[4],
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                ..
+            } if pos == egui::pos2(120.5, 240.25)
+        ));
+        assert!(matches!(events[5], egui::Event::PointerGone));
+    }
+
+    #[test]
     fn fps_counter_reports_true_wall_fps_under_jitter_and_drops() {
         use super::{FpsCounter, Instant};
         use std::time::Duration;
@@ -10029,4 +10262,335 @@ fn clip_alt_g_resets_in_viewport_without_toggling_workspace_grid() {
     assert_eq!(reset.rot, xf.rot);
     frame(ed, true, false);
     assert_ne!(ed.show_grid, grid);
+}
+
+#[cfg(test)]
+mod mobile_text_selection_tests {
+    use super::parse_ios_native_text_command;
+    use crate::android_bridge::build_ios_text_selection_payload;
+    use egui::widgets::text_edit::{
+        RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY, RUSTUDIO_NATIVE_TEXT_CMDS_KEY,
+        RustudioFocusedTextSnapshot, RustudioNativeTextCommand,
+    };
+
+    #[test]
+    fn parses_ios_native_selection_and_replace_commands() {
+        match parse_ios_native_text_command("S:42:3:9") {
+            Some(RustudioNativeTextCommand::SetSelection {
+                widget_id_raw: 42,
+                start_char: 3,
+                end_char: 9,
+            }) => {}
+            other => panic!("unexpected SetSelection parse: {other:?}"),
+        }
+        match parse_ios_native_text_command("R:99:1:4:hello:world\nnext") {
+            Some(RustudioNativeTextCommand::ReplaceRange {
+                widget_id_raw: 99,
+                start_char: 1,
+                end_char: 4,
+                text,
+            }) => assert_eq!(text, "hello:world\nnext"),
+            other => panic!("unexpected ReplaceRange parse: {other:?}"),
+        }
+        assert!(parse_ios_native_text_command("X:1:2:3").is_none());
+    }
+
+    #[test]
+    fn native_text_snapshot_utf16_and_commands_roundtrip() {
+        let ctx = egui::Context::default();
+        let edit_id = egui::Id::new("ios_native_sel_test_edit");
+        let mut text = "hi 😀 world\nsecond line".to_owned();
+
+        let run_frame = |text: &mut String| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut cursor_out = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let te = egui::TextEdit::multiline(text).id(edit_id).show(ui);
+                    cursor_out = te.cursor_range;
+                });
+            });
+            out.textures_delta.clear();
+            (out, cursor_out)
+        };
+
+        // Frame 1: focus the TextEdit and select "😀 world" (chars 3..10).
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::SetSelection {
+                    widget_id_raw: edit_id.value(),
+                    start_char: 3,
+                    end_char: 10,
+                }],
+            );
+        });
+        let (_out1, cr1) = run_frame(&mut text);
+        let cr1 = cr1.expect("selection should be active").as_sorted_char_range();
+        assert_eq!(cr1.start.0..cr1.end.0, 3..10);
+
+        let snap = ctx
+            .data(|d| {
+                d.get_temp::<RustudioFocusedTextSnapshot>(egui::Id::new(
+                    RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY,
+                ))
+            })
+            .expect("focused TextEdit must publish snapshot");
+        assert_eq!(snap.widget_id, edit_id);
+        assert!(snap.editable && snap.multiline);
+        assert_eq!(snap.text, "hi 😀 world\nsecond line");
+        // "hi " = 3 UTF-16 units; "😀" = 2 UTF-16 units; " world" = 6 UTF-16 units -> end = 11.
+        assert_eq!(snap.sel_start_utf16, 3);
+        assert_eq!(snap.sel_end_utf16, 11);
+        assert_eq!(snap.rows.len(), 2);
+        assert_eq!(snap.rows[0].start_utf16, 0);
+        assert_eq!(snap.rows[0].end_utf16, 11);
+        assert_eq!(snap.rows[0].x_offsets.len(), 12);
+        assert!(snap.rows[0].ends_with_newline);
+        assert_eq!(snap.rows[1].start_utf16, 12);
+
+        let (fp_raw, json) = build_ios_text_selection_payload(
+            &snap,
+            true,
+            false,
+            -10.0,
+            1.25,
+            &[egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(50.0, 24.0))],
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed["widgetId"].as_u64(), Some(edit_id.value()));
+        assert_eq!(parsed["wantKeyboard"].as_bool(), Some(true));
+        assert_eq!(parsed["autocorrect"].as_bool(), Some(false));
+        assert_eq!(parsed["selStart"].as_u64(), Some(3));
+        assert_eq!(parsed["selEnd"].as_u64(), Some(11));
+        assert_eq!(parsed["overlays"].as_array().map(|a| a.len()), Some(1));
+
+        let (fp_ac, json_ac) = build_ios_text_selection_payload(
+            &snap,
+            true,
+            true,
+            -10.0,
+            1.25,
+            &[egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(50.0, 24.0))],
+        );
+        assert_ne!(fp_raw, fp_ac, "toggling autocorrect must change payload fingerprint");
+        let parsed_ac: serde_json::Value = serde_json::from_str(&json_ac).expect("valid JSON");
+        assert_eq!(parsed_ac["autocorrect"].as_bool(), Some(true));
+
+        // Frame 2: apply ReplaceRange ("😀 world" -> "rust").
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::ReplaceRange {
+                    widget_id_raw: edit_id.value(),
+                    start_char: 3,
+                    end_char: 10,
+                    text: "rust".to_owned(),
+                }],
+            );
+        });
+        let (_out2, cr2) = run_frame(&mut text);
+        assert_eq!(text, "hi rust\nsecond line");
+        let cr2 = cr2.expect("caret after replace").as_sorted_char_range();
+        assert_eq!(cr2.start.0..cr2.end.0, 7..7);
+    }
+
+    #[test]
+    fn touch_selection_handle_drag_preserves_ime_focus_and_supports_crossing() {
+        let ctx = egui::Context::default();
+        let edit_id = egui::Id::new("touch_handle_drag_test_edit");
+        let mut text = "alpha beta gamma delta".to_owned();
+
+        let touch_event = |phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+
+        let run_frame = |text: &mut String, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut cursor_out = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let te = egui::TextEdit::singleline(text)
+                        .id(edit_id)
+                        .desired_width(400.0)
+                        .show(ui);
+                    cursor_out = te.cursor_range;
+                });
+            });
+            out.textures_delta.clear();
+            (out, cursor_out)
+        };
+
+        // Prime touch screen detection + focus + select "beta" (6..10).
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::SetSelection {
+                    widget_id_raw: edit_id.value(),
+                    start_char: 6,
+                    end_char: 10,
+                }],
+            );
+        });
+        let (out0, cr0) = run_frame(
+            &mut text,
+            vec![
+                touch_event(egui::TouchPhase::Start, egui::pos2(450.0, 150.0)),
+                touch_event(egui::TouchPhase::End, egui::pos2(450.0, 150.0)),
+            ],
+        );
+        assert!(out0.platform_output.ime.is_some(), "focused TextEdit emits IME");
+        assert_eq!(cr0.unwrap().as_sorted_char_range().start.0..cr0.unwrap().as_sorted_char_range().end.0, 6..10);
+
+        // Let the newly created handle Areas finish their initial egui sizing pass
+        // (mirrors the automatic 1-frame repaint requested by `Area::begin`).
+        let (_out_settle, _) = run_frame(&mut text, vec![]);
+
+        let handles = ctx
+            .data(|d| d.get_temp::<Vec<egui::Rect>>(egui::Id::new("rustudio_touch_sel_handles")))
+            .expect("custom touch selection handles should be registered");
+        assert_eq!(handles.len(), 2);
+        let start_handle_center = handles[0].center();
+        let end_handle_center = handles[1].center();
+
+        // Press down on the start handle: must NOT drop IME or focus!
+        let (out1, _cr1) = run_frame(
+            &mut text,
+            vec![
+                touch_event(egui::TouchPhase::Start, start_handle_center),
+                egui::Event::PointerMoved(start_handle_center),
+                egui::Event::PointerButton {
+                    pos: start_handle_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(edit_id)),
+            "pressing touch selection handle must preserve TextEdit focus"
+        );
+        assert!(
+            out1.platform_output.ime.is_some(),
+            "pressing touch selection handle must NOT drop platform_output.ime (causes keyboard flicker)"
+        );
+
+        // Drag the start handle far to the right, crossing past the end handle (anchor stays at 10).
+        let crossed_pos = egui::pos2(end_handle_center.x + 80.0, start_handle_center.y);
+        let (out2, cr2) = run_frame(
+            &mut text,
+            vec![
+                touch_event(egui::TouchPhase::Move, crossed_pos),
+                egui::Event::PointerMoved(crossed_pos),
+            ],
+        );
+        assert!(
+            out2.platform_output.ime.is_some(),
+            "dragging touch selection handle must keep platform_output.ime alive"
+        );
+        let range2 = cr2.expect("selection active after crossing drag").as_sorted_char_range();
+        assert_eq!(
+            range2.start.0, 10,
+            "crossing start handle past end handle must keep the original end (10) as anchor, got {range2:?}"
+        );
+        assert!(
+            range2.end.0 > 10,
+            "crossing start handle past end handle must extend selection past 10, got {range2:?}"
+        );
+    }
+
+    #[test]
+    fn ios_autocorrect_replace_range_plus_same_frame_text_inserts_at_updated_caret() {
+        use egui::widgets::text_edit::{
+            RustudioNativeTextCommand, RUSTUDIO_NATIVE_TEXT_CMDS_KEY,
+        };
+
+        let ctx = egui::Context::default();
+        let edit_id = egui::Id::new("ios_autocorrect_replace_plus_space");
+        let mut text = "teh".to_owned();
+
+        let run_frame = |text: &mut String, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut cursor_out = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let te = egui::TextEdit::multiline(text).id(edit_id).show(ui);
+                    cursor_out = te.cursor_range;
+                });
+            });
+            out.textures_delta.clear();
+            cursor_out
+        };
+
+        // Prime focus with caret at end of "teh" (char 3).
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+        let _ = run_frame(&mut text, vec![]);
+
+        // Simulate iOS autocorrect on Space: ReplaceRange ("teh" -> "there", longer
+        // than the original 3 chars) AND same-frame Event::Text(" ").
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::ReplaceRange {
+                    widget_id_raw: edit_id.value(),
+                    start_char: 0,
+                    end_char: 3,
+                    text: "there".to_owned(),
+                }],
+            );
+        });
+        let cr = run_frame(&mut text, vec![egui::Event::Text(" ".to_owned())])
+            .expect("caret should remain active")
+            .as_sorted_char_range();
+        assert_eq!(text, "there ");
+        assert_eq!(cr.start.0..cr.end.0, 6..6);
+    }
+
+    #[test]
+    fn partition_ios_input_events_preserves_order_across_replace_range() {
+        // Normal autocorrect-on-Space (`R:` then `T: `) runs together in one frame.
+        let (ready, deferred) = super::partition_ios_input_events(vec![
+            "R:42:0:3:the".to_owned(),
+            "T: ".to_owned(),
+        ]);
+        assert_eq!(ready, vec!["R:42:0:3:the", "T: "]);
+        assert!(deferred.is_empty());
+
+        // Fast typing + autocorrect (`T:h`, then `R:`, then `T: `) defers `R:` and tail
+        // so `T:h` is applied to the document before `R:` replaces the completed word.
+        let (ready2, deferred2) = super::partition_ios_input_events(vec![
+            "T:h".to_owned(),
+            "R:42:0:3:the".to_owned(),
+            "T: ".to_owned(),
+        ]);
+        assert_eq!(ready2, vec!["T:h"]);
+        assert_eq!(deferred2, vec!["R:42:0:3:the", "T: "]);
+    }
 }

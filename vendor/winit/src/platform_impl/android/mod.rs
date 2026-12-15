@@ -37,9 +37,14 @@ pub(crate) use crate::icon::NoIcon as PlatformIcon;
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 static POINTER_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_MOTION_IS_MOUSE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_pointer_capture_active(active: bool) {
     POINTER_CAPTURE_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+pub(crate) fn last_motion_is_mouse() -> bool {
+    LAST_MOTION_IS_MOUSE.load(Ordering::Relaxed)
 }
 
 /// Returns the minimum `Option<Duration>`, taking into account that `None`
@@ -536,6 +541,7 @@ impl<T: 'static> EventLoop<T> {
                 let is_mouse_device = motion_event.source() == Source::Mouse
                     || (motion_event.pointer_count() > 0
                         && motion_event.pointer_at_index(0).tool_type() == ToolType::Mouse);
+                LAST_MOTION_IS_MOUSE.store(is_mouse_device, Ordering::Relaxed);
 
                 match action {
                     MotionAction::Scroll => {

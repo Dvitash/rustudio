@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn rustudio_ios_show_keyboard();
     fn rustudio_ios_hide_keyboard();
     fn rustudio_ios_set_keyboard_accessory_hidden(hidden: bool);
+    fn rustudio_ios_set_keyboard_autocorrect(enabled: bool);
     fn rustudio_ios_set_orientation(mode: u8);
     fn rustudio_ios_haptic(kind: u8);
 
@@ -53,6 +54,9 @@ unsafe extern "C" {
     fn rustudio_ios_has_hardware_keyboard() -> bool;
     fn rustudio_ios_modifier_flags() -> u32;
     fn rustudio_ios_pop_input_event() -> *mut c_char;
+    fn rustudio_ios_set_pointer_capture(capture: bool);
+    fn rustudio_ios_sync_text_selection(json_utf8: *const c_char);
+    fn rustudio_ios_clear_text_selection();
     fn rustudio_ios_set_input_wake_cb(cb: Option<extern "C" fn()>);
     fn rustudio_ios_set_objc_exception_cb(
         cb: Option<extern "C" fn(*const c_char, *const c_char, *const c_char)>,
@@ -97,6 +101,10 @@ pub fn hide_keyboard() {
 
 pub fn set_keyboard_accessory_hidden(hidden: bool) {
     unsafe { rustudio_ios_set_keyboard_accessory_hidden(hidden) };
+}
+
+pub fn set_keyboard_autocorrect(enabled: bool) {
+    unsafe { rustudio_ios_set_keyboard_autocorrect(enabled) };
 }
 
 pub fn set_orientation(mode: u8) {
@@ -202,6 +210,26 @@ pub fn has_hardware_keyboard() -> bool {
 /// bit 0 = Shift, bit 1 = Control, bit 2 = Alt/Option, bit 3 = Command.
 pub fn modifier_flags() -> u32 {
     unsafe { rustudio_ios_modifier_flags() }
+}
+
+/// Requests or releases iOS 14+ hardware pointer lock (`prefersPointerLocked`
+/// + `GCMouse` relative motion deltas) for RMB camera orbit, First Person, and
+/// Shift Lock.
+pub fn set_pointer_capture(capture: bool) {
+    unsafe { rustudio_ios_set_pointer_capture(capture) };
+}
+
+/// Syncs the focused `TextEdit`'s visible text window, selection range, and per-row
+/// screen geometry (JSON UTF-8) to `IosBridge.swift` for native UIKit `UITextInput`
+/// + `UITextInteraction` grabber handles, magnifying loupe, and edit callout menu.
+pub fn sync_text_selection(json_utf8: &str) {
+    let c = to_cstring(json_utf8);
+    unsafe { rustudio_ios_sync_text_selection(c.as_ptr()) };
+}
+
+/// Clears the active native UIKit text-selection snapshot when no `TextEdit` is focused.
+pub fn clear_text_selection() {
+    unsafe { rustudio_ios_clear_text_selection() };
 }
 
 /// Drains queued hardware keyboard, `UITextInput` (text/backspace/floating cursor),

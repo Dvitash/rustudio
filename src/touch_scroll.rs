@@ -143,9 +143,10 @@ impl TouchScroll {
                             }
                         }
                         TouchPhase::Cancel if self.id == Some(*id) => {
-                            if self.mode == Mode::Pending {
-                                out.append(&mut self.held);
-                            }
+                            // Never flush buffered `PointerButton { pressed: true }` when the OS
+                            // or a native UIKit gesture (e.g. `UITextInteraction` long-press/loupe)
+                            // cancels the touch — otherwise cancelling turns into a synthetic click
+                            // that clears text selections.
                             self.finish(false);
                         }
                         _ => {}
@@ -523,5 +524,35 @@ mod tests {
         };
         ts_diag.process_with_dt(&mut raw, 0.016, |_| true);
         assert!(ts_diag.pending_hold(), "diagonal 7.5 dp drag must wait for 10.0 dp threshold");
+    }
+
+    #[test]
+    fn cancelled_pending_touch_discards_buffered_press() {
+        let mut ts = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            events: vec![
+                touch(1, TouchPhase::Start, 100.0, 200.0),
+                ptr_btn(true, 100.0, 200.0),
+            ],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(ts.pending_hold());
+
+        // OS / UIKit gesture recognizer claims and cancels the touch.
+        let mut raw = egui::RawInput {
+            events: vec![
+                touch(1, TouchPhase::Cancel, 100.0, 200.0),
+                ptr_btn(false, 100.0, 200.0),
+            ],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(
+            !raw.events
+                .iter()
+                .any(|e| matches!(e, Event::PointerButton { pressed: true, .. })),
+            "cancelled touch must not flush buffered PointerButton press as a synthetic click"
+        );
     }
 }
