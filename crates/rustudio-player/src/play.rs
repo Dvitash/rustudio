@@ -432,6 +432,11 @@ impl PlayKeyboard {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn focused() -> Self {
+        Self { focused: true, ..Self::unfocused() }
+    }
+
     /// This frame's one-shot taps: shift-lock, then the stats toggle.
     pub(crate) fn taps(&self) -> (bool, bool) {
         (self.shift_tapped, self.perf_stats_toggle)
@@ -978,6 +983,16 @@ impl ClientWindowState {
     }
 }
 
+/// Default placement hint for newly created `Tab::PlayClient(cid)` tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayClientDefaultPlacement {
+    /// Play Solo (F5): dock beside `Tab::Viewport` in the main viewport tab
+    /// strip and focus it immediately.
+    DockedBesideViewport,
+    /// Server & Clients: follow the user's `PlayClientOpenMode` preference.
+    UserPreference,
+}
+
 /// The Enum.CloseReason a Studio Stop gives BindToClose callbacks.
 const CLOSE_REASON: &str = "DeveloperShutdown";
 
@@ -1034,6 +1049,8 @@ pub struct PlaySession {
     /// True while the currently displayed Play mirror uses identical refs to `saved_doc`.
     pub(crate) current_is_edit_identity: bool,
     saved_cam: Camera,
+    /// Preserved Server viewport camera across single-window Server ↔ Client switches.
+    pub(crate) server_cam: Camera,
     saved_sel: Vec<Ref>,
     server: Option<SideState>,
     pub(crate) client: Option<SideState>,
@@ -1274,6 +1291,7 @@ impl PlaySession {
             server_is_edit_identity: false,
             current_to_edit: None,
             current_is_edit_identity: false,
+            server_cam: saved_cam.clone(),
             saved_cam,
             saved_sel,
             server: None,
@@ -2214,6 +2232,11 @@ impl Game {
         if old_showing == side && (side == Side::Server || old_client == target_client) {
             return;
         }
+        if old_showing == Side::Server && side == Side::Client {
+            if let Some(s) = self.play.as_mut() {
+                s.server_cam = self.cam.clone();
+            }
+        }
         self.server_front();
         // Release any keys held on the previously focused client so switching to
         // Server view (or another client) never leaves that character walking.
@@ -2228,6 +2251,11 @@ impl Game {
         }
         self.sync_audio_mutes();
         self.shown_front();
+        if old_showing == Side::Client && side == Side::Server {
+            if let Some(cam) = self.play.as_ref().map(|s| s.server_cam.clone()) {
+                self.cam = cam;
+            }
+        }
         self.doc.selection.clear();
         let _ = self.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
         self.scene = rustudio_render::scene::Scene::default();
@@ -5228,6 +5256,17 @@ impl Game {
             }
             rt.dispatch();
         });
+    }
+
+    /// Default placement hint for newly opened `Tab::PlayClient(cid)` tabs:
+    /// Play Solo docks its Client tab beside `Tab::Viewport`, while Server &
+    /// Clients follows the user's `PlayClientOpenMode` preference.
+    pub fn play_client_default_placement(&self) -> PlayClientDefaultPlacement {
+        if self.play.as_ref().is_some_and(|s| !s.multi_client) {
+            PlayClientDefaultPlacement::DockedBesideViewport
+        } else {
+            PlayClientDefaultPlacement::UserPreference
+        }
     }
 
     /// Returns the `PlayView` of the currently focused Client (from

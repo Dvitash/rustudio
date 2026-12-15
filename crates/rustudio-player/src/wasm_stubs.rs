@@ -602,6 +602,9 @@ pub mod play_worker {
         pub fn has_play_worker(&self) -> bool {
             false
         }
+        pub fn is_parallel_play(&self) -> bool {
+            false
+        }
         pub fn is_play_starting(&self) -> bool {
             false
         }

@@ -2247,3 +2247,552 @@ mod animation_tests {
         assert!(!valid_tracks(&[ClientTrackSnap { time: f64::INFINITY, ..track }]));
     }
 }
+
+#[cfg(test)]
+mod parallel_solo_parity_tests {
+    use super::*;
+    use rbx_dom_weak::types::{CFrame, Vector3};
+
+    struct LocalSoloPair {
+        host: Game,
+        peers: Vec<Peer>,
+        guest_game: Game,
+        guest: Guest,
+    }
+
+    impl LocalSoloPair {
+        fn new(setup_place: impl FnOnce(&mut Document)) -> Self {
+            let mut host = Game::new(None);
+            host.fixed_dt = Some(1.0 / 60.0);
+            host.keep_game_settings = false;
+            host.doc.ensure_services();
+            let ws = host.doc.workspace().unwrap();
+            host.doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("Baseplate")
+                    .with_property("Anchored", true)
+                    .with_property("Size", Vector3::new(256.0, 2.0, 256.0))
+                    .with_property(
+                        "CFrame",
+                        CFrame::new(Vector3::new(0.0, -1.0, 0.0), CFrame::identity().orientation),
+                    ),
+            );
+            setup_place(&mut host.doc);
+            host.start_play_solo_hosted(RunMode::Play, &mut (), false, None);
+            let (peer_link, guest_link) = local_pair();
+            let slot = host.add_play_slot(&mut (), true).expect("solo hosted slot");
+            // As `spawn_play_worker_common` does: the server worker shows the Server.
+            host.server_front();
+            if let Some(s) = host.play.as_mut() {
+                s.showing = Side::Server;
+            }
+            host.sync_audio_mutes();
+            host.shown_front();
+            let id = host.play.as_ref().unwrap().client_ids[slot];
+            let peers = vec![Peer::new_local(id, peer_link)];
+            let mut guest_game = Game::new(None);
+            guest_game.fixed_dt = Some(1.0 / 60.0);
+            guest_game.keep_game_settings = false;
+            let guest = Guest::new_local(guest_link, "Client".to_string(), None);
+            Self { host, peers, guest_game, guest }
+        }
+
+        fn step(&mut self, kb: &PlayKeyboard) {
+            let dt = 1.0 / 60.0;
+            receive_local_peers(&mut self.host, &mut self.peers, &mut ());
+            self.host.step_play(dt, &mut (), &PlayKeyboard::unfocused(), false);
+            publish_local_peers(&mut self.host, &mut self.peers, &mut ());
+            let _ = self
+                .guest
+                .tick_with_keyboard(&mut self.guest_game, &mut (), kb, dt, true)
+                .expect("guest tick");
+        }
+
+        fn wait_character(&mut self) {
+            let kb = PlayKeyboard::unfocused();
+            for _ in 0..120 {
+                self.step(&kb);
+                let host_ready = self.host.play_has_character();
+                let guest_ready = self.guest_game.play.as_ref().is_some_and(|s| {
+                    let cd = &self.guest_game.doc;
+                    let Some(&lp) = s.map.s2c.get(&s.player) else { return false };
+                    let Some(Variant::Ref(m)) = cd.prop(lp, "Character") else { return false };
+                    m.is_some() && cd.find_named(m, "HumanoidRootPart").is_some()
+                });
+                if host_ready && guest_ready {
+                    // Let character settle on the floor.
+                    for _ in 0..20 {
+                        self.step(&kb);
+                    }
+                    return;
+                }
+            }
+            panic!("character never spawned on both host and guest");
+        }
+
+        fn eval(game: &mut Game, side: Side, expr: &str) -> String {
+            let code = format!("error('RES[' .. tostring({expr}) .. ']', 0)");
+            let err = game.run_luau(side, &code).unwrap_or_default();
+            err.split("RES[")
+                .nth(1)
+                .and_then(|s| s.rsplit_once(']').map(|(inner, _)| inner.to_string()))
+                .unwrap_or(err)
+        }
+
+        fn host_vec(&mut self, expr: &str) -> Vec3 {
+            let code = format!(
+                "(function() local v = {expr}; return string.format('%f,%f,%f', v.X, v.Y, v.Z) end)()"
+            );
+            let out = Self::eval(&mut self.host, Side::Server, &code);
+            let v: Vec<f32> = out.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            assert_eq!(v.len(), 3, "server vector {expr}: {out}");
+            Vec3::new(v[0], v[1], v[2])
+        }
+
+        fn host_root_pos(&mut self) -> Vec3 {
+            self.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position")
+        }
+
+        fn host_root_look(&mut self) -> Vec3 {
+            self.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.CFrame.LookVector")
+        }
+    }
+
+    #[test]
+    fn parallel_solo_workspace_gravity_and_vector_force_mover() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // 1. Client lowers Workspace.Gravity and triggers Humanoid.Jump:
+        //    character jumps much higher than under server's 196.2 gravity.
+        let y0 = pair.host_root_pos().y;
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                workspace.Gravity = 12
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                hum.UseJumpPower = true
+                hum.JumpPower = 50
+                hum.Jump = true
+                "#,
+            ),
+            None
+        );
+        let mut max_y = y0;
+        for _ in 0..75 {
+            pair.step(&kb);
+            max_y = max_y.max(pair.host_root_pos().y);
+        }
+        // Under 196.2 gravity, JumpPower 50 peaks at ~6.4 studs; under gravity 12 it climbs >25 studs!
+        assert!(
+            max_y - y0 > 18.0,
+            "client Workspace.Gravity override should increase jump apex (y0={y0:.2}, max_y={max_y:.2})"
+        );
+
+        // 2. Client restores normal gravity and adds an upward VectorForce mover on HumanoidRootPart:
+        //    the character lifts upward against gravity.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                workspace.Gravity = 196.2
+                local root = game.Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                local att = Instance.new("Attachment")
+                att.Parent = root
+                local vf = Instance.new("VectorForce")
+                vf.Attachment0 = att
+                vf.RelativeTo = Enum.ActuatorRelativeTo.World
+                vf.ApplyAtCenterOfMass = true
+                vf.Force = Vector3.new(0, root.AssemblyMass * 450, 0)
+                vf.Parent = root
+                "#,
+            ),
+            None
+        );
+        for _ in 0..10 {
+            pair.step(&kb);
+        }
+        let y_before = pair.host_root_pos().y;
+        for _ in 0..45 {
+            pair.step(&kb);
+        }
+        let y_after = pair.host_root_pos().y;
+        assert!(
+            y_after > y_before + 5.0,
+            "client-created VectorForce should lift character (before={y_before:.2}, after={y_after:.2})"
+        );
+    }
+
+    #[test]
+    fn parallel_solo_walkspeed_jumpheight_and_shift_lock_yaw() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // 1. Client sets WalkSpeed=48 and walks +X with Humanoid:MoveTo.
+        let x0 = pair.host_root_pos().x;
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                hum.WalkSpeed = 48
+                hum:MoveTo(hum.RootPart.Position + Vector3.new(60, 0, 0))
+                "#,
+            ),
+            None
+        );
+        for _ in 0..35 {
+            pair.step(&kb);
+        }
+        let dx = pair.host_root_pos().x - x0;
+        // At default WalkSpeed=16, 35 ticks (~0.58s) covers < 9.5 studs; at WalkSpeed=48 it covers > 16 studs.
+        assert!(dx > 16.0, "client WalkSpeed=48 should travel >16 studs in 0.58s, got {dx:.2}");
+
+        // 2. Client sets JumpHeight=20 (UseJumpPower=false) and jumps.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                hum:MoveTo(hum.RootPart.Position)
+                hum.UseJumpPower = false
+                hum.JumpHeight = 20
+                hum.Jump = true
+                "#,
+            ),
+            None
+        );
+        let y0 = pair.host_root_pos().y;
+        let mut max_y = y0;
+        for _ in 0..60 {
+            pair.step(&kb);
+            max_y = max_y.max(pair.host_root_pos().y);
+        }
+        assert!(
+            max_y - y0 > 13.0,
+            "client JumpHeight=20 should reach >13 studs (got {:.2})",
+            max_y - y0
+        );
+
+        // 3. Shift-lock / CameraRelative turns the character's root yaw toward the client camera look (+X).
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local ugs = UserSettings():GetService("UserGameSettings")
+                ugs.RotationType = Enum.RotationType.CameraRelative
+                local cam = workspace.CurrentCamera
+                cam.CameraType = Enum.CameraType.Scriptable
+                cam.CFrame = CFrame.lookAt(Vector3.new(0, 10, 0), Vector3.new(20, 10, 0))
+                cam.Focus = CFrame.new(20, 10, 0)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..10 {
+            pair.step(&kb);
+        }
+        let facing = pair.host_root_look();
+        assert!(
+            facing.x > 0.85,
+            "shift-lock CameraRelative should turn root to face +X, got facing={facing:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_solo_client_link_local_floor_supports_character() {
+        if !studio_path() || rustudio_physics::physics::client_link::off() {
+            return;
+        }
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // Teleport the character high up over open air (x=500, beyond Baseplate),
+        // and create a client-ONLY anchored floor at (500, 40, 0).
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local floor = Instance.new("Part")
+                floor.Name = "ClientOnlyFloor"
+                floor.Anchored = true
+                floor.CanCollide = true
+                floor.Size = Vector3.new(32, 2, 32)
+                floor.CFrame = CFrame.new(500, 40, 0)
+                floor.Parent = workspace
+                local root = game.Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                root.CFrame = CFrame.new(500, 46, 0)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..90 {
+            pair.step(&kb);
+        }
+        let pos = pair.host_root_pos();
+        assert!(
+            (pos.x - 500.0).abs() < 4.0 && pos.y >= 41.0 && pos.y <= 48.0,
+            "character should stand on client-local floor via ClientLinkSync, got pos={pos:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_solo_click_detector_and_tool_equip_activate() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            let btn = doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("ClickPart")
+                    .with_property("Anchored", true)
+                    .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                    .with_property(
+                        "CFrame",
+                        CFrame::new(Vector3::new(0.0, 3.0, -8.0), CFrame::identity().orientation),
+                    ),
+            );
+            doc.dom.insert(
+                btn,
+                InstanceBuilder::new("ClickDetector")
+                    .with_name("ClickDetector")
+                    .with_property("MaxActivationDistance", 100.0f32),
+            );
+            let sp = doc.find_child(doc.dom.root_ref(), "StarterPack").unwrap();
+            doc.dom.insert(
+                sp,
+                InstanceBuilder::new("Tool")
+                    .with_name("TestSword")
+                    .with_property("RequiresHandle", false),
+            );
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // Hook ClickDetector.MouseClick and Tool.Equipped / Activated on Server.
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                _G.clicked = 0
+                _G.equipped = 0
+                _G.activated = 0
+                workspace.ClickPart.ClickDetector.MouseClick:Connect(function() _G.clicked += 1 end)
+                local p = game.Players:GetPlayers()[1]
+                local tool = p.Backpack:FindFirstChild("TestSword")
+                tool.Equipped:Connect(function() _G.equipped += 1 end)
+                tool.Activated:Connect(function() _G.activated += 1 end)
+                "#,
+            ),
+            None
+        );
+
+        // 1. Guest clicks ClickPart.
+        let cpart = {
+            let cd = &pair.guest_game.doc;
+            let ws = cd.workspace().unwrap();
+            cd.find_named(ws, "ClickPart").expect("ClickPart on guest")
+        };
+        {
+            let s = pair.guest_game.play.as_mut().unwrap();
+            s.game.input.pointer = Some(crate::play::game::Pointer {
+                side: Side::Client,
+                origin: Vec3::new(0.0, 3.0, 0.0),
+                dir: Vec3::new(0.0, 0.0, -1.0),
+                xy: [100.0, 100.0],
+                view: [1280.0, 720.0],
+                hit: Some((cpart, Vec3::new(0.0, 3.0, -6.0))),
+                click: Some((cpart, Vec3::new(0.0, 3.0, -6.0))),
+            });
+            s.game.input.clicks.push((cpart, Vec3::new(0.0, 3.0, -6.0), 1));
+        }
+        for _ in 0..4 {
+            pair.step(&kb);
+        }
+
+        // 2. Guest hotbar shows TestSword, equips slot 0, then activates with LMB.
+        let bar = pair.guest_game.play_hotbar();
+        assert!(
+            bar.iter().any(|(name, _, _)| name == "TestSword"),
+            "guest play_hotbar should list TestSword, got {bar:?}"
+        );
+        pair.guest_game.play.as_mut().unwrap().game.input.slots.push(0);
+        for _ in 0..6 {
+            pair.step(&kb);
+        }
+        pair.guest_game.play.as_mut().unwrap().game.input.buttons.push((1, true));
+        for _ in 0..4 {
+            pair.step(&kb);
+        }
+        let err = pair
+            .host
+            .run_luau(
+                Side::Server,
+                "error(string.format('R[%d,%d,%d]', _G.clicked, _G.equipped, _G.activated), 0)",
+            )
+            .unwrap_or_default();
+        assert!(
+            err.contains("R[1,1,1]"),
+            "expected ClickDetector=1, Tool.Equipped=1, Tool.Activated=1 on host, got {err}"
+        );
+    }
+
+    #[test]
+    fn parallel_solo_vehicle_seat_driving() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("VehicleSeat")
+                    .with_name("DriveSeat")
+                    .with_property("Anchored", true)
+                    .with_property("Size", Vector3::new(2.0, 1.0, 2.0))
+                    .with_property(
+                        "CFrame",
+                        CFrame::new(Vector3::new(10.0, 2.0, 0.0), CFrame::identity().orientation),
+                    ),
+            );
+        });
+        pair.wait_character();
+        let kb_idle = PlayKeyboard::unfocused();
+
+        // Seat the player in DriveSeat on server.
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local p = game.Players:GetPlayers()[1]
+                local hum = p.Character:FindFirstChildOfClass("Humanoid")
+                workspace.DriveSeat:Sit(hum)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..10 {
+            pair.step(&kb_idle);
+        }
+
+        // Guest holds W + D while seated.
+        pair.guest_game.phys.ingest_events(&[
+            egui::Event::Key {
+                key: egui::Key::W,
+                physical_key: Some(egui::Key::W),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key: egui::Key::D,
+                physical_key: Some(egui::Key::D),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let kb_drive = PlayKeyboard::focused();
+        for _ in 0..10 {
+            pair.step(&kb_drive);
+        }
+        let err = pair
+            .host
+            .run_luau(
+                Side::Server,
+                "error(string.format('V[%.2f,%.2f]', workspace.DriveSeat.ThrottleFloat, workspace.DriveSeat.SteerFloat), 0)",
+            )
+            .unwrap_or_default();
+        let guest_seat = LocalSoloPair::eval(
+            &mut pair.guest_game,
+            Side::Client,
+            "(function() local h = game.Players.LocalPlayer.Character:FindFirstChildOfClass('Humanoid'); \
+             return tostring(h.SeatPart) .. ' ' .. tostring(workspace.DriveSeat.ThrottleFloat) end)()",
+        );
+        let host_seat = LocalSoloPair::eval(
+            &mut pair.host,
+            Side::Server,
+            "tostring(game.Players:GetPlayers()[1].Character:FindFirstChildOfClass('Humanoid').SeatPart)",
+        );
+        assert!(
+            err.contains("V[1.00,1.00]"),
+            "VehicleSeat ThrottleFloat/SteerFloat should reach host, got {err} (guest: {guest_seat}, host seat: {host_seat})"
+        );
+    }
+
+    #[test]
+    fn parallel_solo_escape_menu_reset_leave_placement_and_server_cam() {
+        // 1. ResetCharacter via Guest -> Host sets Humanoid.Health = 0.
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        pair.guest_game.play.as_mut().unwrap().game.reset_request = true;
+        for _ in 0..6 {
+            pair.step(&kb);
+        }
+        let dead = pair
+            .host
+            .play
+            .as_ref()
+            .and_then(|s| s.character.as_ref())
+            .is_some_and(|c| c.dead);
+        assert!(dead, "Escape menu ResetCharacter on Guest must kill character on Host");
+
+        // 2. Live parallel Play Solo (fixed_dt = None) enables parallel_clients,
+        //    reports DockedBesideViewport, preserves server_cam across Server<->Client
+        //    switches, and honors Escape menu Leave.
+        let mut game = Game::new(None);
+        game.keep_game_settings = false;
+        game.fixed_dt = None;
+        game.play_shows_client = false;
+        let saved_server_pos = Vec3::new(12.0, 34.0, 56.0);
+        game.cam.pos = saved_server_pos;
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        assert!(game.is_parallel_play(), "Play Solo with fixed_dt=None must run in parallel mode");
+        assert_eq!(
+            game.play_client_default_placement(),
+            PlayClientDefaultPlacement::DockedBesideViewport
+        );
+        // Wait for the LocalClientWorker to join.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            game.threaded_step(PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
+            if game.parallel_client_joined() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "parallel Play Solo client never joined");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Switch Server -> Client -> Server and verify server_cam is preserved.
+        game.cam.pos = saved_server_pos;
+        game.show_play_target(Side::Client, 0, &mut ());
+        game.cam.pos = Vec3::new(-99.0, -88.0, -77.0);
+        game.show_play_target(Side::Server, 0, &mut ());
+        assert!(
+            (game.cam.pos - saved_server_pos).length() < 1e-3,
+            "server_cam must be preserved across single-window Server <-> Client switches (got {:?})",
+            game.cam.pos
+        );
+        // Escape menu Leave stops parallel Play cleanly.
+        game.show_play_target(Side::Client, 0, &mut ());
+        game.play.as_mut().unwrap().game.leave_request = true;
+        let leave_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while game.play.is_some() {
+            game.threaded_step(PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
+            assert!(std::time::Instant::now() < leave_deadline, "Escape menu Leave did not stop parallel Play");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // 3. Server & Clients reports UserPreference placement.
+        let mut multi = Game::new(None);
+        multi.fixed_dt = Some(1.0 / 60.0);
+        multi.keep_game_settings = false;
+        multi.start_play_multi(2, &mut (), false, None);
+        assert_eq!(
+            multi.play_client_default_placement(),
+            PlayClientDefaultPlacement::UserPreference
+        );
+        multi.stop_play(&mut ());
+    }
+}

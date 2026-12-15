@@ -2214,8 +2214,12 @@ impl Game {
             self.play_origin = live_ids;
         }
 
-        let multi_window = multi_clients.is_some() && self.render_state.is_some() && self.allow_multi_window;
-        let parallel_clients = multi_clients.is_some_and(|n| n >= 2) && fixed_dt.is_none();
+        let multi_window = mode == RunMode::Play && self.render_state.is_some() && self.allow_multi_window;
+        let parallel_clients = mode == RunMode::Play
+            && multi_clients != Some(0)
+            && fixed_dt.is_none()
+            && !cfg!(target_os = "ios")
+            && std::env::var_os("RUSTUDIO_PARALLEL_PLAY").as_deref() != Some(std::ffi::OsStr::new("0"));
         let local_showing = if multi_window {
             Side::Server
         } else if show_client {
@@ -2322,6 +2326,17 @@ impl Game {
                 }
             } else {
                 game.start_play(mode, worker_host, false, live_ids);
+                if multi_window {
+                    game.server_front();
+                    if let Some(s) = game.play.as_mut() {
+                        s.multi_window = true;
+                        s.showing = Side::Server;
+                        s.focused_client = show_client.then_some(0);
+                        s.inspected_client = show_client.then_some(0);
+                    }
+                    game.sync_audio_mutes();
+                    game.shown_front();
+                }
             }
             // Free the worker's throwaway copy of the edit DOM immediately;
             // the main thread holds the real `saved_doc` restored on Stop.
@@ -2455,6 +2470,7 @@ impl Game {
             }
         }
         if parallel_clients {
+            let show_client = self.play_shows_client;
             if let Some(s) = self.play.as_mut() {
                 s.showing = local_showing;
                 s.viewed_client = 0;
@@ -2464,7 +2480,23 @@ impl Game {
                         w.full_quality = s.default_full_quality;
                         s.client_windows.push(w);
                     }
-                    s.focused_client = (!s.client_windows.is_empty()).then_some(0);
+                    let focus_client = !s.client_windows.is_empty() && (s.multi_client || show_client);
+                    s.focused_client = focus_client.then_some(0);
+                    if !s.multi_client && focus_client {
+                        s.inspected_client = Some(0);
+                        if let Some(w) = s.client_windows.first_mut() {
+                            w.focus_requested = true;
+                        }
+                    }
+                }
+            }
+        } else if self.is_multi_window() {
+            let show_client = self.play_shows_client;
+            if let Some(s) = self.play.as_mut() {
+                if !s.multi_client && show_client && !s.client_windows.is_empty() {
+                    s.focused_client = Some(0);
+                    s.inspected_client = Some(0);
+                    s.client_windows[0].focus_requested = true;
                 }
             }
         }
@@ -3151,6 +3183,12 @@ impl Game {
                 self.play_thread = Some(threaded);
                 return;
             }
+            let old_showing = threaded.local_showing;
+            if old_showing == Side::Server && side == Side::Client {
+                if let Some(s) = self.play.as_mut() {
+                    s.server_cam = self.cam.clone();
+                }
+            }
             threaded.local_showing = side;
             let idx = client_idx.min(threaded.local_clients.len().saturating_sub(1));
             threaded.local_viewed = idx;
@@ -3175,6 +3213,9 @@ impl Game {
             // Switching back to Server: drain any in-flight server publication
             // FIRST (with `main_showing_local_client` still active so stale
             // deltas are discarded), then reset server snapshot receiver/source.
+            let saved_server_cam = (old_showing == Side::Client)
+                .then(|| self.play.as_ref().map(|s| s.server_cam.clone()))
+                .flatten();
             if !matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
                 return;
             }
@@ -3182,7 +3223,11 @@ impl Game {
             threaded.receiver = SnapshotReceiver::default();
             let mut source = threaded.source.take().expect("last snapshot was applied");
             source.main = SnapshotSource::default();
+            let worker_cam = saved_server_cam.clone();
             let Ok(reply) = threaded.worker.submit(move |game, worker_host| {
+                if let Some(cam) = worker_cam {
+                    game.cam = cam;
+                }
                 let ui = worker_host.hooks.capture_play_ui(game);
                 (
                     Publication::capture_opts(game, &mut source, None, true, ui, false, true),
@@ -3195,6 +3240,9 @@ impl Game {
             };
             threaded.pending = Some(reply);
             if matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
+                if let Some(cam) = saved_server_cam {
+                    self.cam = cam;
+                }
                 self.play_thread = Some(threaded);
             }
             return;
@@ -3388,6 +3436,21 @@ impl Game {
 
     pub fn has_play_worker(&self) -> bool {
         self.play_thread.is_some()
+    }
+
+    /// True when Play is running with parallel `LocalClientWorker` thread(s).
+    pub fn is_parallel_play(&self) -> bool {
+        self.play_thread
+            .as_ref()
+            .is_some_and(|t| t.parallel_clients)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parallel_client_joined(&self) -> bool {
+        self.play_thread
+            .as_ref()
+            .and_then(|t| t.local_clients.first())
+            .is_some_and(|lc| lc.mailbox.lock().is_ok_and(|mb| mb.joined))
     }
 
     pub fn queue_play_side(
