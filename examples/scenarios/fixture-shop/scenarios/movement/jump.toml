@@ -1,0 +1,60 @@
+extends = ["base/one-player"]
+description = "Space makes the character jump at least 2 studs and land again"
+tags = ["movement", "smoke"]
+
+[args]
+tutorialDone = true
+
+[[camera]]
+at = 1
+position = [0, 10, -20]
+look_at = [0, 3, 0]
+fov = 60
+
+[[input]]
+name = "jump"
+at = 2
+key = "Space"
+hold = 0.2
+
+[[probe]]
+name = "body"
+kind = "physics"
+targets = ["@character"]
+every = 0.1
+from = 1.5
+
+[[probe]]
+name = "anim"
+kind = "animation"
+targets = ["@character"]
+at = [1.5, 2.3]
+
+[[capture]]
+name = "apex"
+at = 2.4
+
+[[expect]]
+input = "jump"
+outcome = "game"
+state = "Jumping"
+
+[[expect]]
+name = "rest height before the jump"
+value = "body"
+field = "@character.pos.y"
+over = "first"
+at_most = 5
+
+[[expect]]
+name = "jump apex"
+value = "body"
+field = "@character.pos.y"
+over = "max"
+at_least = 6
+
+[[expect]]
+name = "landed"
+value = "body"
+field = "@character.pos.y"
+at_most = 5
