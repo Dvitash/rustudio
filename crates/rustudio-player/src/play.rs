@@ -1037,6 +1037,10 @@ pub struct PlaySession {
     /// Which DataModel the editor shows (Explorer, Properties, viewport).
     pub showing: Side,
     pub map: RepMap,
+    /// Server-shared Workspace streaming spatial/hierarchy index reused by
+    /// every joining client's `RepMap` when `StreamingEnabled` is active.
+    streaming_index: Option<replicate::SharedStreamingIndex>,
+    streaming_batch_id: u64,
     pub physics: PlayPhysics,
     pending_frame: Option<PendingPlayFrame>,
     /// A tick whose server half the gameplay worker already ran while it
@@ -1266,6 +1270,8 @@ impl PlaySession {
             other_doc: None,
             showing: Side::Server,
             map: Default::default(),
+            streaming_index: None,
+            streaming_batch_id: 0,
             physics: PlayPhysics(None),
             pending_frame: None,
             closing: None,
@@ -2710,6 +2716,8 @@ impl Game {
             Vec::new()
         };
         rustudio_engine::runtime::domains::world::part::make_explicit_surface_joints_in_doc(&mut server_doc);
+        let streaming_index = (two && replicate::streaming_enabled(&server_doc))
+            .then(|| replicate::StreamingIndex::shared(&server_doc));
         let mut client_docs: Vec<(Document, RepMap, CoreScriptsLoad)> = Vec::with_capacity(client_count);
         for idx in 0..client_count {
             let tag = if multi_client {
@@ -2717,9 +2725,11 @@ impl Game {
             } else {
                 "Client"
             };
-            let (mut cdoc, mut map) = replicate::initial_client(
+            let (mut cdoc, mut map) = replicate::initial_client_for_with_index(
                 &server_doc,
                 format!("{base_title} ({label}: {tag})"),
+                None,
+                streaming_index.clone(),
             );
             // (until its player joins, every player's private containers are
             // another's: the clients join one a frame, step_join)
@@ -2861,6 +2871,7 @@ impl Game {
             client: first_client,
             other_doc: first_doc,
             map: first_map,
+            streaming_index,
             join_pending: first_core_scripts,
             physics: PlayPhysics(Some(Box::new(physics))),
             gamepads: if two { crate::gamepad::Gamepads::new() } else { Default::default() },
@@ -3266,10 +3277,12 @@ impl Game {
             .title
             .strip_suffix(" (Play: Server)")
             .unwrap_or(&self.doc.title);
-        let (mut cdoc, mut map) = replicate::initial_client_for(
+        let shared_index = self.play.as_ref().and_then(|s| s.streaming_index.clone());
+        let (mut cdoc, mut map) = replicate::initial_client_for_with_index(
             &self.doc,
             format!("{base_title} (Play: {name})"),
             Some(Ref::none()),
+            shared_index,
         );
         if s2c_lag > 0.0 || c2s_lag > 0.0 {
             map.set_network_lag(s2c_lag, c2s_lag);
@@ -4874,6 +4887,18 @@ impl Game {
         } else {
             Vec::new()
         };
+        let streaming_batch_id = if let Some(s) = self.play.as_mut() {
+            if let Some(idx) = s.streaming_index.clone() {
+                s.streaming_batch_id = s.streaming_batch_id.wrapping_add(1);
+                let bid = s.streaming_batch_id;
+                idx.lock().unwrap().apply_ops(&self.doc, Some(bid), &ops);
+                Some(bid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let Some((client_count, prev_active)) = self.play.as_ref().map(|p| (p.client_count, p.active_client)) else {
             return;
         };
@@ -4933,7 +4958,7 @@ impl Game {
                     let immediate_len = ops.len();
                     if streaming {
                         let _sc = rustudio_core::bench::scope("rep_stream_update");
-                        replicate::update_streaming(server, rt, map, player, physics, &mut ops, requests);
+                        replicate::update_streaming_batched(server, rt, map, player, physics, &mut ops, requests, streaming_batch_id);
                     }
                     if budgeted {
                         replicate::apply_budgeted(server, rt, map, ops);
@@ -5003,7 +5028,7 @@ impl Game {
                     let immediate_len = c_ops.len();
                     if streaming {
                         let _sc = rustudio_core::bench::scope("rep_stream_update");
-                        replicate::update_streaming(server, rt, map, player, physics, &mut c_ops, c_reqs);
+                        replicate::update_streaming_batched(server, rt, map, player, physics, &mut c_ops, c_reqs, streaming_batch_id);
                     }
                     if budgeted {
                         replicate::apply_budgeted(server, rt, map, c_ops);
@@ -7979,10 +8004,10 @@ impl Game {
                 if s.physics.streaming_visibility_revision() != rev {
                     if s.physics.streaming_visibility_revision().is_none() || rev.is_none() {
                         s.map.clear_unstreamed_deltas();
-                        s.physics.set_streaming_visibility(rev, s.map.unstreamed_parts());
+                        s.physics.set_streaming_visibility(rev, s.map.unstreamed_parts().into_iter());
                     } else if let Some((rev, reset, deltas)) = s.map.take_streaming_visibility_updates() {
                         if reset {
-                            s.physics.set_streaming_visibility(Some(rev), s.map.unstreamed_parts());
+                            s.physics.set_streaming_visibility(Some(rev), s.map.unstreamed_parts().into_iter());
                         } else {
                             s.physics.apply_streaming_visibility_deltas(rev, deltas);
                         }

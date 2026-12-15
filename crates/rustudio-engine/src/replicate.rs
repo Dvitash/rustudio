@@ -19,7 +19,10 @@ use crate::replicate_streaming::{self, Streaming};
 mod peer;
 pub use peer::Departure;
 
-pub use crate::replicate_streaming::{pauses_at_join, sample_stream_pressure, StreamRequest};
+pub use crate::replicate_streaming::{
+    enabled as streaming_enabled, pauses_at_join, sample_stream_pressure, SharedStreamingIndex,
+    StreamRequest, StreamingIndex,
+};
 
 /// Services whose contents never reach the client.
 pub const SERVER_ONLY: &[&str] = &["ServerStorage", "ServerScriptService"];
@@ -495,9 +498,15 @@ impl RepMap {
         self.streaming.as_ref().map(|s| s.collider_revision)
     }
 
-    pub fn unstreamed_parts(&self) -> impl Iterator<Item = Ref> + '_ {
-        self.streaming.iter().flat_map(Streaming::part_refs)
-            .filter(|r| !self.s2c.contains_key(r))
+    pub fn streaming_index(&self) -> Option<SharedStreamingIndex> {
+        self.streaming.as_ref().map(Streaming::shared_index)
+    }
+
+    pub fn unstreamed_parts(&self) -> Vec<Ref> {
+        self.streaming
+            .as_ref()
+            .map(|s| s.unstreamed_parts(&self.s2c))
+            .unwrap_or_default()
     }
 
     pub fn clear_unstreamed_deltas(&mut self) {
@@ -972,11 +981,21 @@ fn copy_subtree(
     map: &mut RepMap,
     created: &mut Vec<Ref>,
 ) -> Option<Ref> {
-    let c = copy_one(src, r, dst, parent, map, created)?;
+    copy_subtree_with_index(src, r, dst, parent, map, created, None)
+}
+
+fn copy_subtree_with_index(
+    src: &WeakDom,
+    r: Ref,
+    dst: &mut WeakDom,
+    parent: Ref,
+    map: &mut RepMap,
+    created: &mut Vec<Ref>,
+    stream_idx: Option<&StreamingIndex>,
+) -> Option<Ref> {
+    let c = copy_one_with_index(src, r, dst, parent, map, created, stream_idx)?;
     // A stack, children pushed last-first: each parent gets its children in
-    // the server's order (Roblox's GetChildren is the file's order; Place B
-    // Newer's Fast Travel list, LayoutOrder ties, read upside down when the
-    // client got them reversed).
+    // the server's order.
     let mut queue: Vec<(Ref, Ref)> = src
         .get_by_ref(r)?
         .children()
@@ -985,14 +1004,11 @@ fn copy_subtree(
         .map(|k| (*k, c))
         .collect();
     while let Some((s, cp)) = queue.pop() {
-        // (one the client has a copy of, out of the containers: not in the
-        // new tree; it comes back after it, REE loopback/replicate.rs
-        // `enter_new`)
         if !map.hidden.is_empty() && map.hidden.contains_key(&s) {
             map.reentering.push((s, cp));
             continue;
         }
-        let Some(cc) = copy_one(src, s, dst, cp, map, created) else {
+        let Some(cc) = copy_one_with_index(src, s, dst, cp, map, created, stream_idx) else {
             continue;
         };
         if let Some(i) = src.get_by_ref(s) {
@@ -1002,12 +1018,19 @@ fn copy_subtree(
     Some(c)
 }
 
-fn copy_one(
+fn copy_one_with_index(
     src: &WeakDom, r: Ref, dst: &mut WeakDom, parent: Ref, map: &mut RepMap,
     created: &mut Vec<Ref>,
+    stream_idx: Option<&StreamingIndex>,
 ) -> Option<Ref> {
-    if map.streaming() && (!map.allowed(r) || map.s2c.contains_key(&r)) {
-        return None;
+    if let Some(st) = map.streaming.as_ref() {
+        let allowed = match stream_idx {
+            Some(idx) => st.allowed_with_index(idx, r),
+            None => st.allowed(r),
+        };
+        if !allowed || map.s2c.contains_key(&r) {
+            return None;
+        }
     }
     let i = src.get_by_ref(r)?;
     if NEVER_REPLICATED.contains(&i.class.as_str()) || is_other_player_private(src, r, map.for_player) {
@@ -1357,21 +1380,50 @@ pub fn initial_client_for(
     title: String,
     for_player: Option<Ref>,
 ) -> (Document, RepMap) {
-    initial_copy(server, title, for_player, replicate_streaming::enabled(server))
+    initial_client_for_with_index(server, title, for_player, None)
+}
+
+/// Like [`initial_client_for`], reusing an already-built server-shared
+/// [`StreamingIndex`] when `StreamingEnabled` is active.
+pub fn initial_client_for_with_index(
+    server: &Document,
+    title: String,
+    for_player: Option<Ref>,
+    shared_index: Option<SharedStreamingIndex>,
+) -> (Document, RepMap) {
+    initial_copy(
+        server,
+        title,
+        for_player,
+        replicate_streaming::enabled(server),
+        shared_index,
+    )
 }
 
 /// This source has already passed the host's per-player streaming filter.
 /// Build the usual ref map without running a second interest calculation.
 pub fn initial_streamed_client(server: &Document, player: Ref) -> (Document, RepMap) {
-    initial_copy(server, server.title.clone(), Some(player), false)
+    initial_copy(server, server.title.clone(), Some(player), false, None)
 }
 
-fn initial_copy(server: &Document, title: String, for_player: Option<Ref>, streaming: bool) -> (Document, RepMap) {
+fn initial_copy(
+    server: &Document,
+    title: String,
+    for_player: Option<Ref>,
+    streaming: bool,
+    shared_index: Option<SharedStreamingIndex>,
+) -> (Document, RepMap) {
     let mut map = RepMap::default();
     map.for_player = for_player;
     if streaming {
-        map.streaming = Some(Streaming::new(server));
+        let state = match shared_index {
+            Some(index) => Streaming::with_index(index, server),
+            None => Streaming::new(server),
+        };
+        map.streaming = Some(state);
     }
+    let idx_handle = map.streaming_index();
+    let idx_guard = idx_handle.as_ref().map(|i| i.lock().unwrap());
     let sroot = server.dom.root();
     let root_b = InstanceBuilder::empty()
         .with_class(sroot.class)
@@ -1400,9 +1452,18 @@ fn initial_copy(server: &Document, title: String, for_player: Option<Ref>, strea
                 map.link(child, c);
             }
         } else {
-            copy_subtree(&server.dom, child, &mut dom, croot, &mut map, &mut created);
+            copy_subtree_with_index(
+                &server.dom,
+                child,
+                &mut dom,
+                croot,
+                &mut map,
+                &mut created,
+                idx_guard.as_deref(),
+            );
         }
     }
+    drop(idx_guard);
     let source = map.streaming().then_some(server);
     remap_refs(source, &mut dom, &created, &mut map);
     let mut doc = Document::from_play_dom(dom, title);
@@ -1467,7 +1528,19 @@ pub fn pair_starting_services(server: &Document, client: &mut Document, map: &mu
 pub fn update_streaming(
     server: &Document, client: &Runtime, map: &mut RepMap, player: Ref,
     physics: Option<&rustudio_physics::physics::Physics>,
+    ops: &mut Vec<RepOp>, requests: Vec<StreamRequest>,
+) {
+    update_streaming_batched(server, client, map, player, physics, ops, requests, None);
+}
+
+/// Like [`update_streaming`], accepting a server-tick `batch_id` so the shared
+/// [`StreamingIndex`] processes each tick's `ops` at most once across all peers.
+#[allow(clippy::too_many_arguments)]
+pub fn update_streaming_batched(
+    server: &Document, client: &Runtime, map: &mut RepMap, player: Ref,
+    physics: Option<&rustudio_physics::physics::Physics>,
     ops: &mut Vec<RepOp>, mut requests: Vec<StreamRequest>,
+    batch_id: Option<u64>,
 ) {
     let Some(state) = &mut map.streaming else { return };
     let Some(mut world) = client.world_mut() else { return };
@@ -1479,7 +1552,7 @@ pub fn update_streaming(
     state.player = player;
     {
         let _sc = rustudio_core::bench::scope("rep_str_chg");
-        state.changed(server, ops);
+        state.changed_batched(server, batch_id, ops);
     }
     let changed = {
         let _sc = rustudio_core::bench::scope("rep_str_step");
@@ -2374,7 +2447,6 @@ fn apply_op(
         }
         RepOp::Destroy(r) => {
             if let Some(state) = &mut map.streaming {
-                state.persistence.remove(&r);
                 if let Some(c) = state.parked.remove(&r) {
                     let subtree = client.world_mut().map(|mut w| w.dm().subtree(c)).unwrap_or_default();
                     if let Some(host) = &mut map.host_stream {
