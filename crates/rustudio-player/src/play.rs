@@ -15069,6 +15069,7 @@ mod autoplay_sound_tests {
 
     #[test]
     fn multi_window_azerty_physical_keys_no_double_bind() {
+        use super::{ClientWindowState, PlayKeyboard, PlayKeys};
         let mut game = Game::new(None);
         game.fixed_dt = Some(1.0 / 60.0);
         game.start_play(RunMode::Play, &mut (), false, None);
@@ -15137,7 +15138,7 @@ mod autoplay_sound_tests {
             }],
         );
         assert!(pk.keys.is_empty());
-        assert_eq!(pk.ended, vec!["A".to_string()]);
+        assert_eq!(pk.ended, vec![("A".to_string(), false)]);
 
         // AZERTY physical KeyQ (logical A): must report ONLY "Q", never "A".
         let pk = step_window(
@@ -15187,7 +15188,7 @@ mod autoplay_sound_tests {
             ],
         );
         assert_eq!(pk.began, vec![("A".to_string(), false)]);
-        assert_eq!(pk.ended, vec!["A".to_string()]);
+        assert_eq!(pk.ended, vec![("A".to_string(), false)]);
 
         game.stop_play(&mut ());
     }
