@@ -1,0 +1,29 @@
+abstract = true
+extends = ["base/one-player"]
+description = "One player opens the shop with B"
+
+[[input]]
+name = "open-shop"
+at = 1.5
+key = "B"
+
+[[step]]
+name = "shop visible"
+at = 1.9
+side = "client"
+code = '''
+local hud = game:GetService("Players").LocalPlayer.PlayerGui:WaitForChild("HUD")
+Scenario.record("shop-visible", hud.Shop.Visible)
+'''
+
+[[capture]]
+name = "shop-open"
+at = 2
+
+[[expect]]
+input = "open-shop"
+outcome = "game"
+
+[[expect]]
+value = "shop-visible"
+equals = true
