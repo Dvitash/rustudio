@@ -1337,7 +1337,7 @@ impl Game {
     /// Mouse state for client scripts, before they run.
     /// The client's Camera.ViewportSize: the 3D view's size, known before the
     /// mouse ever moves over it.
-    pub(super) fn sync_view_size(&mut self) {
+    pub(crate) fn sync_view_size(&mut self) {
         let r = self.viewport_rect;
         let view = self.script_view_size();
         let device = self.device_input();
