@@ -952,6 +952,19 @@ pub(crate) struct ThreadedPlay {
     main_showing_local_client: bool,
 }
 
+impl Drop for ThreadedPlay {
+    fn drop(&mut self) {
+        // Shut down parallel client threads before `self.worker` drops its
+        // host peers, matching `stop_play_worker`.
+        for lc in &mut self.local_clients {
+            lc.signal_shutdown();
+        }
+        for lc in self.local_clients.drain(..) {
+            let _ = lc.join();
+        }
+    }
+}
+
 /// Longest the display waits for a step in flight before it shows the last
 /// publication again.
 const JOIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(33);
@@ -3581,7 +3594,7 @@ impl Game {
             let logs = lc.join();
             self.append_play_output(logs);
         }
-        if let Some(Ok((publication, _))) = worker.pending.map(|reply| reply.recv()) {
+        if let Some(Ok((publication, _))) = worker.pending.take().map(|reply| reply.recv()) {
             self.append_play_output(publication.log);
         }
         let quiet = self.quiet_stop;

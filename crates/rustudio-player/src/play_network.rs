@@ -1475,6 +1475,21 @@ impl Guest {
         is_focused: bool,
     ) -> Result<bool, String> {
         game.server_front();
+        let res = self.tick_with_keyboard_inner(game, host, keyboard, dt, is_focused);
+        // Always undo `server_front()` even on disconnect errors so a
+        // subsequent `stop_play_now()` never runs with swapped documents.
+        game.shown_front();
+        res
+    }
+
+    fn tick_with_keyboard_inner(
+        &mut self,
+        game: &mut Game,
+        host: &mut dyn GameHost,
+        keyboard: &PlayKeyboard,
+        dt: f32,
+        is_focused: bool,
+    ) -> Result<bool, String> {
         let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
         for _ in 0..recv_limit {
             let Some(msg) = self.link.recv()? else { break };
@@ -1849,7 +1864,6 @@ impl Guest {
                 }
             }
         }
-        game.shown_front();
         Ok(true)
     }
 
@@ -2794,5 +2808,24 @@ mod parallel_solo_parity_tests {
             PlayClientDefaultPlacement::UserPreference
         );
         multi.stop_play(&mut ());
+    }
+
+    #[test]
+    fn guest_disconnect_restores_shown_front_and_stops_cleanly() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let client_doc_id = pair.guest_game.doc.id;
+        // Drop the host peer link so the next guest tick hits Err("Play host disconnected").
+        pair.peers.clear();
+        let err = pair
+            .guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &PlayKeyboard::unfocused(), 1.0 / 60.0, true);
+        assert!(err.is_err(), "expected disconnect error after host peer dropped");
+        assert_eq!(
+            pair.guest_game.doc.id, client_doc_id,
+            "disconnect error must still restore client doc via shown_front()"
+        );
+        pair.guest_game.stop_play_now(&mut ());
+        assert!(pair.guest_game.play.is_none());
     }
 }

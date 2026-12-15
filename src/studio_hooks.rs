@@ -136,6 +136,7 @@ impl Editor {
         }
         let live_ids = self.live_team_create_ids();
         self.game.keep_game_settings = self.harness.keeps_game_settings();
+        self.game.allow_multi_window = !self.harness.run.no_ui;
         // Deterministic editor self-tests inspect intermediate VM state.
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
         let async_start = threaded && self.harness.plain() && self.game.fixed_dt.is_none();
