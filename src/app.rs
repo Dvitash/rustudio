@@ -4364,12 +4364,19 @@ impl TabViewer for Viewer<'_> {
                 }
             }
             // Studio's document tab: the place's name.
-            Tab::Viewport => match self.ed.game.play_status() {
-                Some(s) => RichText::new(format!("{} — {s}", self.ed.game.doc.title))
-                    .color(theme::accent())
-                    .into(),
-                None => self.ed.game.doc.title.clone().into(),
-            },
+            Tab::Viewport => {
+                let status = self.ed.game.play_status();
+                let server = if status.is_some() && self.ed.game.is_multi_window() {
+                    " (Server)"
+                } else {
+                    ""
+                };
+                let title = format!("{}{server}", self.ed.game.doc.title);
+                match status {
+                    Some(s) => RichText::new(format!("{title} — {s}")).color(theme::accent()).into(),
+                    None => title.into(),
+                }
+            }
             Tab::Properties => crate::properties::panel_title(self.ed).into(),
             Tab::Plugin(n) => self.ed.plugin_widget_title(*n).into(),
             Tab::Addon(id) => self.ed.addon_panel_title(id).into(),
@@ -4769,6 +4776,9 @@ impl TabViewer for Viewer<'_> {
                         s.focused_client = None;
                     }
                 }
+            }
+            if self.ed.game.is_multi_window() {
+                self.ed.switch_to_viewport = true;
             }
         }
         egui_dock::tab_viewer::OnCloseResponse::Close

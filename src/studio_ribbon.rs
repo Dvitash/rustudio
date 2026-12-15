@@ -906,12 +906,7 @@ impl Editor {
                     self.ui_rects.insert("test.client_server", combo_resp.rect);
                     if focus_server {
                         if multi_window {
-                            if let Some(p) = self.game.play.as_mut() {
-                                p.focused_client = None;
-                                p.inspected_client = None;
-                            }
-                            self.switch_to_viewport = true;
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                            self.activate_play_server_viewport(ui.ctx());
                         } else if showing != Side::Server {
                             self.show_play_side(Side::Server);
                         }
