@@ -39,6 +39,7 @@ use rustudio_account::game_settings::{
     creator_hub, format_genre_slug, ConfigurationPatch, DeveloperProduct, ExperienceThumbnail,
     GameSettingsSnapshot, MeshTextureAmpStatus, Playability, LEGACY_GENRES, PLAYABLE_DEVICES,
 };
+use rustudio_account::questionnaire::{is_unrated_label, AutoFillQuestionnaireResult};
 use rustudio_account::VersionType;
 use rustudio_engine::theme;
 
@@ -270,6 +271,10 @@ enum WorkerMsg {
         universe_id: u64,
         result: Result<Vec<DeveloperProduct>, String>,
     },
+    QuestionnaireCompleted {
+        universe_id: u64,
+        result: Result<AutoFillQuestionnaireResult, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -315,6 +320,11 @@ pub struct GameSettingsState {
     confirm_console: bool,
     dev_product_draft: Option<DevProductDraft>,
 
+    /// Auto-fill state for Roblox's Maturity & Compliance questionnaires.
+    questionnaire_busy: bool,
+    questionnaire_status: Option<Result<String, String>>,
+    confirm_refill_questionnaire: bool,
+
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
     #[cfg(target_arch = "wasm32")]
@@ -350,6 +360,9 @@ impl Default for GameSettingsState {
             confirm_discard: false,
             confirm_console: false,
             dev_product_draft: None,
+            questionnaire_busy: false,
+            questionnaire_status: None,
+            confirm_refill_questionnaire: false,
             tx,
             rx,
             #[cfg(target_arch = "wasm32")]
@@ -659,6 +672,9 @@ impl GameSettingsState {
         self.dev_product_draft = None;
         self.confirm_discard = false;
         self.confirm_console = false;
+        self.questionnaire_busy = false;
+        self.questionnaire_status = None;
+        self.confirm_refill_questionnaire = false;
     }
 }
 
@@ -1033,6 +1049,38 @@ impl Editor {
                         }
                     }
                 }
+                WorkerMsg::QuestionnaireCompleted { universe_id, result } => {
+                    if self.game_settings.loaded_universe != Some(universe_id) {
+                        continue;
+                    }
+                    self.game_settings.questionnaire_busy = false;
+                    self.game_settings.confirm_refill_questionnaire = false;
+                    match result {
+                        Ok(res) => {
+                            if let Some(g) = res.guidelines.clone() {
+                                if let Some(snap) = self.game_settings.snapshot.as_mut() {
+                                    if snap.config.universe_id == universe_id {
+                                        snap.guidelines = Some(g);
+                                    }
+                                }
+                            }
+                            let msg = res.summary_text();
+                            self.game_settings.questionnaire_status = Some(Ok(msg.clone()));
+                            if matches!(
+                                &self.game_settings.save_status,
+                                Some(Err(e)) if e.to_ascii_lowercase().contains("questionnaire")
+                                    || e.to_ascii_lowercase().contains("content rating")
+                            ) {
+                                self.game_settings.save_status = Some(Ok(msg.clone()));
+                            }
+                            self.info(msg);
+                        }
+                        Err(e) => {
+                            self.game_settings.questionnaire_status = Some(Err(e.clone()));
+                            self.warn(format!("Auto-fill maturity questionnaires failed: {e}"));
+                        }
+                    }
+                }
             }
             ctx.request_repaint();
         }
@@ -1381,6 +1429,7 @@ impl Editor {
         let mut pick_icon = false;
         let mut pick_thumb = false;
         let mut save_dev_product: Option<DevProductDraft> = None;
+        let mut trigger_auto_fill_questionnaire = false;
 
         let screen = ctx.content_rect();
         let [ins_l, ins_t, ins_r, ins_b] = crate::android_bridge::safe_insets_for(ctx);
@@ -1552,6 +1601,7 @@ impl Editor {
                                     &mut pick_icon,
                                     &mut pick_thumb,
                                     &mut save_dev_product,
+                                    &mut trigger_auto_fill_questionnaire,
                                 );
                             });
                     },
@@ -1601,6 +1651,9 @@ impl Editor {
         }
         if let Some(dp) = save_dev_product {
             self.submit_dev_product(dp);
+        }
+        if trigger_auto_fill_questionnaire && !self.game_settings.questionnaire_busy {
+            self.auto_fill_questionnaires();
         }
 
         // Studio confirmation modals (Discard Changes & Console Content Guidelines)
@@ -1684,6 +1737,46 @@ impl Editor {
                 Err(e) => Err(e.0),
             };
             let _ = tx.send(WorkerMsg::DevProductSaved { universe_id, result: out });
+        });
+    }
+
+    fn auto_fill_questionnaires(&mut self) {
+        let Some(o) = self.game.doc.cloud.clone() else { return };
+        if self.game_settings.questionnaire_busy {
+            return;
+        }
+        let universe_id = o.universe_id;
+        self.game_settings.questionnaire_busy = true;
+        self.game_settings.questionnaire_status = None;
+        self.game_settings.confirm_refill_questionnaire = false;
+        let api = self.cloud.factory(self.game.account.shared_client());
+        let tx = self.game_settings.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.game_settings.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = match api() {
+                    Some(a) => a
+                        .auto_fill_experience_questionnaires_async(universe_id)
+                        .await
+                        .map_err(|e| e.0),
+                    None => Err("Sign in to Roblox to submit experience questionnaires.".into()),
+                };
+                let _ = tx.send(WorkerMsg::QuestionnaireCompleted { universe_id, result });
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::spawn(move || {
+            let result = match api() {
+                Some(a) => a
+                    .auto_fill_experience_questionnaires(universe_id)
+                    .map_err(|e| e.0),
+                None => Err("Sign in to Roblox to submit experience questionnaires.".into()),
+            };
+            let _ = tx.send(WorkerMsg::QuestionnaireCompleted { universe_id, result });
         });
     }
 
@@ -1965,6 +2058,7 @@ impl Editor {
         pick_icon: &mut bool,
         pick_thumb: &mut bool,
         save_dev_product: &mut Option<DevProductDraft>,
+        trigger_auto_fill_questionnaire: &mut bool,
     ) {
         let page = self.game_settings.page;
 
@@ -2001,10 +2095,22 @@ impl Editor {
 
         match page {
             SettingsPage::BasicInfo => {
-                self.draw_basic_info_page(ui, trigger_retry, trigger_publish_save, pick_icon, pick_thumb);
+                self.draw_basic_info_page(
+                    ui,
+                    trigger_retry,
+                    trigger_publish_save,
+                    pick_icon,
+                    pick_thumb,
+                    trigger_auto_fill_questionnaire,
+                );
             }
             SettingsPage::Permissions => {
-                self.draw_permissions_page(ui, trigger_retry, trigger_publish_save);
+                self.draw_permissions_page(
+                    ui,
+                    trigger_retry,
+                    trigger_publish_save,
+                    trigger_auto_fill_questionnaire,
+                );
             }
             SettingsPage::Communication => {
                 self.draw_communication_page(ui, trigger_retry, trigger_publish_save);
@@ -2130,6 +2236,7 @@ impl Editor {
         trigger_publish_save: &mut bool,
         pick_icon: &mut bool,
         pick_thumb: &mut bool,
+        trigger_auto_fill_questionnaire: &mut bool,
     ) {
         if !self.draw_cloud_gate(ui, trigger_retry, trigger_publish_save) {
             return;
@@ -2140,6 +2247,9 @@ impl Editor {
         let mut clear_pending_icon = false;
         let mut remove_pending_thumb: Option<usize> = None;
         let mut open_url: Option<String> = None;
+        let q_busy = self.game_settings.questionnaire_busy;
+        let q_status = self.game_settings.questionnaire_status.clone();
+        let mut q_confirm = self.game_settings.confirm_refill_questionnaire;
 
         let name_mod = self.game_settings.name_moderated_err;
         let desc_mod = self.game_settings.desc_moderated_err;
@@ -2422,36 +2532,113 @@ impl Editor {
                                 });
                         });
                         ui.add_space(6.0);
+                        let maturity = snap
+                            .guidelines
+                            .as_ref()
+                            .map(|g| {
+                                if !g.display_name.is_empty() {
+                                    g.display_name.clone()
+                                } else {
+                                    g.content_maturity.clone()
+                                }
+                            })
+                            .filter(|s| !is_unrated_label(s))
+                            .unwrap_or_else(|| "Unrated".into());
+                        let is_unrated = is_unrated_label(&maturity);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Content Maturity:").size(12.0).color(theme::text_dim()));
-                            let maturity = snap
-                                .guidelines
-                                .as_ref()
-                                .map(|g| {
-                                    if !g.display_name.is_empty() {
-                                        g.display_name.clone()
-                                    } else {
-                                        g.content_maturity.clone()
-                                    }
-                                })
-                                .filter(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "" | "unknown" | "unrated" | "na"))
-                                .unwrap_or_else(|| "Unrated".into());
-                            let col = if maturity.eq_ignore_ascii_case("unrated") {
+                            let col = if is_unrated {
                                 theme::warn()
                             } else {
                                 STUDIO_GREEN
                             };
-                            ui.label(RichText::new(maturity).size(12.0).strong().color(col));
+                            ui.label(RichText::new(&maturity).size(12.0).strong().color(col));
                         });
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button("Manage Genre ↗").clicked() {
                                 open_url = Some(creator_hub::configure(origin.universe_id));
                             }
                             if ui.button("Maturity Questionnaire ↗").clicked() {
                                 open_url = Some(creator_hub::questionnaire(origin.universe_id));
                             }
+                            if q_busy {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Auto-filling…")
+                                        .size(12.0)
+                                        .color(theme::text_dim()),
+                                );
+                            } else {
+                                let fill_btn = egui::Button::new(
+                                    RichText::new("Auto-Fill Questionnaires")
+                                        .size(12.0)
+                                        .color(if snap.can_manage_config {
+                                            Color32::WHITE
+                                        } else {
+                                            theme::text_dim()
+                                        }),
+                                )
+                                .fill(if snap.can_manage_config {
+                                    STUDIO_BLUE
+                                } else {
+                                    theme::panel_alt()
+                                })
+                                .corner_radius(CornerRadius::same(4));
+                                let resp = ui
+                                    .add_enabled(snap.can_manage_config, fill_btn)
+                                    .on_hover_text(
+                                        "Automatically answers, submits, and publishes all Maturity & Compliance questionnaires (including IARC and Roblox questions) with Minimal / All-Ages answers.",
+                                    );
+                                if resp.clicked() {
+                                    if is_unrated {
+                                        *trigger_auto_fill_questionnaire = true;
+                                    } else {
+                                        q_confirm = !q_confirm;
+                                    }
+                                }
+                            }
                         });
+                        if q_confirm && !q_busy {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Overwrite current '{maturity}' rating with Minimal?"
+                                    ))
+                                    .size(11.5)
+                                    .color(theme::warn()),
+                                );
+                                if ui.button("Confirm Auto-Fill").clicked() {
+                                    q_confirm = false;
+                                    *trigger_auto_fill_questionnaire = true;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    q_confirm = false;
+                                }
+                            });
+                        }
+                        if let Some(status) = &q_status {
+                            ui.add_space(6.0);
+                            match status {
+                                Ok(msg) => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(msg).size(11.5).color(STUDIO_GREEN),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                Err(err) => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(err).size(11.5).color(theme::error()),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                        }
                     });
             });
 
@@ -2564,6 +2751,7 @@ impl Editor {
             });
         }
 
+        self.game_settings.confirm_refill_questionnaire = q_confirm;
         if clear_pending_icon {
             self.game_settings.pending_icon = None;
             self.game_settings.pending_icon_tex = None;
@@ -2587,6 +2775,7 @@ impl Editor {
         ui: &mut egui::Ui,
         trigger_retry: &mut bool,
         trigger_publish_save: &mut bool,
+        trigger_auto_fill_questionnaire: &mut bool,
     ) {
         if !self.draw_cloud_gate(ui, trigger_retry, trigger_publish_save) {
             return;
@@ -2594,6 +2783,8 @@ impl Editor {
         let origin = self.game.doc.cloud.clone().unwrap();
         let snap = self.game_settings.snapshot.clone().unwrap();
         let mut open_url: Option<String> = None;
+        let q_busy = self.game_settings.questionnaire_busy;
+        let q_status = self.game_settings.questionnaire_status.clone();
 
         if let Some(d) = self.game_settings.cloud_draft.as_mut() {
             setting_row(ui, "Playability", |ui| {
@@ -2637,8 +2828,56 @@ impl Editor {
                 }
 
                 if !snap.config.is_active && d.playability.is_active() {
-                    if link_button(ui, "Content rating questionnaire ↗") {
-                        open_url = Some(creator_hub::questionnaire(origin.universe_id));
+                    ui.horizontal_wrapped(|ui| {
+                        if link_button(ui, "Content rating questionnaire ↗") {
+                            open_url = Some(creator_hub::questionnaire(origin.universe_id));
+                        }
+                        if q_busy {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Auto-filling…")
+                                    .size(12.0)
+                                    .color(theme::text_dim()),
+                            );
+                        } else if snap.can_manage_config {
+                            let fill_btn = egui::Button::new(
+                                RichText::new("Auto-Fill Questionnaires")
+                                    .size(11.5)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(STUDIO_BLUE)
+                            .corner_radius(CornerRadius::same(4));
+                            if ui
+                                .add(fill_btn)
+                                .on_hover_text(
+                                    "Automatically answers, submits, and publishes all Maturity & Compliance questionnaires with Minimal / All-Ages answers.",
+                                )
+                                .clicked()
+                            {
+                                *trigger_auto_fill_questionnaire = true;
+                            }
+                        }
+                    });
+                    if let Some(status) = &q_status {
+                        ui.add_space(4.0);
+                        match status {
+                            Ok(msg) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(msg).size(11.5).color(STUDIO_GREEN),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            Err(err) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err).size(11.5).color(theme::error()),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
                     }
                 } else if snap.config.is_active && !d.playability.is_active() {
                     ui.add_space(4.0);
@@ -4010,5 +4249,107 @@ mod tests {
         assert_eq!(obj.len(), 2);
         assert_eq!(obj["name"], "New Name");
         assert_eq!(obj["permissions"]["IsThirdPartyPurchaseAllowed"], true);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn basic_info_shows_auto_fill_questionnaires_and_updates_maturity_on_completion() {
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc.cloud = Some(rustudio_account::CloudOrigin {
+            universe_id: 77,
+            ..Default::default()
+        });
+        ed.cloud.settings_open = true;
+        let mut snap = GameSettingsSnapshot::default();
+        snap.config.universe_id = 77;
+        snap.can_manage_config = true;
+        let draft = CloudDraft::from_snapshot(&snap);
+        let state = &mut ed.game_settings;
+        state.loaded_universe = Some(77);
+        state.page = SettingsPage::BasicInfo;
+        state.snapshot = Some(snap);
+        state.cloud_draft = Some(draft);
+        state.save_status = Some(Err(
+            "This experience needs a content rating. Complete the questionnaire in Creator Hub, then save again."
+                .into(),
+        ));
+
+        let mut auto_fill_clicked = false;
+        let frame = |ed: &mut Editor, auto_fill: &mut bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 2000.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ed.poll_game_settings(ui.ctx());
+                let mut retry = false;
+                let mut pub_save = false;
+                let mut pick_icon = false;
+                let mut pick_thumb = false;
+                ed.draw_basic_info_page(
+                    ui,
+                    &mut retry,
+                    &mut pub_save,
+                    &mut pick_icon,
+                    &mut pick_thumb,
+                    auto_fill,
+                );
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+        frame(ed, &mut auto_fill_clicked);
+        let shapes = frame(ed, &mut auto_fill_clicked);
+        for label in ["Manage Genre ↗", "Maturity Questionnaire ↗", "Auto-Fill Questionnaires"] {
+            assert!(
+                shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == label)
+                }),
+                "Expected '{label}' button in Basic Info"
+            );
+        }
+
+        ed.game_settings.questionnaire_busy = true;
+        ed.game_settings
+            .tx
+            .send(WorkerMsg::QuestionnaireCompleted {
+                universe_id: 77,
+                result: Ok(AutoFillQuestionnaireResult {
+                    questionnaires_submitted: 2,
+                    questions_answered: 14,
+                    guidelines: Some(rustudio_account::game_settings::AgeGuidelines {
+                        content_maturity: "minimal".into(),
+                        display_name: "Minimal".into(),
+                    }),
+                    publish_pending: false,
+                }),
+            })
+            .unwrap();
+        let shapes = frame(ed, &mut auto_fill_clicked);
+        assert!(!ed.game_settings.questionnaire_busy);
+        assert_eq!(
+            ed.game_settings
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .guidelines
+                .as_ref()
+                .unwrap()
+                .display_name,
+            "Minimal"
+        );
+        assert!(matches!(ed.game_settings.questionnaire_status, Some(Ok(_))));
+        assert!(matches!(ed.game_settings.save_status, Some(Ok(_))));
+        assert!(
+            shapes.iter().any(|s| {
+                matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Minimal")
+            }),
+            "Expected updated Content Maturity label 'Minimal' in Basic Info"
+        );
     }
 }

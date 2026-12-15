@@ -32,6 +32,7 @@ pub mod collaborators;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod data;
 pub mod game_settings;
+pub mod questionnaire;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
 #[cfg(not(target_arch = "wasm32"))]
