@@ -802,11 +802,15 @@ impl LocalClientWorker {
         self.join_tracker.drain(&self.mailbox, &self.mailbox_ready, wait_budget)
     }
 
+    /// Returns an error if Luau fails or the client has left Play.
     pub(super) fn eval_luau(&self, code: String, identity: u8) -> Option<String> {
-        let tx = self.cmd_tx.as_ref()?;
+        let left = || Some(format!("{} has left Play", self.name));
+        let Some(tx) = self.cmd_tx.as_ref() else { return left() };
         let (reply, rx) = mpsc::sync_channel(1);
-        tx.send(ClientCmd::EvalLuau { code, identity, reply }).ok()?;
-        rx.recv().ok().flatten()
+        if tx.send(ClientCmd::EvalLuau { code, identity, reply }).is_err() {
+            return left();
+        }
+        rx.recv().unwrap_or_else(|_| left())
     }
 
     /// Runs `f` on this client's game and waits for its answer: None when the
