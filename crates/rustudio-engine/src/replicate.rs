@@ -684,6 +684,10 @@ impl RepMap {
     }
 
     fn link(&mut self, s: Ref, c: Ref) {
+        self.link_with_index(s, c, None);
+    }
+
+    fn link_with_index(&mut self, s: Ref, c: Ref, stream_idx: Option<&StreamingIndex>) {
         self.revision += 1;
         if let Some(host) = &mut self.host_stream {
             host.held.remove(&c);
@@ -691,8 +695,16 @@ impl RepMap {
         self.s2c.insert(s, c);
         self.c2s.insert(c, s);
         if let Some(state) = &mut self.streaming {
-            state.part_mapping_changed(s);
-            state.on_mapped(s);
+            match stream_idx {
+                Some(idx) => {
+                    state.part_mapping_changed_with_index(idx, s);
+                    state.on_mapped_with_index(idx, s);
+                }
+                None => {
+                    state.part_mapping_changed(s);
+                    state.on_mapped(s);
+                }
+            }
         }
         if self.pending_refs.contains_key(&s) {
             self.arrived.push(s);
@@ -1048,7 +1060,12 @@ fn copy_one_with_index(
             // need their own independent arrival later.
             let parked = map.streaming.as_ref().and_then(|s| s.parked_client.get(&child).copied())
                 .or_else(|| map.guest_stream.as_ref()?.wire(child));
-            if parked.is_some_and(|sr| !map.allowed(sr) || src.get_by_ref(sr).is_none_or(|i| i.parent() != r)) {
+            let allowed = |sr| match (map.streaming.as_ref(), stream_idx) {
+                (Some(st), Some(idx)) => st.allowed_with_index(idx, sr),
+                (Some(st), None) => st.allowed(sr),
+                (None, _) => true,
+            };
+            if parked.is_some_and(|sr| !allowed(sr) || src.get_by_ref(sr).is_none_or(|i| i.parent() != r)) {
                 dst.transfer_within(child, Ref::none());
             }
         }
@@ -1060,7 +1077,7 @@ fn copy_one_with_index(
     } else {
         dst.insert(parent, builder_of(src, r, map.streaming())?)
     };
-    map.link(r, c);
+    map.link_with_index(r, c, stream_idx);
     if i.class == "ViewportFrame" {
         if let (Some(mirror), Some(copy)) = (camera_mirror(src, r), dst.get_by_ref_mut(c)) {
             copy.properties.extend(mirror);
@@ -1578,7 +1595,7 @@ fn initial_copy(
         created.reserve(est);
     }
     let croot = dom.root_ref();
-    map.link(sroot.referent(), croot);
+    map.link_with_index(sroot.referent(), croot, idx_guard.as_deref());
     for child in sroot.children().to_vec() {
         let class = server
             .dom
@@ -1588,7 +1605,7 @@ fn initial_copy(
         if SERVER_ONLY.contains(&class.as_str()) || !REPLICATED_SERVICES.contains(&class.as_str()) {
             if let Some(b) = builder_of(&server.dom, child, false) {
                 let c = dom.insert(croot, b);
-                map.link(child, c);
+                map.link_with_index(child, c, idx_guard.as_deref());
             }
         } else {
             copy_subtree_with_index(

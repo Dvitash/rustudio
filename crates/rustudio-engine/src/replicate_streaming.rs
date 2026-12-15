@@ -1146,13 +1146,20 @@ impl Streaming {
             .collect()
     }
 
-    pub fn part_mapping_changed(&mut self, r: Ref) {
-        if self.index.lock().unwrap().parts.contains_key(&r) {
+    #[inline]
+    pub fn part_mapping_changed_with_index(&mut self, idx: &StreamingIndex, r: Ref) {
+        if idx.parts.contains_key(&r) {
             self.collider_revision += 1;
             if !self.unstreamed_reset {
                 self.unstreamed_dirty.insert(r);
             }
         }
+    }
+
+    pub fn part_mapping_changed(&mut self, r: Ref) {
+        let index = Arc::clone(&self.index);
+        let idx = index.lock().unwrap();
+        self.part_mapping_changed_with_index(&idx, r);
     }
 
     pub fn clear_unstreamed_deltas(&mut self) {
@@ -1180,8 +1187,7 @@ impl Streaming {
 
     /// When a container arrives on the client, any visible direct children
     /// become eligible for arrival without scanning all Workspace nodes.
-    pub fn on_mapped(&mut self, r: Ref) {
-        let idx = self.index.lock().unwrap();
+    pub fn on_mapped_with_index(&mut self, idx: &StreamingIndex, r: Ref) {
         let Some(&node_idx) = idx.indices.get(&r) else { return };
         let mut child = idx.nodes[node_idx].first_child;
         while let Some(c) = child {
@@ -1190,6 +1196,12 @@ impl Streaming {
             }
             child = idx.nodes[c].next_sibling;
         }
+    }
+
+    pub fn on_mapped(&mut self, r: Ref) {
+        let index = Arc::clone(&self.index);
+        let idx = index.lock().unwrap();
+        self.on_mapped_with_index(&idx, r);
     }
 
     #[inline]
