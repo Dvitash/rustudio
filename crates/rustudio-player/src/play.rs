@@ -67,6 +67,16 @@ mod rollback_tests;
 #[path = "play_multi_client_tests.rs"]
 mod multi_client_tests;
 
+/// The error for Luau aimed at client `client_idx` (0-based) when Play has
+/// `count` clients.
+pub(crate) fn missing_client(client_idx: usize, count: usize) -> String {
+    format!(
+        "client:{} does not exist ({count} active; start with --clients {})",
+        client_idx + 1,
+        client_idx + 1
+    )
+}
+
 /// Resolves simulated `(s2c_lag_s, c2s_lag_s)` one-way latency in seconds.
 /// `--rtt MS` / `RUSTUDIO_RTT_MS` takes precedence (symmetric `RTT / 2`);
 /// otherwise Studio's `NetworkSettings` (`IncomingReplicationLag` plus
@@ -11293,11 +11303,7 @@ impl Game {
         }
         let count = self.play.as_ref().map(|p| p.client_count).unwrap_or(0);
         if client_idx >= count {
-            return Some(format!(
-                "client:{} does not exist ({count} active; start with --clients {})",
-                client_idx + 1,
-                client_idx + 1
-            ));
+            return Some(missing_client(client_idx, count));
         }
         self.server_front();
         self.swap_client(client_idx);
