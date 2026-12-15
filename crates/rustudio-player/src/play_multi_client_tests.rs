@@ -2013,7 +2013,7 @@ fn multi_client_threaded_add_remove_and_client_window_edits() {
 /// active clients.
 #[test]
 fn multi_client_harness_luau_client_targeting() {
-    use crate::run_harness::{HarnessAction, HarnessInput, RunHarness};
+    use crate::run_harness::HarnessAction;
 
     assert!(matches!(
         HarnessAction::parse_luau("server", "return".into()),
@@ -2037,16 +2037,35 @@ fn multi_client_harness_luau_client_targeting() {
     assert!(game.has_play_worker());
     tick(&mut game, 35);
 
+    let mut harness = luau_harness(vec![
+        luau_at_start("server", "_G.srv = 'ok'"),
+        luau_at_start("client:1", "_G.tag = 'p1:' .. game:GetService('Players').LocalPlayer.Name"),
+        luau_at_start("client:2", "_G.tag = 'p2:' .. game:GetService('Players').LocalPlayer.Name"),
+    ]);
+
+    assert_eq!(harness.tick_before_shot(&mut game, 16.0), None);
+    assert!(harness.input.actions.is_empty());
+    assert_eq!(eval_server(&mut game, "_G.srv"), "ok");
+    assert_eq!(eval_client(&mut game, 0, "_G.tag"), "p1:Player1");
+    assert_eq!(eval_client(&mut game, 1, "_G.tag"), "p2:Player2");
+
+    // Out-of-range client index reports a clean error instead of running on another client.
+    let err = game.run_luau_client(2, "return 1").expect("out-of-range client should error");
+    assert!(err.contains("client:3 does not exist"), "unexpected error: {err}");
+
+    game.stop_play(&mut ());
+}
+
+/// A `--luau SIDE CODE@0` harness step.
+fn luau_at_start(side: &str, code: &str) -> (f32, crate::run_harness::HarnessAction) {
+    (0.0, crate::run_harness::HarnessAction::parse_luau(side, code.into()).unwrap())
+}
+
+/// A `--no-ui` harness running `actions`, its clock started now.
+fn luau_harness(actions: Vec<(f32, crate::run_harness::HarnessAction)>) -> crate::run_harness::RunHarness {
     let now = rustudio_core::sim_clock::now();
-    let mut harness = RunHarness {
-        input: HarnessInput {
-            actions: vec![
-                (0.0, HarnessAction::parse_luau("server", "_G.srv = 'ok'".into()).unwrap()),
-                (0.0, HarnessAction::parse_luau("client:1", "_G.tag = 'p1:' .. game:GetService('Players').LocalPlayer.Name".into()).unwrap()),
-                (0.0, HarnessAction::parse_luau("client:2", "_G.tag = 'p2:' .. game:GetService('Players').LocalPlayer.Name".into()).unwrap()),
-            ],
-            ..Default::default()
-        },
+    crate::run_harness::RunHarness {
+        input: crate::run_harness::HarnessInput { actions, ..Default::default() },
         shot_after: None,
         log_out: None,
         started: now,
@@ -2079,17 +2098,61 @@ fn multi_client_harness_luau_client_targeting() {
         run_playing: true,
         finished: false,
         held: 0.0,
+    }
+}
+
+/// Realtime Play Solo runs its client on its own thread, which joins a few
+/// frames after the server starts. `--luau` steps due at once (a scenario's
+/// runtimes at 0) run on the server at its time zero, wait for the client to
+/// join instead of failing with "Client has not joined yet", and the steps
+/// after a waiting one keep their order; a run that ends first says which
+/// steps never ran.
+#[test]
+fn harness_luau_waits_for_a_parallel_client_to_join() {
+    use rustudio_core::log::Level;
+
+    let mut game = Game::new(None);
+    game.keep_game_settings = false;
+    game.fixed_dt = None;
+    game.play_shows_client = false;
+    game.start_play_threaded(rustudio_engine::runtime::RunMode::Play, &mut (), false, None);
+    assert!(game.is_parallel_play(), "realtime Play Solo runs its client in parallel");
+    // (the server sends the client its world in its first step)
+    assert!(game.play_client_joining(0), "the client joins once the server steps");
+
+    let mut ended = luau_harness(vec![luau_at_start("client:1", "_G.never = true")]);
+    ended.end_after = Some(0.0);
+    assert_eq!(ended.tick_before_shot(&mut game, 16.0), Some("seconds"));
+    let errors = |game: &Game| {
+        game.log.iter().filter(|l| l.level == Level::Error).map(|l| l.text.clone()).collect::<Vec<_>>()
     };
+    assert_eq!(
+        errors(&game),
+        ["--luau: client:1 had not joined Play when the run ended; 1 due step(s) did not run"]
+    );
 
+    let mut harness = luau_harness(vec![
+        luau_at_start("server", "_G.order = 'runtime'"),
+        luau_at_start(
+            "client:1",
+            "_G.tag = game:GetService('Players').LocalPlayer and 'has LocalPlayer' or 'no LocalPlayer'",
+        ),
+        luau_at_start("server", "_G.order ..= ',setup'"),
+    ]);
     assert_eq!(harness.tick_before_shot(&mut game, 16.0), None);
-    assert!(harness.input.actions.is_empty());
-    assert_eq!(eval_server(&mut game, "_G.srv"), "ok");
-    assert_eq!(eval_client(&mut game, 0, "_G.tag"), "p1:Player1");
-    assert_eq!(eval_client(&mut game, 1, "_G.tag"), "p2:Player2");
+    assert_eq!(eval_server(&mut game, "_G.order"), "runtime", "the server's step runs at time zero");
+    assert_eq!(harness.input.actions.len(), 2, "the client's step and the one after it wait");
 
-    // Out-of-range client index reports a clean error instead of running on another client.
-    let err = game.run_luau_client(2, "return 1").expect("out-of-range client should error");
-    assert!(err.contains("client:3 does not exist"), "unexpected error: {err}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !harness.input.actions.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the client never joined");
+        game.threaded_step(super::PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
+        assert_eq!(harness.tick_before_shot(&mut game, 16.0), None);
+    }
+    assert!(!game.play_client_joining(0));
+    assert_eq!(eval_client(&mut game, 0, "_G.tag"), "has LocalPlayer");
+    assert_eq!(eval_server(&mut game, "_G.order"), "runtime,setup");
+    assert_eq!(errors(&game).len(), 1, "no step failed: {:?}", errors(&game));
 
     game.stop_play(&mut ());
 }
