@@ -1,0 +1,50 @@
+extends = ["base/two-players"]
+before = ["multiplayer/session-one"]
+description = "Both players leave and join again: Player2's Sword and coins come back, Player1's are untouched"
+tags = ["multiplayer", "persistence", "smoke"]
+
+[[step]]
+name = "rejoined"
+at = 2
+code = '''
+local a = _G.FixtureShop.profile(Scenario.player(1))
+local b = _G.FixtureShop.profile(Scenario.player(2))
+Scenario.record("p1-coins", a.coins)
+Scenario.record("p2-coins", b.coins)
+Scenario.record("p2-inventory", b.inventory)
+Scenario.record("visits", { a.visits, b.visits })
+Scenario.record("players", #game:GetService("Players"):GetPlayers())
+'''
+
+[[step]]
+name = "client 2 sees its coins"
+at = 2.5
+side = "client:2"
+code = '''
+Scenario.record("coins-seen", game:GetService("Players").LocalPlayer:GetAttribute("Coins"))
+'''
+
+[[expect]]
+value = "p1-coins"
+equals = 100
+
+[[expect]]
+value = "p2-coins"
+equals = 50
+
+[[expect]]
+value = "p2-inventory"
+equals = ["Sword"]
+
+[[expect]]
+value = "visits"
+equals = [2, 2]
+
+[[expect]]
+value = "players"
+equals = 2
+
+[[expect]]
+value = "coins-seen"
+side = "client:2"
+equals = 50
