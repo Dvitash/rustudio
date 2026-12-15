@@ -19,9 +19,9 @@
 //! seed from them (Roblox's Animate script runs math.randomseed(tick())),
 //! so a run's start time must not leak in.
 
+use crate::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct Fixed {
     dt: f64,
@@ -34,6 +34,27 @@ static FIXED: OnceLock<Fixed> = OnceLock::new();
 const FIXED_EPOCH: f64 = 1_767_225_600.0;
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// `--seed N` (or RUSTUDIO_SEED): mixed into every Play VM's seed base.
+static SEED: OnceLock<u64> = OnceLock::new();
+
+/// `--seed N`: the run's seed (once, at startup, before any VM starts).
+/// Unseeded randomness (math.random's start state, Random.new(),
+/// BrickColor.Random()) then takes seeds from N in a fixed order, with or
+/// without --fixed-dt; another N gives another, equally repeatable, run.
+pub fn set_seed(seed: u64) {
+    let _ = SEED.set(seed);
+}
+
+static ENV_SEED: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+    std::env::var("RUSTUDIO_SEED")
+        .ok()
+        .and_then(|v| parse_seed(&v))
+});
+
+/// The run's explicit seed: `--seed`, else RUSTUDIO_SEED, else none.
+pub fn seed() -> Option<u64> {
+    SEED.get().copied().or(*ENV_SEED)
+}
 
 /// Turns simulated time on (once, at startup, before any clock is read).
 pub fn enable(dt: f64) {
@@ -41,7 +62,11 @@ pub fn enable(dt: f64) {
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(FIXED_EPOCH);
-    let _ = FIXED.set(Fixed { dt, base: Instant::now(), epoch });
+    let _ = FIXED.set(Fixed {
+        dt,
+        base: Instant::now(),
+        epoch,
+    });
     ACTIVE.store(true, Ordering::Relaxed);
 }
 
@@ -53,6 +78,12 @@ pub fn set_active(on: bool) {
 
 pub fn on() -> bool {
     FIXED.get().is_some() && ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Whether unseeded randomness takes fixed seeds: under --fixed-dt, or with
+/// an explicit --seed / RUSTUDIO_SEED.
+pub fn seeded() -> bool {
+    on() || seed().is_some()
 }
 
 pub fn dt() -> Option<f32> {
@@ -75,7 +106,10 @@ fn sim_secs(f: &Fixed) -> f64 {
 }
 
 fn wall_epoch() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 /// `Instant::now()`, or the start plus simulated time.
@@ -114,9 +148,19 @@ pub fn epoch_secs() -> f64 {
 /// machine is.
 pub fn job_recv<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::TryRecvError> {
     if on() {
-        rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
+        rx.recv()
+            .map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
     } else {
         rx.try_recv()
+    }
+}
+
+/// Parses a `--seed` value: a decimal or 0x hex u64.
+pub fn parse_seed(s: &str) -> Option<u64> {
+    let s = s.trim();
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => s.parse().ok(),
     }
 }
 
@@ -131,4 +175,21 @@ pub fn parse_dt(s: &str) -> Option<f64> {
         s.parse::<f64>().ok()?
     };
     (v.is_finite() && v > 0.0 && v <= 1.0).then_some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_seed;
+
+    #[test]
+    fn seeds_are_decimal_or_hex_u64() {
+        assert_eq!(parse_seed("42"), Some(42));
+        assert_eq!(parse_seed(" 0x2A "), Some(42));
+        assert_eq!(parse_seed("0XfF"), Some(255));
+        assert_eq!(parse_seed("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_seed("-1"), None);
+        assert_eq!(parse_seed("1.5"), None);
+        assert_eq!(parse_seed("0x"), None);
+        assert_eq!(parse_seed(""), None);
+    }
 }
