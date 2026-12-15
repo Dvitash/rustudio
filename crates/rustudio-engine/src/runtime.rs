@@ -2520,18 +2520,28 @@ impl World {
         }
     }
 
-    fn note_listener(&mut self, r: Ref, seed_box: bool) {
-        let first = self.listening.insert(r);
+    fn note_listener(&mut self, r: Ref, name: &str, seed_box: bool) {
+        self.listening.insert(r);
         if !self.destroyed.is_empty() && self.destroyed.contains(&r) {
             return;
         }
-        if !self.gui_listening.is_empty() && self.gui_listening.contains(&r) {
-            if seed_box {
-                ext::seed_unlaid(self, r);
-            }
-            return;
-        }
-        if !self.layout_listening.is_empty() && self.layout_listening.contains(&r) {
+        // Only derived-layout property signals (and generic Changed) need
+        // layout-change tracking; unrelated GUI events like MouseButton1Click,
+        // ChildAdded, Destroying, or CanvasPosition must not trigger per-frame
+        // box / TextBounds / ScrollingFrame scans.
+        let want_scroll = matches!(
+            name,
+            "Changed" | "Changed:AbsoluteCanvasSize" | "Changed:AbsoluteWindowSize"
+        );
+        let want_text = matches!(name, "Changed" | "Changed:TextBounds");
+        let want_layout = matches!(name, "Changed" | "Changed:AbsoluteContentSize");
+        let want_gui = want_scroll
+            || want_text
+            || matches!(
+                name,
+                "Changed:AbsolutePosition" | "Changed:AbsoluteSize" | "Changed:AbsoluteRotation"
+            );
+        if !want_gui && !want_layout {
             return;
         }
         let Some(class) = self.d().class_of(r) else { return };
@@ -2559,21 +2569,21 @@ impl World {
             cache[slot].set((cid, v));
             v
         });
-        if kind == 1 {
-            self.gui_listening.insert(r);
-            if class == "ScrollingFrame" {
-                self.scroll_listening.insert(r);
+        if kind == 1 && want_gui {
+            let mut newly = self.gui_listening.insert(r);
+            if want_scroll && class == "ScrollingFrame" {
+                newly |= self.scroll_listening.insert(r);
             }
-            if matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox") {
-                self.text_listening.insert(r);
+            if want_text && matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox") {
+                newly |= self.text_listening.insert(r);
             }
-            if first && seed_box {
+            if seed_box {
                 ext::seed_unlaid(self, r);
             }
-            if self.side == Side::Client || self.mode == RunMode::Edit {
+            if newly && (self.side == Side::Client || self.mode == RunMode::Edit) {
                 self.listen_new.insert(r);
             }
-        } else if kind == 2 {
+        } else if kind == 2 && want_layout {
             self.layout_listening.insert(r);
         }
     }
@@ -13926,7 +13936,7 @@ impl Runtime {
                 if touch {
                     w.note_touch_interest(inst.0, "Touched");
                 }
-                w.note_listener(inst.0, false);
+                w.note_listener(inst.0, &name, false);
                 w.note_actor_listener(inst.0, &name, id);
                 Ok(())
             })?;
@@ -14092,7 +14102,7 @@ impl Runtime {
                         w.has_once.insert((inst.0, uname));
                     }
                     w.note_touch_interest(inst.0, &name);
-                    w.note_listener(inst.0, true);
+                    w.note_listener(inst.0, &name, true);
                     w.note_actor_listener(inst.0, &name, id);
                 }
                 replay_equipped(lua, (inst.0, uname), Some(id), None);
@@ -17976,7 +17986,7 @@ pub(crate) unsafe fn connect_signal_fast(
             // (Every touch event, and FlagStand.FlagCaptured: the check is
             // note_touch_interest's.)
             w.note_touch_interest(r, name);
-            w.note_listener(r, true);
+            w.note_listener(r, name, true);
             w.note_actor_listener(r, name, id);
         });
         replay_equipped(Lua::get_or_init_from_ptr(l), key, Some(id), None);

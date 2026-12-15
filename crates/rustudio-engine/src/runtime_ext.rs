@@ -8142,22 +8142,18 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         let mut scroll_roots = rustc_hash::FxHashSet::default();
         if !all && !layout_marks.is_empty() {
             mark_layout_roots(w.d(), &layout_marks, &mut roots);
-            // Rotation never affects ScrollingFrame AbsoluteCanvasSize / AbsoluteWindowSize.
-            let has_non_rot = layout_marks.iter().any(|m| {
-                !matches!(m, doc::Mark::Prop(_, name) if name.as_str() == "Rotation")
-            });
-            if has_non_rot {
-                if layout_marks
-                    .iter()
-                    .all(|m| !matches!(m, doc::Mark::Prop(_, name) if name.as_str() == "Rotation"))
-                {
+            // Rotation and CanvasPosition never affect ScrollingFrame
+            // AbsoluteCanvasSize / AbsoluteWindowSize.
+            let affects_scroll = |m: &doc::Mark| {
+                !matches!(m, doc::Mark::Prop(_, name) if matches!(name.as_str(), "Rotation" | "CanvasPosition"))
+            };
+            if layout_marks.iter().any(affects_scroll) {
+                if layout_marks.iter().all(affects_scroll) {
                     scroll_roots.clone_from(&roots);
                 } else {
                     let non_rot: Vec<doc::Mark> = layout_marks
                         .iter()
-                        .filter(|m| {
-                            !matches!(m, doc::Mark::Prop(_, name) if name.as_str() == "Rotation")
-                        })
+                        .filter(|m| affects_scroll(m))
                         .cloned()
                         .collect();
                     mark_layout_roots(w.d(), &non_rot, &mut scroll_roots);
@@ -8320,7 +8316,6 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                     return false;
                 }
                 if all
-                    || w.input.gui_layout_gen == 0
                     || listen_new.contains(r)
                     || !w.scroll_seen.contains_key(r)
                     || changed_boxes.contains(r)
@@ -8368,7 +8363,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 .gui_layout
                 .get(&r)
                 .is_some_and(|b| b.canvas.is_some() && b.window.is_some());
-            if !drawn && w.input.gui_layout_gen != 0 {
+            if !drawn {
                 if scroll_undrawn_left == 0 {
                     scroll_deferred.push(r);
                     continue;
