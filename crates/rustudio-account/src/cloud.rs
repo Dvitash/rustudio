@@ -34,6 +34,7 @@ pub struct Endpoints {
     pub publish: String,
     pub economy: String,
     pub badges: String,
+    pub gameinternationalization: String,
 }
 
 impl Default for Endpoints {
@@ -51,6 +52,7 @@ impl Default for Endpoints {
             publish: "https://publish.roblox.com".into(),
             economy: "https://economy.roblox.com".into(),
             badges: "https://badges.roblox.com".into(),
+            gameinternationalization: "https://gameinternationalization.roblox.com".into(),
         }
     }
 }
@@ -72,6 +74,7 @@ impl Endpoints {
             publish: h("publish"),
             economy: h("economy"),
             badges: h("badges"),
+            gameinternationalization: h("gameinternationalization"),
         }
     }
 }
@@ -1366,7 +1369,9 @@ fn upload_asset_inner(
             let (status, text) = session
                 .send_csrf_with_timeout(method, &url, &content_type, &body, Some(Duration::from_secs(120)))
                 .map_err(|e| error(e.0))?;
-            if retry && is_transient_upload_status(status) && attempt < MAX_RETRIES {
+            // HTTP 429 is a pre-creation rate-limit rejection, so backing off
+            // and retrying it never duplicates an asset even with retry=false.
+            if ((retry && is_transient_upload_status(status)) || status == 429) && attempt < MAX_RETRIES {
                 std::thread::sleep(upload_retry_delay(attempt));
                 attempt += 1;
                 continue;

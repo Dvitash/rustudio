@@ -6164,7 +6164,7 @@ pub fn prop_twins(
     // A saved pack is derived from the maps and alpha mode. Keep its removal
     // in the same undo step as an edit, so publishing can rebuild it. Scalar
     // emission/tint changes do not affect the descriptor.
-    if class == "SurfaceAppearance" && matches!(name,
+    if matches!(class, "SurfaceAppearance" | "MaterialVariant") && matches!(name,
         "AlphaMode" | "ColorMap" | "ColorMapContent" | "NormalMap" | "NormalMapContent"
         | "MetalnessMap" | "MetalnessMapContent" | "RoughnessMap" | "RoughnessMapContent"
         | "EmissiveMaskContent" | "EmissiveMask")

@@ -1113,6 +1113,9 @@ impl CloudUi {
                 let mut api = api.ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
                 rustudio_core::local_assets::validate_snapshot(&snapshot)?;
+                for warning in rustudio_core::local_assets::publish_warnings(&snapshot) {
+                    let _ = tx.send(Msg::Log(Level::Warn, warning.message));
+                }
                 // Studio compresses uploaded place chunks with zstd
                 // (DFFlagStudioZstdPlaceUploadCompressionRollout).
                 let linked = job.origin.is_some();
