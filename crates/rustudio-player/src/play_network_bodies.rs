@@ -870,6 +870,12 @@ pub(super) struct Guest {
 }
 
 impl Guest {
+    /// Whether delegated bodies are pending or active, so the guest needs its
+    /// mirror's collider world.
+    pub(super) fn needs_world(&self) -> bool {
+        !self.pending.is_empty() || !self.active.is_empty()
+    }
+
     pub(super) fn deliver_with_mirror(
         &mut self,
         s: &mut PlaySession,

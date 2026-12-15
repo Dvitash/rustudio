@@ -1068,33 +1068,49 @@ fn copy_one_with_index(
     }
     created.push(c);
     if i.class == "Animator" {
-        if let Some(ci) = dst.get_by_ref_mut(c) {
-            let for_player = map.for_player;
-            let mut drop_keys: Vec<Ustr> = Vec::new();
-            for key in ci.properties.keys().copied() {
-                let s = key.as_str();
-                if crate::anim_replicate::is_slot_origin_prop(s).is_some() {
-                    drop_keys.push(key);
-                } else if let Some(slot) = crate::anim_replicate::is_slot_prop(s) {
-                    if crate::anim_replicate::slot_origin(src, r, slot)
-                        .is_some_and(|origin| for_player == Some(origin))
-                    {
-                        drop_keys.push(key);
-                    }
+        if let Some(ci) = dst.get_by_ref(c) {
+            let (drop_keys, slots) = animator_fixup(src, r, &ci.properties, map.for_player);
+            if let Some(ci) = dst.get_by_ref_mut(c) {
+                for key in drop_keys {
+                    ci.properties.remove(&key);
                 }
             }
-            for key in drop_keys {
-                ci.properties.remove(&key);
-            }
-            for slot in 0..crate::anim_replicate::SLOTS {
-                let id_key = ustr(&format!("AnimationId{slot}"));
-                if matches!(ci.properties.get(&id_key), Some(Variant::String(s)) if !s.is_empty()) {
-                    map.anim_dirty.push((c, slot));
-                }
-            }
+            map.anim_dirty.extend(slots.into_iter().map(|slot| (c, slot)));
         }
     }
     Some(c)
+}
+
+/// An Animator copy's slot properties that stay on the server (the slot
+/// origins, and slots this player itself originated) and the slots whose
+/// AnimationId the client must start playing.
+fn animator_fixup(
+    src: &WeakDom,
+    r: Ref,
+    props: &rbx_dom_weak::PropMap,
+    for_player: Option<Ref>,
+) -> (Vec<Ustr>, Vec<usize>) {
+    let mut drop_keys: Vec<Ustr> = Vec::new();
+    for key in props.keys().copied() {
+        let s = key.as_str();
+        if crate::anim_replicate::is_slot_origin_prop(s).is_some() {
+            drop_keys.push(key);
+        } else if let Some(slot) = crate::anim_replicate::is_slot_prop(s) {
+            if crate::anim_replicate::slot_origin(src, r, slot)
+                .is_some_and(|origin| for_player == Some(origin))
+            {
+                drop_keys.push(key);
+            }
+        }
+    }
+    let slots = (0..crate::anim_replicate::SLOTS)
+        .filter(|slot| {
+            let id_key = ustr(&format!("AnimationId{slot}"));
+            !drop_keys.contains(&id_key)
+                && matches!(props.get(&id_key), Some(Variant::String(s)) if !s.is_empty())
+        })
+        .collect();
+    (drop_keys, slots)
 }
 
 /// A ViewportFrame's `CameraCFrame` and `CameraFieldOfView` (radians), the
@@ -1400,10 +1416,133 @@ pub fn initial_client_for_with_index(
     )
 }
 
-/// This source has already passed the host's per-player streaming filter.
-/// Build the usual ref map without running a second interest calculation.
-pub fn initial_streamed_client(server: &Document, player: Ref) -> (Document, RepMap) {
-    initial_copy(server, server.title.clone(), Some(player), false, None)
+/// A guest's starting client DataModel from its host-filtered `mirror`,
+/// sharing the mirror's instances instead of copying them: the client DOM is
+/// a copy-on-write clone in which every replicated instance keeps its mirror
+/// ref (`s2c` and `c2s` are identities), so property maps stay shared until
+/// either side writes one. The mirror has already passed the host's
+/// per-player and streaming filters. What a client never takes is still
+/// removed here (never-replicated classes, other players' private
+/// containers, non-replicated properties, refs to instances it lacks), and
+/// the client makes its own CurrentCamera and NetworkClient.
+pub fn initial_streamed_client_cow(mirror: &mut Document, player: Ref) -> (Document, RepMap) {
+    mirror.dom.share_properties();
+    let mut dom = mirror.dom.clone();
+    let mut map = RepMap::default();
+    map.for_player = Some(player);
+    map.s2c.reserve(dom.len());
+    map.c2s.reserve(dom.len());
+
+    let not_replicated_keys: Vec<Ustr> = {
+        let mut keys: Vec<Ustr> = NOT_REPLICATED_PROPS.iter().map(|(_, p)| ustr(p)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    };
+    let mut removed_roots: Vec<Ref> = Vec::new();
+    let mut strip: Vec<(Ref, Ustr)> = Vec::new();
+    let mut with_refs: Vec<Ref> = Vec::new();
+    let mut animators: Vec<Ref> = Vec::new();
+    let mut stack = vec![dom.root_ref()];
+    while let Some(r) = stack.pop() {
+        let Some(i) = dom.get_by_ref(r) else { continue };
+        let class = i.class.as_str();
+        if NEVER_REPLICATED.contains(&class) || is_other_player_private(&dom, r, Some(player)) {
+            removed_roots.push(r);
+            continue;
+        }
+        map.s2c.insert(r, r);
+        map.c2s.insert(r, r);
+        for key in &not_replicated_keys {
+            if i.properties.get(key).is_some() && is_not_replicated_prop(class, key.as_str()) {
+                strip.push((r, *key));
+            }
+        }
+        if i.properties.has_non_none_ref()
+            || matches!(i.properties.get(&ustr("Attributes")), Some(Variant::Attributes(_)))
+        {
+            with_refs.push(r);
+        }
+        if class == "Animator" {
+            animators.push(r);
+        }
+        stack.extend(i.children().iter().rev().copied());
+    }
+    for r in removed_roots {
+        dom.destroy(r);
+    }
+    for (r, key) in strip {
+        if let Some(i) = dom.get_by_ref_mut(r) {
+            i.properties.remove(&key);
+        }
+    }
+    // A ref to an instance this client lacks reads nil, as on any arrival.
+    let attributes_key = ustr("Attributes");
+    for r in with_refs {
+        let Some(i) = dom.get_by_ref(r) else { continue };
+        let mut dangling: Vec<Ustr> = Vec::new();
+        for (k, v) in i.properties.iter() {
+            if let Variant::Ref(t) = v {
+                if t.is_some() && !map.s2c.contains_key(t) {
+                    dangling.push(*k);
+                }
+            }
+        }
+        let attrs = match i.properties.get(&attributes_key) {
+            Some(Variant::Attributes(a))
+                if a.iter().any(|(_, v)| matches!(v, Variant::Ref(t) if t.is_some() && !map.s2c.contains_key(t))) =>
+            {
+                let mut a = a.clone();
+                let names: Vec<String> = a
+                    .iter()
+                    .filter_map(|(n, v)| match v {
+                        Variant::Ref(t) if t.is_some() && !map.s2c.contains_key(t) => Some(n.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                for name in names {
+                    a.insert(name, Variant::Ref(Ref::none()));
+                }
+                Some(a)
+            }
+            _ => None,
+        };
+        if dangling.is_empty() && attrs.is_none() {
+            continue;
+        }
+        if let Some(i) = dom.get_by_ref_mut(r) {
+            for k in dangling {
+                i.properties.insert(k, Variant::Ref(Ref::none()));
+            }
+            if let Some(a) = attrs {
+                i.properties.insert(attributes_key, Variant::Attributes(a));
+            }
+        }
+    }
+    for r in animators {
+        let Some(i) = dom.get_by_ref(r) else { continue };
+        let (drop_keys, slots) = animator_fixup(&mirror.dom, r, &i.properties, Some(player));
+        if !drop_keys.is_empty() {
+            if let Some(i) = dom.get_by_ref_mut(r) {
+                for key in drop_keys {
+                    i.properties.remove(&key);
+                }
+            }
+        }
+        map.anim_dirty.extend(slots.into_iter().map(|slot| (r, slot)));
+    }
+    map.revision += 1;
+    let mut doc = Document::from_play_dom(dom, mirror.title.clone());
+    doc.ensure_current_camera();
+    let root = doc.dom.root_ref();
+    if doc.find_child(root, "NetworkClient").is_none() {
+        let nc = doc
+            .dom
+            .insert(root, InstanceBuilder::new("NetworkClient").with_name("NetworkClient"));
+        doc.mark_tree(nc);
+    }
+    doc.revision += 1;
+    (doc, map)
 }
 
 fn initial_copy(
@@ -2849,6 +2988,93 @@ mod tests {
 
     use crate::runtime::{RunMode, Side, World};
 
+    #[test]
+    fn cow_guest_client_shares_instances_and_strips_what_a_client_never_takes() {
+        use rbx_dom_weak::types::{CFrame, Vector3};
+        let mut mirror = Document::new_place();
+        mirror.ensure_services();
+        let root = mirror.dom.root_ref();
+        let ws = mirror.workspace().unwrap();
+        let players = mirror.find_child(root, "Players").unwrap();
+        let player = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Me"));
+        let other = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Other"));
+        let other_gui = mirror.dom.insert(other, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let own_gui = mirror.dom.insert(player, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let server_cam = mirror.dom.insert(ws, InstanceBuilder::new("Camera").with_name("ServerCam"));
+        let parts: Vec<Ref> = (0..32)
+            .map(|i| {
+                mirror.dom.insert(
+                    ws,
+                    InstanceBuilder::new("Part").with_property(
+                        "CFrame",
+                        CFrame::new(Vector3::new(i as f32, 0.0, 0.0), CFrame::identity().orientation),
+                    ),
+                )
+            })
+            .collect();
+        let hidden_part = parts[0];
+        mirror
+            .dom
+            .get_by_ref_mut(hidden_part)
+            .unwrap()
+            .properties
+            .insert(ustr("LocalTransparencyModifier"), Variant::Float32(0.5));
+        let value = mirror.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue")
+                .with_property("Value", Variant::Ref(Ref::new())),
+        );
+        let to_part = mirror.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue").with_property("Value", Variant::Ref(parts[1])),
+        );
+        let to_cam = mirror.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue").with_property("Value", Variant::Ref(server_cam)),
+        );
+        mirror
+            .dom
+            .get_by_ref_mut(ws)
+            .unwrap()
+            .properties
+            .insert(ustr("CurrentCamera"), Variant::Ref(server_cam));
+
+        let (client, map) = initial_streamed_client_cow(&mut mirror, player);
+        assert_ne!(client.id, mirror.id);
+        // Identity pairs for everything the client takes.
+        for r in [root, ws, players, player, own_gui, other, value, to_part, to_cam] {
+            assert_eq!(map.s2c.get(&r), Some(&r));
+            assert_eq!(map.c2s.get(&r), Some(&r));
+            assert!(client.dom.get_by_ref(r).is_some());
+        }
+        // Never-replicated and other players' private containers are gone.
+        for r in [server_cam, other_gui] {
+            assert!(!map.s2c.contains_key(&r));
+            assert!(client.dom.get_by_ref(r).is_none());
+            assert!(mirror.dom.get_by_ref(r).is_some(), "the mirror keeps its own");
+        }
+        // The client's own CurrentCamera, never the server's.
+        let cam = match client.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(c)) => c,
+            other => panic!("client camera {other:?}"),
+        };
+        assert!(cam.is_some() && cam != server_cam && client.exists(cam) && !map.c2s.contains_key(&cam));
+        assert!(client.find_child(client.dom.root_ref(), "NetworkClient").is_some());
+        // Non-replicated properties and dangling refs.
+        let props = |d: &Document, r: Ref| d.dom.get_by_ref(r).unwrap().properties.clone();
+        assert!(props(&client, hidden_part).get(&ustr("LocalTransparencyModifier")).is_none());
+        assert!(props(&mirror, hidden_part).get(&ustr("LocalTransparencyModifier")).is_some());
+        assert_eq!(client.prop(value, "Value"), Some(Variant::Ref(Ref::none())));
+        assert_eq!(client.prop(to_cam, "Value"), Some(Variant::Ref(Ref::none())));
+        assert_eq!(client.prop(to_part, "Value"), Some(Variant::Ref(parts[1])));
+        // Untouched instances keep sharing the mirror's property storage.
+        for &p in &parts[1..] {
+            let a = &mirror.dom.get_by_ref(p).unwrap().properties;
+            let b = &client.dom.get_by_ref(p).unwrap().properties;
+            assert!(a.ptr_eq(b), "part properties were copied");
+        }
+    }
+
     /// A server and a client runtime over a fresh place, as Play pairs them.
     fn pair() -> (Runtime, Runtime, RepMap) {
         let sd = Document::new_place();
@@ -3336,7 +3562,8 @@ mod tests {
         let sw = s.world_mut().unwrap();
         let source = sw.d();
         let (local, local_map) = initial_client(source, "local".into());
-        let (remote, remote_map) = initial_streamed_client(source, player);
+        let mut mirror = Document::from_play_dom(source.dom.clone(), "remote".into());
+        let (remote, remote_map) = initial_streamed_client_cow(&mut mirror, player);
         assert!(local_map.streaming() && !remote_map.streaming());
         let count = |d: &Document| Voxels::from_dom(&d.dom).unwrap().unwrap().count();
         assert!(count(source) > 0);

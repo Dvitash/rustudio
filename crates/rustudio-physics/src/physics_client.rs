@@ -319,6 +319,9 @@ pub struct ClientSim {
     /// `scan_doc` (tracked incrementally via filtered `Reader::ClientSim`).
     scan_doc: u64,
     scanned: bool,
+    /// A client-owned part was found (`needs_world`); the world is built on
+    /// the next step.
+    local_detected: bool,
     /// Replicated parts simulated here, either locally unanchored or
     /// explicitly delegated by the Play host.
     local_unanchored: HashSet<Ref>,
@@ -434,6 +437,74 @@ impl ClientSim {
         out
     }
 
+    /// Whether this client needs a simulation world of its own (and so a
+    /// world of neighbouring replicated colliders to query): it already has
+    /// one, simulates a delegated body, or owns at least one non-replicated
+    /// BasePart in Workspace (or a locally unanchored replicated part).
+    /// Scans the client's Workspace once, then follows its journal so 100k+
+    /// Workspace instances are never walked periodically; once true it
+    /// stays true.
+    pub fn needs_world(
+        &mut self,
+        sd: &Document,
+        cd: &mut Document,
+        c2s: &rustudio_core::RefMap,
+        vel: &[(Ref, Vec3)],
+    ) -> bool {
+        if self.physics.is_some() || !self.delegated.is_empty() || self.local_detected {
+            return true;
+        }
+        let is_local_part = |cd: &Document, r: Ref| -> bool {
+            if is_local_unanchored(sd, cd, c2s, r) {
+                return true;
+            }
+            !c2s.contains_key(&r)
+                && cd.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain")
+                && (!matches!(cd.prop(r, "Anchored"), Some(Variant::Bool(true)))
+                    || !matches!(cd.prop(r, "CanCollide"), Some(Variant::Bool(false))))
+        };
+        let has_local_part = if !self.scanned || self.scan_doc != cd.id {
+            self.scanned = true;
+            self.scan_doc = cd.id;
+            cd.discard_marks_for(doc::Reader::ClientSim);
+            cd.workspace().is_some_and(|ws| {
+                cd.dom.descendants_of(ws).any(|i| is_local_part(cd, i.referent()))
+            })
+        } else {
+            let vel_hit = !vel.is_empty()
+                && cd.workspace().is_some_and(|ws| {
+                    vel.iter().any(|(r, _)| cd.is_ancestor(ws, *r) && is_local_part(cd, *r))
+                });
+            let marks = cd.marks_for(doc::Reader::ClientSim);
+            let journal_hit = !vel_hit
+                && match marks {
+                    doc::Marks::Some(marks) => {
+                        !marks.is_empty()
+                            && cd.workspace().is_some_and(|ws| {
+                                marks.iter().any(|m| match *m {
+                                    doc::Mark::Tree(t) => {
+                                        cd.is_ancestor(ws, t)
+                                            && cd.dom.descendants_of(t).any(|i| is_local_part(cd, i.referent()))
+                                    }
+                                    doc::Mark::Prop(r, key)
+                                        if key.as_str() == "Anchored" || key.as_str() == "CanCollide" =>
+                                    {
+                                        cd.is_ancestor(ws, r) && is_local_part(cd, r)
+                                    }
+                                    _ => false,
+                                })
+                            })
+                    }
+                    doc::Marks::All => cd.workspace().is_some_and(|ws| {
+                        cd.dom.descendants_of(ws).any(|i| is_local_part(cd, i.referent()))
+                    }),
+                };
+            vel_hit || journal_hit
+        };
+        self.local_detected |= has_local_part;
+        has_local_part
+    }
+
     /// One client frame: syncs the client DataModel's changes, keeps the
     /// replicated parts near its own bodies in its world, and steps.
     /// `vel`: velocities client scripts set (they only reach the client's
@@ -453,63 +524,8 @@ impl ClientSim {
             return StepResult::default();
         }
         self.frame += 1;
-        // Skip constructing a second full Physics world (including terrain
-        // trimesh colliders) until the client actually owns at least one
-        // non-replicated BasePart in Workspace (or locally unanchored replicated
-        // part) that needs client simulation or static client-link collision.
-        // Use the document journal incrementally after the initial scan to avoid
-        // periodically walking 100k+ Workspace instances.
-        if self.physics.is_none() && self.delegated.is_empty() {
-            let is_local_part = |cd: &Document, r: Ref| -> bool {
-                if is_local_unanchored(sd, cd, c2s, r) {
-                    return true;
-                }
-                !c2s.contains_key(&r)
-                    && cd.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain")
-                    && (!matches!(cd.prop(r, "Anchored"), Some(Variant::Bool(true)))
-                        || !matches!(cd.prop(r, "CanCollide"), Some(Variant::Bool(false))))
-            };
-            let has_local_part = if !self.scanned || self.scan_doc != cd.id {
-                self.scanned = true;
-                self.scan_doc = cd.id;
-                cd.discard_marks_for(doc::Reader::ClientSim);
-                cd.workspace().is_some_and(|ws| {
-                    cd.dom.descendants_of(ws).any(|i| is_local_part(cd, i.referent()))
-                })
-            } else {
-                let vel_hit = !vel.is_empty()
-                    && cd.workspace().is_some_and(|ws| {
-                        vel.iter().any(|(r, _)| cd.is_ancestor(ws, *r) && is_local_part(cd, *r))
-                    });
-                let marks = cd.marks_for(doc::Reader::ClientSim);
-                let journal_hit = !vel_hit
-                    && match marks {
-                        doc::Marks::Some(marks) => {
-                            !marks.is_empty()
-                                && cd.workspace().is_some_and(|ws| {
-                                    marks.iter().any(|m| match *m {
-                                        doc::Mark::Tree(t) => {
-                                            cd.is_ancestor(ws, t)
-                                                && cd.dom.descendants_of(t).any(|i| is_local_part(cd, i.referent()))
-                                        }
-                                        doc::Mark::Prop(r, key)
-                                            if key.as_str() == "Anchored" || key.as_str() == "CanCollide" =>
-                                        {
-                                            cd.is_ancestor(ws, r) && is_local_part(cd, r)
-                                        }
-                                        _ => false,
-                                    })
-                                })
-                        }
-                        doc::Marks::All => cd.workspace().is_some_and(|ws| {
-                            cd.dom.descendants_of(ws).any(|i| is_local_part(cd, i.referent()))
-                        }),
-                    };
-                vel_hit || journal_hit
-            };
-            if !has_local_part {
-                return StepResult::default();
-            }
+        if !self.needs_world(sd, cd, c2s, vel) {
+            return StepResult::default();
         }
         let local_unanchored = &mut self.local_unanchored;
         let p = self.physics.get_or_insert_with(|| {

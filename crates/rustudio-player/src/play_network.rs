@@ -213,10 +213,19 @@ pub(crate) struct Guest {
     memory_check_at: f64,
     low_memory: bool,
     client_tag: Option<String>,
+    /// The mirror's collider world was built. The guest neither simulates
+    /// the server's world nor its character, so the world is only needed
+    /// once a delegated body or a client-owned part needs neighbouring
+    /// colliders (`ensure_physics`).
+    physics_ready: bool,
 }
 
 impl Guest {
     pub(crate) fn new_local(link: GuestLink, client_tag: String) -> Self {
+        Self::new(link, Some(client_tag))
+    }
+
+    fn new(link: GuestLink, client_tag: Option<String>) -> Self {
         Self {
             simulation: Default::default(),
             link,
@@ -229,8 +238,29 @@ impl Guest {
             memory_check_at: 0.0,
             low_memory: false,
             streams: streams::Requests::default(),
-            client_tag: Some(client_tag),
+            client_tag,
+            physics_ready: false,
         }
+    }
+
+    /// Builds the mirror's collider world the first time it is needed (a
+    /// delegated body, or a client-owned part that queries its neighbours).
+    /// The mirror is in front (`server_front`).
+    fn ensure_physics(&mut self, game: &mut Game) {
+        if self.physics_ready {
+            return;
+        }
+        let Some(s) = game.play.as_mut() else { return };
+        let needed = self.bodies.needs_world()
+            || s.other_doc
+                .as_mut()
+                .is_some_and(|cd| s.client_sim.needs_world(&game.doc, cd, &s.map.c2s, &[]));
+        if !needed {
+            return;
+        }
+        let _scope = rustudio_core::bench::scope("guest_physics_build");
+        s.physics = PlayPhysics(Some(Box::new(Physics::new(&mut game.doc))));
+        self.physics_ready = true;
     }
 }
 
@@ -255,20 +285,7 @@ impl Network {
 
     pub fn connect(addr: SocketAddr, invite: &str) -> Result<Self, String> {
         let link = Link::connect(addr, invite.trim())?;
-        Ok(Self::Guest(Guest {
-            simulation: Default::default(),
-            link: GuestLink::Quic(link),
-            bodies: Default::default(),
-            movement: None,
-            terrain: Default::default(),
-            tracks: None,
-            targets: Default::default(),
-            camera_subject: None,
-            memory_check_at: 0.0,
-            low_memory: false,
-            streams: streams::Requests::default(),
-            client_tag: None,
-        }))
+        Ok(Self::Guest(Guest::new(GuestLink::Quic(link), None)))
     }
 
     pub fn tick(
@@ -792,7 +809,7 @@ impl Guest {
             return Err("Missing joining player".into());
         }
         let scripts_running = rustudio_core::assets::ScriptsRunning::new();
-        let (mut client, mut map) = replicate::initial_streamed_client(&mirror, player);
+        let (mut client, mut map) = replicate::initial_streamed_client_cow(&mut mirror, player);
         let local = *map.s2c.get(&player).ok_or("Missing local player")?;
         let players = client
             .find_child(client.dom.root_ref(), "Players")
@@ -820,7 +837,8 @@ impl Guest {
             w.guest_writes = Some(Default::default());
         }
         w.sim.fixed = authority.fixed_simulation;
-        let physics = Physics::new(&mut mirror);
+        // An empty collider world until one is needed (`Guest::ensure_physics`).
+        let physics = Physics::new(&mut Document::placeholder());
         let saved = std::mem::replace(&mut game.doc, mirror);
         let mut session = PlaySession::new(RunMode::Play, saved, game.cam.clone(), Vec::new());
         session._scripts_running = Some(scripts_running);
@@ -1091,6 +1109,7 @@ impl Guest {
                 counter_unit("Luau heap (client)", Cat::Script, Unit::Bytes, heap as f64);
             }
         }
+        self.ensure_physics(game);
         let Some(s) = game.play.as_mut() else { return Ok(false) };
         self.simulation.publish_motion(game.doc.id);
         self.bodies.prepare(s, &mut game.doc);
@@ -1233,6 +1252,71 @@ impl Guest {
         }
         game.shown_front();
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+    use rbx_dom_weak::types::{CFrame, Vector3};
+
+    /// A guest's client shares the mirror's instances, and the guest builds
+    /// its mirror's collider world only once a client-owned part needs it.
+    #[test]
+    fn guest_join_shares_the_mirror_and_builds_colliders_only_when_needed() {
+        let mut mirror = Document::new_place();
+        mirror.ensure_services();
+        let root = mirror.dom.root_ref();
+        let ws = mirror.workspace().unwrap();
+        let players = mirror.find_child(root, "Players").unwrap();
+        let player = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Player1"));
+        let floors: Vec<Ref> = (0..16)
+            .map(|i| {
+                mirror.dom.insert(
+                    ws,
+                    InstanceBuilder::new("Part")
+                        .with_property("Anchored", true)
+                        .with_property("Size", Vector3::new(8.0, 1.0, 8.0))
+                        .with_property(
+                            "CFrame",
+                            CFrame::new(Vector3::new(i as f32 * 8.0, 0.0, 0.0), CFrame::identity().orientation),
+                        ),
+                )
+            })
+            .collect();
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        Guest::join(&mut game, mirror, player).unwrap();
+        game.shown_front();
+        let (_peer, link) = local_pair();
+        let mut guest = Guest::new_local(link, "Player1".into());
+
+        game.server_front();
+        guest.ensure_physics(&mut game);
+        {
+            let s = game.play.as_ref().unwrap();
+            assert!(!guest.physics_ready);
+            assert_eq!(s.physics.part_count(), 0, "no collider world before one is needed");
+            let client = s.other_doc.as_ref().unwrap();
+            assert_ne!(client.id, game.doc.id);
+            for &f in &floors {
+                assert_eq!(s.map.s2c.get(&f), Some(&f));
+                let a = &game.doc.dom.get_by_ref(f).unwrap().properties;
+                let b = &client.dom.get_by_ref(f).unwrap().properties;
+                assert!(a.ptr_eq(b), "the client copied a part's properties");
+            }
+        }
+        game.shown_front();
+
+        assert_eq!(
+            game.run_luau(Side::Client, "local p = Instance.new('Part') p.Anchored = false p.Parent = workspace"),
+            None
+        );
+        game.server_front();
+        guest.ensure_physics(&mut game);
+        assert!(guest.physics_ready);
+        assert!(game.play.as_ref().unwrap().physics.part_count() >= floors.len());
+        game.shown_front();
     }
 }
 

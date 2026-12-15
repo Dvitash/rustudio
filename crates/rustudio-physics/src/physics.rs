@@ -5916,6 +5916,11 @@ impl Physics {
         !self.asms.is_empty()
     }
 
+    /// Number of parts this world currently holds colliders for.
+    pub fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+
     /// Root, root-local box center and half diagonal of this part's rigid
     /// assembly. A focus may be any member, even a non-root welded part.
     pub fn ownership_geometry(&self, part: Ref) -> Option<(Ref, Vec3, f32)> {
