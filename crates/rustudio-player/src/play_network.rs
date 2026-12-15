@@ -2828,4 +2828,124 @@ mod parallel_solo_parity_tests {
         pair.guest_game.stop_play_now(&mut ());
         assert!(pair.guest_game.play.is_none());
     }
+
+    #[test]
+    fn parallel_solo_client_sensor_does_not_leak_to_server_touched() {
+        if !studio_path() || rustudio_physics::physics::client_link::off() {
+            return;
+        }
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            let sss = doc.find_child(doc.dom.root_ref(), "ServerScriptService").unwrap();
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_name("KillBall")
+                    .with_property("Anchored", false)
+                    .with_property("CanCollide", true)
+                    .with_property("Size", rbx_dom_weak::types::Vector3::new(4.0, 4.0, 4.0))
+                    .with_property(
+                        "CFrame",
+                        rbx_dom_weak::types::CFrame::new(
+                            rbx_dom_weak::types::Vector3::new(0.0, 14.0, 0.0),
+                            rbx_dom_weak::types::CFrame::identity().orientation,
+                        ),
+                    ),
+            );
+            doc.dom.insert(
+                sss,
+                InstanceBuilder::new("Script")
+                    .with_name("KillballScript")
+                    .with_property(
+                        "Source",
+                        r#"
+                        local ball = workspace:WaitForChild("KillBall")
+                        ball:SetAttribute("Hits", 0)
+                        ball.Touched:Connect(function(hit)
+                            if not hit.Parent then return end
+                            if hit.Name == "ClientOnlySensor" then
+                                ball:SetAttribute("Hits", (ball:GetAttribute("Hits") or 0) + 1)
+                            end
+                        end)
+                        "#,
+                    ),
+            );
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // Guest creates a client-local solid floor (activates ClientSim + ClientLinkSync)
+        // plus a client-only CanCollide=false sensor right where KillBall falls, over open air
+        // at x=500 so standing on ClientOnlyFloor proves ClientLinkSync arrived on Host.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local floor = Instance.new("Part")
+                floor.Name = "ClientOnlyFloor"
+                floor.Anchored = true
+                floor.CanCollide = true
+                floor.Size = Vector3.new(32, 2, 32)
+                floor.CFrame = CFrame.new(500, 40, 0)
+                floor.Parent = workspace
+
+                local sensor = Instance.new("Part")
+                sensor.Name = "ClientOnlySensor"
+                sensor.Anchored = true
+                sensor.CanCollide = false
+                sensor.Size = Vector3.new(24, 12, 12)
+                sensor.CFrame = CFrame.new(500, 46, 0)
+                sensor.Parent = workspace
+
+                local root = game.Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if root then
+                    root.CFrame = CFrame.new(500, 46, 0)
+                end
+                "#,
+            ),
+            None
+        );
+        // Step so ClientLinkSync delivers both ClientOnlyFloor and ClientOnlySensor to Host.
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        // Drop KillBall straight through ClientOnlySensor (at x=488..512, y=40..52) on the Host.
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                local ball = workspace.KillBall
+                ball.CFrame = CFrame.new(508, 54, 0)
+                ball.AssemblyLinearVelocity = Vector3.zero
+                "#,
+            ),
+            None
+        );
+        for _ in 0..35 {
+            pair.step(&kb);
+        }
+        let pos = pair.host_root_pos();
+        assert!(
+            (pos.x - 500.0).abs() < 4.0 && pos.y >= 41.0 && pos.y <= 48.0,
+            "character should stand on ClientOnlyFloor via ClientLinkSync, got pos={pos:?}"
+        );
+        let errs: Vec<&str> = pair
+            .host
+            .log
+            .iter()
+            .filter(|e| e.level == rustudio_core::log::Level::Error && e.text.contains("no longer exists"))
+            .map(|e| e.text.as_str())
+            .collect();
+        assert!(errs.is_empty(), "host server Touched must not error on guest client-only sensor: {errs:?}");
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                assert(workspace.KillBall.Position.Y < 46, "KillBall should have fallen through sensor band")
+                assert(workspace.KillBall:GetAttribute("Hits") == 0)
+                "#,
+            ),
+            None
+        );
+    }
 }

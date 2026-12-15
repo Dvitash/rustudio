@@ -287,6 +287,10 @@ impl rp::PhysicsHooks for OwnerHooks<'_> {
         }
     }
 
+    fn filter_intersection_pair(&self, c: &rp::PairFilterContext) -> bool {
+        self.3.filter_intersection(c, self.4)
+    }
+
     /// (character colliders only: ActiveHooks::MODIFY_SOLVER_CONTACTS) The
     /// solver's position correction sees only the penetration beyond the
     /// allowed band; inside it the contact just stops approach.

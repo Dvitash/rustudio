@@ -710,6 +710,9 @@ impl ServerPhase {
                         }
                     }
                 }
+                if !rt.world_mut().is_some_and(|w| w.d().exists(a) && w.d().exists(b)) {
+                    continue;
+                }
                 rt.fire(a, ev, vec![rt.inst(b)]);
                 rt.fire(b, ev, vec![rt.inst(a)]);
                 if touch.began {
@@ -8601,7 +8604,7 @@ impl Game {
                 } else if let Some(ended) = map.get_mut(&pair) {
                     *ended = true;
                 }
-            } else {
+            } else if self.doc.exists(a) && self.doc.exists(b) {
                 part_touches.push(PlayTouch { a, b, began, character: false });
             }
         }
@@ -8620,7 +8623,6 @@ impl Game {
             });
             let transient = transient_by_model.remove(&model).unwrap_or_default();
             if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
-                let start_idx = part_touches.len();
                 let contact = |a, b, began| PlayTouch { a, b, began, character: true };
                 part_touches.extend(now.difference(&ch.touch_pairs).map(|&(a, b)| contact(a, b, true)));
                 part_touches.extend(ch.touch_pairs.difference(&now).map(|&(a, b)| contact(a, b, false)));
@@ -8629,8 +8631,6 @@ impl Game {
                         part_touches.extend([contact(a, b, true), contact(a, b, false)]);
                     }
                 }
-                client_only.extend(part_touches[start_idx..].iter().flat_map(|t| [t.a, t.b])
-                    .filter(|&r| self.doc.dom.get_by_ref(r).is_none()));
                 ch.touching = now.iter().map(|&(_, b)| b).collect();
                 ch.touching.extend(ch.dynamic.floor_part.filter(|r| {
                     !matches!(self.doc.prop(*r, "CanTouch"), Some(Variant::Bool(false)))
@@ -8638,6 +8638,12 @@ impl Game {
                 ch.touch_pairs = now;
             }
         }
+        client_only.extend(
+            part_touches
+                .iter()
+                .flat_map(|t| [t.a, t.b])
+                .filter(|&r| self.doc.dom.get_by_ref(r).is_none()),
+        );
         let velocities = self
             .play
             .as_ref()
@@ -15190,6 +15196,137 @@ mod autoplay_sound_tests {
         assert_eq!(pk.began, vec![("A".to_string(), false)]);
         assert_eq!(pk.ended, vec![("A".to_string(), false)]);
 
+        game.stop_play(&mut ());
+    }
+
+    #[test]
+    fn solo_client_sensor_does_not_leak_to_server_touched() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        let ws = game.doc.workspace().unwrap();
+        let sss = game.doc.find_child(game.doc.dom.root_ref(), "ServerScriptService").unwrap();
+        let ball = game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("KillBall")
+                .with_property("Anchored", false)
+                .with_property("CanCollide", true)
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(4.0, 4.0, 4.0))
+                .with_property(
+                    "CFrame",
+                    rbx_dom_weak::types::CFrame::new(
+                        rbx_dom_weak::types::Vector3::new(0.0, 14.0, 0.0),
+                        rbx_dom_weak::types::CFrame::identity().orientation,
+                    ),
+                ),
+        );
+        let _ = ball;
+        game.doc.dom.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("KillballScript")
+                .with_property(
+                    "Source",
+                    r#"
+                    local ball = workspace:WaitForChild("KillBall")
+                    local hits = 0
+                    ball:SetAttribute("Hits", 0)
+                    ball.Touched:Connect(function(hit)
+                        if not hit.Parent then return end
+                        if hit.Name == "ClientOnlySensor" then
+                            hits += 1
+                            ball:SetAttribute("Hits", hits)
+                        end
+                    end)
+                    "#,
+                ),
+        );
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Create a client-local solid floor (activates ClientSim) plus a client-only
+        // CanCollide=false sensor right where KillBall falls, and place the character inside it.
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local floor = Instance.new("Part")
+                floor.Name = "ClientOnlyFloor"
+                floor.Anchored = true
+                floor.CanCollide = true
+                floor.Size = Vector3.new(24, 2, 24)
+                floor.CFrame = CFrame.new(0, 1, 0)
+                floor.Parent = workspace
+
+                local sensor = Instance.new("Part")
+                sensor.Name = "ClientOnlySensor"
+                sensor.Anchored = true
+                sensor.CanCollide = false
+                sensor.Size = Vector3.new(24, 12, 12)
+                sensor.CFrame = CFrame.new(0, 8, 0)
+                sensor.Parent = workspace
+                sensor:SetAttribute("CharTouched", 0)
+                sensor.Touched:Connect(function(hit)
+                    if not hit.Parent then return end
+                    local plr = game:GetService("Players"):GetPlayerFromCharacter(hit.Parent)
+                    if plr then
+                        sensor:SetAttribute("CharTouched", (sensor:GetAttribute("CharTouched") or 0) + 1)
+                    end
+                end)
+                local root = game.Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if root then
+                    root.CFrame = CFrame.new(0, 8, 0)
+                end
+                "#,
+            ),
+            None
+        );
+        // Step a few ticks so ClientSim & ClientLink mirror ClientOnlySensor, then drop KillBall through it.
+        for _ in 0..8 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                local ball = workspace.KillBall
+                ball.CFrame = CFrame.new(8, 14, 0)
+                ball.AssemblyLinearVelocity = Vector3.zero
+                "#,
+            ),
+            None
+        );
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Zero server errors ("attempt to use an Instance that no longer exists") and zero hits on the client-only sensor.
+        let errs: Vec<&str> = game
+            .log
+            .iter()
+            .filter(|e| e.level == rustudio_core::log::Level::Error && e.text.contains("no longer exists"))
+            .map(|e| e.text.as_str())
+            .collect();
+        assert!(errs.is_empty(), "server Touched must not error on client-only sensor: {errs:?}");
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                assert(workspace.KillBall.Position.Y < 8, "KillBall should have fallen through sensor band")
+                assert(workspace.KillBall:GetAttribute("Hits") == 0)
+                "#,
+            ),
+            None
+        );
+        // Character touching the client-only sensor still fires Touched on the Client.
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"assert((workspace.ClientOnlySensor:GetAttribute("CharTouched") or 0) > 0, "expected client character Touched on ClientOnlySensor")"#,
+            ),
+            None
+        );
         game.stop_play(&mut ());
     }
 }

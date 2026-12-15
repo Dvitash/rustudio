@@ -283,7 +283,7 @@ pub struct Link {
     proxies: HashMap<rp::RigidBodyHandle, Proxy>,
     /// Client part → stand-in body (`Physics::body_of`).
     part_body: HashMap<Ref, rp::RigidBodyHandle>,
-    proxy_colliders: HashSet<rp::ColliderHandle>,
+    pub(super) proxy_colliders: HashSet<rp::ColliderHandle>,
     /// Client part → (friction, friction weight) of its shape (the floor's friction).
     friction: HashMap<Ref, (f32, f32)>,
     /// Server parts the client took out of its Workspace → the client instance taken out
@@ -413,6 +413,35 @@ impl Link {
             }
         }
         None
+    }
+
+    /// Intersection pair rule (`OwnerHooks::filter_intersection_pair`):
+    /// client-only proxy colliders only intersect the owning player's character
+    /// (never non-player server parts or each other), and hidden server parts
+    /// never intersect the owning player's character.
+    pub(super) fn filter_intersection(
+        &self,
+        c: &rp::PairFilterContext,
+        by_collider: &rustc_hash::FxHashMap<rp::ColliderHandle, Ref>,
+    ) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let me = |b: Option<rp::RigidBodyHandle>| b.is_some() && b == self.player;
+        let (p1, p2) = (
+            self.proxy_colliders.contains(&c.collider1),
+            self.proxy_colliders.contains(&c.collider2),
+        );
+        if p1 || p2 {
+            return !(p1 && p2) && if p1 { me(c.rigid_body2) } else { me(c.rigid_body1) };
+        }
+        if !self.all_server_parts_visible() && (me(c.rigid_body1) || me(c.rigid_body2)) {
+            let other = if me(c.rigid_body1) { c.collider2 } else { c.collider1 };
+            if by_collider.get(&other).is_some_and(|r| self.hides_part(r)) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -715,11 +744,15 @@ impl Physics {
             .collision_groups(c.collision_groups())
             .user_data(c.user_data)
             .sensor(sensor);
-        // (A CanCollide=false part only reports touches: the query that finds the
-        // character's touches sees it, nothing collides with it.)
-        if !sensor {
-            copy = copy.active_hooks(rp::ActiveHooks::FILTER_CONTACT_PAIRS);
-        }
+        // (A CanCollide=false part only reports touches to its owning player's
+        // character; FILTER_INTERSECTION_PAIR prevents non-player server parts
+        // with Touched listeners from intersecting client-only sensor proxies.)
+        let hooks = if sensor {
+            rp::ActiveHooks::FILTER_INTERSECTION_PAIR
+        } else {
+            rp::ActiveHooks::FILTER_CONTACT_PAIRS | rp::ActiveHooks::FILTER_INTERSECTION_PAIR
+        };
+        copy = copy.active_hooks(hooks);
         let gc = self.world.insert_collider(copy, None);
         if let Some(sv) = self.studio.as_mut() {
             sv.note_collider(gc, r, c.shape());
@@ -777,7 +810,7 @@ impl Physics {
                 .collision_groups(c.collision_groups())
                 .user_data(c.user_data)
                 .density(0.0)
-                .active_hooks(rp::ActiveHooks::FILTER_CONTACT_PAIRS);
+                .active_hooks(rp::ActiveHooks::FILTER_CONTACT_PAIRS | rp::ActiveHooks::FILTER_INTERSECTION_PAIR);
             let gc = self.world.insert_collider(copy, Some(body));
             if let Some(sv) = self.studio.as_mut() {
                 sv.note_collider(gc, *r, c.shape());
@@ -970,9 +1003,12 @@ impl Physics {
                 .collision_groups(groups)
                 .user_data(ud)
                 .sensor(spec.sensor);
-            if !spec.sensor {
-                cb = cb.active_hooks(rp::ActiveHooks::FILTER_CONTACT_PAIRS);
-            }
+            let hooks = if spec.sensor {
+                rp::ActiveHooks::FILTER_INTERSECTION_PAIR
+            } else {
+                rp::ActiveHooks::FILTER_CONTACT_PAIRS | rp::ActiveHooks::FILTER_INTERSECTION_PAIR
+            };
+            cb = cb.active_hooks(hooks);
             let gc = self.world.insert_collider(cb, None);
             if let Some(sv) = self.studio.as_mut() {
                 sv.note_collider(gc, spec.part, shared.as_ref());
@@ -1105,7 +1141,7 @@ impl Physics {
                 .collision_groups(groups)
                 .user_data(ud)
                 .density(0.0)
-                .active_hooks(rp::ActiveHooks::FILTER_CONTACT_PAIRS);
+                .active_hooks(rp::ActiveHooks::FILTER_CONTACT_PAIRS | rp::ActiveHooks::FILTER_INTERSECTION_PAIR);
             let gc = self.world.insert_collider(copy, Some(body));
             if let Some(sv) = self.studio.as_mut() {
                 sv.note_collider(gc, cspec.part, shared.as_ref());
@@ -1340,5 +1376,85 @@ impl client::ClientSim {
             }
         }
         (statics, proxies)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::types::{CFrame, Vector3};
+    use rbx_dom_weak::InstanceBuilder;
+
+    fn make_part(doc: &mut Document, ws: Ref, name: &str, pos: Vec3, size: Vec3, anchored: bool, can_collide: bool) -> Ref {
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name(name)
+                .with_property("Anchored", anchored)
+                .with_property("CanCollide", can_collide)
+                .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                .with_property("CFrame", CFrame::new(Vector3::new(pos.x, pos.y, pos.z), CFrame::identity().orientation)),
+        )
+    }
+
+    #[test]
+    fn client_link_sensor_proxy_does_not_touch_non_player_server_part() {
+        // Server doc: dynamic ball falling through (0, 10, 0) with Touched interest.
+        let mut sdoc = Document::new_place();
+        let sws = sdoc.workspace().unwrap();
+        let ball = make_part(&mut sdoc, sws, "KillBall", Vec3::new(0.0, 10.0, 0.0), Vec3::splat(4.0), false, true);
+        let mut sp = Physics::new(&mut sdoc);
+        let mut interest = rustc_hash::FxHashSet::default();
+        interest.insert(ball);
+        sp.set_touch_interest(interest);
+        sp.sync(&mut sdoc);
+
+        // Client doc: client-only CanCollide=false sensor right at (0, 8, 0).
+        let mut cdoc = Document::new_place();
+        let cws = cdoc.workspace().unwrap();
+        let sensor = make_part(&mut cdoc, cws, "ClientOnlySensor", Vec3::new(0.0, 8.0, 0.0), Vec3::splat(8.0), true, false);
+        let mut cp = Physics::new(&mut cdoc);
+        cp.sync(&mut cdoc);
+        let ch = cp.parts.get(&sensor).expect("client sensor collider").collider;
+
+        // 1. In-process `make_static` path.
+        sp.make_static(&cp, sensor, ch, 1);
+        for _ in 0..10 {
+            let res = sp.step(&mut sdoc, 1.0 / 60.0);
+            assert!(
+                !res.touches.iter().any(|&(a, b, _)| a == sensor || b == sensor),
+                "make_static client-only sensor leaked into server touches: {:?}",
+                res.touches
+            );
+        }
+
+        // 2. Parallel Play `apply_remote_client_link` path.
+        sp.drop_statics(|_| true);
+        let sync = ClientLinkSync {
+            hidden: Vec::new(),
+            statics: vec![RemoteLinkCollider {
+                part: sensor,
+                pose: Xform { pos: Vec3::new(0.0, 6.0, 0.0), rot: Mat3::IDENTITY },
+                shape: LinkShape::Cuboid([6.0, 6.0, 6.0]),
+                friction: 0.3,
+                restitution: 0.0,
+                friction_rule: 0,
+                restitution_rule: 0,
+                collision_groups: (u32::MAX, u32::MAX),
+                user_data: [0, 0],
+                sensor: true,
+            }],
+            proxies: Vec::new(),
+        };
+        let empty_c2s = rustudio_core::RefMap::default();
+        sp.apply_remote_client_link(&empty_c2s, &sync);
+        for _ in 0..10 {
+            let res = sp.step(&mut sdoc, 1.0 / 60.0);
+            assert!(
+                !res.touches.iter().any(|&(a, b, _)| a == sensor || b == sensor),
+                "apply_remote_client_link client-only sensor leaked into server touches: {:?}",
+                res.touches
+            );
+        }
     }
 }

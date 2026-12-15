@@ -6614,7 +6614,19 @@ impl Physics {
         self.publish_live(doc.id);
         let events: Vec<_> =
             std::mem::take(&mut *self.collector.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let has_proxies = !self.link.proxy_colliders.is_empty();
+        let is_player = |h: rp::ColliderHandle| {
+            self.link.player.is_some()
+                && self.world.colliders.get(h).and_then(|c| c.parent()) == self.link.player
+        };
         for (a, b, started) in events {
+            if has_proxies {
+                let pa = self.link.proxy_colliders.contains(&a);
+                let pb = self.link.proxy_colliders.contains(&b);
+                if (pa || pb) && ((pa && pb) || !(if pa { is_player(b) } else { is_player(a) })) {
+                    continue;
+                }
+            }
             if let (Some(ra), Some(rb)) = (self.by_collider.get(&a), self.by_collider.get(&b)) {
                 out.touches.push((*ra, *rb, started));
             }
