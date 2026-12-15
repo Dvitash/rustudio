@@ -5671,47 +5671,59 @@ end
 -- a Lua call and pcall closure per key (a tree that changes every frame
 -- runs this every frame).
 local drop_gone = G.drop_gone
-local function prune()
-    for _, set_ in tracked do drop_gone(set_) end
-    drop_gone(shown_prompts, holds, dialog_set, playing_fx, tweening)
-    if next(M.server_holds) then
-        drop_gone(M.server_holds)
-        for _, deadlines in M.server_holds do drop_gone(deadlines) end
+local function prune(full)
+    if full then
+        for _, set_ in tracked do drop_gone(set_) end
+        drop_gone(shown_prompts, holds, dialog_set, playing_fx, tweening)
+        if next(M.server_holds) then
+            drop_gone(M.server_holds)
+            for _, deadlines in M.server_holds do drop_gone(deadlines) end
+        end
+        if hover_a and not pcall(function() return hover_a.Parent end) then hover_a = nil end
+        if press and not pcall(function() return press.a.Parent end) then press = nil end
+        if focused and not pcall(function() return focused.Parent end) then focused = nil G.set_focus(nil) end
+        if equipped_tool and not pcall(function() return equipped_tool.Parent end) then equipped_tool = nil end
+        drop_gone(styled, style_targets, rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids)
     end
-    if hover_a and not pcall(function() return hover_a.Parent end) then hover_a = nil end
-    if press and not pcall(function() return press.a.Parent end) then press = nil end
-    if focused and not pcall(function() return focused.Parent end) then focused = nil G.set_focus(nil) end
-    if equipped_tool and not pcall(function() return equipped_tool.Parent end) then equipped_tool = nil end
-    drop_gone(styled, style_targets, rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids)
-    -- A pressed action that is no longer live, or whose context changed or
-    -- moved into or out of a BasePlayerGui, releases here, firing Released
-    -- and StateChanged.
-    local held = {}
-    for a, s in action_state do
-        local r = action_press[a]
-        local c = a.Parent
-        while c ~= nil and not isa(c, "InputContext") do c = c.Parent end
-        if s ~= zero_of(a.Type) and (not action_live(a) or (r and (c ~= r.ctx or under_gui(a) ~= r.gui))) then held[#held + 1] = a end
+    if next(action_state) ~= nil then
+        -- A pressed action that is no longer live, or whose context changed or
+        -- moved into or out of a BasePlayerGui, releases here, firing Released
+        -- and StateChanged.
+        local held = {}
+        for a, s in action_state do
+            local r = action_press[a]
+            local c = a.Parent
+            while c ~= nil and not isa(c, "InputContext") do c = c.Parent end
+            if s ~= zero_of(a.Type) and (not action_live(a) or (r and (c ~= r.ctx or under_gui(a) ~= r.gui))) then held[#held + 1] = a end
+        end
+        -- Its press record goes with it: a key pressed later is a new press,
+        -- not one tied to the context it was fired under.
+        for _, a in held do
+            action_press[a] = nil
+            set_state(a, zero_of(a.Type))
+        end
     end
-    -- Its press record goes with it: a key pressed later is a new press,
-    -- not one tied to the context it was fired under.
-    for _, a in held do
-        action_press[a] = nil
-        set_state(a, zero_of(a.Type))
+    if full then
+        -- Entries of actions that left the DOM (destroyed with their context)
+        -- drop only after the release above has fired their Released.
+        drop_gone(action_state, action_press)
+        prune_styles()
     end
-    -- Entries of actions that left the DOM (destroyed with their context)
-    -- drop only after the release above has fired their Released.
-    drop_gone(action_state, action_press)
-    prune_styles()
 end
 
-local last_prune_rev = -1
+local last_prune_rev = { -1, -1 }
 local function step_all(dt)
     G.profile_step(24, refresh_game)
-    local tree_rev, style_rev, vw, vh, hover_sig = G.style_state()
-    if tree_rev ~= last_prune_rev then
-        last_prune_rev = tree_rev
-        G.profile_step(1, prune)
+    local tree_rev, style_rev, vw, vh, hover_sig, destroy_rev = G.style_state()
+    if destroy_rev ~= last_prune_rev[1] then
+        last_prune_rev[1] = destroy_rev
+        last_prune_rev[2] = tree_rev
+        G.profile_step(1, prune, true)
+    elseif tree_rev ~= last_prune_rev[2] then
+        last_prune_rev[2] = tree_rev
+        if next(action_state) ~= nil then
+            G.profile_step(1, prune, false)
+        end
     end
     G.profile_step(12, step_fx)
     if not G.is_client() then

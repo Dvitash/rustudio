@@ -1931,6 +1931,13 @@ impl Document {
         Some(out)
     }
 
+    /// Monotonic counter bumped only when instances are removed from `self.dom`
+    /// (`destroy`, `transfer` to limbo, or delta removal), never on reparents.
+    #[inline]
+    pub fn destroy_revision(&self) -> u64 {
+        self.dom.remove_revision()
+    }
+
     /// Notes that `r`'s subtree was created, moved or removed.
     pub fn mark_tree(&mut self, r: Ref) {
         self.revision += 1;
@@ -2035,6 +2042,11 @@ impl Document {
                 }
                 if j.filtered[1].is_some() && s == "Tags" {
                     push_slot(&mut j.filtered[1]);
+                }
+                if j.filtered[3].is_some()
+                    && matches!(s, "DesiredAngle" | "CurrentAngle" | "Priority")
+                {
+                    push_slot(&mut j.filtered[3]);
                 }
                 if j.filtered[7].is_some()
                     && matches!(s, "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled")
@@ -6420,13 +6432,14 @@ pub fn content_legacy_names(twin: &str) -> Vec<&'static str> {
 pub struct ClassIndex {
     reader: Reader,
     doc_id: u64,
+    destroy_rev: u64,
     list: Vec<Ref>,
     set: std::collections::HashSet<Ref>,
 }
 
 impl ClassIndex {
     pub fn new(reader: Reader) -> Self {
-        ClassIndex { reader, doc_id: 0, list: Vec::new(), set: Default::default() }
+        ClassIndex { reader, doc_id: 0, destroy_rev: 0, list: Vec::new(), set: Default::default() }
     }
 
     pub fn list(&self) -> &[Ref] {
@@ -6436,6 +6449,7 @@ impl ClassIndex {
     /// Brings the index up to date with `d`; `want` picks classes. Returns
     /// whether the membership changed.
     pub fn update(&mut self, d: &mut Document, want: impl Fn(&str) -> bool) -> bool {
+        let cur_destroy = d.destroy_revision();
         let marks = d.marks_for(self.reader);
         let marks = match marks {
             Marks::Some(m) if self.doc_id == d.id => m,
@@ -6448,6 +6462,7 @@ impl ClassIndex {
                     .collect();
                 let changed = list != self.list || self.doc_id != d.id;
                 self.doc_id = d.id;
+                self.destroy_rev = cur_destroy;
                 self.set = list.iter().copied().collect();
                 self.list = list;
                 return changed;
@@ -6455,10 +6470,8 @@ impl ClassIndex {
         };
         let mut changed = false;
         let mut removed = false;
-        let mut tree = false;
         for m in marks {
             let Mark::Tree(t) = m else { continue };
-            tree = true;
             if d.dom.get_by_ref(t).is_none() {
                 // Limbo and freed instances are pruned from the live list below.
                 continue;
@@ -6475,9 +6488,10 @@ impl ClassIndex {
                 }
             }
         }
-        // Instances freed outright (no longer in the DOM or in limbo) don't
-        // come back through `subtree`: drop whatever has left the DOM.
-        if removed || tree {
+        // Only scan the live list when something was actually removed from the DOM
+        // (ordinary reparents keep every referent in `d.dom`).
+        if removed || self.destroy_rev != cur_destroy {
+            self.destroy_rev = cur_destroy;
             let before = self.list.len();
             self.list.retain(|r| self.set.contains(r) && d.dom.get_by_ref(*r).is_some());
             if removed || self.list.len() != before {
