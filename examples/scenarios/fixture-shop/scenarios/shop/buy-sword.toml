@@ -1,0 +1,43 @@
+extends = ["base/shop-open"]
+description = "100 coins: clicking Sword buys it, leaves 50 coins and shows ok"
+tags = ["shop", "smoke"]
+
+[args]
+coins = 100
+
+[[input]]
+name = "buy-sword"
+at = 2.5
+click = [350, 115]
+
+[[step]]
+name = "read status"
+at = 3.5
+side = "client"
+code = '''
+local player = game:GetService("Players").LocalPlayer
+Scenario.record("status", player.PlayerGui.HUD.Shop.Status.Text)
+Scenario.record("coins-seen", player:GetAttribute("Coins"))
+'''
+
+[[step]]
+name = "read profile"
+at = 3.6
+code = '''
+local profile = _G.FixtureShop.profile(Scenario.player(1))
+Scenario.expectEqual("coins after", profile.coins, 50)
+Scenario.record("inventory", profile.inventory)
+'''
+
+[[expect]]
+value = "status"
+equals = "ok"
+
+[[expect]]
+value = "coins-seen"
+side = "client"
+equals = 50
+
+[[expect]]
+value = "inventory"
+contains = "Sword"

@@ -1,0 +1,36 @@
+extends = ["base/one-player"]
+description = "Five items held: buying a sixth is refused with inventory_full and costs nothing"
+tags = ["inventory", "shop", "smoke"]
+
+[args]
+coins = 500
+inventory = ["Potion", "Potion", "Potion", "Potion", "Potion"]
+
+[[step]]
+name = "buy a sixth"
+at = 2
+code = '''
+local p = Scenario.player(1)
+local ok, reason = _G.FixtureShop.buy(p, "Sword")
+Scenario.record("buy", { ok = ok, reason = reason })
+Scenario.record("coins", p:GetAttribute("Coins"))
+Scenario.record("slots", #_G.FixtureShop.profile(p).inventory)
+'''
+
+[[expect]]
+value = "buy"
+field = "reason"
+equals = "inventory_full"
+
+[[expect]]
+value = "buy"
+field = "ok"
+equals = false
+
+[[expect]]
+value = "coins"
+equals = 500
+
+[[expect]]
+value = "slots"
+equals = 5

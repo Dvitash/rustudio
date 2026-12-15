@@ -1,0 +1,19 @@
+abstract = true
+extends = ["base/two-players"]
+description = "Two players with 100 coins; Player2 buys a Sword, then everyone leaves"
+
+[args]
+coins = 100
+
+[[step]]
+name = "player2 buys"
+at = 2
+code = '''
+local ok, reason = _G.FixtureShop.buy(Scenario.player(2), "Sword")
+Scenario.record("buy", { ok = ok, reason = reason })
+'''
+
+[[expect]]
+value = "buy"
+field = "reason"
+equals = "ok"

@@ -1,0 +1,44 @@
+extends = ["base/one-player"]
+description = "A new player sees the jump hint; jumping finishes the tutorial and saves it"
+tags = ["tutorial"]
+
+[[step]]
+name = "hint shown"
+at = 1.5
+side = "client"
+code = '''
+local hud = game:GetService("Players").LocalPlayer.PlayerGui:WaitForChild("HUD")
+Scenario.record("hint", hud.Tutorial.Visible)
+'''
+
+[[input]]
+name = "jump"
+at = 2
+key = "Space"
+hold = 0.2
+
+[[step]]
+name = "saved"
+at = 4
+code = '''
+local profile = _G.FixtureShop.profile(Scenario.player(1))
+Scenario.record("tutorialDone", profile.tutorialDone)
+Scenario.record("visits", profile.visits)
+'''
+
+[[expect]]
+value = "hint"
+equals = true
+
+[[expect]]
+input = "jump"
+outcome = "game"
+state = "Jumping"
+
+[[expect]]
+value = "tutorialDone"
+equals = true
+
+[[expect]]
+value = "visits"
+equals = 1

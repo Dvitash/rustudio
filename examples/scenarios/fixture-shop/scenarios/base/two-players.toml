@@ -1,0 +1,7 @@
+abstract = true
+extends = ["base/one-player"]
+description = "Two players join the fixture shop"
+clients = 2
+
+[args]
+players = 2
