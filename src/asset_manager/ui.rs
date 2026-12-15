@@ -1114,6 +1114,10 @@ impl AssetManager {
                 self.actions.push(Action::ReviewPermissions);
                 ui.close();
             }
+            if ui.button("Re-upload Animations...").clicked() {
+                self.actions.push(Action::ReuploadAnimations);
+                ui.close();
+            }
             if ui.button("Import Assets...").clicked() {
                 self.actions.push(Action::OpenImportDialog);
                 ui.close();
@@ -1123,6 +1127,48 @@ impl AssetManager {
                 ui.close();
             }
         });
+
+        // Quick action strip in "In Experience" so Desktop, Web, and Mobile users
+        // can launch animation re-uploading without needing a right-click menu.
+        if matches!(self.persist.scope, Scope::Experience) {
+            let anim_count = self
+                .experience_assets
+                .iter()
+                .filter(|a| a.kind == AssetKind::Animation)
+                .count();
+            egui::Frame::new()
+                .fill(theme::panel_dark())
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .stroke(Stroke::new(1.0, theme::divider()))
+                .show(&mut child, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new("Re-upload Animations…").size(11.5))
+                            .on_hover_text(
+                                "Download accessible animations and re-upload them under your account or group",
+                            )
+                            .clicked()
+                        {
+                            self.actions.push(Action::ReuploadAnimations);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let summary = if anim_count == 0 {
+                                "Animations in scripts or instances".to_string()
+                            } else if anim_count == 1 {
+                                "1 animation in place".to_string()
+                            } else {
+                                format!("{anim_count} animations in place")
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(summary).size(11.5).color(theme::text_dim()),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+        }
 
         match self.persist.view {
             ViewMode::Grid => self.draw_grid(&mut child, &subfolders, visible, dctx.universe_id),

@@ -1811,10 +1811,18 @@ impl Editor {
                     actions.push(RowAction::SaveSelectionToRoblox);
                     ui.close();
                 }
+                if item(ui, "Re-upload Animations…", true) {
+                    actions.push(RowAction::ReuploadAnimations);
+                    ui.close();
+                }
             }
             ui.menu_button("Save / Export", |ui| {
                 if item(ui, "Save to Roblox…", true) {
                     actions.push(RowAction::SaveSelectionToRoblox);
+                    ui.close();
+                }
+                if item(ui, "Re-upload Animations…", true) {
+                    actions.push(RowAction::ReuploadAnimations);
                     ui.close();
                 }
                 if item(ui, "Export as OBJ…", true) {
@@ -2013,6 +2021,7 @@ impl Editor {
                 self.insert_from_file();
             }
             RowAction::SaveSelectionToRoblox => self.save_selection_to_roblox(),
+            RowAction::ReuploadAnimations => self.open_reupload_animations_selection(),
             RowAction::SaveSelection => self.save_selection(),
             RowAction::ExportObj => self.export_obj_selection(),
             RowAction::ExportGltf => self.export_gltf_selection(),
@@ -2126,6 +2135,7 @@ enum RowAction {
     ImportModel(Ref),
     GroupFolder,
     SaveSelectionToRoblox,
+    ReuploadAnimations,
     SaveSelection,
     ExportObj,
     ExportGltf,

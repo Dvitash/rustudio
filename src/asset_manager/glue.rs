@@ -52,6 +52,7 @@ impl Editor {
 
         self.asset_permission_tick(ctx);
         self.local_upload_tick(ctx);
+        self.reupload_animations_tick(ctx);
         let polled = self.asset_manager.poll();
         let thumbs_dirty = self.asset_manager.thumbs.tick(ctx);
 
@@ -213,6 +214,7 @@ impl Editor {
                     self.info(msg);
                 }
                 Action::ReviewPermissions => self.review_asset_permissions(),
+                Action::ReuploadAnimations => self.open_reupload_animations_place(),
                 Action::OpenImportDialog => {
                     self.asset_manager_open_import();
                 }
@@ -463,7 +465,7 @@ impl Editor {
     /// Picks the default upload destination group: explicit Group scope, else
     /// `None` for explicit My Inventory scope, else the open experience's group
     /// when editing a group-owned cloud place.
-    fn asset_manager_default_upload_group(&self) -> Option<u64> {
+    pub(super) fn asset_manager_default_upload_group(&self) -> Option<u64> {
         match self.asset_manager.persist.scope {
             Scope::Group { group_id, .. } => Some(group_id),
             Scope::MyInventory { .. } => None,

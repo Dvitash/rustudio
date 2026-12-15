@@ -13,6 +13,7 @@
 pub mod api;
 mod permissions;
 mod local;
+pub(crate) mod reupload_animations;
 pub mod glue;
 pub mod ui;
 
@@ -719,6 +720,7 @@ pub enum Action {
     SelectInstances(Vec<Ref>),
     CopyText(String, String),
     ReviewPermissions,
+    ReuploadAnimations,
     OpenImportDialog,
     SaveToRoblox,
     OpenAccount,
@@ -777,6 +779,7 @@ pub struct AssetManager {
     pub import_modal: Option<ImportModal>,
     permission_review: Option<permissions::Review>,
     local: local::Local,
+    reupload_animations: reupload_animations::ReuploadState,
     pub actions: Vec<Action>,
     pub log: Vec<(bool, String)>,
     pub dirty_since: Option<Instant>,
@@ -883,6 +886,7 @@ impl Default for AssetManager {
             import_modal: None,
             permission_review: None,
             local: Default::default(),
+            reupload_animations: Default::default(),
             actions: Vec::new(),
             log: Vec::new(),
             dirty_since: None,
@@ -958,6 +962,7 @@ impl AssetManager {
         }
         self.user_id = new_uid;
         self.signed_in = new_signed;
+        self.reupload_animations.clear_session();
         self.user_name = session
             .as_ref()
             .map(|(s, _)| {

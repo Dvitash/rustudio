@@ -36,6 +36,8 @@ enum Show {
     Shortcuts,
     /// RUSTUDIO_UI_SHOTS=script_editor: upgraded script editor showcase.
     ScriptDemo(&'static str),
+    /// RUSTUDIO_UI_SHOTS=reupload_animations / reupload_animations_mobile.
+    ReuploadAnimations(bool),
 }
 
 pub struct UiShots {
@@ -52,6 +54,34 @@ pub struct UiShots {
 
 impl UiShots {
     pub fn new(dir: PathBuf) -> Self {
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("reupload_animations") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![("reupload-animations-desktop".into(), Show::ReuploadAnimations(false))],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("reupload_animations_mobile") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![("reupload-animations-mobile".into(), Show::ReuploadAnimations(true))],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
         if std::env::var("RUSTUDIO_UI_SHOTS").as_deref()==Ok("live") {
             let _=std::fs::create_dir_all(&dir);
             return UiShots {dir,shots:vec![("live-collaborators".into(),Show::LiveCollaborators),("live-script-draft".into(),Show::LiveDraft)],i:0,t:0,queue:Vec::new(),asked:false,rects:Default::default(),view_baseline: None, done:false};
@@ -286,6 +316,9 @@ impl Editor {
                     })).unwrap()).expect("write view validation");
                 s.queue.push(Event::PointerMoved(self.game.viewport_rect.center()));
                 eprintln!("VIEW VALIDATED {label}: selection preserved, no drag/marquee, focus {:?}, distance {}, forward {:?}", self.game.cam.focus, self.game.cam.pos.distance(self.game.cam.focus), self.game.cam.forward());
+            }
+            (0, Show::ReuploadAnimations(mobile)) => {
+                self.open_reupload_animations_ui_shot(*mobile);
             }
             (0,Show::LiveCollaborators)=>self.cloud.live_collaborators_open=true,
             (0,Show::LiveDraft)=>{

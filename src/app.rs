@@ -5529,6 +5529,11 @@ impl eframe::App for RustudioApp {
                     crate::mcp::ui::MCP_NO_SCROLL_RECTS_KEY,
                 ))
             });
+            let reupload_no_scroll_rects = ctx.data(|d| {
+                d.get_temp::<Vec<egui::Rect>>(egui::Id::new(
+                    crate::asset_manager::reupload_animations::REUPLOAD_NO_SCROLL_RECTS_KEY,
+                ))
+            });
             let sel_handle_rects = ctx.data(|d| {
                 let frame = d
                     .get_temp::<u64>(egui::Id::new("rustudio_touch_sel_handles_frame"))
@@ -5561,6 +5566,9 @@ impl eframe::App for RustudioApp {
                     || assistant_input_rect.is_some_and(|r| r.contains(pos))
                     || anim_timeline_no_scroll.is_some_and(|r| r.contains(pos))
                     || mcp_no_scroll_rects
+                        .as_ref()
+                        .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
+                    || reupload_no_scroll_rects
                         .as_ref()
                         .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
                     || sel_handle_rects
