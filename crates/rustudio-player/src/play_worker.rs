@@ -2269,6 +2269,8 @@ impl Game {
                     is_focused,
                     audible: is_solo || is_focused,
                     avatar: if is_solo { solo_avatar.clone() } else { None },
+                    account: self.account.play_copy(),
+                    place_path: self.doc.path.clone(),
                 };
                 let cw = LocalClientWorker::spawn(
                     client_id,
@@ -3326,6 +3328,8 @@ impl Game {
                 is_focused: multi_window,
                 audible: multi_window,
                 avatar: None,
+                account: self.account.play_copy(),
+                place_path: self.doc.path.clone(),
             };
             match LocalClientWorker::spawn(client_id, name.clone(), guest_link, host.play_worker_host(), cfg) {
                 Ok(cw) => {

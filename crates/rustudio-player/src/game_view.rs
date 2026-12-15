@@ -168,7 +168,7 @@ fn surface_composite(
     let packed = pack_surface_maps(w, h, maps);
     let mut c = rustudio_core::assets::Composite::new(base);
     c.mask = maps.get(3).cloned().flatten();
-    c.packed = Some((w, h, rustudio_core::texture::data_mip_chain(w, h, &packed)));
+    c.packed = Some((w, h, packed));
     c
 }
 
@@ -250,6 +250,31 @@ fn first_person_tap_cannot_rotate_the_mouse_camera() {
     assert_eq!(locked_mouse_motion(&events, jump), Vec2::ZERO);
     events.push(Event::MouseMoved(Vec2::X));
     assert_eq!(locked_mouse_motion(&events, jump), Vec2::X);
+}
+
+#[test]
+fn release_game_mouse_releases_main_window_play_client_grab_and_cursor() {
+    let mut game = Game::new(None);
+    assert!(
+        !game.keep_game_settings,
+        "unit tests must default keep_game_settings=false so they never clobber user game-settings.json"
+    );
+    let ctx = egui::Context::default();
+    game.client_main_grab = Some((
+        1,
+        LookGrab {
+            start: Pos2::new(100.0, 100.0),
+            confined: false,
+            frames: 5,
+            moving: 0,
+        },
+    ));
+    game.client_main_cursor_hidden = Some(1);
+    game.release_game_mouse(&ctx);
+    assert!(game.client_main_grab.is_none());
+    assert!(game.client_main_cursor_hidden.is_none());
+    assert!(game.cursor_log.iter().any(|s| s == "client-main-grab:none"));
+    assert!(game.cursor_log.iter().any(|s| s == "client-main-cursor:show"));
 }
 
 /// Sum of raw (unaccelerated, unclamped) mouse motion this frame.
@@ -746,6 +771,36 @@ impl Game {
         if std::mem::take(&mut self.game_cursor_hidden) {
             self.cursor_cmd(ctx, V::CursorVisible(true), "game-cursor:show");
         }
+        if !self.is_multi_window() {
+            self.release_main_client_mouse(ctx);
+        }
+    }
+
+    /// Lets go of a main-window cursor grab / hidden cursor held by an in-app
+    /// `Tab::PlayClient` (after Stop, tab switch, tab close, or window unfocus).
+    pub fn release_main_client_mouse(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand as V;
+        if let Some((cid, g)) = self.client_main_grab.take() {
+            self.release_game_grab(ctx, &g, "client-main-grab:none");
+            if let Some(win) = self
+                .play
+                .as_mut()
+                .and_then(|s| s.client_windows.iter_mut().find(|w| w.client_id == cid))
+            {
+                win.game_grab = None;
+            }
+        }
+        if let Some(cid) = self.client_main_cursor_hidden.take() {
+            rustudio_engine::mouse_lock::set_cursor_visible(true);
+            self.cursor_cmd(ctx, V::CursorVisible(true), "client-main-cursor:show");
+            if let Some(win) = self
+                .play
+                .as_mut()
+                .and_then(|s| s.client_windows.iter_mut().find(|w| w.client_id == cid))
+            {
+                win.cursor_hidden = false;
+            }
+        }
     }
 
     /// Swaps placeholders for loaded mesh geometry where the mesh is local.
@@ -1086,6 +1141,7 @@ impl Game {
         redo("count: sd_queued", queued.len());
         drop(queue_scope);
         let mut refresh_skin_deps: Vec<Ref> = Vec::new();
+        let mut updated_draw_bounds: Vec<(Ref, Vec3, Vec3)> = Vec::new();
         let started = rustudio_core::time::Instant::now();
         let mut todo = queued.into_iter();
         while let Some((pos, r)) = todo.next() {
@@ -1149,6 +1205,8 @@ impl Game {
             let mut recipe = SkinRecipe::default();
             // The drawn mesh has UVs of its own (MeshCache::authored_uvs).
             let mut mesh_uvs = true;
+            // EditableMesh draw-space offset (mesh bounds center × visual scale).
+            let mut skin_draw_offset = Vec3::ZERO;
             if let Some(asset) = &sp.mesh_asset {
                 waiting = true;
                 let sd = rustudio_core::bench::scope("sd_mesh_get");
@@ -1180,7 +1238,16 @@ impl Game {
                         })
                     {
                         if let Some(initial) = rustudio_render::skin::initial_size_of(&self.doc, sp.r) {
-                            d.size *= m.extent / initial;
+                            let scale = sp.size / initial;
+                            d.size = sp.size * (m.extent / initial);
+                            if mesh_id.starts_with(rustudio_core::editable_source::MESH_OBJ_PREFIX) {
+                                // EditableMesh vertices stay in raw local coordinates
+                                // around (0, 0, 0) rather than being centered at CFrame.
+                                let off = m.center * scale;
+                                d.xf.pos = sp.xf.pos + sp.xf.rot * off;
+                                skin_draw_offset = off;
+                                updated_draw_bounds.push((sp.r, off, d.size));
+                            }
                         }
                     }
                     if !asset.fit_to_part {
@@ -1217,8 +1284,9 @@ impl Game {
                                 }
                                 skin_base = Some((mesh_id.to_string(), base.clone()));
                                 recipe.base = Some(base.clone());
+                                recipe.draw_offset = skin_draw_offset;
                                 if rustudio_render::skin::cpu_skinning() || !renderer.can_skin_gpu() {
-                                    if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
+                                    if let Some((palette, scale, origin)) = rustudio_render::skin::pose_with_offset(&self.doc, sp.r, &base, skin_draw_offset) {
                                         skin_pose = Some(Some((palette.clone(), scale, origin)));
                                         let (p, n) = rustudio_render::skin::deform(&base, &palette, scale, origin);
                                         let have = rustudio_render::skin::slot_of(sp.r, p.len());
@@ -1227,7 +1295,7 @@ impl Game {
                                         recipe.job((sp.r, 0), &base, mesh_id, true, idx);
                                         d.custom_mesh = Some(idx);
                                     }
-                                } else if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
+                                } else if let Some((palette, scale, origin)) = rustudio_render::skin::pose_with_offset(&self.doc, sp.r, &base, skin_draw_offset) {
                                     skin_pose = Some(Some((palette.clone(), scale, origin)));
                                     // GPU skinning (skin_gpu.rs): only the palette goes up.
                                     let corners = base.positions.len();
@@ -1338,6 +1406,7 @@ impl Game {
                                     },
                                     &mut |c, slot| {
                                         rustudio_render::render::reuse_texture_slot(slot);
+                                        rustudio_render::render::tint_mask_texture(sp.tex_kind == rustudio_render::render::TexMode::TintMask);
                                         renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
                                             None, c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
                                     },
@@ -1430,6 +1499,7 @@ impl Game {
                                     move || Some(surface_composite(std::sync::Arc::unwrap_or_clone(base), &px, w, h)),
                                     &mut |c, slot| {
                                         rustudio_render::render::reuse_texture_slot(slot);
+                                        rustudio_render::render::tint_mask_texture(sp.tex_kind == rustudio_render::render::TexMode::TintMask);
                                         renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
                                             c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
                                             c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
@@ -1475,6 +1545,7 @@ impl Game {
                                 },
                                 &mut |c, slot| {
                                     rustudio_render::render::reuse_texture_slot(slot);
+                                    rustudio_render::render::tint_mask_texture(sp.tex_kind == rustudio_render::render::TexMode::TintMask);
                                     renderer.add_texture_emissive(
                                         &device,
                                         &queue,
@@ -1499,6 +1570,7 @@ impl Game {
                 } else {
                     match textures.image(tid, dir, assets, &mut |img, slot| {
                         rustudio_render::render::reuse_texture_slot(slot);
+                        rustudio_render::render::tint_mask_texture(sp.tex_kind == rustudio_render::render::TexMode::TintMask);
                         renderer.add_texture(&device, &queue, img.width, img.height, &img.pixels)
                     }) {
                         Some(t) => {
@@ -1862,7 +1934,7 @@ impl Game {
                 if let Some((mesh_base, db)) = skinned {
                     let corners = db.positions.len();
                     let tag = rustudio_render::skin::DECAL_TAG + dec.face;
-                    let pose = skin_pose.get_or_insert_with(|| rustudio_render::skin::pose(&self.doc, sp.r, &mesh_base));
+                    let pose = skin_pose.get_or_insert_with(|| rustudio_render::skin::pose_with_offset(&self.doc, sp.r, &mesh_base, skin_draw_offset));
                     let index = match pose {
                         Some((palette, scale, origin)) => {
                             let have = rustudio_render::skin::slot_of_tag(sp.r, tag, corners);
@@ -2224,6 +2296,7 @@ impl Game {
                                                     move || Some(surface_composite(std::sync::Arc::unwrap_or_clone(base), &px, w, h)),
                                                     &mut |c, slot| {
                                                         rustudio_render::render::reuse_texture_slot(slot);
+                                                        rustudio_render::render::tint_mask_texture(hsp.tex_kind == rustudio_render::render::TexMode::TintMask);
                                                         renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
                                                             c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
                                                             c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
@@ -2262,6 +2335,7 @@ impl Game {
                                                 },
                                                 &mut |c, slot| {
                                                     rustudio_render::render::reuse_texture_slot(slot);
+                                                    rustudio_render::render::tint_mask_texture(hsp.tex_kind == rustudio_render::render::TexMode::TintMask);
                                                     renderer.add_texture_emissive(
                                                         &device,
                                                         &queue,
@@ -2284,6 +2358,7 @@ impl Game {
                                 } else {
                                     match textures.image(tid, dir, assets, &mut |img, slot| {
                                         rustudio_render::render::reuse_texture_slot(slot);
+                                        rustudio_render::render::tint_mask_texture(hsp.tex_kind == rustudio_render::render::TexMode::TintMask);
                                         renderer.add_texture(
                                             &device,
                                             &queue,
@@ -2584,6 +2659,9 @@ impl Game {
         }
         for r in refresh_skin_deps {
             scene.refresh_skin_deps(&self.doc, r);
+        }
+        for (r, off, sz) in updated_draw_bounds {
+            scene.update_draw_bounds(r, off, sz);
         }
         redo("count: sd_deferred", draw_cache.deferred_set.len());
         self.draw_stats = self.draw_cache.totals();
@@ -3167,7 +3245,7 @@ impl Game {
     }
 
     fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
-        let mut prof = if self.is_playing() {
+        let prof = if self.is_playing() {
             if let Some(level) = rustudio_engine::gui::share().saved_quality {
                 Some(match level {
                     0 => self.automatic_quality.profile(),
@@ -3182,30 +3260,10 @@ impl Game {
             (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
                 .then(|| self.automatic_quality.profile())
         };
-        // On WASM:
-        // - Mobile caps automatic quality at level 3 to stay under iOS Safari's
-        //   per-tab Jetsam memory limit.
-        // - Desktop web caps automatic quality at level 13 so Automatic never
-        //   oscillates across the MSAA (L17/18) or SSAO (L20) tiers, which
-        //   trigger full-screen target reallocations and shader recompiles on
-        //   WebGL2/WebGPU every ~10 seconds.
-        #[cfg(target_arch = "wasm32")]
-        {
-            let cap = if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 13 };
-            let lvl = prof.map_or(cap, |p| p.level().min(cap));
-            prof = Some(rustudio_render::quality::Profile::at(lvl));
-        }
-        // On native iOS/Android, unconditionally cap quality at level 10 (keeps
-        // full PBR materials, per-pixel local lights, sun shadows, and bloom
-        // while preventing volumetric clouds [L11+], 6-face CPU-raycast env
-        // probes [L15+], DoF/SunRays [L16+], MSAA [L17+], and 5-pass SSAO [L20+]).
-        #[cfg(any(target_os = "ios", target_os = "android"))]
-        {
-            const CAP: u8 = 10;
-            let lvl = prof.map_or(CAP, |p| p.level().min(CAP));
-            prof = Some(rustudio_render::quality::Profile::at(lvl));
-        }
-        prof
+        // Only cap Automatic / Play-slider profiles (`Some`); preserve `None`
+        // (explicit Manual mode) so user-selected Shading detail / High preset
+        // enables Realistic lighting on iOS, Android, and Web.
+        rustudio_render::quality::cap_profile(prof, rustudio_render::quality::max_auto_level())
     }
 
     pub fn draw_world(
@@ -3632,12 +3690,13 @@ impl Game {
                         .unwrap_or(false)
                 });
             let is_game_layer = |pos: Pos2| -> bool {
-                touch_targets_game_viewport(rect, vp_layer, modal_open, ctx.layer_id_at(pos), pos)
+                !dock_separator_claims_point(ctx, pos)
+                    && touch_targets_game_viewport(rect, vp_layer, modal_open, ctx.layer_id_at(pos), pos)
             };
             let hotbar_rects = self.native_hotbar_rects(rect);
             let took = if use_multi_touch {
                 if !vm_active {
-                    self.gui.clear_hover();
+                    self.gui.clear_pointer_hover();
                 }
                 let t = ctx.input(|i| i.time);
                 let mut gui_touches = Vec::with_capacity(real_touches.len());
@@ -5057,7 +5116,9 @@ impl Game {
             fl.shadows = false;
             fl.globals.bloom[2] = 0.0;
         }
-        if shadow_divisor == 0 {
+        if shadow_divisor == 0
+            || self.renderer.as_ref().is_some_and(|r| !r.has_local_light_shadows())
+        {
             for light in &mut lights { light.extra[3] = -1.0; }
         }
         if quality.map_or_else(
@@ -5339,6 +5400,9 @@ struct WaitIds {
 struct SkinRecipe {
     /// The part's skinned mesh base: its pose skins every job but the garments.
     base: Option<std::sync::Arc<rustudio_render::skin::Base>>,
+    /// Draw-space offset applied to the part's draw transform (non-zero for
+    /// off-center EditableMesh MeshParts).
+    draw_offset: Vec3,
     jobs: Vec<SkinJob>,
 }
 
@@ -5383,7 +5447,7 @@ fn repose(
     if !skin::cpu_skinning() && !renderer.can_skin_gpu() {
         return false;
     }
-    let pose = recipe.base.as_ref().and_then(|b| skin::pose(doc, r, b));
+    let pose = recipe.base.as_ref().and_then(|b| skin::pose_with_offset(doc, r, b, recipe.draw_offset));
     // (drawn at rest, or skinned, last time: the other now is a new draw)
     let skinned_main = recipe.jobs.iter().any(|j| j.slot == (r, 0) && j.garment.is_none());
     if recipe.base.is_some() && pose.is_some() != skinned_main {
@@ -5848,11 +5912,28 @@ impl Game {
         let menu_shown = menu_here
             && self.show_core_gui
             && self.play.as_ref().is_some_and(|s| s.game.menu_open);
+        let core_menu = self.show_core_gui && rustudio_engine::gui::share().core_menu_open;
+        let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some()
+            || egui::Popup::is_any_open(&ctx)
+            || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
+        let allow_mouse = !self.touch_mode() || rustudio_engine::mouse_lock::virtual_mouse_active();
+        let on_main_window = ctx.viewport_id() == egui::ViewportId::ROOT;
         // This frame's key presses (not the ones still queued for the client).
         let mut taps: Vec<egui::Key> = Vec::new();
 
         // 1. Capture window keyboard, mouse lock, and scroll wheel for this Client.
-        let (slot, client_cam, lock_center_held, now, core_scripts, flashes, kicked, full_quality) = {
+        let (
+            slot,
+            client_cam,
+            lock_center_held,
+            now,
+            core_scripts,
+            flashes,
+            kicked,
+            full_quality,
+            main_grab_snap,
+            main_hidden_snap,
+        ) = {
             let Some(s) = self.play.as_mut() else { return };
             let now = s.time;
             let Some(win) = s.client_windows.get_mut(idx) else { return };
@@ -5903,15 +5984,20 @@ impl Game {
 
             // Mouse grab & cursor visibility scoped to THIS Client window.
             let mut behavior = win.mouse_behavior;
-            let icon = win.mouse_icon;
+            let mut icon = win.mouse_icon;
             if behavior != 0
                 && !ctx.input(|i| i.pointer.secondary_down())
                 && rustudio_engine::gui_modal::modal_shown(&win.doc, &win.gui.layout)
             {
                 behavior = 0;
             }
-            // The open in-game menu frees the mouse, as in a single window.
-            if menu_shown {
+            // The open in-game menu (native or CoreGui), ErrorPrompt (Kick), or
+            // an editor modal/popup frees the mouse, as in a single window.
+            let free_for_ui = menu_shown || core_menu || win.kicked.is_some() || modal_open;
+            if free_for_ui {
+                behavior = 0;
+                icon = true;
+            } else if !allow_mouse {
                 behavior = 0;
             }
             let inside = ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)));
@@ -6053,8 +6139,25 @@ impl Game {
                 win.flashes.clone(),
                 win.kicked.clone(),
                 win.full_quality,
+                win.game_grab.clone(),
+                win.cursor_hidden,
             )
         };
+        if on_main_window {
+            if let Some(g) = main_grab_snap {
+                self.client_main_grab = Some((slot, g));
+            } else if self.client_main_grab.as_ref().is_some_and(|(id, _)| *id == slot) {
+                self.client_main_grab = None;
+            }
+            if main_hidden_snap {
+                self.client_main_cursor_hidden = Some(slot);
+            } else if self.client_main_cursor_hidden == Some(slot) {
+                self.client_main_cursor_hidden = None;
+            }
+            rustudio_engine::mouse_lock::set_captured(
+                self.client_main_grab.is_some() || self.game_grab.is_some() || self.look_grab.is_some(),
+            );
+        }
 
         // 2. Render 3D scene from this Client's camera into its own display slot.
         // The focused Client window (or any Client pinned to Full Quality) renders
@@ -7089,6 +7192,23 @@ mod sky_turn_tests {
     }
 }
 
+/// Whether an `egui_dock` separator hit strip, touch grab notch, or active
+/// separator drag claims `pos` on the current `egui` pass (stored in shared
+/// `ctx.data` by `egui_dock` before leaf tabs render).
+pub(crate) fn dock_separator_claims_point(ctx: &egui::Context, pos: Pos2) -> bool {
+    let pass_nr = ctx.cumulative_pass_nr();
+    ctx.data(|d| {
+        let dragging = d
+            .get_temp::<(u64, bool, bool)>(egui::Id::new("egui_dock_separator_drag_state"))
+            .is_some_and(|(p, cur, prev)| p == pass_nr && (cur || prev));
+        if dragging {
+            return true;
+        }
+        d.get_temp::<(u64, Vec<Rect>)>(egui::Id::new("egui_dock_separator_hit_rects"))
+            .is_some_and(|(p, rects)| p == pass_nr && rects.iter().any(|r| r.contains(pos)))
+    })
+}
+
 /// Whether a `TouchPhase::Start` at `pos` targets the active Play viewport
 /// rather than a sibling docked panel (Explorer, Properties, Output, Ribbon in
 /// Desktop UI), an overlying window/popup, or a modal dialog.
@@ -7235,5 +7355,46 @@ mod decal_tests {
         assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(floating_win), in_vp_pos));
         assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(sibling_bg), in_vp_pos));
         assert!(!touch_targets_game_viewport(vp_rect, vp_layer, true, Some(vp_layer), in_vp_pos));
+    }
+
+    #[test]
+    fn dock_separator_claims_point_blocks_play_touch_inside_notch() {
+        let ctx = egui::Context::default();
+        let notch = Rect::from_min_max(egui::pos2(234.0, 200.0), egui::pos2(266.0, 252.0));
+        let inside_notch = egui::pos2(258.0, 226.0);
+        let vp_center = egui::pos2(450.0, 226.0);
+
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("egui_dock_separator_hit_rects"),
+                (pass, vec![notch]),
+            );
+        });
+        assert!(dock_separator_claims_point(&ctx, inside_notch));
+        assert!(!dock_separator_claims_point(&ctx, vp_center));
+
+        // Active separator drag blocks all viewport points for this pass.
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("egui_dock_separator_drag_state"),
+                (pass, true, false),
+            );
+        });
+        assert!(dock_separator_claims_point(&ctx, vp_center));
+
+        // Stale pass numbers must not block viewport input.
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("egui_dock_separator_hit_rects"),
+                (pass.wrapping_add(1), vec![notch]),
+            );
+            d.insert_temp(
+                egui::Id::new("egui_dock_separator_drag_state"),
+                (pass.wrapping_add(1), true, true),
+            );
+        });
+        assert!(!dock_separator_claims_point(&ctx, inside_notch));
+        assert!(!dock_separator_claims_point(&ctx, vp_center));
     }
 }

@@ -59,6 +59,8 @@ pub(super) struct ClientInitCfg {
     pub is_focused: bool,
     pub audible: bool,
     pub avatar: Option<rustudio_engine::avatar::AvatarLook>,
+    pub account: crate::account::Account,
+    pub place_path: Option<std::path::PathBuf>,
 }
 
 pub(super) struct ClientInputFrame {
@@ -471,6 +473,7 @@ fn run_client_thread(
 ) {
     let mut game = Game::new(None);
     game.is_play_worker_game = true;
+    game.doc.path = cfg.place_path.clone();
     game.viewport_rect = cfg.viewport_rect;
     game.native_safe_insets = cfg.native_safe_insets;
     game.device = cfg.device.clone();
@@ -486,6 +489,8 @@ fn run_client_thread(
     let mut guest = Guest::new_local(guest_link, name.clone(), cfg.avatar.clone());
     let mut source = SnapshotSource::default();
     let mut pending = PendingClientInput::new(&cfg);
+    game.account = cfg.account;
+    game.assets.set_client(game.account.shared_client());
     let mut joined = false;
     let mut last_step = Instant::now();
     let mut next_step_at = last_step;

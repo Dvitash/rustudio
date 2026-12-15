@@ -71,6 +71,10 @@ pub struct Game {
     /// single-viewport hosts (`rustudio-player` and `--no-ui`).
     pub allow_multi_window: bool,
     pub game_cursor_hidden: bool,
+    /// Client ID that hid the main OS window cursor from an in-app `Tab::PlayClient`.
+    pub client_main_cursor_hidden: Option<u64>,
+    /// Cursor grab held on the main OS window by an in-app `Tab::PlayClient`.
+    pub client_main_grab: Option<(u64, crate::game_view::LookGrab)>,
     /// Cursor commands sent, newest last (the self-test checks them).
     pub cursor_log: Vec<String>,
     /// Test Here: the character's first spawn point (the camera's position).
@@ -449,7 +453,7 @@ impl Game {
         Self {
             phys: Default::default(),
             fullscreen: false,
-            keep_game_settings: true,
+            keep_game_settings: !cfg!(test),
             default_player_scripts: true,
             log_cleared: false,
             log_drained: 0,
@@ -475,6 +479,8 @@ impl Game {
             play_shows_client: true,
             allow_multi_window: true,
             game_cursor_hidden: false,
+            client_main_cursor_hidden: None,
+            client_main_grab: None,
             cursor_log: Vec::new(),
             play_here: None,
             viewport_rect: egui::Rect::NOTHING,
@@ -800,6 +806,11 @@ impl Game {
         let wrap_gen = rustudio_render::wrap::generation();
         if wrap_gen != self.wrap_gen {
             self.wrap_gen = wrap_gen;
+            self.asset_gen += 1;
+        }
+        let skin_gen = rustudio_render::skin::base_generation();
+        if skin_gen != self.skin_gen {
+            self.skin_gen = skin_gen;
             self.asset_gen += 1;
         }
         // Web Studio background packs (`studio-extra`, `studio-coreui`, CDN zips)

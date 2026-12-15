@@ -709,8 +709,21 @@ impl Game {
                 let npc = npcs.get(&model)?;
                 let view = npc.view.as_ref()?;
                 let (root, v, w) = physics.humanoid_root(model)?;
+                let live_hip_height = match doc
+                    .dom
+                    .get_by_ref(npc.humanoid)
+                    .and_then(|i| i.properties.get(&rustudio_core::ukey!("HipHeight")))
+                {
+                    Some(Variant::Float32(v)) => *v,
+                    Some(Variant::Float64(v)) => *v as f32,
+                    _ => 0.0,
+                };
+                let mut sh = npc.shape;
+                let live_hip = view.legs + live_hip_height;
+                let hip_changed = (sh.hip - live_hip).abs() > 1e-4;
+                sh.hip = live_hip;
                 let (floor, reused) = if senses_floor(npc.hum.state) {
-                    let cached_hit = npc.cached_floor.and_then(|(last_pos, f, age)| {
+                    let cached_hit = (!hip_changed).then(|| npc.cached_floor).flatten().and_then(|(last_pos, f, age)| {
                         let max_age: u8 = if cfg!(target_arch = "wasm32")
                             && root.pos.distance_squared(cam_pos) > 120.0 * 120.0
                         {
@@ -744,7 +757,7 @@ impl Game {
                         (
                             physics.humanoid_floor(
                                 doc, model, root.pos, glam::Quat::from_mat3(&root.rot),
-                                &npc.shape, npc.had_floor, &view.own,
+                                &sh, npc.had_floor, &view.own,
                             ),
                             false,
                         )
@@ -821,6 +834,7 @@ impl Game {
             }
             n.had_floor = floor.is_some();
             n.floor_part = floor.and_then(|f| f.1);
+            n.shape.hip = view.legs + hip_height;
             let full_hip = n.shape.root_size.y * 0.5 + view.legs + hip_height;
             let forced = s.npcs.forced.remove(&humanoid);
             let off = s.npcs.states_off.get(&humanoid);
@@ -1437,12 +1451,7 @@ fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
         }
     }
     let legs = if n.r6 {
-        ["Left Leg", "Right Leg"]
-            .iter()
-            .filter_map(|name| doc.find_named(model, name))
-            .filter_map(|r| rustudio_render::scene::vec3_of(doc.prop(r, "Size")))
-            .map(|s| s.y)
-            .fold(0.0f32, f32::max)
+        rustudio_engine::rig::r6_leg_height(doc, model)
     } else {
         0.0
     };
@@ -2012,6 +2021,150 @@ mod tests {
                 assert(c.box_y0 - c.box.Position.Y > 10.0,
                     string.format("expected unlocked Box client Y to resume replicating, delta=%.3f", c.box_y0 - c.box.Position.Y))
             "#),
+            None
+        );
+    }
+
+    #[test]
+    fn raising_hip_height_above_two_settles_stably_without_bouncing() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        assert!(game.is_playing());
+        let setup = r#"
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(100, 1, 100)
+            floor.CFrame = CFrame.new(6000, 500, 6000)
+            floor.Parent = workspace
+
+            local m = Instance.new("Model")
+            m.Name = "TallRig"
+            local root = Instance.new("Part")
+            root.Name = "HumanoidRootPart"
+            root.Size = Vector3.new(2, 2, 1)
+            root.CFrame = CFrame.new(6000, 503.5, 6000)
+            root.Parent = m
+            local h = Instance.new("Humanoid")
+            h.RigType = Enum.HumanoidRigType.R15
+            h.HipHeight = 2.0
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            _G.tall = { h = h, root = root }
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Raise HipHeight from 2.0 to 6.0 at runtime: floor ray length must
+        // track live HipHeight so the rig settles at floor.top (500.5) + 1.0 + 6.0 = 507.5
+        // instead of losing the floor and bouncing forever.
+        assert_eq!(game.run_luau(Side::Server, "_G.tall.h.HipHeight = 6.0"), None);
+        for _ in 0..90 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local y_min, y_max = math.huge, -math.huge
+                    _G.tall_samples = { min = y_min, max = y_max }
+                "#
+            ),
+            None
+        );
+        for _ in 0..60 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            assert_eq!(
+                game.run_luau(
+                    Side::Server,
+                    r#"
+                        local y = _G.tall.root.Position.Y
+                        if y < _G.tall_samples.min then _G.tall_samples.min = y end
+                        if y > _G.tall_samples.max then _G.tall_samples.max = y end
+                    "#
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local s = _G.tall_samples
+                    local span = s.max - s.min
+                    assert(span < 0.25, string.format("rig bounced with HipHeight=6: min=%.3f max=%.3f span=%.3f", s.min, s.max, span))
+                    assert(math.abs(s.min - 507.5) < 0.35, string.format("expected rest Y ~507.5, got min=%.3f max=%.3f", s.min, s.max))
+                "#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn starter_player_character_break_joints_on_death_false_ragdolls_upgraded_r15() {
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let sp = game
+            .doc
+            .find_child(root, "StarterPlayer")
+            .expect("StarterPlayer");
+        game.doc
+            .dom
+            .get_by_ref_mut(sp)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("CharacterBreakJointsOnDeath"), rbx_dom_weak::types::Variant::Bool(false));
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        for _ in 0..90 {
+            if game.play_has_character() {
+                break;
+            }
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert!(game.play_has_character());
+        // Spawned Humanoid must inherit StarterPlayer.CharacterBreakJointsOnDeath = false,
+        // and killing it must disable AnimationConstraints while keeping BallSocketConstraints enabled.
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local ch = p.Character
+                    local h = ch:FindFirstChildOfClass("Humanoid")
+                    assert(h.BreakJointsOnDeath == false, "expected BreakJointsOnDeath == false, got " .. tostring(h.BreakJointsOnDeath))
+                    h.Health = 0
+                "#
+            ),
+            None
+        );
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local ch = p.Character
+                    local anim_count, bs_count = 0, 0
+                    for _, d in ipairs(ch:GetDescendants()) do
+                        if d:IsA("AnimationConstraint") then
+                            anim_count += 1
+                            assert(d.Enabled == false, "AnimationConstraint " .. d.Name .. " must be disabled on death ragdoll")
+                        elseif d:IsA("BallSocketConstraint") then
+                            bs_count += 1
+                            assert(d.Enabled == true, "BallSocketConstraint " .. d.Name .. " must stay enabled when BreakJointsOnDeath=false")
+                        end
+                    end
+                    assert(anim_count > 0, "expected upgraded AnimationConstraints on R15 character")
+                    assert(bs_count > 0, "expected BallSocketConstraints on R15 character")
+                "#
+            ),
             None
         );
     }

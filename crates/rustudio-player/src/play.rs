@@ -5733,6 +5733,14 @@ impl Game {
                 )
             })
             .unwrap_or(false);
+        let break_joints_on_death = sp
+            .map(|s| {
+                !matches!(
+                    d.prop(s, "CharacterBreakJointsOnDeath"),
+                    Some(Variant::Bool(false))
+                )
+            })
+            .unwrap_or(true);
         InstanceBuilder::new("Humanoid")
             .with_name("Humanoid")
             .with_property("Health", 100.0f32)
@@ -5741,6 +5749,7 @@ impl Game {
             .with_property("JumpHeight", f("CharacterJumpHeight", mech::JUMP_HEIGHT))
             .with_property("JumpPower", f("CharacterJumpPower", mech::JUMP_POWER))
             .with_property("UseJumpPower", use_power)
+            .with_property("BreakJointsOnDeath", break_joints_on_death)
             .with_property(
                 "MaxSlopeAngle",
                 f("CharacterMaxSlopeAngle", mech::MAX_SLOPE_DEG),
@@ -6755,6 +6764,24 @@ impl Game {
                 self.doc.mark_prop(b, ustr("Enabled"));
                 self.record(RepOp::Prop(b, "Enabled".into()));
             }
+        } else if rustudio_engine::rig::joint_upgrade(&self.doc) {
+            // When BreakJointsOnDeath is false and AvatarJointUpgrade is active,
+            // Studio disables all AnimationConstraints while leaving the
+            // BallSocketConstraints enabled so the dead character ragdolls.
+            let anim_constraints: Vec<Ref> = self
+                .doc
+                .dom
+                .descendants_of(model)
+                .filter(|i| i.class == "AnimationConstraint")
+                .map(|i| i.referent())
+                .collect();
+            for ac in anim_constraints {
+                if let Some(inst) = self.doc.dom.get_by_ref_mut(ac) {
+                    inst.properties.insert(ustr("Enabled"), Variant::Bool(false));
+                }
+                self.doc.mark_prop(ac, ustr("Enabled"));
+                self.record(RepOp::Prop(ac, "Enabled".into()));
+            }
         }
         for r in &parts {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
@@ -6907,18 +6934,70 @@ impl Game {
             self.record(RepOp::Prop(humanoid, "Jump".into()));
         }
         if !break_joints {
-            if health != 0.0 {
+            let anim_constraints: Vec<Ref> = if eval_on && rustudio_engine::rig::joint_upgrade(&self.doc) {
+                self.doc
+                    .dom
+                    .descendants_of(model)
+                    .filter(|i| i.class == "AnimationConstraint")
+                    .map(|i| i.referent())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !anim_constraints.is_empty() || health != 0.0 || sit_was || ps_was || jump_was {
+                let disable_list = anim_constraints.clone();
                 self.with_side(Side::Server, |rt, _, _| {
-                    rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
+                    for ac in disable_list {
+                        rt.apply_prop(ac, "Enabled", Variant::Bool(false));
+                    }
+                    if health != 0.0 {
+                        rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
+                    }
                     rt.dispatch();
                 });
-                self.record(RepOp::Prop(humanoid, "Health".into()));
-            } else if sit_was || ps_was || jump_was {
-                self.with_side(Side::Server, |rt, _, _| {
-                    rt.dispatch();
-                });
+                for ac in &anim_constraints {
+                    if let Some(inst) = self.doc.dom.get_by_ref_mut(*ac) {
+                        inst.properties.insert(ustr("Enabled"), Variant::Bool(false));
+                    }
+                    self.doc.mark_prop(*ac, ustr("Enabled"));
+                    self.record(RepOp::Prop(*ac, "Enabled".into()));
+                }
+                if health != 0.0 {
+                    self.record(RepOp::Prop(humanoid, "Health".into()));
+                }
             }
+            let ragdoll_parts: Vec<Ref> = if !anim_constraints.is_empty() {
+                let parts: Vec<Ref> = self
+                    .doc
+                    .dom
+                    .descendants_of(model)
+                    .filter(|i| doc::is_a(&i.class, "BasePart"))
+                    .map(|i| i.referent())
+                    .collect();
+                for r in &parts {
+                    if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
+                        inst.properties.insert(ustr("CanCollide"), Variant::Bool(true));
+                    }
+                    self.doc.mark_prop(*r, ustr("CanCollide"));
+                    self.record(RepOp::Prop(*r, "CanCollide".into()));
+                }
+                parts
+            } else {
+                Vec::new()
+            };
             self.npc_remove(model);
+            if !ragdoll_parts.is_empty() {
+                if let Some(s) = self.play.as_mut() {
+                    s.physics.dead_parts.extend(ragdoll_parts.iter().copied());
+                    if s.physics.studio.is_some() && s.client.is_some() {
+                        for r in &ragdoll_parts {
+                            s.handover.insert(*r, Default::default());
+                            s.map.buffered.insert(*r);
+                        }
+                    }
+                    s.physics.refresh(ragdoll_parts.iter().copied());
+                }
+            }
             return;
         }
         let parts: Vec<Ref> = self

@@ -3475,7 +3475,7 @@ impl Game {
         self.sound_command_inner(server, client, cmd, true);
     }
 
-    fn sound_command_inner(
+    pub(super) fn sound_command_inner(
         &mut self,
         server: Option<Ref>,
         client: Option<Ref>,
@@ -4084,7 +4084,7 @@ impl Game {
         }
     }
 
-    fn game_tick_end_client(&mut self, now: f64, update_server: bool) {
+    pub(super) fn game_tick_end_client(&mut self, now: f64, update_server: bool) {
         let audible = self.active_client_audible();
         if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
             a.set_local_muted(!audible);
@@ -4319,6 +4319,91 @@ impl Game {
         self.server_front();
         self.start_autoplay_sounds_inner();
         self.shown_front();
+    }
+
+    /// Starts `Sound`s that arrived with `Playing = true` on a networked/parallel
+    /// `Guest` (mirror in front). Skips sounds already started or queued by a
+    /// client script or by replicated events in the same join frame.
+    pub(super) fn start_guest_autoplay_sounds(&mut self) {
+        let queued: HashSet<Ref> = self
+            .play
+            .as_ref()
+            .and_then(|s| s.client.as_ref())
+            .and_then(|c| c.world.as_ref())
+            .map(|w| w.requests.sounds.iter().map(|(r, _)| *r).collect())
+            .unwrap_or_default();
+        let ws = self.doc.workspace();
+        let ss = self.doc.find_child(self.doc.dom.root_ref(), "SoundService");
+        let sounds: Vec<Ref> = self
+            .doc
+            .dom
+            .descendants()
+            .filter(|i| {
+                i.class == "Sound"
+                    && matches!(
+                        i.properties.get(&ustr("Playing")),
+                        Some(Variant::Bool(true))
+                    )
+            })
+            .map(|i| i.referent())
+            .filter(|&r| {
+                ws.is_some_and(|w| self.doc.is_ancestor(w, r))
+                    || ss.is_some_and(|s| self.doc.is_ancestor(s, r))
+            })
+            .collect();
+        for server_r in sounds {
+            let client = self.client_of(server_r);
+            if client.is_some_and(|c| queued.contains(&c)) {
+                continue;
+            }
+            let key = sound_key(server_r);
+            if self.play.as_ref().is_some_and(|s| s.game.tracks.contains_key(&key)) {
+                continue;
+            }
+            self.sound_command_inner(Some(server_r), client, SoundCmd::Play, false);
+        }
+    }
+
+    /// Applies replicated server `Sound` transport events (`Played`/`Resumed`/
+    /// `Paused`/`Stopped`) and `Playing`/parent arrivals onto a `Guest`'s audio
+    /// tracks (mirror in front).
+    pub(super) fn sync_guest_replicated_sounds(
+        &mut self,
+        events: &[(Ref, SoundCmd)],
+        playing_candidates: &[Ref],
+    ) {
+        let mut handled: HashSet<Ref> = HashSet::new();
+        for &(server_r, cmd) in events {
+            handled.insert(server_r);
+            let client = self.client_of(server_r);
+            self.sound_command_inner(Some(server_r), client, cmd, false);
+        }
+        if playing_candidates.is_empty() {
+            return;
+        }
+        let ws = self.doc.workspace();
+        let ss = self.doc.find_child(self.doc.dom.root_ref(), "SoundService");
+        for &server_r in playing_candidates {
+            if !handled.insert(server_r) {
+                continue;
+            }
+            if !self.doc.exists(server_r) || self.doc.class_of(server_r).as_deref() != Some("Sound") {
+                continue;
+            }
+            let client = self.client_of(server_r);
+            let key = sound_key(server_r);
+            let tracked = self.play.as_ref().is_some_and(|s| s.game.tracks.contains_key(&key));
+            let playing = matches!(self.doc.prop(server_r, "Playing"), Some(Variant::Bool(true)));
+            if playing && !tracked {
+                let in_audible_service = ws.is_some_and(|w| self.doc.is_ancestor(w, server_r))
+                    || ss.is_some_and(|s| self.doc.is_ancestor(s, server_r));
+                if in_audible_service {
+                    self.sound_command_inner(Some(server_r), client, SoundCmd::Play, false);
+                }
+            } else if !playing && tracked {
+                self.sound_command_inner(Some(server_r), client, SoundCmd::Stop, false);
+            }
+        }
     }
 
     fn start_autoplay_sounds_inner(&mut self) {

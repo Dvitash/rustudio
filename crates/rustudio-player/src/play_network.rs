@@ -1189,6 +1189,9 @@ impl Guest {
         w.sim.fixed = authority.fixed_simulation;
         // An empty collider world until one is needed (`Guest::ensure_physics`).
         let physics = Physics::new(&mut Document::placeholder());
+        if mirror.path.is_none() {
+            mirror.path.clone_from(&game.doc.path);
+        }
         let saved = std::mem::replace(&mut game.doc, mirror);
         let mut session = PlaySession::new(RunMode::Play, saved, game.cam.clone(), Vec::new());
         session._scripts_running = Some(scripts_running);
@@ -1335,6 +1338,37 @@ impl Guest {
     ) -> Result<(), String> {
         self.bodies.deliver_with_mirror(game.play.as_mut().unwrap(), &game.doc, frame.bodies);
         let player = game.play.as_ref().unwrap().player;
+        let mut sound_events: Vec<(Ref, rustudio_engine::runtime::ext::SoundCmd)> = Vec::new();
+        let mut sound_candidates: Vec<Ref> = Vec::new();
+        for op in &delta.ops {
+            match op {
+                RepOp::Event(r, "Played") => {
+                    sound_events.push((*r, rustudio_engine::runtime::ext::SoundCmd::Play));
+                }
+                RepOp::Event(r, "Resumed") => {
+                    sound_events.push((*r, rustudio_engine::runtime::ext::SoundCmd::Resume));
+                }
+                RepOp::Event(r, "Paused") => {
+                    sound_events.push((*r, rustudio_engine::runtime::ext::SoundCmd::Pause));
+                }
+                RepOp::Event(r, "Stopped") => {
+                    sound_events.push((*r, rustudio_engine::runtime::ext::SoundCmd::Stop));
+                }
+                RepOp::Prop(r, prop) if prop.as_str() == "Playing" => {
+                    sound_candidates.push(*r);
+                }
+                RepOp::Parent(r) | RepOp::ParentTo(r, ..) => {
+                    if game.doc.exists(*r) {
+                        for i in game.doc.dom.descendants_of(*r) {
+                            if i.class == "Sound" {
+                                sound_candidates.push(i.referent());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         game.with_side(Side::Client, |rt, mirror, map| {
             if let Some(rtt) = frame.rtt.filter(|v| v.is_finite() && *v >= 0.0) {
                 if let Some(mut w) = rt.world_mut() {
@@ -1441,6 +1475,12 @@ impl Guest {
             }
             rt.dispatch();
         });
+        if !sound_events.is_empty() || !sound_candidates.is_empty() {
+            game.sync_guest_replicated_sounds(&sound_events, &sound_candidates);
+        }
+        if joining {
+            game.start_guest_autoplay_sounds();
+        }
         if let Some(sim) = frame.simulation {
             let own = self.camera_subject.and_then(|h| game.play.as_ref()?.map.c2s.get(&h).copied());
             self.simulation.receive(*sim, own);
@@ -1586,6 +1626,8 @@ impl Guest {
             &phase.state_names,
         );
         self.simulation.recycle(phase);
+        let now = game.play.as_ref().map_or(0.0, |s| s.time);
+        game.game_tick_end_client(now, false);
         if let Some(s) = game.play.as_mut() {
             for (_, tool, by_parent) in std::mem::take(&mut s.server_equips) {
                 guest_actions.push(wire::GuestAction::EquipTool { tool, by_parent });
@@ -2943,6 +2985,115 @@ mod parallel_solo_parity_tests {
                 r#"
                 assert(workspace.KillBall.Position.Y < 46, "KillBall should have fallen through sensor band")
                 assert(workspace.KillBall:GetAttribute("Hits") == 0)
+                "#,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn parallel_solo_guest_plays_autoplay_and_server_triggered_sounds() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ss = doc
+                .find_child(doc.dom.root_ref(), "SoundService")
+                .expect("SoundService");
+            doc.dom.insert(
+                ss,
+                InstanceBuilder::new("Sound")
+                    .with_name("AutoplayMusic")
+                    .with_property("Playing", Variant::Bool(true))
+                    .with_property("Looped", Variant::Bool(true))
+                    .with_property(
+                        "SoundId",
+                        rbx_dom_weak::types::ContentId::from("rbxasset://sounds/autoplay-probe.wav"),
+                    ),
+            );
+            doc.dom.insert(
+                ss,
+                InstanceBuilder::new("Sound")
+                    .with_name("ServerSfx")
+                    .with_property("Playing", Variant::Bool(false))
+                    .with_property("Looped", Variant::Bool(true))
+                    .with_property(
+                        "SoundId",
+                        rbx_dom_weak::types::ContentId::from("rbxasset://sounds/autoplay-probe.wav"),
+                    ),
+            );
+        });
+        let kb = PlayKeyboard::unfocused();
+        for _ in 0..8 {
+            pair.step(&kb);
+        }
+        // 1. Saved Playing=true Sound autoplays on the Guest.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local s = game:GetService("SoundService"):WaitForChild("AutoplayMusic")
+                assert(s.Playing == true, "AutoplayMusic.Playing should be true on Guest")
+                assert(s.IsPlaying == true, "AutoplayMusic.IsPlaying should be true on Guest")
+                "#,
+            ),
+            None
+        );
+        // 2. Server-triggered Play() and Stop() replicate to Guest audio tracks.
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"game:GetService("SoundService").ServerSfx:Play()"#,
+            ),
+            None
+        );
+        for _ in 0..5 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local s = game:GetService("SoundService").ServerSfx
+                assert(s.Playing == true and s.IsPlaying == true, "ServerSfx should be playing on Guest")
+                "#,
+            ),
+            None
+        );
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"game:GetService("SoundService").ServerSfx:Stop()"#,
+            ),
+            None
+        );
+        for _ in 0..5 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local s = game:GetService("SoundService").ServerSfx
+                assert(s.Playing == false and s.IsPlaying == false, "ServerSfx should stop on Guest")
+                "#,
+            ),
+            None
+        );
+        // 3. Server-triggered Resume() starts playback on Guest too.
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"game:GetService("SoundService").ServerSfx:Resume()"#,
+            ),
+            None
+        );
+        for _ in 0..5 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local s = game:GetService("SoundService").ServerSfx
+                assert(s.Playing == true and s.IsPlaying == true, "ServerSfx:Resume() should play on Guest")
                 "#,
             ),
             None

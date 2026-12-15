@@ -625,14 +625,7 @@ impl Game {
     /// adds the limbs): read on the server, there were none, the full hip
     /// came out 2 studs short and the character sank to its torso.
     fn owned_r6_legs(&self, model: Ref) -> f32 {
-        let legs = |d: &Document, m: Ref| {
-            ["Left Leg", "Right Leg"]
-                .iter()
-                .filter_map(|n| d.find_named(m, n))
-                .filter_map(|r| rustudio_render::scene::vec3_of(d.prop(r, "Size")))
-                .map(|s| s.y)
-                .fold(0.0f32, f32::max)
-        };
+        let legs = rustudio_engine::rig::r6_leg_height;
         let client = self
             .play
             .as_ref()
@@ -1174,6 +1167,7 @@ impl Game {
             let grav_override = client_gravity.filter(|&g| (g - s.physics.gravity).abs() > 1e-4);
             s.physics.set_humanoid_gravity(model, grav_override);
             let ch = s.character.as_mut().expect("character");
+            ch.shape.hip = legs + hip_height;
             let Some((root_xf, root_v, root_w)) = s.physics.humanoid_root(model) else { return out };
             (root_xf, root_v, root_w, ch.shape)
         };

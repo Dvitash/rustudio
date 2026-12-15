@@ -1293,6 +1293,16 @@ fn r15_hip_height(dom: &rbx_dom_weak::WeakDom, m: Ref) -> Option<f32> {
     )
 }
 
+/// R6 floor reach uses the longer leg, as in the player and NPC sensors.
+pub fn r6_leg_height(doc: &Document, model: Ref) -> f32 {
+    ["Left Leg", "Right Leg"]
+        .iter()
+        .filter_map(|name| doc.find_named(model, name))
+        .filter_map(|r| vec3_of(doc.prop(r, "Size")))
+        .map(|s| s.y)
+        .fold(0.0f32, f32::max)
+}
+
 /// Distance from the HumanoidRootPart centre down to the floor.
 pub fn root_height(doc: &Document, model: Ref) -> f32 {
     let humanoid = doc.dom.get_by_ref(model).and_then(|m| {
@@ -1310,9 +1320,8 @@ pub fn root_height(doc: &Document, model: Ref) -> f32 {
         .map(|s| s.y * 0.5)
         .unwrap_or(1.0);
     let r6 = humanoid.is_some_and(|h| rustudio_render::scene::enum_u32(doc.prop(h, "RigType")) == Some(0));
-    // R6 characters stand on 2-stud legs below a 2-stud torso.
     if r6 {
-        half + 2.0
+        half + r6_leg_height(doc, model) + hip
     } else {
         hip + half
     }
@@ -2149,6 +2158,19 @@ mod tests {
         assert!(torso.pos.abs_diff_eq(Vec3::Z, 1e-5));
         assert!(torso.rot.y_axis.abs_diff_eq(Vec3::Y, 1e-5));
         assert!(torso.rot.abs_diff_eq(Mat3::from_rotation_y(0.8), 1e-5));
+    }
+
+    #[test]
+    fn r6_root_height_tracks_resized_legs_and_hip_offset() {
+        let (mut d, m) = spawn(RigType::R6);
+        let h = d.find_child(m, "Humanoid").unwrap();
+        set(&mut d.dom, h, "RigType", Enum::from_u32(0));
+        set(&mut d.dom, h, "HipHeight", 0.75f32);
+        for name in ["Left Leg", "Right Leg"] {
+            let leg = d.find_named(m, name).unwrap();
+            set(&mut d.dom, leg, "Size", Vector3::new(1.0, 3.5, 1.0));
+        }
+        assert_eq!(root_height(&d, m), 5.25);
     }
 
     #[test]

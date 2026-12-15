@@ -7156,9 +7156,35 @@ impl RustudioApp {
             }
         }
         if !self.ed.game.is_multi_window() {
+            if self.ed.game.client_main_grab.is_some()
+                || self.ed.game.client_main_cursor_hidden.is_some()
+            {
+                self.ed.game.release_main_client_mouse(ctx);
+            }
             return;
         }
         let main_focused = ctx.input(|i| i.focused);
+        if self.ed.game.client_main_grab.is_some() || self.ed.game.client_main_cursor_hidden.is_some() {
+            let owner_cid = self
+                .ed
+                .game
+                .client_main_grab
+                .as_ref()
+                .map(|(cid, _)| *cid)
+                .or(self.ed.game.client_main_cursor_hidden);
+            let owner_drawn = main_focused
+                && owner_cid.is_some_and(|cid| {
+                    self.ed
+                        .game
+                        .play
+                        .as_ref()
+                        .and_then(|s| s.client_windows.iter().position(|w| w.client_id == cid))
+                        .is_some_and(|idx| self.ed.ui.play_client_main_drawn.contains(&idx))
+                });
+            if !owner_drawn {
+                self.ed.game.release_main_client_mouse(ctx);
+            }
+        }
         let any_pressed = ctx.input(|i| i.pointer.any_pressed());
         let dock_focused_client = any_pressed
             .then(|| self.dock.find_active_focused().map(|(_, t)| *t))
