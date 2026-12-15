@@ -1,0 +1,21 @@
+extends = ["base/one-player"]
+description = "Frame budget on this machine in real time (not deterministic): p99 frame under 50 ms"
+tags = ["perf"]
+timing = "realtime"
+seconds = 5
+
+[[probe]]
+name = "heartbeat"
+kind = "timing"
+every = 1
+from = 1
+
+[[expect]]
+metric = "frames.p99_ms"
+at_most = 50
+
+[[expect]]
+value = "heartbeat"
+field = "max_ms"
+over = "max"
+at_most = 250

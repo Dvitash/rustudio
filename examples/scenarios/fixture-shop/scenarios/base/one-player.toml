@@ -1,0 +1,16 @@
+abstract = true
+description = "One player joins the fixture shop; args set coins, inventory and tutorialDone"
+seconds = 6
+seed = 1
+
+[args]
+players = 1
+
+[[step]]
+name = "setup"
+at = 0.5
+file = "../steps/setup.luau"
+
+[[expect]]
+value = "ready"
+equals = true

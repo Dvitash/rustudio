@@ -1,0 +1,34 @@
+extends = ["base/one-player"]
+before = ["tutorial/first-visit"]
+description = "The second visit after finishing the tutorial: it stays done and the hint never shows"
+tags = ["tutorial", "persistence", "smoke"]
+
+[[step]]
+name = "hint hidden"
+at = 2
+side = "client"
+code = '''
+local hud = game:GetService("Players").LocalPlayer.PlayerGui:WaitForChild("HUD")
+Scenario.record("hint", hud.Tutorial.Visible)
+'''
+
+[[step]]
+name = "profile"
+at = 2.5
+code = '''
+local profile = _G.FixtureShop.profile(Scenario.player(1))
+Scenario.record("tutorialDone", profile.tutorialDone)
+Scenario.record("visits", profile.visits)
+'''
+
+[[expect]]
+value = "hint"
+equals = false
+
+[[expect]]
+value = "tutorialDone"
+equals = true
+
+[[expect]]
+value = "visits"
+equals = 2

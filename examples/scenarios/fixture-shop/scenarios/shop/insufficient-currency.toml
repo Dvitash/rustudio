@@ -1,0 +1,41 @@
+extends = ["base/shop-open"]
+description = "25 coins, the Sword costs 50: the shop says insufficient_currency and takes nothing"
+tags = ["shop", "smoke"]
+
+[args]
+coins = 25
+
+[[input]]
+name = "buy-sword"
+at = 2.5
+click = [350, 115]
+
+[[step]]
+name = "read status"
+at = 3.5
+side = "client"
+code = '''
+local hud = game:GetService("Players").LocalPlayer.PlayerGui.HUD
+Scenario.record("status", hud.Shop.Status.Text)
+'''
+
+[[step]]
+name = "read profile"
+at = 3.6
+code = '''
+local profile = _G.FixtureShop.profile(Scenario.player(1))
+Scenario.record("coins", profile.coins)
+Scenario.record("inventory", profile.inventory)
+'''
+
+[[expect]]
+value = "status"
+equals = "insufficient_currency"
+
+[[expect]]
+value = "coins"
+equals = 25
+
+[[expect]]
+value = "inventory"
+equals = []
