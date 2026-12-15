@@ -432,6 +432,17 @@ impl PlayKeyboard {
         }
     }
 
+    /// This frame's one-shot taps: shift-lock, then the stats toggle.
+    pub(crate) fn taps(&self) -> (bool, bool) {
+        (self.shift_tapped, self.perf_stats_toggle)
+    }
+
+    /// Adds taps of earlier frames that no step saw.
+    pub(crate) fn add_taps(&mut self, (shift, perf): (bool, bool)) {
+        self.shift_tapped |= shift;
+        self.perf_stats_toggle |= perf;
+    }
+
     pub(crate) fn read(ctx: &egui::Context, textbox: bool, no_ui: bool, shift: bool) -> Self {
         let (focused, modifiers, shift_tapped, perf_stats_toggle) = ctx.input(|i| {
             let taps = rustudio_engine::mouse_lock::shift_taps(false, &i.raw.events, i.modifiers.shift);

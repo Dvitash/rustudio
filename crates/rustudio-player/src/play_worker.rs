@@ -796,10 +796,26 @@ pub(crate) struct ThreadedPlay {
     source: Option<SnapshotSources>,
     receiver: SnapshotReceiver,
     follow_local_input: bool,
+    /// The worker's steps outlast the display's join budget: the display
+    /// polls instead of waiting until they come back under it.
     worker_overrunning: bool,
+    /// When the step in flight was submitted.
+    submitted: Option<std::time::Instant>,
+    /// Running average of a step's submit-to-publication time, in seconds.
+    step_secs: f32,
+    /// One-shot keyboard taps of display frames the worker could not take.
+    carried_taps: (bool, bool),
     deferred_dt: f32,
     queued_edits: Option<EditorEdits>,
 }
+
+/// Longest the display waits for a step in flight before it shows the last
+/// publication again.
+const JOIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(33);
+/// A display that stopped waiting waits again once the average step is
+/// this far under `JOIN_BUDGET`, so it does not stall on every other step
+/// of a worker that hovers around the budget.
+const JOIN_RESUME: f32 = 0.75;
 
 /// Non-blocking two-phase Play startup state machine so `android_main` (and
 /// desktop UI) never stalls on avatar HTTP checks, `DataModelPatch.rbxm`,
@@ -2101,6 +2117,9 @@ impl Game {
             receiver,
             follow_local_input: false,
             worker_overrunning: false,
+            submitted: None,
+            step_secs: 0.0,
+            carried_taps: (false, false),
             deferred_dt: 0.0,
             queued_edits: None,
         });
@@ -2143,7 +2162,7 @@ impl Game {
 
     /// Joins the preceding publication only at the display boundary. The
     /// next step runs while the viewport reads the completed mirror.
-    pub(crate) fn threaded_step(&mut self, keyboard: PlayKeyboard, dt: f32, host: &mut dyn GameHost) {
+    pub(crate) fn threaded_step(&mut self, mut keyboard: PlayKeyboard, dt: f32, host: &mut dyn GameHost) {
         let Some(mut threaded) = self.play_thread.take() else { return };
         let taken = EditorEdits::take(self);
         let has_editor_edits = !taken.is_empty();
@@ -2161,21 +2180,25 @@ impl Game {
                     }))
         });
         // A fixed-step replay also joins every preceding step. Otherwise wait
-        // up to 33 ms for a normal step so 60-240 Hz gameplay never triggers
-        // false frame-reuse/double-dt judder on 16-25 ms frames; if a heavy
-        // startup/join step overruns 33 ms, switch to non-blocking polling
-        // (0 ms wait) until that job delivers so the viewport and UI stay smooth.
-        let budget = std::time::Duration::from_millis(33);
+        // up to JOIN_BUDGET for a normal step so 60-240 Hz gameplay never
+        // triggers false frame-reuse/double-dt judder on 16-25 ms frames;
+        // while steps outlast it, poll (0 ms wait) so the viewport and UI
+        // stay smooth instead of stalling on every step.
         let join = if textbox_edit || has_editor_edits || self.fixed_dt.is_some() {
             Join::Block
         } else if threaded.worker_overrunning {
             Join::Poll
         } else {
-            Join::Upto(budget)
+            Join::Upto(JOIN_BUDGET)
         };
         match threaded.receive(self, host, join) {
             Receive::Available => {}
             Receive::Pending => {
+                // Shift-lock and stats toggles happen once; the frame the
+                // worker takes next must still see them.
+                let (shift, perf) = keyboard.taps();
+                threaded.carried_taps.0 |= shift;
+                threaded.carried_taps.1 |= perf;
                 threaded.deferred_dt = (threaded.deferred_dt + dt).min(rustudio_core::mech::MAX_FRAME_DT);
                 rustudio_core::bench::add("gameplay_reused_frames", 0.0, 1);
                 self.play_thread = Some(threaded);
@@ -2189,6 +2212,7 @@ impl Game {
                 || textbox_edit
                 || has_editor_edits;
         let edits = threaded.queued_edits.take().expect("edits scanned at this boundary");
+        keyboard.add_taps(std::mem::take(&mut threaded.carried_taps));
         let input = Input::take(self, keyboard, edits);
         let mut source = threaded.source.take().expect("last snapshot was applied");
         let pending = threaded.worker.submit(move |game, worker_host| {
@@ -2213,6 +2237,7 @@ impl Game {
         match pending {
             Ok(pending) => {
                 threaded.pending = Some(pending);
+                threaded.submitted = Some(std::time::Instant::now());
                 // InputBegan was delivered while the last viewport drew.
                 // Give the following RenderStepped's pose and camera the
                 // next presentation slot instead of queueing it one deeper.
@@ -2323,7 +2348,15 @@ impl ThreadedPlay {
                 },
             };
             drop(_join);
-            self.worker_overrunning = false;
+            if let Some(submitted) = self.submitted.take() {
+                let secs = submitted.elapsed().as_secs_f32();
+                self.step_secs = if self.step_secs == 0.0 { secs } else { self.step_secs * 0.8 + secs * 0.2 };
+            }
+            if self.step_secs > JOIN_BUDGET.as_secs_f32() {
+                self.worker_overrunning = true;
+            } else if self.step_secs < JOIN_BUDGET.as_secs_f32() * JOIN_RESUME {
+                self.worker_overrunning = false;
+            }
             self.pending = None;
             let Some((frame, source)) = result else {
                 main.error("Play worker stopped before publishing its frame");
