@@ -8131,8 +8131,30 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         w.abs_all = false;
         w.abs_epoch += 1;
         let mut roots = rustc_hash::FxHashSet::default();
+        let mut scroll_roots = rustc_hash::FxHashSet::default();
         if !all && !layout_marks.is_empty() {
             mark_layout_roots(w.d(), &layout_marks, &mut roots);
+            // Rotation never affects ScrollingFrame AbsoluteCanvasSize / AbsoluteWindowSize.
+            let has_non_rot = layout_marks.iter().any(|m| {
+                !matches!(m, doc::Mark::Prop(_, name) if name.as_str() == "Rotation")
+            });
+            if has_non_rot {
+                if layout_marks
+                    .iter()
+                    .all(|m| !matches!(m, doc::Mark::Prop(_, name) if name.as_str() == "Rotation"))
+                {
+                    scroll_roots.clone_from(&roots);
+                } else {
+                    let non_rot: Vec<doc::Mark> = layout_marks
+                        .iter()
+                        .filter(|m| {
+                            !matches!(m, doc::Mark::Prop(_, name) if name.as_str() == "Rotation")
+                        })
+                        .cloned()
+                        .collect();
+                    mark_layout_roots(w.d(), &non_rot, &mut scroll_roots);
+                }
+            }
         }
         drop(scope);
         // When the player tracks `gui_layout_gen` (>0), an idle frame with no
@@ -8176,11 +8198,28 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         rustudio_core::bench::add("count: abs_listening", w.gui_listening.len() as f64, 1);
         for &r in &w.gui_listening {
             if let Some(now) = drawn_box(&w, r) {
-                laid.insert(r);
-                if w.abs_seen.get(&r) != Some(&now) {
+                let newly_laid = laid.insert(r);
+                let box_changed = w.abs_seen.get(&r) != Some(&now);
+                if box_changed {
                     boxes.push((r, Some(now)));
                 }
-                if w.text_listening.contains(&r) {
+                if w.text_listening.contains(&r)
+                    && (box_changed
+                        || newly_laid
+                        || all
+                        || w.input.gui_layout_gen == 0
+                        || listen_new.contains(&r)
+                        || !w.text_seen.contains_key(&r)
+                        || w.input
+                            .gui_layout
+                            .get(&r)
+                            .and_then(|b| b.text)
+                            .is_some_and(|t| w.text_seen.get(&r) != Some(&t))
+                        || match &under {
+                            Some(under) => under.contains(&r),
+                            None => !roots.is_empty() && dirty_memo.check(w.d(), &roots, r),
+                        })
+                {
                     texts.push(r);
                 }
             } else {
@@ -8220,7 +8259,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             }
             let now = drawn.unwrap_or_else(|| abs_now(&mut w, r));
             if let Some(old) = w.abs_seen.insert(r, now) {
-                if old != now {
+                if old.pos != now.pos || old.size != now.size {
                     changed_boxes.insert(r);
                 }
                 if old.pos != now.pos {
@@ -8263,10 +8302,13 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // ancestor chains per pair: scroll frames × changed boxes).
         let scope = rustudio_core::bench::scope("lc_scroll");
         let mut above: Option<rustc_hash::FxHashSet<Ref>> = None;
-        let scroll_frames: Vec<Ref> = w.gui_listening.iter().copied()
+        let scroll_frames: Vec<Ref> = w
+            .scroll_listening
+            .iter()
+            .copied()
             .filter(|r| {
-                // (the class read only for the listened ScrollingFrames)
-                if !w.scroll_listening.contains(r) || w.d().class_of(*r).as_deref() != Some("ScrollingFrame") {
+                let d = w.d();
+                if d.class_of(*r).as_deref() != Some("ScrollingFrame") {
                     return false;
                 }
                 if all
@@ -8274,8 +8316,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                     || listen_new.contains(r)
                     || !w.scroll_seen.contains_key(r)
                     || changed_boxes.contains(r)
-                    || roots.contains(r)
-                    || layout_ancestor_dirty(w.d(), &roots, *r)
+                    || scroll_roots.contains(r)
+                    || (!scroll_roots.is_empty() && layout_ancestor_dirty(d, &scroll_roots, *r))
                     || (layout_updated
                         && w.input.gui_layout.get(r).is_some_and(|b| {
                             w.scroll_seen.get(r).is_none_or(|&(c, win)| {
@@ -8286,17 +8328,44 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 {
                     return true;
                 }
-                let d = w.d();
+                if scroll_roots.is_empty() && changed_boxes.is_empty() {
+                    return false;
+                }
+                // Descendant layout changes can only affect a ScrollingFrame's
+                // AbsoluteCanvasSize / AbsoluteWindowSize when AutomaticCanvasSize != None.
+                let auto = rustudio_render::scene::enum_u32(
+                    crate::gui::eff_prop(d, *r, "AutomaticCanvasSize"),
+                )
+                .unwrap_or(0);
+                if auto == 0 {
+                    return false;
+                }
                 above
-                    .get_or_insert_with(|| strict_ancestors(d, roots.iter().chain(changed_boxes.iter()).copied()))
+                    .get_or_insert_with(|| {
+                        strict_ancestors(d, scroll_roots.iter().chain(changed_boxes.iter()).copied())
+                    })
                     .contains(r)
             })
             .collect();
+        let mut scroll_undrawn_left = mech::GUI_UNDRAWN_READS_PER_PASS;
+        let mut scroll_deferred = Vec::new();
         for r in scroll_frames {
             if w.scroll_seen.get(&r).is_some_and(|&(c, win)| c == [0.0; 2] && win == [0.0; 2])
                 && layer_collector(&w, r).is_none()
             {
                 continue;
+            }
+            let drawn = w
+                .input
+                .gui_layout
+                .get(&r)
+                .is_some_and(|b| b.canvas.is_some() && b.window.is_some());
+            if !drawn && w.input.gui_layout_gen != 0 {
+                if scroll_undrawn_left == 0 {
+                    scroll_deferred.push(r);
+                    continue;
+                }
+                scroll_undrawn_left -= 1;
             }
             let now = scrolling_sizes(&mut w, r);
             if let Some(old) = w.scroll_seen.insert(r, now) {
@@ -8308,6 +8377,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             }
         }
+        w.listen_new.extend(scroll_deferred);
         drop(scope);
         let scope = rustudio_core::bench::scope("lc_layouts");
         let layouts: Vec<Ref> = w.layout_listening.iter().copied().filter(|r| {
