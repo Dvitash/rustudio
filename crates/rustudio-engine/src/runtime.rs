@@ -6157,12 +6157,9 @@ fn set_parent_opts(
         // 3) Instance-locked instances (destroyed, DataModel, 30 instance-locked
         //    services, PlayerMouse, GetTextBoundsParams) refuse naming current/new parent.
         let root = w.d().dom.root_ref();
-        let (class_str, inst_name) = w
-            .d()
-            .dom
-            .get_by_ref(r)
-            .map(|i| (i.class.as_str(), i.name.clone()))
-            .unwrap_or(("", String::new()));
+        let class_str = w.d().dom.get_by_ref(r).map_or("", |i| i.class.as_str());
+        // (Only errors show the name: most writes never read it.)
+        let inst_name = |d: &Document| d.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
         let is_service = doc::is_service(class_str);
         // Destroy taking a subtree apart under its destroyed root
         // (destroy_inst, Immediate signals) is the engine's own detach, not
@@ -6210,14 +6207,15 @@ fn set_parent_opts(
         if inst_locked {
             let cur = parent_name(w.d(), old);
             let dst = parent_name(w.d(), new_parent);
+            let name = inst_name(w.d());
             return Err(rt_err(format!(
-                "The Parent property of {inst_name} is locked, current parent: {cur}, new parent {dst}"
+                "The Parent property of {name} is locked, current parent: {cur}, new parent {dst}"
             )));
         }
         if new_parent.is_some() {
             if new_parent == r {
                 let full = w.full_name(r);
-                let shown = if full.is_empty() { inst_name.clone() } else { full };
+                let shown = if full.is_empty() { inst_name(w.d()) } else { full };
                 return Err(rt_err(format!("Attempt to set {shown} as its own parent")));
             }
             // The settings roots take a new parent only with RobloxScript; the label is Roblox's.
@@ -6432,15 +6430,11 @@ fn set_parent_opts(
         // leaving, in Edit and in Play alike (checks/sound-clone-load).
         let moved_sounds: Vec<Ref> = {
             let d = w.d();
-            if desc_slice.iter().any(|s| d.dom.get_by_ref(*s).is_some_and(|i| i.class == "Sound")) {
-                desc_slice
-                    .iter()
-                    .copied()
-                    .filter(|s| d.dom.get_by_ref(*s).is_some_and(|i| i.class == "Sound"))
-                    .collect()
-            } else {
-                Vec::new()
-            }
+            desc_slice
+                .iter()
+                .copied()
+                .filter(|s| d.dom.get_by_ref(*s).is_some_and(|i| i.class == "Sound"))
+                .collect()
         };
         let gripped = if w.mode != RunMode::Edit { crate::tool_grip::gripped_tools(w.d(), r, enters_ws, old) } else { Vec::new() };
         let mut ungripped = if w.mode != RunMode::Edit { crate::tool_grip::ungripped_welds(w.d(), r, old) } else { Vec::new() };
