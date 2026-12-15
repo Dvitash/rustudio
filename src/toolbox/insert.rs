@@ -108,30 +108,58 @@ pub struct Ready {
 /// Progress stages shown on the insert line.
 pub const STAGES: [&str; 4] = ["Getting details…", "Downloading…", "Reading the model…", "Placing…"];
 
+fn classify_delivery_error(v: &serde_json::Value) -> (bool, Failure) {
+    let msg = v.pointer("/errors/0/message").and_then(|m| m.as_str()).unwrap_or("").to_string();
+    let code = v.pointer("/errors/0/code").and_then(|c| c.as_u64()).unwrap_or(0);
+    let lower = msg.to_ascii_lowercase();
+    let auth_required = code == 401 || lower.contains("authentication required");
+    let failure = match code {
+        401 => Failure::SignedOut,
+        403 | 409 => Failure::Forbidden(if msg.is_empty() { String::new() } else { msg }),
+        404 => Failure::NotFound,
+        _ if auth_required => Failure::SignedOut,
+        _ if lower.contains("not authorized") || lower.contains("permission") => {
+            Failure::Forbidden(if msg.is_empty() { String::new() } else { msg })
+        }
+        _ if lower.contains("moderat") => Failure::Moderated,
+        _ if msg.is_empty() => Failure::Other("Roblox gave no download for this asset.".into()),
+        _ => Failure::Other(msg),
+    };
+    (auth_required, failure)
+}
+
 /// The asset file over the session (asset delivery v2 with the place's
-/// context, then the CDN location without the cookie).
+/// context, then the CDN location without the cookie). Retries once after
+/// refreshing a rotated `.ROBLOSECURITY` cookie if asset delivery returns 401.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn download(h: &dyn Http, id: u64, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, Failure> {
-    let v = api::get_json(h, &format!("https://assetdelivery.roblox.com/v2/assetId/{id}"), cancel);
-    let v = match v {
-        Ok(v) => v,
-        Err(Failure::Forbidden(_)) => {
-            return Err(Failure::Forbidden("You don't have permission to use this asset. It may be private or not shared with you.".into()))
+    let url = format!("https://assetdelivery.roblox.com/v2/assetId/{id}");
+    let mut refreshed = false;
+    let loc = loop {
+        let v = match api::get_json(h, &url, cancel) {
+            Ok(v) => v,
+            Err(Failure::Forbidden(_)) => {
+                return Err(Failure::Forbidden(
+                    "You don't have permission to use this asset. It may be private or not shared with you.".into(),
+                ));
+            }
+            Err(Failure::SignedOut) if !refreshed && h.refresh_cookie() => {
+                refreshed = true;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()).filter(|l| !l.is_empty()) {
+            break loc.to_string();
         }
-        Err(e) => return Err(e),
+        let (auth_required, failure) = classify_delivery_error(&v);
+        if auth_required && !refreshed && h.refresh_cookie() {
+            refreshed = true;
+            continue;
+        }
+        return Err(failure);
     };
-    let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) else {
-        let msg = v.pointer("/errors/0/message").and_then(|m| m.as_str()).unwrap_or("").to_string();
-        let code = v.pointer("/errors/0/code").and_then(|c| c.as_u64()).unwrap_or(0);
-        return Err(match code {
-            403 => Failure::Forbidden(if msg.is_empty() { String::new() } else { msg }),
-            404 => Failure::NotFound,
-            _ if msg.to_ascii_lowercase().contains("moderat") => Failure::Moderated,
-            _ if msg.is_empty() => Failure::Other("Roblox gave no download for this asset.".into()),
-            _ => Failure::Other(msg),
-        });
-    };
-    api::get_bytes(h, loc, false, cancel)
+    api::get_bytes(h, &loc, false, cancel)
 }
 
 /// Worker side: details (if missing), the file, the decoded model.
@@ -194,16 +222,8 @@ pub async fn download_async(
         }
         Err(e) => return Err(e),
     };
-    let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) else {
-        let msg = v.pointer("/errors/0/message").and_then(|m| m.as_str()).unwrap_or("").to_string();
-        let code = v.pointer("/errors/0/code").and_then(|c| c.as_u64()).unwrap_or(0);
-        return Err(match code {
-            403 => Failure::Forbidden(if msg.is_empty() { String::new() } else { msg }),
-            404 => Failure::NotFound,
-            _ if msg.to_ascii_lowercase().contains("moderat") => Failure::Moderated,
-            _ if msg.is_empty() => Failure::Other("Roblox gave no download for this asset.".into()),
-            _ => Failure::Other(msg),
-        });
+    let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()).filter(|l| !l.is_empty()) else {
+        return Err(classify_delivery_error(&v).1);
     };
     api::get_bytes_async(h, loc, false, cancel).await
 }
@@ -801,5 +821,46 @@ mod tests {
             _ => panic!("missing CFrame"),
         };
         assert!((spine_pos - Vec3::new(0.0, 5.5, 0.0)).length() < 1e-4, "spine={spine_pos:?}");
+    }
+
+    #[test]
+    fn download_retries_after_cookie_rotation_and_classifies_409_forbidden() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct RotatingMock {
+            calls: AtomicUsize,
+            refreshed: AtomicBool,
+        }
+        impl api::Http for RotatingMock {
+            fn get(&self, url: &str, _cookie: bool) -> Result<(u16, Vec<u8>), String> {
+                if url.contains("cdn.rbxcdn.com") {
+                    return Ok((200, b"rbxm-bytes".to_vec()));
+                }
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok((200, br#"{"errors":[{"code":401,"message":"Authentication required to access Asset."}]}"#.to_vec()))
+                } else {
+                    Ok((200, br#"{"locations":[{"location":"https://cdn.rbxcdn.com/asset"}]}"#.to_vec()))
+                }
+            }
+            fn post(&self, _: &str, _: &str, _: &[u8]) -> Result<(u16, String), String> {
+                Ok((404, String::new()))
+            }
+            fn user_id(&self) -> u64 { 1 }
+            fn signed_in(&self) -> bool { true }
+            fn refresh_cookie(&self) -> bool {
+                self.refreshed.store(true, Ordering::SeqCst);
+                true
+            }
+        }
+        let m = RotatingMock { calls: AtomicUsize::new(0), refreshed: AtomicBool::new(false) };
+        let bytes = download(&m, 42, &|| false).unwrap();
+        assert_eq!(bytes, b"rbxm-bytes");
+        assert!(m.refreshed.load(Ordering::SeqCst));
+        assert_eq!(m.calls.load(Ordering::SeqCst), 2);
+
+        let v409 = serde_json::json!({"errors":[{"code":409,"message":"User is not authorized to access Asset."}]});
+        let (auth_req, fail) = classify_delivery_error(&v409);
+        assert!(!auth_req);
+        assert!(matches!(fail, Failure::Forbidden(_)));
     }
 }

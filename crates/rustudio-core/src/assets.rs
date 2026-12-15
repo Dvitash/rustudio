@@ -857,6 +857,11 @@ impl TextureResolver {
 /// Downloads cloud assets in the background into the disk cache.
 pub struct AssetStore {
     client: Option<SharedClient>,
+    /// Last observed signed-in user ID so account switches trigger retries.
+    last_account_id: Option<u64>,
+    /// Last observed `Roblox-Place-Id` context so opening/switching cloud
+    /// places clears stale permission refusals and retries failed assets.
+    last_place_context: u64,
     /// Treat scripts as running whatever the live state (tests).
     pub scripts_running: bool,
     pending: HashSet<AssetRef>,
@@ -886,6 +891,8 @@ impl Default for AssetStore {
         let (tx, rx) = channel();
         AssetStore {
             client: None,
+            last_account_id: None,
+            last_place_context: current_place_context(),
             scripts_running: false,
             pending: HashSet::new(),
             failed: HashMap::new(),
@@ -944,25 +951,76 @@ pub fn session_ready(client: Option<SharedClient>) {
 /// moderated): asking again costs a request and gets the same answer. A
 /// place's preload lists name its owner's private animations by the
 /// hundred; without this every PreloadAsync (the server's, then each
-/// client's) and every play of them asked again. A login session can
-/// change the answer, so it empties the list.
+/// client's) and every play of them asked again. A login session, account
+/// switch, or place-context change can change the answer, so it empties
+/// both this map and failed entries in [`PREFETCH_STATES`].
 static REFUSED: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
 
+enum PrefetchState {
+    Pending,
+    Ready,
+    Failed {
+        err: String,
+        attempts: u8,
+        at: crate::time::Instant,
+        permanent: bool,
+    },
+}
+
+/// Non-blocking prefetch status for [`public_prefetch`] (used by animations,
+/// audio, meshes, etc.). Kept at module scope so [`forget_refusals`] and
+/// [`forget_refusal_ids`] can clear stale failure entries on sign-in, account
+/// switch, place context change, or explicit permission grants.
+static PREFETCH_STATES: Mutex<Option<HashMap<u64, PrefetchState>>> = Mutex::new(None);
+
+static LAST_PLACE_CONTEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn current_place_context() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rustudio_account::session::PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        rustudio_account::session::place_context()
+    }
+}
+
+/// Clears cached refusals and failed prefetch entries whenever the active
+/// `Roblox-Place-Id` changes (e.g. opening or switching a cloud place).
+fn sync_place_context() -> u64 {
+    let cur = current_place_context();
+    let prev = LAST_PLACE_CONTEXT.swap(cur, std::sync::atomic::Ordering::AcqRel);
+    if prev != cur {
+        forget_refusals();
+    }
+    cur
+}
+
 fn refused(id: u64) -> Option<String> {
+    sync_place_context();
     REFUSED.lock().ok()?.as_ref()?.get(&id).cloned()
 }
 
 fn note_refused(id: u64, why: &str) {
+    LAST_PLACE_CONTEXT.store(current_place_context(), std::sync::atomic::Ordering::Release);
     if let Ok(mut g) = REFUSED.lock() {
         g.get_or_insert_with(HashMap::new).insert(id, why.to_string());
     }
 }
 
-/// A session arrived (or changed): what was private may be served now.
+/// A session or place context arrived (or changed): what was private may be served now.
 pub fn forget_refusals() {
     if let Ok(mut g) = REFUSED.lock() {
         *g = None;
     }
+    if let Ok(mut g) = PREFETCH_STATES.lock() {
+        if let Some(map) = g.as_mut() {
+            map.retain(|_, st| !matches!(st, PrefetchState::Failed { .. }));
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    rustudio_account::web::web_http::clear_refusals();
 }
 
 /// True if `id` is currently recorded in the process-wide refusal cache.
@@ -970,9 +1028,10 @@ pub fn is_refused_id(id: u64) -> bool {
     refused(id).is_some()
 }
 
-/// Forgets cached refusals for specific asset IDs (e.g. when a newly uploaded
-/// asset is re-inserted after Roblox moderation finishes). Returns `true` if
-/// any refusal entry was removed.
+/// Forgets cached refusals and failed prefetch states for specific asset IDs
+/// (e.g. when a newly uploaded asset is re-inserted after moderation finishes,
+/// or after granting experience asset permissions). Returns `true` if any
+/// cached failure entry was removed.
 pub fn forget_refusal_ids(ids: &[u64]) -> bool {
     if ids.is_empty() {
         return false;
@@ -986,6 +1045,20 @@ pub fn forget_refusal_ids(ids: &[u64]) -> bool {
                 }
             }
         }
+    }
+    if let Ok(mut g) = PREFETCH_STATES.lock() {
+        if let Some(map) = g.as_mut() {
+            for id in ids {
+                if matches!(map.get(id), Some(PrefetchState::Failed { .. })) {
+                    map.remove(id);
+                    removed = true;
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        removed |= rustudio_account::web::web_http::clear_refusal_ids(ids);
     }
     removed
 }
@@ -2349,11 +2422,6 @@ impl LocationCache {
 static RESOLVED_LOCATIONS: LazyLock<LocationCache> = LazyLock::new(LocationCache::new);
 
 #[cfg(not(target_arch = "wasm32"))]
-fn current_place_context() -> u64 {
-    rustudio_account::session::PLACE_CONTEXT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 type BatchSlot = Arc<(Mutex<Option<Result<String, AssetDownloadError>>>, Condvar)>;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2810,7 +2878,26 @@ fn download_asset_bytes(id: u64) -> Result<Vec<u8>, String> {
             guard.as_ref().map(|c| c.session.downloader())
         };
         match downloader {
-            Some(d) => download_with_session_batched(&d, AssetRef { id, version: None }),
+            Some(d) => match download_with_session_batched(&d, AssetRef { id, version: None }) {
+                Ok(bytes) => Ok(bytes),
+                Err(error @ AssetDownloadError::Transient { .. }) => Err(error),
+                Err(error)
+                    if matches!(&error, AssetDownloadError::Other(_))
+                        || matches!(&error, AssetDownloadError::Refused(e) if e.0.contains("Authentication required")) =>
+                {
+                    public().map_err(|public_err| {
+                        let both = rustudio_account::Error::new(format!("{error}; {public_err}"));
+                        match public_err {
+                            AssetDownloadError::Transient { status, retry_after, .. } => {
+                                AssetDownloadError::Transient { status, retry_after, error: both }
+                            }
+                            AssetDownloadError::Refused(_) => AssetDownloadError::Refused(both),
+                            AssetDownloadError::Other(_) => AssetDownloadError::Other(both),
+                        }
+                    })
+                }
+                Err(error) => Err(error),
+            },
             None => public(),
         }
     } else {
@@ -2998,6 +3085,7 @@ pub fn public_prefetch(id: u64) -> Fetch {
     result
 }
 fn public_prefetch_inner(id: u64) -> Fetch {
+    sync_place_context();
     if offline() {
         // No background download is scheduled; cache and local store only.
         return match fetch_cached(id, true) {
@@ -3005,18 +3093,6 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             Err(e) => Fetch::Unavailable(e),
         };
     }
-    use std::sync::Mutex;
-    enum PrefetchState {
-        Pending,
-        Ready,
-        Failed {
-            err: String,
-            attempts: u8,
-            at: crate::time::Instant,
-            permanent: bool,
-        },
-    }
-    static STATES: Mutex<Option<HashMap<u64, PrefetchState>>> = Mutex::new(None);
     #[cfg(target_arch = "wasm32")]
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
         return Fetch::Ready(b);
@@ -3034,10 +3110,12 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             || e.contains("HTTP 404")
             || e.contains("HTTP 401")
             || e.contains("HTTP 400")
+            || e.contains("code 403")
+            || e.contains("code 401")
             || e.contains("not found")
             || e.contains("private")
     };
-    let mut g = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = PREFETCH_STATES.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     let mut prev_attempts: u8 = 0;
     match map.get(&id) {
@@ -3070,7 +3148,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             Priority::Needed,
             client,
             Box::new(move |r| {
-                if let Ok(mut g) = STATES.lock() {
+                if let Ok(mut g) = PREFETCH_STATES.lock() {
                     let st = match r {
                         Ok(()) => PrefetchState::Ready,
                         Err(e) => PrefetchState::Failed {
@@ -3092,7 +3170,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         drop(g);
         let r = public_cached(id);
         content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
-        if let Ok(mut g) = STATES.lock() {
+        if let Ok(mut g) = PREFETCH_STATES.lock() {
             let st = match &r {
                 Ok(_) => PrefetchState::Ready,
                 Err(e) => PrefetchState::Failed {
@@ -3117,7 +3195,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     schedule(Priority::Needed, move || {
         let r = public_cached(id).map(|_| ());
         content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
-        if let Ok(mut g) = STATES.lock() {
+        if let Ok(mut g) = PREFETCH_STATES.lock() {
             let st = match r {
                 Ok(()) => PrefetchState::Ready,
                 Err(e) => PrefetchState::Failed {
@@ -3789,14 +3867,37 @@ impl AssetStore {
     /// Gives the store the account's client (None when signed out).
     pub fn set_client(&mut self, client: Option<SharedClient>) {
         let had = self.client.is_some();
-        if had != client.is_some() {
+        let next_account_id = match &client {
+            Some(shared) => match shared.try_lock() {
+                Ok(guard) => Some(guard.as_ref().map(|c| c.session.profile.id)),
+                Err(_) => None,
+            },
+            None => Some(None),
+        };
+        let account_changed = match next_account_id {
+            Some(Some(id)) => self.last_account_id != Some(id),
+            Some(None) => {
+                self.last_account_id = None;
+                false
+            }
+            None => false,
+        };
+        if let Some(Some(id)) = next_account_id {
+            self.last_account_id = Some(id);
+        }
+        let place = sync_place_context();
+        let place_changed = self.last_place_context != place;
+        if place_changed {
+            self.last_place_context = place;
+        }
+        if had != client.is_some() || account_changed {
             if let Ok(mut g) = SESSION.lock() {
                 *g = client.clone();
             }
         }
         self.client = client;
-        if !had && self.client.is_some() {
-            // Retry what failed only because nobody was signed in.
+        if (!had && self.client.is_some()) || account_changed || place_changed {
+            // Retry what failed under a previous account or place context.
             forget_refusals();
             self.deferred.extend(self.failed.drain().map(|(a, _)| a));
             self.auth_told = false;
@@ -6522,6 +6623,106 @@ mod tests {
         assert_eq!(refused(7_000_000_005), None);
         forget_refusals();
         assert_eq!(refused(id), None);
+    }
+
+    #[test]
+    fn prefetch_failures_clear_on_forget_refusals_and_ids() {
+        let failed_id = 7_000_000_101;
+        let ready_id = 7_000_000_102;
+        let id_specific = 7_000_000_103;
+        {
+            let mut g = PREFETCH_STATES.lock().unwrap();
+            let map = g.get_or_insert_with(HashMap::new);
+            map.insert(
+                failed_id,
+                PrefetchState::Failed {
+                    err: "Asset permission denied (HTTP 200, code 403)".into(),
+                    attempts: 1,
+                    at: crate::time::Instant::now(),
+                    permanent: true,
+                },
+            );
+            map.insert(
+                id_specific,
+                PrefetchState::Failed {
+                    err: "Asset permission denied (HTTP 200, code 403)".into(),
+                    attempts: 1,
+                    at: crate::time::Instant::now(),
+                    permanent: true,
+                },
+            );
+            map.insert(ready_id, PrefetchState::Ready);
+        }
+        assert!(forget_refusal_ids(&[id_specific]));
+        {
+            let g = PREFETCH_STATES.lock().unwrap();
+            let map = g.as_ref().unwrap();
+            assert!(!map.contains_key(&id_specific));
+            assert!(map.contains_key(&failed_id));
+            assert!(matches!(map.get(&ready_id), Some(PrefetchState::Ready)));
+        }
+        forget_refusals();
+        {
+            let g = PREFETCH_STATES.lock().unwrap();
+            let map = g.as_ref().unwrap();
+            assert!(!map.contains_key(&failed_id));
+            assert!(matches!(map.get(&ready_id), Some(PrefetchState::Ready)));
+        }
+    }
+
+    #[test]
+    fn account_switch_and_place_context_change_retry_failed_assets() {
+        let make_client = |user_id: u64| {
+            let cookie = rustudio_account::Cookie::new("test-cookie").unwrap();
+            let profile = rustudio_account::Profile {
+                id: user_id,
+                name: format!("user{user_id}"),
+                display_name: format!("User {user_id}"),
+            };
+            rustudio_account::Client {
+                config: rustudio_account::AccountConfig::default(),
+                session: rustudio_account::Session::unchecked(cookie, profile),
+                source: rustudio_account::CookieSource::LocalFile,
+            }
+        };
+
+        let shared: SharedClient = Arc::new(Mutex::new(Some(make_client(12333))));
+        let mut store = AssetStore::default();
+        store.set_client(Some(shared.clone()));
+        let epoch0 = store.retry_epoch();
+
+        // Simulate a failed animation/asset under account 12333.
+        let a = AssetRef { id: 7_000_000_201, version: None };
+        store.failed.insert(a, "Asset permission denied".into());
+        note_refused(a.id, "Asset permission denied");
+
+        // Same account next frame: no retry.
+        store.set_client(Some(shared.clone()));
+        assert_eq!(store.retry_epoch(), epoch0);
+        assert!(store.failed.contains_key(&a));
+
+        // Switch account in-place inside the same SharedClient Arc (12333 -> 29383).
+        *shared.lock().unwrap() = Some(make_client(29383));
+        store.set_client(Some(shared.clone()));
+        assert!(store.retry_epoch() > epoch0);
+        assert!(store.failed.is_empty());
+        assert!(store.deferred.contains(&a));
+        assert_eq!(refused(a.id), None);
+
+        // Now simulate a failure under place_context 0, then open a cloud place.
+        let epoch1 = store.retry_epoch();
+        store.deferred.clear();
+        store.failed.insert(a, "Asset permission denied".into());
+        note_refused(a.id, "Asset permission denied");
+        let prev_place = current_place_context();
+        let next_place = if prev_place == 888_777_666 { 888_777_667 } else { 888_777_666 };
+        rustudio_account::session::set_place_context(next_place);
+        store.set_client(Some(shared));
+        rustudio_account::session::set_place_context(prev_place);
+
+        assert!(store.retry_epoch() > epoch1);
+        assert!(store.failed.is_empty());
+        assert!(store.deferred.contains(&a));
     }
 
     #[test]

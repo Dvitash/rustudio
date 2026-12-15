@@ -66,6 +66,11 @@ pub trait Http: Send + Sync {
     }
     fn user_id(&self) -> u64;
     fn signed_in(&self) -> bool;
+    /// Asks Roblox's identity endpoint for a rotated `.ROBLOSECURITY` value.
+    /// Returns true when the session cookie changed and retrying may succeed.
+    fn refresh_cookie(&self) -> bool {
+        false
+    }
     /// Waits between retries (tests make it instant).
     fn sleep(&self, secs: f32) {
         std::thread::sleep(std::time::Duration::from_secs_f32(secs));
@@ -92,6 +97,9 @@ impl Http for SessionHttp {
     }
     fn signed_in(&self) -> bool {
         true
+    }
+    fn refresh_cookie(&self) -> bool {
+        self.0.refresh_cookie().unwrap_or(false)
     }
 }
 

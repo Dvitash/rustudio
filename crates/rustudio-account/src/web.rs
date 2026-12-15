@@ -419,6 +419,22 @@ pub mod web_http {
         });
     }
 
+    pub fn clear_refusals() {
+        REFUSAL_CACHE.with(|c| c.borrow_mut().clear());
+    }
+
+    pub fn clear_refusal_ids(ids: &[u64]) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
+        REFUSAL_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            let before = map.len();
+            map.retain(|k, _| !ids.contains(&k.0));
+            map.len() != before
+        })
+    }
+
     fn is_batch_cooling_down(cookie_fp: u64) -> bool {
         let now = now_ms();
         BATCH_COOLDOWN_UNTIL.with(|c| {
@@ -1841,6 +1857,7 @@ pub mod cloud {
         pub publish: String,
         pub economy: String,
         pub badges: String,
+        pub gameinternationalization: String,
     }
 
     impl Default for Endpoints {
@@ -1858,6 +1875,7 @@ pub mod cloud {
                 publish: "https://publish.roblox.com".into(),
                 economy: "https://economy.roblox.com".into(),
                 badges: "https://badges.roblox.com".into(),
+                gameinternationalization: "https://gameinternationalization.roblox.com".into(),
             }
         }
     }
@@ -2779,7 +2797,7 @@ pub mod cloud {
                     .session
                     .send_csrf_async(method, &url, &content_type, &body)
                     .await?;
-                if retry && web_http::is_transient_status(status) && attempt < 4 {
+                if ((retry && web_http::is_transient_status(status)) || status == 429) && attempt < 4 {
                     web_http::sleep_ms(500 * (1u32 << attempt)).await;
                     continue;
                 }
