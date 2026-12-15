@@ -110,6 +110,8 @@ pub mod project;
 pub mod project_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod scenario;
 mod asset_bundle;
 mod mesh_export;
 #[cfg(not(target_arch = "wasm32"))]
@@ -168,6 +170,8 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                 [--bench OUT.json [--seconds N]]
 
   FILE                 open a place or model on start
+  rustudio scenario …  named, composable headless play scenarios: list, show,
+                       run NAME|GLOB|tag:X, verify, replay, diff (scenario --help)
   --demo               start with the sample scene
   --open-roblox ID|URL open a place from Roblox (place id, roblox.com/games/… or
                        create.roblox.com/…/places/… link) once signed in; with
@@ -227,6 +231,10 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        assets arrive, table/function addresses in tostring,
                        GUIDs. tick / os.time / os.date / DateTime.now start at
                        2026-01-01 00:00 UTC (RUSTUDIO_EPOCH=SECONDS to change)
+  --seed N             seed unseeded randomness (math.random's start state,
+                       Random.new, BrickColor.Random) from N, per Play side in a
+                       fixed order, with or without --fixed-dt (also
+                       RUSTUDIO_SEED); another N gives another repeatable run
   --rtt MS             simulate round-trip network latency in milliseconds
                        (one-way lag = MS/2 on replication and remotes; also
                        RUSTUDIO_RTT_MS)
@@ -670,6 +678,11 @@ pub fn run() -> eframe::Result<()> {
         if let Some(code) = toolbox::cli::run(&argv) {
             std::process::exit(code);
         }
+        // `rustudio scenario …`: named, composable headless play scenarios
+        // (src/scenario/), each run as a child rustudio process.
+        if argv.get(1).is_some_and(|a| a == "scenario") {
+            std::process::exit(scenario::cli::run(&argv[2..]));
+        }
     }
     // `--install-studio-content`: download Studio's built-in content from
     // Roblox's CDN into ~/.local/share/rustudio/studio, then exit.
@@ -1057,6 +1070,18 @@ pub fn run() -> eframe::Result<()> {
                     Some(dt) => fixed_dt = Some(dt),
                     None => {
                         eprintln!("--fixed-dt: can't read {v:?} (1/60, 0.0166 or 60hz)");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--seed" => {
+                let v = args.next().unwrap_or_default();
+                match rustudio_core::sim_clock::parse_seed(&v) {
+                    Some(seed) => rustudio_core::sim_clock::set_seed(seed),
+                    None => {
+                        eprintln!(
+                            "--seed: expected an unsigned integer (decimal or 0x hex), got {v:?}"
+                        );
                         std::process::exit(2);
                     }
                 }
