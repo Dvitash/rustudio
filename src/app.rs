@@ -6936,8 +6936,24 @@ impl RustudioApp {
                 .chain(self.panels.popped.iter().flat_map(|w| w.dock.iter_all_tabs()))
                 .filter_map(|(_, t)| matches!(t, Tab::PlayClient(_)).then_some(*t))
                 .collect();
+            if stale.is_empty() {
+                return;
+            }
+            // A Client tab in front of the 3D view at Stop gives way to the
+            // Viewport, not to whichever tab sat before it in the strip.
+            let client_in_front = self.dock.find_main_surface_tab(&Tab::Viewport).is_some_and(|(n, _)| {
+                matches!(
+                    &self.dock.main_surface()[n],
+                    egui_dock::Node::Leaf(l) if matches!(l.tabs.get(l.active.0), Some(Tab::PlayClient(_)))
+                )
+            });
             for tab in stale {
                 self.panels.take(&mut self.dock, &tab);
+            }
+            if client_in_front {
+                if let Some(at) = self.dock.find_tab(&Tab::Viewport) {
+                    let _ = self.dock.set_active_tab(at);
+                }
             }
             return;
         }
@@ -6985,6 +7001,8 @@ impl RustudioApp {
         }
         let embedded = self.ed.ui.popped_class == Some(egui::ViewportClass::EmbeddedWindow);
         let open_mode = self.ed.ui.play_client_open_mode.effective(embedded);
+        let beside_viewport = self.ed.game.play_client_default_placement()
+            == rustudio_player::play::PlayClientDefaultPlacement::DockedBesideViewport;
         let initial_focus_cid = self
             .ed
             .game
@@ -6997,7 +7015,27 @@ impl RustudioApp {
                 continue;
             }
             let tab = Tab::PlayClient(*cid);
+            let viewport_leaf = beside_viewport
+                .then(|| self.dock.find_main_surface_tab(&Tab::Viewport))
+                .flatten();
             match self.panels.locate(&self.dock, &tab) {
+                // Play Solo: the Client tab sits in the Viewport's tab strip.
+                None if viewport_leaf.is_some() => {
+                    let (node, viewport_at) = viewport_leaf.expect("checked above");
+                    let tree = self.dock.main_surface_mut();
+                    if let egui_dock::Node::Leaf(leaf) = &mut tree[node] {
+                        leaf.append_tab(tab);
+                        if !*focus_req {
+                            leaf.active = viewport_at;
+                        }
+                    }
+                    if *focus_req {
+                        tree.set_focused_node(node);
+                        if let Some(s) = self.ed.game.play.as_mut() {
+                            s.focused_client = Some(*idx);
+                        }
+                    }
+                }
                 None => match open_mode {
                     crate::studio_ui::PlayClientOpenMode::OsWindow => {
                         let pi = self.panels.pop_out(tab, [960.0, 540.0], None);
@@ -8947,6 +8985,61 @@ mod dock_tabs_tests {
         assert!(app.dock.find_tab(&Tab::Viewport).is_some());
         let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
         assert_eq!(viewer.title(&mut Tab::Viewport).text(), "MyPlace");
+    }
+
+    #[test]
+    fn document_play_solo_client_tab_docks_beside_viewport_and_stop_restores_it() {
+        use rustudio_player::play::ClientWindowState;
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.game.doc.title = "MyPlace".to_string();
+        // The user's preference must not matter for Play Solo.
+        app.ed.ui.play_client_open_mode = crate::studio_ui::PlayClientOpenMode::OsWindow;
+        app.ed.start_play(rustudio_engine::runtime::RunMode::Play);
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            assert!(!s.multi_client);
+            s.multi_window = true;
+            s.client_count = 1;
+            let mut w = ClientWindowState::new(1, "Client".to_string());
+            w.focus_requested = true;
+            s.client_windows = vec![w];
+            s.focused_client = Some(0);
+            s.inspected_client = Some(0);
+        }
+        app.sync_play_client_tabs(&ctx);
+        assert!(app.panels.popped.is_empty(), "Play Solo client must not pop out");
+        let (vp_node, vp_at) = app.dock.find_main_surface_tab(&Tab::Viewport).expect("viewport");
+        let (pc_node, pc_at) = app.dock.find_main_surface_tab(&Tab::PlayClient(1)).expect("client tab docked");
+        assert_eq!(vp_node, pc_node, "client tab shares the Viewport's leaf");
+        match &app.dock.main_surface()[vp_node] {
+            egui_dock::Node::Leaf(l) => {
+                assert_eq!(l.active, pc_at, "client tab is active on the first frame");
+                assert_ne!(l.active, vp_at);
+            }
+            _ => panic!("viewport node is a leaf"),
+        }
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, Some(0));
+            assert_eq!(s.inspected_client, Some(0));
+            assert!(!s.client_windows[0].focus_requested);
+        }
+        let windows = Vec::new();
+        {
+            let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+            assert_eq!(viewer.title(&mut Tab::PlayClient(1)).text(), "MyPlace (Client)");
+        }
+        app.ed.stop_play();
+        app.sync_play_client_tabs(&ctx);
+        assert!(app.dock.find_tab(&Tab::PlayClient(1)).is_none());
+        let (vp_node, vp_at) = app.dock.find_main_surface_tab(&Tab::Viewport).expect("viewport");
+        match &app.dock.main_surface()[vp_node] {
+            egui_dock::Node::Leaf(l) => assert_eq!(l.active, vp_at, "Viewport is in front after Stop"),
+            _ => panic!("viewport node is a leaf"),
+        }
     }
 
     #[test]
