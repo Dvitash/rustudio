@@ -36,9 +36,29 @@ use crate::mcp::Op;
 
 pub use byok::{AssistantProvider, ByokConfig, ModelOption};
 
+#[cfg(target_os = "ios")]
+const MAX_SAVED_THREADS: usize = 20;
+#[cfg(not(target_os = "ios"))]
 const MAX_SAVED_THREADS: usize = 40;
 const MAX_TRANSIENT_RETRIES: u8 = 2;
-const MAX_TOOL_RESULT_CHARS: usize = 64_000;
+#[cfg(target_os = "ios")]
+pub(crate) const MAX_TOOL_RESULT_CHARS: usize = 32_000;
+#[cfg(not(target_os = "ios"))]
+pub(crate) const MAX_TOOL_RESULT_CHARS: usize = 64_000;
+#[cfg(target_os = "ios")]
+const MAX_API_TOOL_CONTEXT_CHARS: usize = 180_000;
+#[cfg(not(target_os = "ios"))]
+const MAX_API_TOOL_CONTEXT_CHARS: usize = 480_000;
+#[cfg(target_os = "ios")]
+const MAX_PERSISTED_ACTIVE_TOOL_CHARS: usize = 16_000;
+#[cfg(not(target_os = "ios"))]
+const MAX_PERSISTED_ACTIVE_TOOL_CHARS: usize = 32_000;
+#[cfg(target_os = "ios")]
+const MAX_PERSISTED_INACTIVE_TOOL_CHARS: usize = 4_096;
+#[cfg(not(target_os = "ios"))]
+const MAX_PERSISTED_INACTIVE_TOOL_CHARS: usize = 8_000;
+#[cfg(not(target_arch = "wasm32"))]
+const ASSISTANT_WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
 const AUTO_RETRY_MAX_PARTIAL_TEXT: usize = 800;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,7 +237,7 @@ impl Thread {
             }
             for tc in &msg.tool_calls {
                 chars += tc.name.len() + tc.output_preview.len() + 32;
-                chars += tc.input.to_string().len();
+                chars += json_estimated_bytes(&tc.input);
                 for item in &tc.result_content {
                     if item.get("type").and_then(|v| v.as_str()) == Some("text") {
                         chars += item
@@ -269,6 +289,43 @@ impl Thread {
             .rev()
             .find(|(_, m)| m.role == "user" && m.attachments.iter().any(|a| a.is_image))
             .map(|(mi, _)| mi);
+
+        // Budget total historical tool-result bytes sent on the wire so reading
+        // many large scripts in one session never blows up memory or payload size
+        // (especially on iOS). Walk backwards so the newest tool results keep full
+        // fidelity while older ones compact cleanly once the budget is filled.
+        let mut full_tool_results: HashSet<(usize, usize)> = HashSet::new();
+        let mut tool_budget_used: usize = 0;
+        let mut last_assistant_with_tools: Option<usize> = None;
+        for (mi, msg) in self.messages.iter().enumerate().rev() {
+            if msg.role != "assistant" || msg.tool_calls.is_empty() {
+                continue;
+            }
+            let is_latest_tool_turn = last_assistant_with_tools.is_none();
+            if is_latest_tool_turn {
+                last_assistant_with_tools = Some(mi);
+            }
+            for (ti, tc) in msg.tool_calls.iter().enumerate().rev() {
+                if !matches!(
+                    tc.status,
+                    ToolCallStatus::Done | ToolCallStatus::Error | ToolCallStatus::Denied
+                ) {
+                    continue;
+                }
+                let est_bytes: usize = tc
+                    .result_content
+                    .iter()
+                    .filter_map(|b| {
+                        (b.get("type").and_then(|v| v.as_str()) == Some("text"))
+                            .then(|| b.get("text").and_then(|v| v.as_str()).map_or(0, |s| s.len().min(MAX_TOOL_RESULT_CHARS)))
+                    })
+                    .sum();
+                if is_latest_tool_turn || tool_budget_used.saturating_add(est_bytes) <= MAX_API_TOOL_CONTEXT_CHARS {
+                    full_tool_results.insert((mi, ti));
+                    tool_budget_used = tool_budget_used.saturating_add(est_bytes);
+                }
+            }
+        }
 
         let mut out: Vec<ApiMessage> = Vec::new();
         for (mi, msg) in self.messages.iter().enumerate() {
@@ -356,11 +413,14 @@ impl Thread {
                         thought_signature: tc.thought_signature.clone(),
                     });
                     let keep_img = latest_img_loc == Some((mi, ti));
-                    let mut content: Vec<J> = tc
-                        .result_content
-                        .iter()
-                        .filter_map(|b| sanitize_tool_result_block(b, keep_img))
-                        .collect();
+                    let mut content: Vec<J> = if full_tool_results.contains(&(mi, ti)) {
+                        tc.result_content
+                            .iter()
+                            .filter_map(|b| sanitize_tool_result_block(b, keep_img, MAX_TOOL_RESULT_CHARS))
+                            .collect()
+                    } else {
+                        vec![compact_historical_tool_result(tc)]
+                    };
                     if content.is_empty() {
                         let fallback = if tc.output_preview.trim().is_empty() {
                             "[Tool completed]".to_string()
@@ -725,6 +785,7 @@ impl Assistant {
         {
             let _ = std::thread::Builder::new()
                 .name(format!("rustudio-models-{}", provider.label()))
+                .stack_size(ASSISTANT_WORKER_STACK_BYTES)
                 .spawn(move || {
                     let res = byok::fetch_models_native(&cfg, provider);
                     let _ = tx.send((provider, fp, res));
@@ -848,22 +909,28 @@ impl Assistant {
         }
         self.loaded = true;
         self.byok = ByokConfig::load();
-        let raw_opt: Option<String> = {
+        let store_opt: Option<SavedStore> = {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                Self::store_path().and_then(|p| std::fs::read_to_string(p).ok())
+                Self::store_path().and_then(|p| {
+                    let file = std::fs::File::open(p).ok()?;
+                    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+                })
             }
             #[cfg(target_arch = "wasm32")]
             {
                 rustudio_account::store::load_str("rustudio_assistant_threads_v1")
+                    .and_then(|raw| serde_json::from_str::<SavedStore>(&raw).ok())
             }
         };
-        let Some(raw) = raw_opt else { return };
-        let Ok(mut store) = serde_json::from_str::<SavedStore>(&raw) else { return };
+        let Some(mut store) = store_opt else { return };
         if store.threads.is_empty() {
             return;
         }
-        // Clean up any unfinished tool states from a prior crash/close.
+        store.threads.truncate(MAX_SAVED_THREADS);
+        // Clean up any unfinished tool states from a prior crash/close and cap
+        // any oversized legacy tool-result payloads so bloated stores self-heal.
+        let mut compacted_legacy = false;
         for t in &mut store.threads {
             for m in &mut t.messages {
                 for tc in &mut m.tool_calls {
@@ -872,6 +939,14 @@ impl Assistant {
                         if tc.output_preview.is_empty() {
                             tc.output_preview = "Interrupted before completion.".into();
                         }
+                    }
+                    let (capped, changed) = cap_tool_content_for_memory(
+                        std::mem::take(&mut tc.result_content),
+                        MAX_TOOL_RESULT_CHARS,
+                    );
+                    tc.result_content = capped;
+                    if changed {
+                        compacted_legacy = true;
                     }
                 }
             }
@@ -890,43 +965,48 @@ impl Assistant {
         if let Some(t) = self.active_thread() {
             self.mode = t.mode;
         }
+        if compacted_legacy {
+            self.save_store();
+        }
     }
 
     fn save_store(&self) {
-        // Strip raw base64 image payloads before persisting to disk / localStorage.
-        let mut threads: Vec<Thread> = self
-            .threads
-            .iter()
-            .take(MAX_SAVED_THREADS)
-            .cloned()
-            .collect();
-        for t in &mut threads {
-            for m in &mut t.messages {
-                for tc in &mut m.tool_calls {
-                    tc.result_content
-                        .retain(|b| b.get("type").and_then(|v| v.as_str()) != Some("image"));
-                }
-            }
-        }
-        let store = SavedStore {
+        // Stream compact JSON directly from borrowed threads without cloning
+        // history or allocating a multi-megabyte pretty-printed String on the
+        // main thread (critical on iOS where large games sit close to Jetsam).
+        let store_ref = SavedStoreRef {
             version: 1,
             auto_approve: self.auto_approve,
-            active_thread: Some(self.active_thread_id.clone()),
-            threads,
-        };
-        let Ok(text) = serde_json::to_string_pretty(&store) else {
-            return;
+            active_thread: Some(self.active_thread_id.as_str()),
+            threads: SavedThreadsRef {
+                threads: &self.threads[..self.threads.len().min(MAX_SAVED_THREADS)],
+                active_id: self.active_thread_id.as_str(),
+            },
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = Self::store_path() {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(path, text);
+            let tmp = path.with_extension("json.tmp");
+            if let Ok(file) = std::fs::File::create(&tmp) {
+                let mut writer = std::io::BufWriter::with_capacity(16 * 1024, file);
+                if serde_json::to_writer(&mut writer, &store_ref).is_ok()
+                    && std::io::Write::flush(&mut writer).is_ok()
+                {
+                    drop(writer);
+                    let _ = std::fs::rename(&tmp, &path);
+                } else {
+                    drop(writer);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            rustudio_account::store::save_str("rustudio_assistant_threads_v1", &text);
+            if let Ok(text) = serde_json::to_string(&store_ref) {
+                rustudio_account::store::save_str("rustudio_assistant_threads_v1", &text);
+            }
         }
     }
 }
@@ -1181,6 +1261,7 @@ impl Editor {
         {
             let _ = std::thread::Builder::new()
                 .name("rustudio-assistant".into())
+                .stack_size(ASSISTANT_WORKER_STACK_BYTES)
                 .spawn(move || run_worker(session, cmd_rx, evt_tx, ctx));
         }
         #[cfg(target_arch = "wasm32")]
@@ -1457,6 +1538,7 @@ impl Editor {
             {
                 let _ = std::thread::Builder::new()
                     .name("rustudio-assistant-byok".into())
+                    .stack_size(ASSISTANT_WORKER_STACK_BYTES)
                     .spawn(move || {
                         let req_id_ev = request_id.clone();
                         let res = byok::stream_turn_native(
@@ -2414,7 +2496,8 @@ impl Editor {
         content: Vec<J>,
         is_error: bool,
     ) {
-        let preview = summarize_tool_content(&content);
+        let (capped_content, _) = cap_tool_content_for_memory(content, MAX_TOOL_RESULT_CHARS);
+        let preview = summarize_tool_content(&capped_content);
         if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
             if let Some(m) = t.messages.get_mut(msg_index) {
                 if let Some(tc) = m.tool_calls.get_mut(tool_index) {
@@ -2425,7 +2508,7 @@ impl Editor {
                     };
                     tc.is_error = is_error;
                     tc.output_preview = preview;
-                    tc.result_content = content;
+                    tc.result_content = capped_content;
                 }
             }
         }
@@ -3562,15 +3645,247 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn json_estimated_bytes(v: &J) -> usize {
+    match v {
+        J::Null => 4,
+        J::Bool(b) => if *b { 4 } else { 5 },
+        J::Number(_) => 8,
+        J::String(s) => s.len() + 2,
+        J::Array(arr) => 2 + arr.iter().map(|x| json_estimated_bytes(x) + 1).sum::<usize>(),
+        J::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, x)| k.len() + 4 + json_estimated_bytes(x))
+                .sum::<usize>()
+        }
+    }
+}
+
+/// Zero-clone borrowed serialization wrappers for `save_store()`, stripping
+/// base64 images and capping persisted tool-result text blocks on the fly.
+#[derive(Serialize)]
+struct SavedStoreRef<'a> {
+    version: u32,
+    auto_approve: bool,
+    active_thread: Option<&'a str>,
+    threads: SavedThreadsRef<'a>,
+}
+
+struct SavedThreadsRef<'a> {
+    threads: &'a [Thread],
+    active_id: &'a str,
+}
+
+impl Serialize for SavedThreadsRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = serializer.serialize_seq(Some(self.threads.len()))?;
+        for t in self.threads {
+            let max_tool_chars = if t.id == self.active_id {
+                MAX_PERSISTED_ACTIVE_TOOL_CHARS
+            } else {
+                MAX_PERSISTED_INACTIVE_TOOL_CHARS
+            };
+            seq.serialize_element(&SavedThreadRef {
+                id: &t.id,
+                title: &t.title,
+                created_ms: t.created_ms,
+                updated_ms: t.updated_ms,
+                mode: t.mode,
+                agentic_mode: t.agentic_mode,
+                messages: SavedMessagesRef {
+                    messages: &t.messages,
+                    max_tool_chars,
+                },
+                plan: &t.plan,
+                usage: &t.usage,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct SavedThreadRef<'a> {
+    id: &'a str,
+    title: &'a str,
+    created_ms: u64,
+    updated_ms: u64,
+    mode: AssistantMode,
+    agentic_mode: bool,
+    messages: SavedMessagesRef<'a>,
+    plan: &'a Option<PlanState>,
+    usage: &'a ThreadUsage,
+}
+
+struct SavedMessagesRef<'a> {
+    messages: &'a [ChatMessage],
+    max_tool_chars: usize,
+}
+
+impl Serialize for SavedMessagesRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = serializer.serialize_seq(Some(self.messages.len()))?;
+        for m in self.messages {
+            seq.serialize_element(&SavedMessageRef {
+                id: &m.id,
+                role: &m.role,
+                text: &m.text,
+                thinking: &m.thinking,
+                thinking_signature: &m.thinking_signature,
+                thinking_blocks: &m.thinking_blocks,
+                tool_calls: SavedToolCallsRef {
+                    tool_calls: &m.tool_calls,
+                    max_tool_chars: self.max_tool_chars,
+                },
+                model_name: &m.model_name,
+                context_note: &m.context_note,
+                attachment_labels: &m.attachment_labels,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct SavedMessageRef<'a> {
+    id: &'a str,
+    role: &'a str,
+    text: &'a str,
+    thinking: &'a str,
+    thinking_signature: &'a Option<String>,
+    thinking_blocks: &'a [ThinkingBlock],
+    tool_calls: SavedToolCallsRef<'a>,
+    model_name: &'a Option<String>,
+    context_note: &'a Option<String>,
+    attachment_labels: &'a [String],
+}
+
+struct SavedToolCallsRef<'a> {
+    tool_calls: &'a [ToolCallRecord],
+    max_tool_chars: usize,
+}
+
+impl Serialize for SavedToolCallsRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = serializer.serialize_seq(Some(self.tool_calls.len()))?;
+        for tc in self.tool_calls {
+            seq.serialize_element(&SavedToolCallRef {
+                id: &tc.id,
+                name: &tc.name,
+                input: &tc.input,
+                thought_signature: &tc.thought_signature,
+                status: &tc.status,
+                output_preview: &tc.output_preview,
+                result_content: SavedToolContentRef {
+                    blocks: &tc.result_content,
+                    max_chars: self.max_tool_chars,
+                },
+                is_error: tc.is_error,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct SavedToolCallRef<'a> {
+    id: &'a str,
+    name: &'a str,
+    input: &'a J,
+    thought_signature: &'a Option<String>,
+    status: &'a ToolCallStatus,
+    output_preview: &'a str,
+    result_content: SavedToolContentRef<'a>,
+    is_error: bool,
+}
+
+struct SavedToolContentRef<'a> {
+    blocks: &'a [J],
+    max_chars: usize,
+}
+
+impl Serialize for SavedToolContentRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = serializer.serialize_seq(None)?;
+        for b in self.blocks {
+            if b.get("type").and_then(|v| v.as_str()) == Some("image") {
+                continue;
+            }
+            if let Some(sanitized) = sanitize_tool_result_block(b, false, self.max_chars) {
+                seq.serialize_element(&sanitized)?;
+            }
+        }
+        seq.end()
+    }
+}
+
+/// Bounds raw text blocks in a completed tool result before retaining it in
+/// thread memory (preventing multi-MB script dumps from piling up in RAM on iOS).
+fn cap_tool_content_for_memory(content: Vec<J>, max_chars: usize) -> (Vec<J>, bool) {
+    let mut changed = false;
+    let mut out = Vec::with_capacity(content.len());
+    for mut block in content {
+        if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+            let needs_cap = block
+                .get("text")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.len() > max_chars);
+            if needs_cap {
+                if let Some(s) = block.get("text").and_then(|v| v.as_str()) {
+                    let end = s.floor_char_boundary(max_chars);
+                    let omitted = s.len() - end;
+                    let truncated = format!("{}\n… [truncated {omitted} chars]", &s[..end]);
+                    block = json!({ "type": "text", "text": truncated });
+                    changed = true;
+                }
+            }
+        }
+        out.push(block);
+    }
+    (out, changed)
+}
+
+fn compact_historical_tool_result(tc: &ToolCallRecord) -> J {
+    let preview = if !tc.output_preview.trim().is_empty() {
+        let cut = tc.output_preview.floor_char_boundary(600);
+        let head = &tc.output_preview[..cut];
+        if cut < tc.output_preview.len() {
+            format!("{head}…\n[earlier {} output compacted to save context; re-read if needed]", tc.name)
+        } else {
+            format!("{head}\n[earlier {} output compacted to save context; re-read if needed]", tc.name)
+        }
+    } else {
+        format!("[earlier {} output compacted to save context; re-read if needed]", tc.name)
+    };
+    json!({ "type": "text", "text": preview })
+}
+
 fn summarize_tool_content(content: &[J]) -> String {
-    let mut parts = Vec::new();
+    const PREVIEW_LIMIT: usize = 2400;
+    let mut out = String::new();
+    let mut total_len = 0usize;
     let mut has_image = false;
     for block in content {
         match block.get("type").and_then(|v| v.as_str()) {
             Some("text") => {
                 if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
                     if !t.trim().is_empty() {
-                        parts.push(t.to_string());
+                        if total_len > 0 {
+                            total_len += 1;
+                            if out.len() < PREVIEW_LIMIT {
+                                out.push('\n');
+                            }
+                        }
+                        total_len += t.len();
+                        if out.len() < PREVIEW_LIMIT {
+                            let rem = PREVIEW_LIMIT - out.len();
+                            let cut = t.floor_char_boundary(rem.min(t.len()));
+                            out.push_str(&t[..cut]);
+                        }
                     }
                 }
             }
@@ -3580,15 +3895,13 @@ fn summarize_tool_content(content: &[J]) -> String {
             _ => {}
         }
     }
-    if has_image && parts.is_empty() {
-        parts.push("Captured viewport screenshot.".into());
+    if has_image && total_len == 0 {
+        return "Captured viewport screenshot.".into();
     }
-    let joined = parts.join("\n");
-    if joined.len() > 2400 {
-        let end = joined.floor_char_boundary(2400);
-        format!("{}… ({} chars)", &joined[..end], joined.len())
+    if total_len > PREVIEW_LIMIT {
+        format!("{out}… ({total_len} chars)")
     } else {
-        joined
+        out
     }
 }
 
@@ -3609,7 +3922,7 @@ fn make_thread_title(prompt: &str) -> String {
 /// strips raw `image` blocks unless `keep_img` is true, drops empty text blocks
 /// (which upstream Anthropic/Roblox rejects with HTTP 400), drops unrecognized
 /// block types, and truncates oversized text payloads safely on a UTF-8 boundary.
-fn sanitize_tool_result_block(b: &J, keep_img: bool) -> Option<J> {
+fn sanitize_tool_result_block(b: &J, keep_img: bool, max_chars: usize) -> Option<J> {
     match b.get("type").and_then(|v| v.as_str()) {
         Some("image") if keep_img => {
             let data = b.get("data").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
@@ -3621,8 +3934,8 @@ fn sanitize_tool_result_block(b: &J, keep_img: bool) -> Option<J> {
             if text.is_empty() {
                 return None;
             }
-            if text.len() > MAX_TOOL_RESULT_CHARS {
-                let end = text.floor_char_boundary(MAX_TOOL_RESULT_CHARS);
+            if text.len() > max_chars {
+                let end = text.floor_char_boundary(max_chars);
                 let omitted = text.len() - end;
                 Some(json!({
                     "type": "text",
@@ -4160,5 +4473,122 @@ mod tests {
         assert_eq!(api.len(), 1);
         assert!(api[0].content.iter().any(|b| matches!(b, ContentBlock::Image { .. })));
         assert!(api[0].content.iter().any(|b| matches!(b, ContentBlock::Text { text } if text == "Look at this")));
+    }
+
+    #[test]
+    fn to_api_messages_compacts_old_tool_outputs_past_context_budget_while_keeping_latest() {
+        let mut t = Thread::new(AssistantMode::Agent);
+        let chunk = "a".repeat(MAX_TOOL_RESULT_CHARS);
+        let turns = (MAX_API_TOOL_CONTEXT_CHARS / MAX_TOOL_RESULT_CHARS) + 3;
+        for i in 0..turns {
+            t.messages.push(ChatMessage {
+                id: format!("u-{i}"),
+                role: "user".into(),
+                text: format!("read script {i}"),
+                thinking: String::new(),
+                thinking_signature: None,
+                thinking_blocks: Vec::new(),
+                tool_calls: Vec::new(),
+                model_name: None,
+                context_note: None,
+                attachment_labels: Vec::new(),
+                attachments: Vec::new(),
+                thinking_expanded: false,
+            });
+            t.messages.push(ChatMessage {
+                id: format!("a-{i}"),
+                role: "assistant".into(),
+                text: String::new(),
+                thinking: String::new(),
+                thinking_signature: None,
+                thinking_blocks: Vec::new(),
+                tool_calls: vec![ToolCallRecord {
+                    id: format!("tc-{i}"),
+                    name: "script_read".into(),
+                    input: json!({ "target_file": format!("Script{i}") }),
+                    thought_signature: None,
+                    status: ToolCallStatus::Done,
+                    output_preview: format!("-- Script{i} preview"),
+                    result_content: vec![json!({ "type": "text", "text": chunk.clone() })],
+                    is_error: false,
+                    expanded: false,
+                }],
+                model_name: None,
+                context_note: None,
+                attachment_labels: Vec::new(),
+                attachments: Vec::new(),
+                thinking_expanded: false,
+            });
+        }
+
+        let api = t.to_api_messages(false);
+        let tool_texts: Vec<&str> = api
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { content, .. } => {
+                    content.first().and_then(|v| v.get("text")).and_then(|v| v.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_texts.len(), turns);
+        // Earliest tool result must be compacted; latest tool result must remain intact.
+        assert!(tool_texts[0].contains("compacted to save context"));
+        assert_eq!(tool_texts[turns - 1].len(), MAX_TOOL_RESULT_CHARS);
+    }
+
+    #[test]
+    fn streaming_saved_store_roundtrips_and_caps_persisted_tool_content() {
+        let mut active = Thread::new(AssistantMode::Agent);
+        active.id = "t-active".into();
+        active.messages.push(ChatMessage {
+            id: "a1".into(),
+            role: "assistant".into(),
+            text: "ok".into(),
+            thinking: String::new(),
+            thinking_signature: None,
+            thinking_blocks: Vec::new(),
+            tool_calls: vec![ToolCallRecord {
+                id: "tc1".into(),
+                name: "script_read".into(),
+                input: json!({ "target_file": "Main" }),
+                thought_signature: None,
+                status: ToolCallStatus::Done,
+                output_preview: "preview".into(),
+                result_content: vec![
+                    json!({ "type": "image", "mimeType": "image/jpeg", "data": "AAAA" }),
+                    json!({ "type": "text", "text": "z".repeat(MAX_PERSISTED_ACTIVE_TOOL_CHARS + 500) }),
+                ],
+                is_error: false,
+                expanded: false,
+            }],
+            model_name: None,
+            context_note: None,
+            attachment_labels: Vec::new(),
+            attachments: Vec::new(),
+            thinking_expanded: false,
+        });
+        let threads = vec![active];
+        let store_ref = SavedStoreRef {
+            version: 1,
+            auto_approve: true,
+            active_thread: Some("t-active"),
+            threads: SavedThreadsRef {
+                threads: &threads,
+                active_id: "t-active",
+            },
+        };
+        let encoded = serde_json::to_string(&store_ref).expect("serialize");
+        let decoded: SavedStore = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.version, 1);
+        assert!(decoded.auto_approve);
+        let tc = &decoded.threads[0].messages[0].tool_calls[0];
+        // Image block stripped, oversized text block truncated.
+        assert_eq!(tc.result_content.len(), 1);
+        assert!(tc.result_content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("truncated 500 chars"));
     }
 }
