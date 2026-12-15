@@ -1273,6 +1273,87 @@ fn multi_client_render_client_window_focused_does_not_deadlock() {
     assert!(win0.pending_keyboard.is_some(), "focused client window should capture PlayKeyboard");
 }
 
+/// Without CoreScripts the focused Client's window carries the native
+/// in-game menu: Escape opens and closes it there (no script hears Escape),
+/// another Client's window never opens it, and while it is open the hotbar
+/// keys reach no game.
+#[test]
+fn multi_window_native_menu_on_focused_client() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 4);
+    {
+        let s = game.play.as_mut().unwrap();
+        s.multi_window = true;
+        s.focused_client = Some(1);
+        s.client_windows = vec![
+            crate::play::ClientWindowState::new(1, "Player1".into()),
+            crate::play::ClientWindowState::new(2, "Player2".into()),
+        ];
+    }
+    crate::emote_wheel::close();
+
+    let ctx = egui::Context::default();
+    // The menu's named font families.
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional).cloned() {
+        for fam in ["medium", "bold", "tabler", "tabler-filled", "mono-bold"] {
+            fonts.families.insert(egui::FontFamily::Name(fam.into()), prop.clone());
+        }
+    }
+    ctx.set_fonts(fonts);
+    let started = rustudio_core::sim_clock::now();
+    let press = |game: &mut Game, idx: usize, key: egui::Key| {
+        let raw = egui::RawInput {
+            focused: true,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            // (released in the same frame: egui marks a press of a held key a repeat)
+            events: [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .into(),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                game.render_client_window_opts(ui, idx, started, 1.0 / 60.0, true, true);
+            });
+        });
+        out.textures_delta.clear();
+    };
+    let menu_open = |game: &Game| game.play.as_ref().unwrap().game.menu_open;
+    let win = |game: &mut Game, idx: usize| {
+        let w = &mut game.play.as_mut().unwrap().client_windows[idx];
+        let taps: Vec<egui::Key> = std::mem::take(&mut w.pending_key_taps).into_iter().map(|(k, _)| k).collect();
+        (taps, std::mem::take(&mut w.pending_input.slots))
+    };
+
+    press(&mut game, 0, egui::Key::Escape);
+    assert!(!menu_open(&game), "an unfocused Client's window must not open the menu");
+    assert!(win(&mut game, 0).0.is_empty(), "Escape must not reach Player1's scripts");
+
+    press(&mut game, 1, egui::Key::Escape);
+    assert!(menu_open(&game), "Escape opens the focused Client's menu");
+    assert!(win(&mut game, 1).0.is_empty(), "Escape must not reach Player2's scripts");
+
+    press(&mut game, 1, egui::Key::Num1);
+    assert_eq!(win(&mut game, 1), (Vec::new(), Vec::new()), "the open menu takes the keys");
+
+    press(&mut game, 1, egui::Key::Escape);
+    assert!(!menu_open(&game), "Escape closes the menu");
+    win(&mut game, 1);
+
+    press(&mut game, 1, egui::Key::Num1);
+    assert_eq!(win(&mut game, 1), (vec![egui::Key::Num1], vec![0]), "hotbar keys reach Player2 again");
+    game.stop_play(&mut ());
+}
+
 /// Regression test for multi-window "Server & Clients" mode:
 /// 1. `step_join` must NOT flip the Main Studio window (`s.showing`) to `Side::Client`,
 ///    so the Server window never displays a client's `PlayerGui`/`CoreGui` and

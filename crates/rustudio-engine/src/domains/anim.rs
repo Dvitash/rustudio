@@ -261,14 +261,18 @@ pub const EVENTS: &[(&str, &str)] = &[
 struct AnimState {
     frame: u64,
     doc_id: u64,
-    tree_rev: u64,
-    dirty: bool,
+    destroy_rev: u64,
+    ik_dirty: bool,
     scanned: bool,
-    motors: Vec<Ref>,
+    /// Motors / Motor6Ds whose `DesiredAngle != CurrentAngle`. Most rigs are
+    /// driven by `Animator` via `Transform` with `DesiredAngle == CurrentAngle`,
+    /// so tracking only active motors avoids scanning thousands of static joints
+    /// every frame.
+    active_motors: Vec<Ref>,
+    active_motor_set: rustc_hash::FxHashSet<Ref>,
     iks: Vec<Ref>,
+    ik_set: rustc_hash::FxHashSet<Ref>,
     ik: HashMap<Ref, anim_ik::IkState>,
-    /// Motors and IKControls, kept from the document's change journal.
-    index: Option<rustudio_core::doc::ClassIndex>,
     /// Humanoids an AvatarCollisionRules was applied to (ApplyAvatarRulesAsync,
     /// anim_lib.luau): whether it made the single avatar collider, and the
     /// rules' BodyPartsCollidableOnDeath.
@@ -1507,7 +1511,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                 }
             };
             store_prop(lua, this, "DesiredAngle", Variant::Float32(v))?;
-            state(lua).dirty = true;
             Ok(MultiValue::new())
         }
         "StepAnimations" => {
@@ -1683,10 +1686,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             }
             Ok(true)
         }
-        ("IKControl" | "Motor" | "Motor6D", _) => {
-            state(lua).dirty = true;
+        ("IKControl", "Priority") => {
+            state(lua).ik_dirty = true;
             Ok(false)
         }
+        ("IKControl" | "Motor" | "Motor6D", _) => Ok(false),
         ("RTAnimationTracker" | "AnimationStreamTrack", _) => {
             let f: Function = lua.named_registry_value("rs_anim_writes")?;
             f.call((inst_value(lua, r)?, class, key, value.clone()))
@@ -1829,42 +1833,150 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Finds the Motors and IKControls (every 30 frames, or after a script
-/// touched one). Only what changed in the DataModel since the last look is
-/// visited (doc::ClassIndex), so this is cheap even when a script writes a
-/// Motor every frame.
-fn rescan(lua: &Lua) -> mlua::Result<()> {
-    let mut index = state(lua)
-        .index
-        .take()
-        .unwrap_or_else(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::Anim));
-    let (doc_id, tree_rev, motors, iks) = {
-        let mut w = world(lua)?;
-        let d = w.dm();
-        let doc_id = d.id;
-        let tree_rev = d.tree_revision;
-        index.update(d, |c| matches!(c, "Motor" | "Motor6D" | "IKControl"));
-        let mut motors = Vec::new();
-        let mut iks = Vec::new();
-        for r in index.list() {
-            match d.dom.get_by_ref(*r).map(|i| i.class.as_str()) {
-                Some("Motor" | "Motor6D") => motors.push(*r),
-                Some("IKControl") => iks.push(*r),
+#[inline]
+fn motor_angle(v: Option<&Variant>) -> f32 {
+    match v {
+        Some(Variant::Float32(v)) => *v,
+        Some(Variant::Float64(v)) => *v as f32,
+        _ => 0.0,
+    }
+}
+
+#[inline]
+fn motor_wants_step(inst: &rbx_dom_weak::Instance) -> bool {
+    let cur = motor_angle(inst.properties.get(&rustudio_core::ukey!("CurrentAngle")));
+    let want = motor_angle(inst.properties.get(&rustudio_core::ukey!("DesiredAngle")));
+    (want - cur).abs() >= 1e-7
+}
+
+/// Incrementally tracks active Motors (`DesiredAngle != CurrentAngle`) and
+/// `IKControl`s from `Reader::Anim` marks, skipping full rescans on unrelated
+/// reparents.
+fn sync_state(lua: &Lua) -> mlua::Result<()> {
+    let mut s_guard = state(lua);
+    let s = &mut *s_guard;
+    let mut w = world(lua)?;
+    let d = w.dm();
+    let doc_id = d.id;
+    let cur_destroy = d.destroy_revision();
+    let marks = d.marks_for(rustudio_core::doc::Reader::Anim);
+    let incremental = match marks {
+        rustudio_core::doc::Marks::Some(m) if s.scanned && s.doc_id == doc_id => Some(m),
+        _ => None,
+    };
+    let Some(marks) = incremental else {
+        s.active_motors.clear();
+        s.active_motor_set.clear();
+        s.iks.clear();
+        s.ik_set.clear();
+        for inst in d.dom.descendants() {
+            match inst.class.as_str() {
+                "Motor" | "Motor6D" => {
+                    if motor_wants_step(inst) {
+                        let r = inst.referent();
+                        if s.active_motor_set.insert(r) {
+                            s.active_motors.push(r);
+                        }
+                    }
+                }
+                "IKControl" => {
+                    let r = inst.referent();
+                    if s.ik_set.insert(r) {
+                        s.iks.push(r);
+                    }
+                }
                 _ => {}
             }
         }
-        let iks = anim_ik::by_priority(d, &iks);
-        (doc_id, tree_rev, motors, iks)
+        s.iks = anim_ik::by_priority(d, &s.iks);
+        let ik_set = &s.ik_set;
+        s.ik.retain(|k, _| ik_set.contains(k));
+        s.doc_id = doc_id;
+        s.destroy_rev = cur_destroy;
+        s.ik_dirty = false;
+        s.scanned = true;
+        return Ok(());
     };
-    let mut s = state(lua);
-    s.index = Some(index);
-    s.doc_id = doc_id;
-    s.tree_rev = tree_rev;
-    s.motors = motors;
-    s.ik.retain(|k, _| iks.contains(k));
-    s.iks = iks;
-    s.dirty = false;
-    s.scanned = true;
+    let mut ik_changed = s.ik_dirty;
+    for m in marks {
+        match m {
+            rustudio_core::doc::Mark::Tree(t) => {
+                if d.dom.get_by_ref(t).is_none() {
+                    continue;
+                }
+                for inst in d.dom.descendants_of(t) {
+                    match inst.class.as_str() {
+                        "Motor" | "Motor6D" => {
+                            if motor_wants_step(inst) {
+                                let r = inst.referent();
+                                if s.active_motor_set.insert(r) {
+                                    s.active_motors.push(r);
+                                }
+                            }
+                        }
+                        "IKControl" => {
+                            let r = inst.referent();
+                            if s.ik_set.insert(r) {
+                                s.iks.push(r);
+                                ik_changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            rustudio_core::doc::Mark::Prop(r, name) => {
+                let Some(inst) = d.dom.get_by_ref(r) else { continue };
+                match inst.class.as_str() {
+                    "Motor" | "Motor6D" if matches!(name.as_str(), "DesiredAngle" | "CurrentAngle") => {
+                        if motor_wants_step(inst) && s.active_motor_set.insert(r) {
+                            s.active_motors.push(r);
+                        }
+                    }
+                    "IKControl" if name.as_str() == "Priority" => {
+                        if s.ik_set.insert(r) {
+                            s.iks.push(r);
+                        }
+                        ik_changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if s.destroy_rev != cur_destroy {
+        s.destroy_rev = cur_destroy;
+        if !s.active_motors.is_empty() {
+            let set = &mut s.active_motor_set;
+            s.active_motors.retain(|r| {
+                let keep = d.dom.get_by_ref(*r).is_some();
+                if !keep {
+                    set.remove(r);
+                }
+                keep
+            });
+        }
+        if !s.iks.is_empty() {
+            let before = s.iks.len();
+            let set = &mut s.ik_set;
+            s.iks.retain(|r| {
+                let keep = d.dom.get_by_ref(*r).is_some();
+                if !keep {
+                    set.remove(r);
+                }
+                keep
+            });
+            if s.iks.len() != before {
+                ik_changed = true;
+            }
+        }
+    }
+    if ik_changed {
+        s.iks = anim_ik::by_priority(d, &s.iks);
+        let ik_set = &s.ik_set;
+        s.ik.retain(|k, _| ik_set.contains(k));
+        s.ik_dirty = false;
+    }
     Ok(())
 }
 
@@ -1872,22 +1984,11 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     if lua.app_data_ref::<AnimState>().is_none() {
         lua.set_app_data(AnimState::default());
     }
-    let (doc_id, tree_rev) = {
-        let w = world(lua)?;
-        if w.mode == RunMode::Edit {
-            return Ok(());
-        }
-        let d = w.d();
-        (d.id, d.tree_revision)
-    };
-    let need = {
-        let mut s = state(lua);
-        s.frame += 1;
-        !s.scanned || s.dirty || s.doc_id != doc_id || s.tree_rev != tree_rev
-    };
-    if need {
-        rescan(lua)?;
+    if world(lua)?.mode == RunMode::Edit {
+        return Ok(());
     }
+    state(lua).frame += 1;
+    sync_state(lua)?;
     step_motors(lua, dt as f32)
 }
 
@@ -1905,8 +2006,9 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
         if w.side != Side::Server && w.has_peer {
             return Ok(());
         }
-        let Some(st) = lua.app_data_ref::<AnimState>() else { return Ok(()) };
-        if st.motors.is_empty() {
+        let Some(mut st_guard) = lua.app_data_mut::<AnimState>() else { return Ok(()) };
+        let st = &mut *st_guard;
+        if st.active_motors.is_empty() {
             return Ok(());
         }
         let d = w.d();
@@ -1936,11 +2038,16 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
             Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(c),
             _ => anim_ik::ident(),
         };
-        for &m in &st.motors {
-            let Some(inst) = d.dom.get_by_ref(m) else { continue };
+        let mut done: Vec<Ref> = Vec::new();
+        for &m in &st.active_motors {
+            let Some(inst) = d.dom.get_by_ref(m) else {
+                done.push(m);
+                continue;
+            };
             let cur = f_val(inst.properties.get(&k_cur));
             let want = f_val(inst.properties.get(&k_want));
             if (want - cur).abs() < 1e-7 {
+                done.push(m);
                 continue;
             }
             if matches!(inst.properties.get(&k_en), Some(Variant::Bool(false))) || !d.is_ancestor(ws, m) {
@@ -1982,7 +2089,17 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
             } else {
                 None
             };
+            if (want - new).abs() < 1e-7 {
+                done.push(m);
+            }
             writes.push((m, new, place));
+        }
+        if !done.is_empty() {
+            for r in done {
+                st.active_motor_set.remove(&r);
+            }
+            let set = &st.active_motor_set;
+            st.active_motors.retain(|r| set.contains(r));
         }
     }
     for (m, a, place) in writes {

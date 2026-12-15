@@ -57,6 +57,110 @@ pub(super) enum Motion {
     Angular(Vec3, bool),
 }
 
+/// Steady-state client-owned Humanoid properties synced in `CharacterControl`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct HumanoidState {
+    pub walk_speed: Option<f32>,
+    pub jump_power: Option<f32>,
+    pub jump_height: Option<f32>,
+    pub use_jump_power: Option<bool>,
+    pub hip_height: Option<f32>,
+    pub max_slope_angle: Option<f32>,
+    pub auto_rotate: bool,
+    pub platform_stand: bool,
+    pub sit: bool,
+    pub evaluate_state_machine: bool,
+    pub health: Option<f32>,
+    pub move_direction: [f32; 3],
+    pub states_off: Vec<String>,
+}
+
+/// Steady-state client character control envelope (diff-gated on Guest).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterState {
+    pub workspace_gravity: Option<f32>,
+    pub gameplay_paused: bool,
+    pub camera_yaw: Option<f32>,
+    pub humanoid: Option<HumanoidState>,
+    pub root_anchored: Option<bool>,
+    pub in_workspace: bool,
+    pub collision_group: Option<String>,
+    pub movers: Vec<rustudio_physics::physics::ClientMoverSpec>,
+    pub vehicle_input: Option<(Ref, f32, f32)>,
+}
+
+/// One-shot client character impulses/requests carried alongside `CharacterState`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterImpulse {
+    pub jump: bool,
+    pub forced_state: Option<String>,
+    pub move_target: Option<[f32; 3]>,
+    pub sit_on: Option<Ref>,
+    pub root_pose: Option<Xform>,
+    pub linear_velocity: Option<[f32; 3]>,
+    pub angular_velocity: Option<[f32; 3]>,
+}
+
+impl CharacterImpulse {
+    pub fn is_empty(&self) -> bool {
+        !self.jump
+            && self.forced_state.is_none()
+            && self.move_target.is_none()
+            && self.sit_on.is_none()
+            && self.root_pose.is_none()
+            && self.linear_velocity.is_none()
+            && self.angular_velocity.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterControl {
+    pub state: CharacterState,
+    pub impulse: CharacterImpulse,
+}
+
+/// Guest world/UI interaction events forwarded to the host server.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(in crate::play) enum GuestAction {
+    ClickDetector {
+        det: Ref,
+        event: String,
+    },
+    DragStart {
+        part: Ref,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        hit: [f32; 3],
+        normal: [f32; 3],
+        view: Xform,
+        mode: bool,
+    },
+    DragContinue {
+        origin: [f32; 3],
+        dir: [f32; 3],
+        view: Xform,
+        mode: bool,
+    },
+    DragEnd,
+    EquipTool {
+        tool: Option<Ref>,
+        by_parent: bool,
+    },
+    DropTool,
+    ToolActivate {
+        tool: Ref,
+        activated: bool,
+    },
+    Chat(String),
+    Idled(f64),
+    ResetCharacter,
+    GuiButton {
+        button: Ref,
+        click: bool,
+        args: Vec<f64>,
+    },
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) enum ToHost {
     Simulated(Vec<super::bodies::State>),
@@ -65,6 +169,9 @@ pub(super) enum ToHost {
     Bodies(Vec<(Ref, Motion)>),
     Calls(Vec<Call>),
     Movement([f32; 3], bool),
+    CharacterControl(Box<CharacterControl>),
+    ClientLinkSync(Box<rustudio_physics::physics::ClientLinkSync>),
+    Action(Vec<GuestAction>),
     Stream(u64, [f32; 3]),
     CancelStream(u64),
     Tracks(Ref, Vec<rustudio_engine::anim_replicate::ClientTrackSnap>),
@@ -87,7 +194,56 @@ pub(super) struct Update {
     pub scripts: Vec<Ref>,
     pub calls: Vec<Call>,
     pub streamed: Vec<u64>,
+    /// More join snapshot frames follow this one: a large place's initial
+    /// snapshot crosses in parent-before-child chunks of `Change::Create`.
+    /// Only the first carries `welcome`; the guest joins on the last.
+    #[serde(default)]
+    pub welcome_more: bool,
 }
+
+impl Update {
+    /// An update carrying nothing.
+    pub fn empty() -> Self {
+        Self {
+            simulation: None,
+            lifecycle: Vec::new(),
+            bodies: Vec::new(),
+            ack: None,
+            schemas: Vec::new(),
+            welcome: None,
+            rtt: None,
+            persistent_loaded: false,
+            changes: Vec::new(),
+            scripts: Vec::new(),
+            calls: Vec::new(),
+            streamed: Vec::new(),
+            welcome_more: false,
+        }
+    }
+
+    /// Whether this update carries only join snapshot data (`welcome`,
+    /// `welcome_more` and `changes`), as a partial join frame must.
+    pub fn bootstrap_only(&self) -> bool {
+        self.simulation.is_none()
+            && self.lifecycle.is_empty()
+            && self.bodies.is_empty()
+            && self.ack.is_none()
+            && self.schemas.is_empty()
+            && self.rtt.is_none()
+            && !self.persistent_loaded
+            && self.scripts.is_empty()
+            && self.calls.is_empty()
+            && self.streamed.is_empty()
+    }
+}
+
+/// Places with more instances than this join in several snapshot frames.
+pub(super) const JOIN_CHUNK_INSTANCES: usize = 4096;
+/// A snapshot frame stops growing once its estimated plain size reaches
+/// this (a single larger instance, such as a big terrain grid, still goes).
+pub(super) const JOIN_CHUNK_MAX_PLAIN_BYTES: usize = 4 * 1024 * 1024;
+/// Largest number of instances a guest accepts in its join snapshot.
+const MAX_BOOTSTRAP_INSTANCES: usize = 4_000_000;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Change {
@@ -121,11 +277,53 @@ fn blob<S: serde::Serializer>(v: &[u8], serializer: S) -> Result<S::Ok, S::Error
     serializer.serialize_bytes(v)
 }
 
+/// First byte of a compressed frame: MessagePack never uses it, so no plain
+/// frame starts with it.
+const COMPRESSED: u8 = 0xc1;
+/// Frames from this size go compressed: a join snapshot of a big place is
+/// many times the link's message limit as plain MessagePack.
+const COMPRESS_FROM: usize = 64 * 1024;
+/// Largest frame a compressed one may expand to.
+const MAX_FRAME_BYTES: usize = 1024 * 1024 * 1024;
+
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    rmp_serde::to_vec(value).map_err(|e| format!("Cannot encode Play frame: {e}"))
+    let plain = rmp_serde::to_vec(value).map_err(|e| format!("Cannot encode Play frame: {e}"))?;
+    if plain.len() < COMPRESS_FROM {
+        return Ok(plain);
+    }
+    let bound = zstd::zstd_safe::compress_bound(plain.len());
+    let mut out = Vec::with_capacity(1 + bound);
+    out.push(COMPRESSED);
+    out.resize(1 + bound, 0);
+    let n = zstd::bulk::compress_to_buffer(&plain, &mut out[1..], 1).map_err(|e| format!("Cannot compress Play frame: {e}"))?;
+    if 1 + n >= plain.len() {
+        return Ok(plain);
+    }
+    out.truncate(1 + n);
+    Ok(out)
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, String> {
+    decode_within(data, MAX_FRAME_BYTES)
+}
+
+/// Decodes a frame that may expand to at most `limit` bytes.
+pub(super) fn decode_within<T: serde::de::DeserializeOwned>(data: &[u8], limit: usize) -> Result<T, String> {
+    let plain;
+    let data = match data.split_first() {
+        Some((&COMPRESSED, z)) => {
+            let size = zstd::zstd_safe::get_frame_content_size(z)
+                .ok()
+                .flatten()
+                .ok_or("Invalid Play frame: compressed frame without its size")?;
+            if size > limit as u64 {
+                return Err(format!("Invalid Play frame: expands to {size} bytes, limit {limit}"));
+            }
+            plain = zstd::bulk::decompress(z, size as usize).map_err(|e| format!("Invalid Play frame: {e}"))?;
+            plain.as_slice()
+        }
+        _ => data,
+    };
     let mut codec = rmp_serde::Deserializer::from_read_ref(data);
     codec.set_max_depth(128);
     T::deserialize(&mut codec).map_err(|e| format!("Invalid Play frame: {e}"))
@@ -191,14 +389,7 @@ impl Publisher {
             self.children.entry(i.parent()).or_default().insert(r);
         }
         if old.is_none() || resync {
-            let props = i
-                .properties
-                .iter()
-                .filter_map(|(key, _)| match self.property(d, r, *key, false)? {
-                    Change::Set(_, name, Some(v)) => Some((name, v)),
-                    _ => None,
-                })
-                .collect();
+            let props = self.snapshot_props(d, r);
             if old.is_none() {
                 out.push(Change::Create {
                     id: r,
@@ -211,6 +402,53 @@ impl Publisher {
                 out.push(Change::Refresh(r, i.name.clone(), props));
             }
         }
+    }
+
+    /// Every property of `r` as a join snapshot or refresh carries it.
+    fn snapshot_props(&mut self, d: &Document, r: Ref) -> Vec<(String, Variant)> {
+        let Some(i) = d.dom.get_by_ref(r) else { return Vec::new() };
+        i.properties
+            .iter()
+            .filter_map(|(key, _)| match self.property(d, r, *key, false)? {
+                Change::Set(_, name, Some(v)) => Some((name, v)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The next join snapshot frame of `snapshot` (a frozen copy of the
+    /// replica already `seed`ed into this publisher): `Change::Create`s for
+    /// the refs at the front of `pending`, in its parent-before-child order,
+    /// up to `max_count` instances or about `max_bytes` of plain encoding.
+    pub fn snapshot_chunk(
+        &mut self,
+        snapshot: &Document,
+        pending: &mut std::collections::VecDeque<Ref>,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Vec<Change> {
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        while out.len() < max_count {
+            let Some(&r) = pending.front() else { break };
+            let Some(i) = snapshot.dom.get_by_ref(r) else {
+                pending.pop_front();
+                continue;
+            };
+            let (parent, class, name) = (i.parent(), i.class.to_string(), i.name.clone());
+            let props = self.snapshot_props(snapshot, r);
+            let size = 48
+                + class.len()
+                + name.len()
+                + props.iter().map(|(k, v)| k.len() + approx_variant_bytes(v)).sum::<usize>();
+            if !out.is_empty() && bytes + size > max_bytes {
+                break;
+            }
+            pending.pop_front();
+            bytes += size;
+            out.push(Change::Create { id: r, parent, class, name, props });
+        }
+        out
     }
 
     fn unlink(&mut self, parent: Ref, r: Ref) {
@@ -246,6 +484,30 @@ impl Publisher {
             }
         }
         out[first..].reverse();
+    }
+
+    /// Seeds incremental tracking from a document already handed directly to an
+    /// in-process local guest, avoiding a 500k-instance `Change::Create` walk.
+    pub fn seed(&mut self, d: &mut Document) {
+        let _ = d.marks_for(Reader::PlayNetwork);
+        self.parents.clear();
+        self.children.clear();
+        self.terrain = None;
+        self.parents.reserve(d.dom.len());
+        let smooth_key = rbx_dom_weak::ustr("SmoothGrid");
+        for inst in d.dom.descendants() {
+            let r = inst.referent();
+            let p = inst.parent();
+            self.parents.insert(r, p);
+            self.children.entry(p).or_default().insert(r);
+            if inst.class == "Terrain" {
+                if let Some(Variant::BinaryString(raw)) = inst.properties.get(&smooth_key) {
+                    if let Some((store, rev)) = terrain_store::stand_in_of(raw.as_ref()) {
+                        self.terrain = Some((r, store, rev));
+                    }
+                }
+            }
+        }
     }
 
     pub fn published(&self, id: Ref) -> bool {
@@ -394,6 +656,19 @@ pub(super) fn insert_events(changes: &mut Vec<Change>, events: Vec<(Ref, &'stati
     changes.splice(at..at, events.into_iter().map(|(r, name)| Change::Event(r, name.to_string())));
 }
 
+/// A rough size of `v` as plain MessagePack, for splitting join frames.
+fn approx_variant_bytes(v: &Variant) -> usize {
+    match v {
+        Variant::String(s) => s.len() + 5,
+        Variant::BinaryString(b) => AsRef::<[u8]>::as_ref(b).len() + 5,
+        Variant::SharedString(s) => s.data().len() + 5,
+        Variant::Content(_) | Variant::ContentId(_) => 64,
+        Variant::Attributes(a) => 16 + a.iter().map(|(k, v)| k.len() + approx_variant_bytes(v)).sum::<usize>(),
+        Variant::Tags(t) => 8 + t.iter().map(|s| s.len() + 2).sum::<usize>(),
+        _ => 32,
+    }
+}
+
 fn builder(id: Ref, class: String, name: String, props: Vec<(String, Variant)>) -> InstanceBuilder {
     InstanceBuilder::new(class)
         .with_referent(id)
@@ -401,39 +676,61 @@ fn builder(id: Ref, class: String, name: String, props: Vec<(String, Variant)>) 
         .with_properties(props)
 }
 
-pub(super) fn bootstrap(title: String, changes: Vec<Change>) -> Result<Document, String> {
-    let mut changes = changes.into_iter();
-    let Some(Change::Create {
-        id,
-        parent,
-        class,
-        name,
-        props,
-    }) = changes.next()
-    else {
-        return Err("Missing Play root".into());
-    };
-    if id.is_none() || parent.is_some() || class != "DataModel" {
-        return Err("Invalid Play root".into());
+/// A guest's join snapshot as it arrives, frame by frame, built straight
+/// into its DOM (parents before children, the root first).
+pub(super) struct BootstrapAcc {
+    title: String,
+    dom: Option<WeakDom>,
+}
+
+impl BootstrapAcc {
+    pub fn new(title: String) -> Self {
+        Self { title, dom: None }
     }
-    let mut dom = WeakDom::new(builder(id, class, name, props));
-    for change in changes {
-        let Change::Create {
-            id,
-            parent,
-            class,
-            name,
-            props,
-        } = change
-        else {
-            return Err("Invalid join data".into());
-        };
-        if id.is_none() || dom.get_by_ref(id).is_some() || dom.get_by_ref(parent).is_none() {
-            return Err("Invalid join tree".into());
+
+    pub fn push(&mut self, changes: Vec<Change>) -> Result<(), String> {
+        for change in changes {
+            let Change::Create {
+                id,
+                parent,
+                class,
+                name,
+                props,
+            } = change
+            else {
+                return Err("Invalid join data".into());
+            };
+            match &mut self.dom {
+                None => {
+                    if id.is_none() || parent.is_some() || class != "DataModel" {
+                        return Err("Invalid Play root".into());
+                    }
+                    self.dom = Some(WeakDom::new(builder(id, class, name, props)));
+                }
+                Some(dom) => {
+                    if dom.len() >= MAX_BOOTSTRAP_INSTANCES {
+                        return Err("Play join snapshot too large".into());
+                    }
+                    if id.is_none() || dom.get_by_ref(id).is_some() || dom.get_by_ref(parent).is_none() {
+                        return Err("Invalid join tree".into());
+                    }
+                    dom.insert(parent, builder(id, class, name, props));
+                }
+            }
         }
-        dom.insert(parent, builder(id, class, name, props));
+        Ok(())
     }
-    Ok(Document::from_play_dom(dom, title))
+
+    pub fn finish(self) -> Result<Document, String> {
+        let dom = self.dom.ok_or("Missing Play root")?;
+        Ok(Document::from_play_dom(dom, self.title))
+    }
+}
+
+pub(super) fn bootstrap(title: String, changes: Vec<Change>) -> Result<Document, String> {
+    let mut acc = BootstrapAcc::new(title);
+    acc.push(changes)?;
+    acc.finish()
 }
 
 #[derive(Default)]
@@ -522,6 +819,35 @@ fn set(
         }
     }
     d.mark_prop(id, prop);
+}
+
+/// Replaces any host-shared `terrain_store` stand-in in a directly-cloned
+/// in-process welcome document with a guest-local `terrain_store::Shared`, so
+/// the host and guest never mutate the same grid and incremental terrain
+/// patches apply cleanly.
+pub(super) fn materialize_local_terrain(d: &mut Document, terrain: &mut TerrainMirror) {
+    terrain.0 = None;
+    let smooth_key = rbx_dom_weak::ustr("SmoothGrid");
+    let found: Option<(Ref, Arc<terrain_store::Shared>)> = d.dom.descendants().find_map(|inst| {
+        if inst.class != "Terrain" {
+            return None;
+        }
+        let Variant::BinaryString(raw) = inst.properties.get(&smooth_key)? else {
+            return None;
+        };
+        let Ok(shared) = terrain_store::resolve(raw.as_ref())? else {
+            return None;
+        };
+        let (voxels, _) = shared.snapshot();
+        Some((inst.referent(), terrain_store::Shared::from_voxels(voxels)))
+    });
+    if let Some((r, local)) = found {
+        if let Some(inst) = d.dom.get_by_ref_mut(r) {
+            inst.properties
+                .insert(smooth_key, Variant::BinaryString(local.stand_in().into()));
+        }
+        terrain.0 = Some((r, local));
+    }
 }
 
 /// The mirror and client share a guest-local grid. Materialize the base
@@ -918,18 +1244,20 @@ mod tests {
         let changes = publisher.changes(&mut d);
         assert!(matches!(changes.as_slice(), [Change::Terrain(r, keys, _)] if *r == id && keys == &[[-1,0,0]]));
         let frame = encode(&changes).unwrap();
-        let whole = encode(&[Change::Set(
+        // (Sizes before compression: what the delta saves, not zstd.)
+        let whole = rmp_serde::to_vec(&[Change::Set(
             id,
             "SmoothGrid".into(),
             Some(Variant::BinaryString(shared.read(Voxels::encode).into())),
         )])
         .unwrap();
+        let frame_plain = rmp_serde::to_vec(&changes).unwrap();
         eprintln!(
             "one edit in 256 chunks, whole {} bytes, delta {} bytes",
             whole.len(),
-            frame.len()
+            frame_plain.len()
         );
-        assert!(frame.len() * 100 < whole.len());
+        assert!(frame_plain.len() * 100 < whole.len());
         let delta = apply(&mut mirror, decode(&frame).unwrap(), &mut terrain).unwrap();
         assert!(matches!(delta.ops.as_slice(), [RepOp::Prop(r,k)] if *r == id && k == "SmoothGrid"));
         same(&mirror, &shared);

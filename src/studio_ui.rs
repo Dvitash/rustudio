@@ -171,6 +171,10 @@ pub struct UiState {
     pub viewport_group: Vec<Tab>,
     /// Another tab (a script) was in front of the 3D view last frame.
     pub viewport_hidden: bool,
+    /// The Client inspected in Explorer was pinned from its tab's context
+    /// menu, so clicking the Server Viewport leaves it inspected until an
+    /// explicit client/server switch or that client closes.
+    pub play_inspect_pinned: bool,
     /// How the panel windows were shown last frame (`Immediate`: real OS
     /// windows; `EmbeddedWindow`: the backend can't, so inside the main one).
     pub popped_class: Option<egui::ViewportClass>,
@@ -270,6 +274,7 @@ impl Default for UiState {
             popped: Vec::new(),
             viewport_group: Vec::new(),
             viewport_hidden: false,
+            play_inspect_pinned: false,
             popped_class: None,
             zoom: default_ui_zoom(),
             desktop_zoom: default_ui_zoom(),

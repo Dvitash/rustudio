@@ -431,15 +431,27 @@ fn named(dom: &WeakDom, parent: Ref, name: &str) -> Option<Ref> {
 }
 
 fn ensure_roblox_gui(doc: &mut Document, core_gui: Ref) {
-    let rg = named(&doc.dom, core_gui, "RobloxGui").unwrap_or_else(|| {
-        doc.dom.insert(
+    let rg = match named(&doc.dom, core_gui, "RobloxGui") {
+        Some(rg) => {
+            if let Some(inst) = doc.dom.get_by_ref_mut(rg) {
+                inst.properties
+                    .insert(rbx_dom_weak::ustr("ResetOnSpawn"), Variant::Bool(false));
+                inst.properties.insert(
+                    rbx_dom_weak::ustr("ZIndexBehavior"),
+                    Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)),
+                );
+            }
+            rg
+        }
+        None => doc.dom.insert(
             core_gui,
             InstanceBuilder::new("ScreenGui")
                 .with_name("RobloxGui")
                 .with_property("ResetOnSpawn", false)
                 .with_property("ZIndexBehavior", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1))),
-        )
-    });
+        ),
+    };
+
     // Roblox's C++ engine creates RobloxGui.ControlFrame.BottomLeftControl;
     // StarterScript.lua waits on them for touch devices before starting
     // ExperienceChatMain, InspectAndBuy, SystemScrim, etc.

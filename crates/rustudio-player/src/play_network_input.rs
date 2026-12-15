@@ -358,12 +358,13 @@ mod tests {
             calls: Vec::new(),
             scripts: Vec::new(),
             streamed: Vec::new(),
+            welcome_more: false,
         };
         host.shown_front();
         let mut guest = Game::new(None);
         let packet: Update = decode(&encode(&snapshot).unwrap()).unwrap();
         let (title, player) = packet.welcome.unwrap();
-        Guest::join(&mut guest, wire::bootstrap(title, packet.changes).unwrap(), player).unwrap();
+        Guest::join(&mut guest, wire::bootstrap(title, packet.changes).unwrap(), player, None, None).unwrap();
         guest
             .with_side(Side::Client, |rt, _, map| import(rt, map, packet.schemas))
             .unwrap();

@@ -30,7 +30,6 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::OnceLock;
 use rustc_hash::FxHashSet;
 use rustudio_core::doc::{Mark, Marks, Reader};
@@ -53,30 +52,19 @@ fn root_motion_key() -> JointName {
 #[cfg(target_arch = "wasm32")]
 static CFRAME_KEY: OnceLock<Ustr> = OnceLock::new();
 
-static CAM_POS_SET: AtomicBool = AtomicBool::new(false);
-static CAM_POS_X: AtomicU32 = AtomicU32::new(0);
-static CAM_POS_Y: AtomicU32 = AtomicU32::new(0);
-static CAM_POS_Z: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    static CAM_POS: std::cell::Cell<Option<Vec3>> = const { std::cell::Cell::new(None) };
+}
 
-/// Updates the current camera position so distant animated rigs can reduce
-/// keyframe evaluation frequency on `wasm32`.
+/// Updates the current thread's camera position so distant animated rigs can
+/// reduce keyframe evaluation frequency on `wasm32` without cross-thread races.
 pub fn set_camera_pos(pos: Vec3) {
-    CAM_POS_X.store(pos.x.to_bits(), Ordering::Relaxed);
-    CAM_POS_Y.store(pos.y.to_bits(), Ordering::Relaxed);
-    CAM_POS_Z.store(pos.z.to_bits(), Ordering::Relaxed);
-    CAM_POS_SET.store(true, Ordering::Relaxed);
+    CAM_POS.with(|c| c.set(Some(pos)));
 }
 
 #[cfg(target_arch = "wasm32")]
 fn camera_pos() -> Option<Vec3> {
-    if !CAM_POS_SET.load(Ordering::Relaxed) {
-        return None;
-    }
-    Some(Vec3::new(
-        f32::from_bits(CAM_POS_X.load(Ordering::Relaxed)),
-        f32::from_bits(CAM_POS_Y.load(Ordering::Relaxed)),
-        f32::from_bits(CAM_POS_Z.load(Ordering::Relaxed)),
-    ))
+    CAM_POS.with(|c| c.get())
 }
 
 use glam::{Mat3, Quat, Vec3};

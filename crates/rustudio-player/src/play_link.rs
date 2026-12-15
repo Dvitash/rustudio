@@ -76,7 +76,7 @@ const ALPN_PROTO: &[u8] = b"rustudio-play-v1";
 const SERVER_SNI: &str = "rustudio-play.invalid";
 
 /// Wire magic + protocol version sent by the client before its 128-bit bearer key.
-const AUTH_MAGIC: [u8; 4] = *b"RPL1";
+const AUTH_MAGIC: [u8; 4] = *b"RPL2";
 /// Wire acknowledgement sent by the server after bearer admission succeeds.
 const AUTH_OK: [u8; 4] = *b"OKAY";
 /// Length of the 128-bit bearer admission key in bytes.
@@ -339,6 +339,13 @@ impl Link {
             Err(mpsc::error::TrySendError::Full(_)) => Err("outbound reliable queue full".into()),
             Err(mpsc::error::TrySendError::Closed(_)) => Err(self.channels.disconnect_reason()),
         }
+    }
+
+    /// Room left on the outbound reliable queue: free message slots and
+    /// free bytes. A sender pacing a long transfer waits while either is low.
+    pub(crate) fn reliable_headroom(&self) -> (usize, usize) {
+        let slots = self.channels.reliable_tx.as_ref().map_or(0, |tx| tx.capacity());
+        (slots, self.channels.outbound_bytes.available_permits())
     }
 
     /// Non-blocking poll for the next inbound message (reliable or unreliable).

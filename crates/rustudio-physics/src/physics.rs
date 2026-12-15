@@ -24,6 +24,9 @@ mod joints;
 #[path = "physics_humanoid.rs"]
 pub mod hum_body;
 
+pub use client_link::{ClientLinkSync, LinkShape, RemoteLinkCollider, RemoteLinkProxy};
+pub use hum_body::{ClientMoverProp, ClientMoverSpec, extract_client_movers};
+
 // Fixed hasher (FxHash): iteration over these maps decides body creation, removal and
 // stepping order, and under RUSTUDIO_DETERMINISTIC (counter refs) must be the same on every
 // run; std's RandomState differs per process.
@@ -1745,6 +1748,8 @@ pub struct Physics {
     /// every part's (no runtime tells). See `apply_touch_quiet`.
     touch_parts: Option<rustc_hash::FxHashSet<Ref>>,
     touch_refresh: bool,
+    /// Parts whose touch-interest membership changed since the last `apply_touch_quiet`.
+    touch_dirty_parts: Vec<Ref>,
     /// Newly registered colliders awaiting touch filtering.
     touch_pending: Vec<rp::ColliderHandle>,
     /// Rigid joints: joint → (Part0, Part1), and part → its joints.
@@ -2203,6 +2208,7 @@ impl Physics {
             query_live: true,
             touch_parts: None,
             touch_refresh: false,
+            touch_dirty_parts: Vec::new(),
             touch_pending: Vec::new(),
             joints: HashMap::default(),
             adj: HashMap::default(),
@@ -2558,6 +2564,7 @@ impl Physics {
             query_live: true,
             touch_parts: None,
             touch_refresh: false,
+            touch_dirty_parts: Vec::new(),
             touch_pending: Vec::new(),
             joints: HashMap::default(),
             adj: HashMap::default(),
@@ -2742,6 +2749,10 @@ impl Physics {
         self.joint_reads.clear();
         self.link.new_world();
         self.touch_pending.clear();
+        self.touch_dirty_parts.clear();
+        if self.touch_parts.is_some() {
+            self.touch_refresh = true;
+        }
         self.union_offsets.clear();
         self.pushed_last.clear();
         self.lv_track.clear();
@@ -5908,6 +5919,11 @@ impl Physics {
         !self.asms.is_empty()
     }
 
+    /// Number of parts this world currently holds colliders for.
+    pub fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+
     /// Root, root-local box center and half diagonal of this part's rigid
     /// assembly. A focus may be any member, even a non-root welded part.
     pub fn ownership_geometry(&self, part: Ref) -> Option<(Ref, Vec3, f32)> {
@@ -6256,9 +6272,21 @@ impl Physics {
     /// The parts something hears touches of (a Touched / TouchEnded / … connection on
     /// the part, or Humanoid.Touched on its character): the others' colliders go quiet.
     pub fn set_touch_interest(&mut self, parts: rustc_hash::FxHashSet<Ref>) {
-        if self.touch_parts.as_ref() != Some(&parts) {
-            self.touch_parts = Some(parts);
-            self.touch_refresh = true;
+        match &mut self.touch_parts {
+            None => {
+                self.touch_parts = Some(parts);
+                self.touch_refresh = true;
+                self.touch_dirty_parts.clear();
+            }
+            Some(old) => {
+                if *old == parts {
+                    return;
+                }
+                if !self.touch_refresh {
+                    self.touch_dirty_parts.extend(old.symmetric_difference(&parts).copied());
+                }
+                *old = parts;
+            }
         }
     }
 
@@ -6300,11 +6328,70 @@ impl Physics {
                 update(c, r);
             }
             self.touch_pending.clear();
+            self.touch_dirty_parts.clear();
         } else {
+            let mut touched_count = 0u64;
+            let dirty_parts = std::mem::take(&mut self.touch_dirty_parts);
+            if !dirty_parts.is_empty() {
+                let mut has_ghost_hit = false;
+                for r in dirty_parts {
+                    if let Some(pb) = self.parts.get(&r) {
+                        update(pb.collider, r);
+                        touched_count += 1;
+                    }
+                    if let Some(mc) = self.link.static_mirror(&r) {
+                        update(mc, r);
+                        touched_count += 1;
+                    }
+                    if let Some(body_h) = self.link.body_of(r) {
+                        if let Some(b) = self.world.bodies.get(body_h) {
+                            for &c in b.colliders() {
+                                if self.by_collider.get(&c) == Some(&r) {
+                                    update(c, r);
+                                    touched_count += 1;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(model) = self.hums.of_part.get(&r) {
+                        if let Some(hb) = self.hums.by_model.get(model) {
+                            if let Some(b) = self.world.bodies.get(hb.body) {
+                                for &c in b.colliders() {
+                                    if self.by_collider.get(&c) == Some(&r) {
+                                        update(c, r);
+                                        touched_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                        has_ghost_hit = true;
+                    }
+                    if self.terrain == Some(r) {
+                        for chunk in self.terrain_chunks.values() {
+                            update(chunk.handle, r);
+                            touched_count += 1;
+                        }
+                    }
+                }
+                if has_ghost_hit && !self.hums.ghosts.is_empty() {
+                    for ghost in self.hums.ghosts.values() {
+                        for &(_, gc) in &ghost.colliders {
+                            if let Some(&r) = self.by_collider.get(&gc) {
+                                update(gc, r);
+                                touched_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
             for c in self.touch_pending.drain(..) {
                 if let Some(&r) = self.by_collider.get(&c) {
                     update(c, r);
+                    touched_count += 1;
                 }
+            }
+            if touched_count > 0 {
+                rustudio_core::bench::add("ph_touch_refresh", 0.0, touched_count);
             }
         }
     }
@@ -6527,7 +6614,19 @@ impl Physics {
         self.publish_live(doc.id);
         let events: Vec<_> =
             std::mem::take(&mut *self.collector.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let has_proxies = !self.link.proxy_colliders.is_empty();
+        let is_player = |h: rp::ColliderHandle| {
+            self.link.player.is_some()
+                && self.world.colliders.get(h).and_then(|c| c.parent()) == self.link.player
+        };
         for (a, b, started) in events {
+            if has_proxies {
+                let pa = self.link.proxy_colliders.contains(&a);
+                let pb = self.link.proxy_colliders.contains(&b);
+                if (pa || pb) && ((pa && pb) || !(if pa { is_player(b) } else { is_player(a) })) {
+                    continue;
+                }
+            }
             if let (Some(ra), Some(rb)) = (self.by_collider.get(&a), self.by_collider.get(&b)) {
                 out.touches.push((*ra, *rb, started));
             }

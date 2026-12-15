@@ -201,6 +201,22 @@ pub struct PlayTouch {
 
 /// A network playtest keeps a filtered replica for interest management
 /// and character simulation on the host. Its game scripts and incoming
+/// Client-owned Humanoid steady-state synced from a Guest peer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerHumanoidState {
+    pub walk_speed: Option<f32>,
+    pub jump_power: Option<f32>,
+    pub jump_height: Option<f32>,
+    pub use_jump_power: Option<bool>,
+    pub hip_height: Option<f32>,
+    pub max_slope_angle: Option<f32>,
+    pub auto_rotate: bool,
+    pub platform_stand: bool,
+    pub sit: bool,
+    pub evaluate_state_machine: bool,
+    pub health: Option<f32>,
+}
+
 /// calls run exactly once, in the connected player's process.
 #[derive(Default)]
 pub struct PlayPeer {
@@ -222,6 +238,35 @@ pub struct PlayPeer {
     pub scripts: Vec<Ref>,
     pub calls: Vec<RemoteMsg>,
     pub direction: glam::Vec3,
+    /// True once the guest has sent at least one `CharacterControl` frame.
+    pub has_control: bool,
+    /// Client `Workspace.Gravity` override (None = server gravity).
+    pub workspace_gravity: Option<f32>,
+    /// Client `Player.GameplayPaused` value.
+    pub gameplay_paused: bool,
+    /// Client `RotationType == CameraRelative` target yaw (radians).
+    pub camera_yaw: Option<f32>,
+    /// Client-owned Humanoid properties & flags.
+    pub humanoid: Option<PeerHumanoidState>,
+    /// Character root `Anchored` (or grounded by client joint) on client.
+    pub root_anchored: Option<bool>,
+    /// Whether the character model is in the client's Workspace (`owner_has_character`).
+    pub in_workspace: bool,
+    /// Client `HumanoidRootPart.CollisionGroup` override (if non-default).
+    pub collision_group: Option<String>,
+    /// One-shot client character root `CFrame` write (teleport / PivotTo).
+    pub root_pose: Option<rustudio_core::math::Xform>,
+    /// One-shot client character `AssemblyLinearVelocity` write.
+    pub linear_velocity: Option<glam::Vec3>,
+    /// One-shot client character `AssemblyAngularVelocity` write.
+    pub angular_velocity: Option<glam::Vec3>,
+    /// Client-created or client-edited character movers.
+    pub movers: Vec<rustudio_physics::physics::ClientMoverSpec>,
+    /// Active `VehicleSeat` driving input `(wire_seat_ref, throttle_float, steer_float)`.
+    pub vehicle_input: Option<(Ref, f32, f32)>,
+    /// Latest `ClientLinkSync` snapshot from the guest (Studio solver path).
+    pub client_link: Option<rustudio_physics::physics::ClientLinkSync>,
+    pub client_link_dirty: bool,
     pub inputs: std::collections::VecDeque<crate::input_stream::InputFrame>,
     pub last_input: Option<u64>,
     pub consumed_input: Option<u64>,
@@ -2520,18 +2565,28 @@ impl World {
         }
     }
 
-    fn note_listener(&mut self, r: Ref, seed_box: bool) {
-        let first = self.listening.insert(r);
+    fn note_listener(&mut self, r: Ref, name: &str, seed_box: bool) {
+        self.listening.insert(r);
         if !self.destroyed.is_empty() && self.destroyed.contains(&r) {
             return;
         }
-        if !self.gui_listening.is_empty() && self.gui_listening.contains(&r) {
-            if seed_box {
-                ext::seed_unlaid(self, r);
-            }
-            return;
-        }
-        if !self.layout_listening.is_empty() && self.layout_listening.contains(&r) {
+        // Only derived-layout property signals (and generic Changed) need
+        // layout-change tracking; unrelated GUI events like MouseButton1Click,
+        // ChildAdded, Destroying, or CanvasPosition must not trigger per-frame
+        // box / TextBounds / ScrollingFrame scans.
+        let want_scroll = matches!(
+            name,
+            "Changed" | "Changed:AbsoluteCanvasSize" | "Changed:AbsoluteWindowSize"
+        );
+        let want_text = matches!(name, "Changed" | "Changed:TextBounds");
+        let want_layout = matches!(name, "Changed" | "Changed:AbsoluteContentSize");
+        let want_gui = want_scroll
+            || want_text
+            || matches!(
+                name,
+                "Changed:AbsolutePosition" | "Changed:AbsoluteSize" | "Changed:AbsoluteRotation"
+            );
+        if !want_gui && !want_layout {
             return;
         }
         let Some(class) = self.d().class_of(r) else { return };
@@ -2559,21 +2614,21 @@ impl World {
             cache[slot].set((cid, v));
             v
         });
-        if kind == 1 {
-            self.gui_listening.insert(r);
-            if class == "ScrollingFrame" {
-                self.scroll_listening.insert(r);
+        if kind == 1 && want_gui {
+            let mut newly = self.gui_listening.insert(r);
+            if want_scroll && class == "ScrollingFrame" {
+                newly |= self.scroll_listening.insert(r);
             }
-            if matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox") {
-                self.text_listening.insert(r);
+            if want_text && matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox") {
+                newly |= self.text_listening.insert(r);
             }
-            if first && seed_box {
+            if seed_box {
                 ext::seed_unlaid(self, r);
             }
-            if self.side == Side::Client || self.mode == RunMode::Edit {
+            if newly && (self.side == Side::Client || self.mode == RunMode::Edit) {
                 self.listen_new.insert(r);
             }
-        } else if kind == 2 {
+        } else if kind == 2 && want_layout {
             self.layout_listening.insert(r);
         }
     }
@@ -6157,12 +6212,9 @@ fn set_parent_opts(
         // 3) Instance-locked instances (destroyed, DataModel, 30 instance-locked
         //    services, PlayerMouse, GetTextBoundsParams) refuse naming current/new parent.
         let root = w.d().dom.root_ref();
-        let (class_str, inst_name) = w
-            .d()
-            .dom
-            .get_by_ref(r)
-            .map(|i| (i.class.as_str(), i.name.clone()))
-            .unwrap_or(("", String::new()));
+        let class_str = w.d().dom.get_by_ref(r).map_or("", |i| i.class.as_str());
+        // (Only errors show the name: most writes never read it.)
+        let inst_name = |d: &Document| d.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
         let is_service = doc::is_service(class_str);
         // Destroy taking a subtree apart under its destroyed root
         // (destroy_inst, Immediate signals) is the engine's own detach, not
@@ -6210,14 +6262,15 @@ fn set_parent_opts(
         if inst_locked {
             let cur = parent_name(w.d(), old);
             let dst = parent_name(w.d(), new_parent);
+            let name = inst_name(w.d());
             return Err(rt_err(format!(
-                "The Parent property of {inst_name} is locked, current parent: {cur}, new parent {dst}"
+                "The Parent property of {name} is locked, current parent: {cur}, new parent {dst}"
             )));
         }
         if new_parent.is_some() {
             if new_parent == r {
                 let full = w.full_name(r);
-                let shown = if full.is_empty() { inst_name.clone() } else { full };
+                let shown = if full.is_empty() { inst_name(w.d()) } else { full };
                 return Err(rt_err(format!("Attempt to set {shown} as its own parent")));
             }
             // The settings roots take a new parent only with RobloxScript; the label is Roblox's.
@@ -6432,15 +6485,11 @@ fn set_parent_opts(
         // leaving, in Edit and in Play alike (checks/sound-clone-load).
         let moved_sounds: Vec<Ref> = {
             let d = w.d();
-            if desc_slice.iter().any(|s| d.dom.get_by_ref(*s).is_some_and(|i| i.class == "Sound")) {
-                desc_slice
-                    .iter()
-                    .copied()
-                    .filter(|s| d.dom.get_by_ref(*s).is_some_and(|i| i.class == "Sound"))
-                    .collect()
-            } else {
-                Vec::new()
-            }
+            desc_slice
+                .iter()
+                .copied()
+                .filter(|s| d.dom.get_by_ref(*s).is_some_and(|i| i.class == "Sound"))
+                .collect()
         };
         let gripped = if w.mode != RunMode::Edit { crate::tool_grip::gripped_tools(w.d(), r, enters_ws, old) } else { Vec::new() };
         let mut ungripped = if w.mode != RunMode::Edit { crate::tool_grip::ungripped_welds(w.d(), r, old) } else { Vec::new() };
@@ -13932,7 +13981,7 @@ impl Runtime {
                 if touch {
                     w.note_touch_interest(inst.0, "Touched");
                 }
-                w.note_listener(inst.0, false);
+                w.note_listener(inst.0, &name, false);
                 w.note_actor_listener(inst.0, &name, id);
                 Ok(())
             })?;
@@ -14098,7 +14147,7 @@ impl Runtime {
                         w.has_once.insert((inst.0, uname));
                     }
                     w.note_touch_interest(inst.0, &name);
-                    w.note_listener(inst.0, true);
+                    w.note_listener(inst.0, &name, true);
                     w.note_actor_listener(inst.0, &name, id);
                 }
                 replay_equipped(lua, (inst.0, uname), Some(id), None);
@@ -17982,7 +18031,7 @@ pub(crate) unsafe fn connect_signal_fast(
             // (Every touch event, and FlagStand.FlagCaptured: the check is
             // note_touch_interest's.)
             w.note_touch_interest(r, name);
-            w.note_listener(r, true);
+            w.note_listener(r, name, true);
             w.note_actor_listener(r, name, id);
         });
         replay_equipped(Lua::get_or_init_from_ptr(l), key, Some(id), None);
@@ -18682,10 +18731,25 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
             .set_name(chunk_label)
             .set_environment(env)
             .into_function(),
-        None => lua.load(&source)
-            .set_name(chunk_label)
-            .set_environment(env)
-            .into_function(),
+        None => match lua.load(&source)
+            .set_name(chunk_label.clone())
+            .set_environment(env.clone())
+            .into_function()
+        {
+            Ok(func) => Ok(func),
+            Err(err) if crate::bytecode_cache::is_out_of_local_registers_error(&err) => {
+                match crate::bytecode_cache::compile_o2_fallback(&source) {
+                    Some(b) => lua
+                        .load(&b[..])
+                        .set_mode(mlua::chunk::ChunkMode::Binary)
+                        .set_name(chunk_label)
+                        .set_environment(env)
+                        .into_function(),
+                    None => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        },
     };
     if let (Ok(func), None, Some(t)) = (&f, &shared_chunk_name, &chunk_protos) {
         let _ = t.raw_set(source.as_str(), func.clone());
@@ -18739,12 +18803,29 @@ pub(crate) fn load_module_for_debug(lua: &Lua, args: Variadic<Value>) -> mlua::R
     }
     let env = crate::globals_parity::new_env_in(lua, Some(inst_value(lua, r)?), None)?;
     domains::script_env(lua, r, &env)?;
-    match lua
-        .load(source)
-        .set_name(place_chunk_name(&name))
-        .set_environment(env)
+    let chunk_label = place_chunk_name(&name);
+    let loaded = match lua
+        .load(&source)
+        .set_name(chunk_label.clone())
+        .set_environment(env.clone())
         .into_function()
     {
+        Ok(f) => Ok(f),
+        Err(err) if crate::bytecode_cache::is_out_of_local_registers_error(&err) => {
+            match crate::bytecode_cache::compile_o2_fallback(&source) {
+                Some(b) => lua
+                    .load(&b[..])
+                    .set_mode(mlua::chunk::ChunkMode::Binary)
+                    .set_name(chunk_label)
+                    .set_environment(env)
+                    .into_function(),
+                None => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    };
+    match loaded {
+
         Ok(f) => {
             let cleanup = lua.create_function(|_, ()| Ok(()))?;
             Ok(MultiValue::from_iter([

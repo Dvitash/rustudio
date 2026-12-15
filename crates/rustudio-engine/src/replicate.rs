@@ -19,7 +19,10 @@ use crate::replicate_streaming::{self, Streaming};
 mod peer;
 pub use peer::Departure;
 
-pub use crate::replicate_streaming::{pauses_at_join, sample_stream_pressure, StreamRequest};
+pub use crate::replicate_streaming::{
+    enabled as streaming_enabled, pauses_at_join, sample_stream_pressure, SharedStreamingIndex,
+    StreamRequest, StreamingIndex,
+};
 
 /// Services whose contents never reach the client.
 pub const SERVER_ONLY: &[&str] = &["ServerStorage", "ServerScriptService"];
@@ -495,9 +498,26 @@ impl RepMap {
         self.streaming.as_ref().map(|s| s.collider_revision)
     }
 
-    pub fn unstreamed_parts(&self) -> impl Iterator<Item = Ref> + '_ {
-        self.streaming.iter().flat_map(Streaming::part_refs)
-            .filter(|r| !self.s2c.contains_key(r))
+    pub fn streaming_index(&self) -> Option<SharedStreamingIndex> {
+        self.streaming.as_ref().map(Streaming::shared_index)
+    }
+
+    pub fn unstreamed_parts(&self) -> Vec<Ref> {
+        self.streaming
+            .as_ref()
+            .map(|s| s.unstreamed_parts(&self.s2c))
+            .unwrap_or_default()
+    }
+
+    pub fn clear_unstreamed_deltas(&mut self) {
+        if let Some(state) = &mut self.streaming {
+            state.clear_unstreamed_deltas();
+        }
+    }
+
+    pub fn take_streaming_visibility_updates(&mut self) -> Option<(u64, bool, Vec<(Ref, bool)>)> {
+        let state = self.streaming.as_mut()?;
+        Some(state.take_unstreamed_updates(&self.s2c))
     }
 
     pub fn gameplay_paused(&self) -> bool {
@@ -664,6 +684,10 @@ impl RepMap {
     }
 
     fn link(&mut self, s: Ref, c: Ref) {
+        self.link_with_index(s, c, None);
+    }
+
+    fn link_with_index(&mut self, s: Ref, c: Ref, stream_idx: Option<&StreamingIndex>) {
         self.revision += 1;
         if let Some(host) = &mut self.host_stream {
             host.held.remove(&c);
@@ -671,7 +695,16 @@ impl RepMap {
         self.s2c.insert(s, c);
         self.c2s.insert(c, s);
         if let Some(state) = &mut self.streaming {
-            state.part_mapping_changed(s);
+            match stream_idx {
+                Some(idx) => {
+                    state.part_mapping_changed_with_index(idx, s);
+                    state.on_mapped_with_index(idx, s);
+                }
+                None => {
+                    state.part_mapping_changed(s);
+                    state.on_mapped(s);
+                }
+            }
         }
         if self.pending_refs.contains_key(&s) {
             self.arrived.push(s);
@@ -960,11 +993,21 @@ fn copy_subtree(
     map: &mut RepMap,
     created: &mut Vec<Ref>,
 ) -> Option<Ref> {
-    let c = copy_one(src, r, dst, parent, map, created)?;
+    copy_subtree_with_index(src, r, dst, parent, map, created, None)
+}
+
+fn copy_subtree_with_index(
+    src: &WeakDom,
+    r: Ref,
+    dst: &mut WeakDom,
+    parent: Ref,
+    map: &mut RepMap,
+    created: &mut Vec<Ref>,
+    stream_idx: Option<&StreamingIndex>,
+) -> Option<Ref> {
+    let c = copy_one_with_index(src, r, dst, parent, map, created, stream_idx)?;
     // A stack, children pushed last-first: each parent gets its children in
-    // the server's order (Roblox's GetChildren is the file's order; Place B
-    // Newer's Fast Travel list, LayoutOrder ties, read upside down when the
-    // client got them reversed).
+    // the server's order.
     let mut queue: Vec<(Ref, Ref)> = src
         .get_by_ref(r)?
         .children()
@@ -973,14 +1016,11 @@ fn copy_subtree(
         .map(|k| (*k, c))
         .collect();
     while let Some((s, cp)) = queue.pop() {
-        // (one the client has a copy of, out of the containers: not in the
-        // new tree; it comes back after it, REE loopback/replicate.rs
-        // `enter_new`)
         if !map.hidden.is_empty() && map.hidden.contains_key(&s) {
             map.reentering.push((s, cp));
             continue;
         }
-        let Some(cc) = copy_one(src, s, dst, cp, map, created) else {
+        let Some(cc) = copy_one_with_index(src, s, dst, cp, map, created, stream_idx) else {
             continue;
         };
         if let Some(i) = src.get_by_ref(s) {
@@ -990,12 +1030,19 @@ fn copy_subtree(
     Some(c)
 }
 
-fn copy_one(
+fn copy_one_with_index(
     src: &WeakDom, r: Ref, dst: &mut WeakDom, parent: Ref, map: &mut RepMap,
     created: &mut Vec<Ref>,
+    stream_idx: Option<&StreamingIndex>,
 ) -> Option<Ref> {
-    if map.streaming() && (!map.allowed(r) || map.s2c.contains_key(&r)) {
-        return None;
+    if let Some(st) = map.streaming.as_ref() {
+        let allowed = match stream_idx {
+            Some(idx) => st.allowed_with_index(idx, r),
+            None => st.allowed(r),
+        };
+        if !allowed || map.s2c.contains_key(&r) {
+            return None;
+        }
     }
     let i = src.get_by_ref(r)?;
     if NEVER_REPLICATED.contains(&i.class.as_str()) || is_other_player_private(src, r, map.for_player) {
@@ -1013,7 +1060,12 @@ fn copy_one(
             // need their own independent arrival later.
             let parked = map.streaming.as_ref().and_then(|s| s.parked_client.get(&child).copied())
                 .or_else(|| map.guest_stream.as_ref()?.wire(child));
-            if parked.is_some_and(|sr| !map.allowed(sr) || src.get_by_ref(sr).is_none_or(|i| i.parent() != r)) {
+            let allowed = |sr| match (map.streaming.as_ref(), stream_idx) {
+                (Some(st), Some(idx)) => st.allowed_with_index(idx, sr),
+                (Some(st), None) => st.allowed(sr),
+                (None, _) => true,
+            };
+            if parked.is_some_and(|sr| !allowed(sr) || src.get_by_ref(sr).is_none_or(|i| i.parent() != r)) {
                 dst.transfer_within(child, Ref::none());
             }
         }
@@ -1025,7 +1077,7 @@ fn copy_one(
     } else {
         dst.insert(parent, builder_of(src, r, map.streaming())?)
     };
-    map.link(r, c);
+    map.link_with_index(r, c, stream_idx);
     if i.class == "ViewportFrame" {
         if let (Some(mirror), Some(copy)) = (camera_mirror(src, r), dst.get_by_ref_mut(c)) {
             copy.properties.extend(mirror);
@@ -1033,33 +1085,49 @@ fn copy_one(
     }
     created.push(c);
     if i.class == "Animator" {
-        if let Some(ci) = dst.get_by_ref_mut(c) {
-            let for_player = map.for_player;
-            let mut drop_keys: Vec<Ustr> = Vec::new();
-            for key in ci.properties.keys().copied() {
-                let s = key.as_str();
-                if crate::anim_replicate::is_slot_origin_prop(s).is_some() {
-                    drop_keys.push(key);
-                } else if let Some(slot) = crate::anim_replicate::is_slot_prop(s) {
-                    if crate::anim_replicate::slot_origin(src, r, slot)
-                        .is_some_and(|origin| for_player == Some(origin))
-                    {
-                        drop_keys.push(key);
-                    }
+        if let Some(ci) = dst.get_by_ref(c) {
+            let (drop_keys, slots) = animator_fixup(src, r, &ci.properties, map.for_player);
+            if let Some(ci) = dst.get_by_ref_mut(c) {
+                for key in drop_keys {
+                    ci.properties.remove(&key);
                 }
             }
-            for key in drop_keys {
-                ci.properties.remove(&key);
-            }
-            for slot in 0..crate::anim_replicate::SLOTS {
-                let id_key = ustr(&format!("AnimationId{slot}"));
-                if matches!(ci.properties.get(&id_key), Some(Variant::String(s)) if !s.is_empty()) {
-                    map.anim_dirty.push((c, slot));
-                }
-            }
+            map.anim_dirty.extend(slots.into_iter().map(|slot| (c, slot)));
         }
     }
     Some(c)
+}
+
+/// An Animator copy's slot properties that stay on the server (the slot
+/// origins, and slots this player itself originated) and the slots whose
+/// AnimationId the client must start playing.
+fn animator_fixup(
+    src: &WeakDom,
+    r: Ref,
+    props: &rbx_dom_weak::PropMap,
+    for_player: Option<Ref>,
+) -> (Vec<Ustr>, Vec<usize>) {
+    let mut drop_keys: Vec<Ustr> = Vec::new();
+    for key in props.keys().copied() {
+        let s = key.as_str();
+        if crate::anim_replicate::is_slot_origin_prop(s).is_some() {
+            drop_keys.push(key);
+        } else if let Some(slot) = crate::anim_replicate::is_slot_prop(s) {
+            if crate::anim_replicate::slot_origin(src, r, slot)
+                .is_some_and(|origin| for_player == Some(origin))
+            {
+                drop_keys.push(key);
+            }
+        }
+    }
+    let slots = (0..crate::anim_replicate::SLOTS)
+        .filter(|slot| {
+            let id_key = ustr(&format!("AnimationId{slot}"));
+            !drop_keys.contains(&id_key)
+                && matches!(props.get(&id_key), Some(Variant::String(s)) if !s.is_empty())
+        })
+        .collect();
+    (drop_keys, slots)
 }
 
 /// A ViewportFrame's `CameraCFrame` and `CameraFieldOfView` (radians), the
@@ -1345,21 +1413,181 @@ pub fn initial_client_for(
     title: String,
     for_player: Option<Ref>,
 ) -> (Document, RepMap) {
-    initial_copy(server, title, for_player, replicate_streaming::enabled(server))
+    initial_client_for_with_index(server, title, for_player, None)
 }
 
-/// This source has already passed the host's per-player streaming filter.
-/// Build the usual ref map without running a second interest calculation.
-pub fn initial_streamed_client(server: &Document, player: Ref) -> (Document, RepMap) {
-    initial_copy(server, server.title.clone(), Some(player), false)
+/// Like [`initial_client_for`], reusing an already-built server-shared
+/// [`StreamingIndex`] when `StreamingEnabled` is active.
+pub fn initial_client_for_with_index(
+    server: &Document,
+    title: String,
+    for_player: Option<Ref>,
+    shared_index: Option<SharedStreamingIndex>,
+) -> (Document, RepMap) {
+    initial_copy(
+        server,
+        title,
+        for_player,
+        replicate_streaming::enabled(server),
+        shared_index,
+    )
 }
 
-fn initial_copy(server: &Document, title: String, for_player: Option<Ref>, streaming: bool) -> (Document, RepMap) {
+/// A guest's starting client DataModel from its host-filtered `mirror`,
+/// sharing the mirror's instances instead of copying them: the client DOM is
+/// a copy-on-write clone in which every replicated instance keeps its mirror
+/// ref (`s2c` and `c2s` are identities), so property maps stay shared until
+/// either side writes one. The mirror has already passed the host's
+/// per-player and streaming filters. What a client never takes is still
+/// removed here (never-replicated classes, other players' private
+/// containers, non-replicated properties, refs to instances it lacks), and
+/// the client makes its own CurrentCamera and NetworkClient.
+pub fn initial_streamed_client_cow(mirror: &mut Document, player: Ref) -> (Document, RepMap) {
+    mirror.dom.share_properties();
+    let mut dom = mirror.dom.clone();
+    let mut map = RepMap::default();
+    map.for_player = Some(player);
+    map.s2c.reserve(dom.len());
+    map.c2s.reserve(dom.len());
+
+    let not_replicated_keys: Vec<Ustr> = {
+        let mut keys: Vec<Ustr> = NOT_REPLICATED_PROPS.iter().map(|(_, p)| ustr(p)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    };
+    let mut removed_roots: Vec<Ref> = Vec::new();
+    let mut strip: Vec<(Ref, Ustr)> = Vec::new();
+    let mut with_refs: Vec<Ref> = Vec::new();
+    let mut animators: Vec<Ref> = Vec::new();
+    let root = dom.root_ref();
+    let mut stack = vec![root];
+    while let Some(r) = stack.pop() {
+        let Some(i) = dom.get_by_ref(r) else { continue };
+        let class = i.class.as_str();
+        if NEVER_REPLICATED.contains(&class) || is_other_player_private(&dom, r, Some(player)) {
+            removed_roots.push(r);
+            continue;
+        }
+        map.s2c.insert(r, r);
+        map.c2s.insert(r, r);
+        for key in &not_replicated_keys {
+            if i.properties.get(key).is_some() && is_not_replicated_prop(class, key.as_str()) {
+                strip.push((r, *key));
+            }
+        }
+        if i.properties.has_non_none_ref()
+            || matches!(i.properties.get(&ustr("Attributes")), Some(Variant::Attributes(_)))
+        {
+            with_refs.push(r);
+        }
+        if class == "Animator" {
+            animators.push(r);
+        }
+        // Match `initial_copy`: keep server-only and non-replicated service
+        // shells linked, but never inherit their children (e.g. a host
+        // proxy's CoreGui stand-ins or ServerStorage / ServerScriptService).
+        if i.parent() == root && (SERVER_ONLY.contains(&class) || !REPLICATED_SERVICES.contains(&class)) {
+            removed_roots.extend(i.children().iter().copied());
+            continue;
+        }
+        stack.extend(i.children().iter().rev().copied());
+    }
+    for r in removed_roots {
+        dom.destroy(r);
+    }
+    for (r, key) in strip {
+        if let Some(i) = dom.get_by_ref_mut(r) {
+            i.properties.remove(&key);
+        }
+    }
+    // A ref to an instance this client lacks reads nil, as on any arrival.
+    let attributes_key = ustr("Attributes");
+    for r in with_refs {
+        let Some(i) = dom.get_by_ref(r) else { continue };
+        let mut dangling: Vec<Ustr> = Vec::new();
+        for (k, v) in i.properties.iter() {
+            if let Variant::Ref(t) = v {
+                if t.is_some() && !map.s2c.contains_key(t) {
+                    dangling.push(*k);
+                }
+            }
+        }
+        let attrs = match i.properties.get(&attributes_key) {
+            Some(Variant::Attributes(a))
+                if a.iter().any(|(_, v)| matches!(v, Variant::Ref(t) if t.is_some() && !map.s2c.contains_key(t))) =>
+            {
+                let mut a = a.clone();
+                let names: Vec<String> = a
+                    .iter()
+                    .filter_map(|(n, v)| match v {
+                        Variant::Ref(t) if t.is_some() && !map.s2c.contains_key(t) => Some(n.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                for name in names {
+                    a.insert(name, Variant::Ref(Ref::none()));
+                }
+                Some(a)
+            }
+            _ => None,
+        };
+        if dangling.is_empty() && attrs.is_none() {
+            continue;
+        }
+        if let Some(i) = dom.get_by_ref_mut(r) {
+            for k in dangling {
+                i.properties.insert(k, Variant::Ref(Ref::none()));
+            }
+            if let Some(a) = attrs {
+                i.properties.insert(attributes_key, Variant::Attributes(a));
+            }
+        }
+    }
+    for r in animators {
+        let Some(i) = dom.get_by_ref(r) else { continue };
+        let (drop_keys, slots) = animator_fixup(&mirror.dom, r, &i.properties, Some(player));
+        if !drop_keys.is_empty() {
+            if let Some(i) = dom.get_by_ref_mut(r) {
+                for key in drop_keys {
+                    i.properties.remove(&key);
+                }
+            }
+        }
+        map.anim_dirty.extend(slots.into_iter().map(|slot| (r, slot)));
+    }
+    map.revision += 1;
+    let mut doc = Document::from_play_dom(dom, mirror.title.clone());
+    doc.ensure_current_camera();
+    let root = doc.dom.root_ref();
+    if doc.find_child(root, "NetworkClient").is_none() {
+        let nc = doc
+            .dom
+            .insert(root, InstanceBuilder::new("NetworkClient").with_name("NetworkClient"));
+        doc.mark_tree(nc);
+    }
+    doc.revision += 1;
+    (doc, map)
+}
+
+fn initial_copy(
+    server: &Document,
+    title: String,
+    for_player: Option<Ref>,
+    streaming: bool,
+    shared_index: Option<SharedStreamingIndex>,
+) -> (Document, RepMap) {
     let mut map = RepMap::default();
     map.for_player = for_player;
     if streaming {
-        map.streaming = Some(Streaming::new(server));
+        let state = match shared_index {
+            Some(index) => Streaming::with_index(index, server),
+            None => Streaming::new(server),
+        };
+        map.streaming = Some(state);
     }
+    let idx_handle = map.streaming_index();
+    let idx_guard = idx_handle.as_ref().map(|i| i.lock().unwrap());
     let sroot = server.dom.root();
     let root_b = InstanceBuilder::empty()
         .with_class(sroot.class)
@@ -1375,7 +1603,7 @@ fn initial_copy(server: &Document, title: String, for_player: Option<Ref>, strea
         created.reserve(est);
     }
     let croot = dom.root_ref();
-    map.link(sroot.referent(), croot);
+    map.link_with_index(sroot.referent(), croot, idx_guard.as_deref());
     for child in sroot.children().to_vec() {
         let class = server
             .dom
@@ -1385,12 +1613,21 @@ fn initial_copy(server: &Document, title: String, for_player: Option<Ref>, strea
         if SERVER_ONLY.contains(&class.as_str()) || !REPLICATED_SERVICES.contains(&class.as_str()) {
             if let Some(b) = builder_of(&server.dom, child, false) {
                 let c = dom.insert(croot, b);
-                map.link(child, c);
+                map.link_with_index(child, c, idx_guard.as_deref());
             }
         } else {
-            copy_subtree(&server.dom, child, &mut dom, croot, &mut map, &mut created);
+            copy_subtree_with_index(
+                &server.dom,
+                child,
+                &mut dom,
+                croot,
+                &mut map,
+                &mut created,
+                idx_guard.as_deref(),
+            );
         }
     }
+    drop(idx_guard);
     let source = map.streaming().then_some(server);
     remap_refs(source, &mut dom, &created, &mut map);
     let mut doc = Document::from_play_dom(dom, title);
@@ -1455,7 +1692,19 @@ pub fn pair_starting_services(server: &Document, client: &mut Document, map: &mu
 pub fn update_streaming(
     server: &Document, client: &Runtime, map: &mut RepMap, player: Ref,
     physics: Option<&rustudio_physics::physics::Physics>,
+    ops: &mut Vec<RepOp>, requests: Vec<StreamRequest>,
+) {
+    update_streaming_batched(server, client, map, player, physics, ops, requests, None);
+}
+
+/// Like [`update_streaming`], accepting a server-tick `batch_id` so the shared
+/// [`StreamingIndex`] processes each tick's `ops` at most once across all peers.
+#[allow(clippy::too_many_arguments)]
+pub fn update_streaming_batched(
+    server: &Document, client: &Runtime, map: &mut RepMap, player: Ref,
+    physics: Option<&rustudio_physics::physics::Physics>,
     ops: &mut Vec<RepOp>, mut requests: Vec<StreamRequest>,
+    batch_id: Option<u64>,
 ) {
     let Some(state) = &mut map.streaming else { return };
     let Some(mut world) = client.world_mut() else { return };
@@ -1467,7 +1716,7 @@ pub fn update_streaming(
     state.player = player;
     {
         let _sc = rustudio_core::bench::scope("rep_str_chg");
-        state.changed(server, ops);
+        state.changed_batched(server, batch_id, ops);
     }
     let changed = {
         let _sc = rustudio_core::bench::scope("rep_str_step");
@@ -1502,7 +1751,7 @@ pub fn update_streaming(
         }
         let arrivals = {
             let _sc = rustudio_core::bench::scope("rep_str_arr");
-            map.streaming.as_ref().unwrap().arrivals_unseen(&map.s2c, &map.queued_arrivals)
+            map.streaming.as_mut().unwrap().take_arrivals_unseen(&map.s2c, &map.queued_arrivals)
         };
         for r in arrivals {
             if map.queued_arrivals.insert(r) {
@@ -2362,7 +2611,6 @@ fn apply_op(
         }
         RepOp::Destroy(r) => {
             if let Some(state) = &mut map.streaming {
-                state.persistence.remove(&r);
                 if let Some(c) = state.parked.remove(&r) {
                     let subtree = client.world_mut().map(|mut w| w.dm().subtree(c)).unwrap_or_default();
                     if let Some(host) = &mut map.host_stream {
@@ -2764,6 +3012,155 @@ mod tests {
     use super::*;
 
     use crate::runtime::{RunMode, Side, World};
+
+    #[test]
+    fn cow_guest_client_shares_instances_and_strips_what_a_client_never_takes() {
+        use rbx_dom_weak::types::{CFrame, Vector3};
+        let mut mirror = Document::new_place();
+        mirror.ensure_services();
+        let root = mirror.dom.root_ref();
+        let ws = mirror.workspace().unwrap();
+        let players = mirror.find_child(root, "Players").unwrap();
+        let player = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Me"));
+        let other = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Other"));
+        let other_gui = mirror.dom.insert(other, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let own_gui = mirror.dom.insert(player, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let server_cam = mirror.dom.insert(ws, InstanceBuilder::new("Camera").with_name("ServerCam"));
+        let parts: Vec<Ref> = (0..32)
+            .map(|i| {
+                mirror.dom.insert(
+                    ws,
+                    InstanceBuilder::new("Part").with_property(
+                        "CFrame",
+                        CFrame::new(Vector3::new(i as f32, 0.0, 0.0), CFrame::identity().orientation),
+                    ),
+                )
+            })
+            .collect();
+        let hidden_part = parts[0];
+        mirror
+            .dom
+            .get_by_ref_mut(hidden_part)
+            .unwrap()
+            .properties
+            .insert(ustr("LocalTransparencyModifier"), Variant::Float32(0.5));
+        let value = mirror.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue")
+                .with_property("Value", Variant::Ref(Ref::new())),
+        );
+        let to_part = mirror.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue").with_property("Value", Variant::Ref(parts[1])),
+        );
+        let to_cam = mirror.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue").with_property("Value", Variant::Ref(server_cam)),
+        );
+        mirror
+            .dom
+            .get_by_ref_mut(ws)
+            .unwrap()
+            .properties
+            .insert(ustr("CurrentCamera"), Variant::Ref(server_cam));
+
+        let (client, map) = initial_streamed_client_cow(&mut mirror, player);
+        assert_ne!(client.id, mirror.id);
+        // Identity pairs for everything the client takes.
+        for r in [root, ws, players, player, own_gui, other, value, to_part, to_cam] {
+            assert_eq!(map.s2c.get(&r), Some(&r));
+            assert_eq!(map.c2s.get(&r), Some(&r));
+            assert!(client.dom.get_by_ref(r).is_some());
+        }
+        // Never-replicated and other players' private containers are gone.
+        for r in [server_cam, other_gui] {
+            assert!(!map.s2c.contains_key(&r));
+            assert!(client.dom.get_by_ref(r).is_none());
+            assert!(mirror.dom.get_by_ref(r).is_some(), "the mirror keeps its own");
+        }
+        // The client's own CurrentCamera, never the server's.
+        let cam = match client.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(c)) => c,
+            other => panic!("client camera {other:?}"),
+        };
+        assert!(cam.is_some() && cam != server_cam && client.exists(cam) && !map.c2s.contains_key(&cam));
+        assert!(client.find_child(client.dom.root_ref(), "NetworkClient").is_some());
+        // Non-replicated properties and dangling refs.
+        let props = |d: &Document, r: Ref| d.dom.get_by_ref(r).unwrap().properties.clone();
+        assert!(props(&client, hidden_part).get(&ustr("LocalTransparencyModifier")).is_none());
+        assert!(props(&mirror, hidden_part).get(&ustr("LocalTransparencyModifier")).is_some());
+        assert_eq!(client.prop(value, "Value"), Some(Variant::Ref(Ref::none())));
+        assert_eq!(client.prop(to_cam, "Value"), Some(Variant::Ref(Ref::none())));
+        assert_eq!(client.prop(to_part, "Value"), Some(Variant::Ref(parts[1])));
+        // Untouched instances keep sharing the mirror's property storage.
+        for &p in &parts[1..] {
+            let a = &mirror.dom.get_by_ref(p).unwrap().properties;
+            let b = &client.dom.get_by_ref(p).unwrap().properties;
+            assert!(a.ptr_eq(b), "part properties were copied");
+        }
+    }
+
+    #[test]
+    fn cow_guest_client_strips_non_replicated_service_children() {
+        let mut mirror = Document::new_place();
+        mirror.ensure_services();
+        let root = mirror.dom.root_ref();
+        let ws = mirror.workspace().unwrap();
+        let rs = mirror.find_child(root, "ReplicatedStorage").unwrap();
+        let players = mirror.find_child(root, "Players").unwrap();
+        let player = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Me"));
+        let ws_part = mirror.dom.insert(ws, InstanceBuilder::new("Part").with_name("Floor"));
+        let rs_folder = mirror.dom.insert(rs, InstanceBuilder::new("Folder").with_name("Shared"));
+
+        // Non-replicated & server-only services holding children that must not
+        // leak from a host proxy into a guest DataModel.
+        let core_gui = mirror
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| mirror.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let standin_rg = mirror.dom.insert(
+            core_gui,
+            InstanceBuilder::new("ScreenGui")
+                .with_name("RobloxGui")
+                .with_property("DisplayOrder", Variant::Int32(100000)),
+        );
+        let standin_child = mirror
+            .dom
+            .insert(standin_rg, InstanceBuilder::new("Frame").with_name("ControlFrame"));
+        let server_storage = mirror.find_child(root, "ServerStorage").unwrap();
+        let secret_item = mirror
+            .dom
+            .insert(server_storage, InstanceBuilder::new("Folder").with_name("Secret"));
+        let sss = mirror.find_child(root, "ServerScriptService").unwrap();
+        let server_script = mirror
+            .dom
+            .insert(sss, InstanceBuilder::new("Script").with_name("ServerMain"));
+
+        let (client, map) = initial_streamed_client_cow(&mut mirror, player);
+
+        // Empty service shells stay present and linked.
+        for svc in [core_gui, server_storage, sss] {
+            assert_eq!(map.s2c.get(&svc), Some(&svc));
+            assert_eq!(map.c2s.get(&svc), Some(&svc));
+            assert!(client.dom.get_by_ref(svc).is_some());
+            assert!(
+                client.dom.get_by_ref(svc).unwrap().children().is_empty(),
+                "non-replicated service children must be stripped"
+            );
+        }
+        // Children of CoreGui / ServerStorage / ServerScriptService are stripped.
+        for leaked in [standin_rg, standin_child, secret_item, server_script] {
+            assert!(!map.s2c.contains_key(&leaked));
+            assert!(!map.c2s.contains_key(&leaked));
+            assert!(client.dom.get_by_ref(leaked).is_none());
+            assert!(mirror.dom.get_by_ref(leaked).is_some(), "mirror keeps its own");
+        }
+        // Replicated services keep their children.
+        for kept in [ws_part, rs_folder] {
+            assert_eq!(map.s2c.get(&kept), Some(&kept));
+            assert!(client.dom.get_by_ref(kept).is_some());
+        }
+    }
+
 
     /// A server and a client runtime over a fresh place, as Play pairs them.
     fn pair() -> (Runtime, Runtime, RepMap) {
@@ -3252,7 +3649,8 @@ mod tests {
         let sw = s.world_mut().unwrap();
         let source = sw.d();
         let (local, local_map) = initial_client(source, "local".into());
-        let (remote, remote_map) = initial_streamed_client(source, player);
+        let mut mirror = Document::from_play_dom(source.dom.clone(), "remote".into());
+        let (remote, remote_map) = initial_streamed_client_cow(&mut mirror, player);
         assert!(local_map.streaming() && !remote_map.streaming());
         let count = |d: &Document| Voxels::from_dom(&d.dom).unwrap().unwrap().count();
         assert!(count(source) > 0);

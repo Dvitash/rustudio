@@ -70,6 +70,9 @@ struct WeakDomInner {
     /// True if any instance was inserted or mutably accessed since the last
     /// `share_properties()` pass.
     props_shared_dirty: bool,
+    /// Monotonic counter bumped only when instances are removed from this DOM
+    /// (`destroy`, `transfer`, or delta removal), never on `transfer_within`.
+    remove_revision: u64,
 }
 
 /// Represents a DOM containing one or more Roblox instances.
@@ -165,6 +168,7 @@ impl WeakDom {
                 root_ref,
                 unique_ids,
                 props_shared_dirty: src.props_shared_dirty,
+                remove_revision: src.remove_revision,
             }),
         }
     }
@@ -211,6 +215,9 @@ impl WeakDom {
                 i.children.retain(|r| !departing.contains(r));
             }
         }
+        if !removed.is_empty() {
+            inner.remove_revision = inner.remove_revision.wrapping_add(1);
+        }
         for &r in removed.iter().chain(records.keys()) {
             if inner.instances.contains_key(&r) {
                 let instance = inner.instances.remove(&r).unwrap();
@@ -236,6 +243,7 @@ impl WeakDom {
                 root_ref: builder.referent,
                 unique_ids: AHashSet::new(),
                 props_shared_dirty: true,
+                remove_revision: 0,
             }),
         };
 
@@ -319,8 +327,16 @@ impl WeakDom {
                 root_ref,
                 unique_ids,
                 props_shared_dirty: true,
+                remove_revision: 0,
             }),
         }
+    }
+
+    /// Monotonic counter bumped whenever an instance is removed from this DOM
+    /// (`destroy`, `transfer`, or delta removal), never on `transfer_within`.
+    #[inline]
+    pub fn remove_revision(&self) -> u64 {
+        self.inner.remove_revision
     }
 
     /// Reserve at least enough space for `additional` number of instances in
@@ -592,6 +608,7 @@ impl WeakDom {
             .parent;
 
         let inner = self.inner_mut();
+        inner.remove_revision = inner.remove_revision.wrapping_add(1);
         if parent_ref.is_some() {
             let parent = inner.instances.get_mut(&parent_ref).unwrap();
             remove_child(&mut parent.children, referent);
@@ -900,6 +917,7 @@ impl WeakDom {
     fn inner_remove(&mut self, referent: Ref) -> Instance {
         let uid_key = unique_id_key();
         let inner = self.inner_mut();
+        inner.remove_revision = inner.remove_revision.wrapping_add(1);
         let instance = inner
             .instances
             .remove(&referent)
@@ -944,6 +962,7 @@ impl Default for WeakDom {
                 root_ref: Ref::none(),
                 unique_ids: AHashSet::new(),
                 props_shared_dirty: false,
+                remove_revision: 0,
             }),
         }
     }

@@ -582,8 +582,8 @@ pub mod play_worker {
     pub struct ThreadedPlay;
     pub struct PendingPlayStart;
 
-    #[derive(Default)]
-    pub(crate) struct PlayView {
+    #[derive(Clone, Default)]
+    pub struct PlayView {
         pub(crate) has_character: bool,
         pub(crate) skip: rustc_hash::FxHashSet<Ref>,
         pub(crate) chat_on: bool,
@@ -600,6 +600,9 @@ pub mod play_worker {
             false
         }
         pub fn has_play_worker(&self) -> bool {
+            false
+        }
+        pub fn is_parallel_play(&self) -> bool {
             false
         }
         pub fn is_play_starting(&self) -> bool {

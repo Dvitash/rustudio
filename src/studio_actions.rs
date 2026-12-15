@@ -75,6 +75,32 @@ pub(crate) fn sub_label(label: &str) -> egui::RichText {
 }
 
 impl Editor {
+    /// Makes the Server the active Play view in multi-window: clears client
+    /// focus, inspection, and any inspect pin, then activates the Viewport tab.
+    pub(crate) fn activate_play_server_viewport(&mut self, ctx: &egui::Context) {
+        if let Some(p) = self.game.play.as_mut() {
+            p.focused_client = None;
+            p.inspected_client = None;
+        }
+        self.ui.play_inspect_pinned = false;
+        self.switch_to_viewport = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Makes the given Client the active Play view in multi-window: opens and
+    /// focuses its tab, updates focus and inspection, and clears any inspect pin.
+    pub(crate) fn activate_play_client_tab(&mut self, _ctx: &egui::Context, idx: usize) {
+        if let Some(p) = self.game.play.as_mut() {
+            if let Some(w) = p.client_windows.get_mut(idx) {
+                w.open = true;
+                w.focus_requested = true;
+            }
+            p.focused_client = Some(idx);
+            p.inspected_client = Some(idx);
+        }
+        self.ui.play_inspect_pinned = false;
+    }
+
     /// The two instances a Model > Constraint action joins: the first two
     /// selected Attachments (or Bones) when there are two, else the first
     /// two selected parts. Studio's ConstraintTool needs two; rustudio
@@ -1062,7 +1088,9 @@ impl Editor {
             "server_clients" => self.start_run(RunType::ServerClients),
             "add_clients" => {
                 if let Some(new_idx) = self.add_play_client() {
-                    if let Some(w) = self
+                    if self.game.is_multi_window() {
+                        self.activate_play_client_tab(ctx, new_idx);
+                    } else if let Some(w) = self
                         .game
                         .play
                         .as_mut()
@@ -1086,13 +1114,7 @@ impl Editor {
                 });
                 if let Some(idx) = target {
                     if self.game.is_multi_window() {
-                        if let Some(p) = self.game.play.as_mut() {
-                            if let Some(w) = p.client_windows.get_mut(idx) {
-                                w.open = true;
-                                w.focus_requested = true;
-                            }
-                            p.focused_client = Some(idx);
-                        }
+                        self.activate_play_client_tab(ctx, idx);
                     } else {
                         self.show_play_client(idx);
                     }
@@ -1100,12 +1122,7 @@ impl Editor {
             }
             "server_viewport" => {
                 if self.game.is_multi_window() {
-                    if let Some(p) = self.game.play.as_mut() {
-                        p.focused_client = None;
-                        p.inspected_client = None;
-                    }
-                    self.switch_to_viewport = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.activate_play_server_viewport(ctx);
                 } else {
                     self.show_play_side(rustudio_engine::runtime::Side::Server);
                 }
@@ -1145,17 +1162,9 @@ impl Editor {
                             None => None,
                         };
                         if let Some(idx) = next {
-                            if let Some(w) = self
-                                .game
-                                .play
-                                .as_mut()
-                                .and_then(|p| p.client_windows.get_mut(idx))
-                            {
-                                w.open = true;
-                                w.focus_requested = true;
-                            }
+                            self.activate_play_client_tab(ctx, idx);
                         } else {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            self.activate_play_server_viewport(ctx);
                         }
                     } else if count > 1 {
                         if showing == Side::Server {
