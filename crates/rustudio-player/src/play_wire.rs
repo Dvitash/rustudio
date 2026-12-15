@@ -290,6 +290,30 @@ impl Publisher {
         out[first..].reverse();
     }
 
+    /// Seeds incremental tracking from a document already handed directly to an
+    /// in-process local guest, avoiding a 500k-instance `Change::Create` walk.
+    pub fn seed(&mut self, d: &mut Document) {
+        let _ = d.marks_for(Reader::PlayNetwork);
+        self.parents.clear();
+        self.children.clear();
+        self.terrain = None;
+        self.parents.reserve(d.dom.len());
+        let smooth_key = rbx_dom_weak::ustr("SmoothGrid");
+        for inst in d.dom.descendants() {
+            let r = inst.referent();
+            let p = inst.parent();
+            self.parents.insert(r, p);
+            self.children.entry(p).or_default().insert(r);
+            if inst.class == "Terrain" {
+                if let Some(Variant::BinaryString(raw)) = inst.properties.get(&smooth_key) {
+                    if let Some((store, rev)) = terrain_store::stand_in_of(raw.as_ref()) {
+                        self.terrain = Some((r, store, rev));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn published(&self, id: Ref) -> bool {
         self.parents.contains_key(&id)
     }
@@ -564,6 +588,35 @@ fn set(
         }
     }
     d.mark_prop(id, prop);
+}
+
+/// Replaces any host-shared `terrain_store` stand-in in a directly-cloned
+/// in-process welcome document with a guest-local `terrain_store::Shared`, so
+/// the host and guest never mutate the same grid and incremental terrain
+/// patches apply cleanly.
+pub(super) fn materialize_local_terrain(d: &mut Document, terrain: &mut TerrainMirror) {
+    terrain.0 = None;
+    let smooth_key = rbx_dom_weak::ustr("SmoothGrid");
+    let found: Option<(Ref, Arc<terrain_store::Shared>)> = d.dom.descendants().find_map(|inst| {
+        if inst.class != "Terrain" {
+            return None;
+        }
+        let Variant::BinaryString(raw) = inst.properties.get(&smooth_key)? else {
+            return None;
+        };
+        let Ok(shared) = terrain_store::resolve(raw.as_ref())? else {
+            return None;
+        };
+        let (voxels, _) = shared.snapshot();
+        Some((inst.referent(), terrain_store::Shared::from_voxels(voxels)))
+    });
+    if let Some((r, local)) = found {
+        if let Some(inst) = d.dom.get_by_ref_mut(r) {
+            inst.properties
+                .insert(smooth_key, Variant::BinaryString(local.stand_in().into()));
+        }
+        terrain.0 = Some((r, local));
+    }
 }
 
 /// The mirror and client share a guest-local grid. Materialize the base

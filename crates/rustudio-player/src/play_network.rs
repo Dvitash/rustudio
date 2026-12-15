@@ -34,12 +34,142 @@ pub(crate) enum Network {
     Guest(Guest),
 }
 
+pub(super) enum HostMsg {
+    /// Direct in-process join handoff: transfers a COW-cloned filtered replica
+    /// `Document` without serializing or walking 500k instances into `Change`s.
+    WelcomeDoc {
+        doc: Document,
+        player: Ref,
+        update: Box<Update>,
+    },
+    Update(Box<Update>),
+}
+
+pub(crate) enum PeerLink {
+    Quic(Link),
+    Local {
+        tx: std::sync::mpsc::Sender<HostMsg>,
+        rx: std::sync::mpsc::Receiver<ToHost>,
+    },
+}
+
+pub(crate) enum GuestLink {
+    Quic(Link),
+    Local {
+        tx: std::sync::mpsc::Sender<ToHost>,
+        rx: std::sync::mpsc::Receiver<HostMsg>,
+    },
+}
+
+/// Creates a paired in-process host/guest transport moving `HostMsg` and
+/// `ToHost` directly across channels without serialization or sockets.
+pub(crate) fn local_pair() -> (PeerLink, GuestLink) {
+    let (h2g_tx, h2g_rx) = std::sync::mpsc::channel();
+    let (g2h_tx, g2h_rx) = std::sync::mpsc::channel();
+    (
+        PeerLink::Local { tx: h2g_tx, rx: g2h_rx },
+        GuestLink::Local { tx: g2h_tx, rx: h2g_rx },
+    )
+}
+
+impl PeerLink {
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
+    fn rtt(&self) -> std::time::Duration {
+        match self {
+            Self::Quic(link) => link.rtt(),
+            Self::Local { .. } => std::time::Duration::ZERO,
+        }
+    }
+
+    fn send_welcome_doc(&self, doc: Document, player: Ref, update: Update) -> Result<(), String> {
+        match self {
+            Self::Local { tx, .. } => tx
+                .send(HostMsg::WelcomeDoc {
+                    doc,
+                    player,
+                    update: Box::new(update),
+                })
+                .map_err(|_| "Play client disconnected".to_string()),
+            Self::Quic(_) => Err("WelcomeDoc is only supported on local transport".into()),
+        }
+    }
+
+    fn send_update(&self, update: Update) -> Result<(), String> {
+        match self {
+            Self::Quic(link) => send_update(link, update),
+            Self::Local { tx, .. } => {
+                if update_is_empty(&update) {
+                    return Ok(());
+                }
+                tx.send(HostMsg::Update(Box::new(update)))
+                    .map_err(|_| "Play client disconnected".to_string())
+            }
+        }
+    }
+
+    fn recv(&self, joined: bool) -> Result<Option<(ToHost, usize)>, String> {
+        match self {
+            Self::Quic(link) => {
+                let Some(data) = link.recv()? else { return Ok(None) };
+                if !joined || data.len() > MAX_GUEST_PACKET_BYTES {
+                    return Err("invalid client packet".into());
+                }
+                let bytes = data.len();
+                let msg = decode_within::<ToHost>(&data, MAX_GUEST_FRAME_BYTES)?;
+                Ok(Some((msg, bytes)))
+            }
+            Self::Local { rx, .. } => match rx.try_recv() {
+                Ok(msg) => {
+                    if !joined {
+                        return Err("invalid client packet".into());
+                    }
+                    Ok(Some((msg, 0)))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("Play client disconnected".into())
+                }
+            },
+        }
+    }
+}
+
+impl GuestLink {
+    pub(super) fn send(&self, msg: ToHost, unreliable: bool) -> Result<(), String> {
+        match self {
+            Self::Quic(link) => link.send(encode(&msg)?, unreliable),
+            Self::Local { tx, .. } => tx
+                .send(msg)
+                .map_err(|_| "Play host disconnected".to_string()),
+        }
+    }
+
+    fn recv(&self) -> Result<Option<HostMsg>, String> {
+        match self {
+            Self::Quic(link) => match link.recv()? {
+                Some(buf) => Ok(Some(HostMsg::Update(Box::new(decode::<Update>(&buf)?)))),
+                None => Ok(None),
+            },
+            Self::Local { rx, .. } => match rx.try_recv() {
+                Ok(msg) => Ok(Some(msg)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("Play host disconnected".into())
+                }
+            },
+        }
+    }
+}
+
 pub(crate) struct Peer {
     simulation: simulation::Host,
     next_ping: f64,
     id: u64,
     bodies: bodies::Host,
-    link: Link,
+    link: PeerLink,
     publisher: wire::Publisher,
     targets: sync::Targets,
     sent_fields: HashMap<Ref, usize>,
@@ -48,9 +178,31 @@ pub(crate) struct Peer {
     streams: Vec<(u64, Arc<AtomicBool>)>,
 }
 
+impl Peer {
+    pub(crate) fn new_local(id: u64, link: PeerLink) -> Self {
+        Self {
+            next_ping: 0.0,
+            simulation: Default::default(),
+            id,
+            bodies: Default::default(),
+            link,
+            publisher: Default::default(),
+            targets: Default::default(),
+            sent_fields: HashMap::new(),
+            joined: false,
+            invokes: HashSet::new(),
+            streams: Vec::new(),
+        }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
 pub(crate) struct Guest {
     simulation: simulation::Guest,
-    link: Link,
+    link: GuestLink,
     bodies: bodies::Guest,
     terrain: wire::TerrainMirror,
     movement: Option<[f32; 3]>,
@@ -60,6 +212,26 @@ pub(crate) struct Guest {
     streams: streams::Requests,
     memory_check_at: f64,
     low_memory: bool,
+    client_tag: Option<String>,
+}
+
+impl Guest {
+    pub(crate) fn new_local(link: GuestLink, client_tag: String) -> Self {
+        Self {
+            simulation: Default::default(),
+            link,
+            bodies: Default::default(),
+            movement: None,
+            terrain: Default::default(),
+            tracks: None,
+            targets: Default::default(),
+            camera_subject: None,
+            memory_check_at: 0.0,
+            low_memory: false,
+            streams: streams::Requests::default(),
+            client_tag: Some(client_tag),
+        }
+    }
 }
 
 impl Network {
@@ -85,7 +257,7 @@ impl Network {
         let link = Link::connect(addr, invite.trim())?;
         Ok(Self::Guest(Guest {
             simulation: Default::default(),
-            link,
+            link: GuestLink::Quic(link),
             bodies: Default::default(),
             movement: None,
             terrain: Default::default(),
@@ -95,6 +267,7 @@ impl Network {
             memory_check_at: 0.0,
             low_memory: false,
             streams: streams::Requests::default(),
+            client_tag: None,
         }))
     }
 
@@ -123,7 +296,7 @@ impl Network {
                             next_ping: 0.0,
                             simulation: Default::default(),
                             id,
-                            link,
+                            link: PeerLink::Quic(link),
                             bodies: Default::default(),
                             publisher: Default::default(),
                             targets: Default::default(),
@@ -138,7 +311,7 @@ impl Network {
                     if publish {
                         game.play_tick(ctx, dt, host, true, shift);
                     }
-                    if !peers.is_empty() {
+                    if !peers.is_empty() && (publish || game.has_pending_play_physics()) {
                         game.wait_for_play_physics();
                     }
                     peers.retain_mut(|peer| {
@@ -180,6 +353,21 @@ impl Network {
     }
 }
 
+fn update_is_empty(update: &Update) -> bool {
+    update.welcome.is_none()
+        && !update.persistent_loaded
+        && update.rtt.is_none()
+        && update.simulation.is_none()
+        && update.lifecycle.is_empty()
+        && update.bodies.is_empty()
+        && update.ack.is_none()
+        && update.changes.is_empty()
+        && update.calls.is_empty()
+        && update.scripts.is_empty()
+        && update.streamed.is_empty()
+        && update.schemas.is_empty()
+}
+
 fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
     // Unreliable signals bypass the ordered stream. The initial snapshot
     // always travels reliably, before peers can address its instances.
@@ -201,22 +389,83 @@ fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
             };
             link.send(encode(&frame)?, true)?;
         }
-        if !update.persistent_loaded
-            && update.rtt.is_none()
-            && update.simulation.is_none()
-            && update.lifecycle.is_empty()
-            && update.bodies.is_empty()
-            && update.ack.is_none()
-            && update.changes.is_empty()
-            && update.calls.is_empty()
-            && update.scripts.is_empty()
-            && update.streamed.is_empty()
-            && update.schemas.is_empty()
-        {
+        if update_is_empty(&update) {
             return Ok(());
         }
     }
     link.send(encode(&update)?, false)
+}
+
+/// Receives inbound guest packets on the host for all in-process local peers.
+pub(crate) fn receive_local_peers(game: &mut Game, peers: &mut Vec<Peer>, host: &mut dyn GameHost) {
+    if peers.is_empty() {
+        return;
+    }
+    if game.has_pending_play_physics() {
+        game.wait_for_play_physics();
+    }
+    peers.retain_mut(|peer| {
+        let Some(slot) = game
+            .play
+            .as_ref()
+            .and_then(|p| p.client_ids.iter().position(|&id| id == peer.id))
+        else {
+            if let Some(s) = game.play.as_mut() {
+                peer.bodies.release(s);
+            }
+            return false;
+        };
+        game.server_front();
+        game.swap_client(slot);
+        let result = peer.receive(game.play.as_mut().unwrap());
+        game.shown_front();
+        if let Err(e) = result {
+            game.info(format!("Play peer {} left ({e})", peer.id));
+            if let Some(s) = game.play.as_mut() {
+                peer.bodies.release(s);
+            }
+            game.remove_play_client(slot, host);
+            return false;
+        }
+        true
+    });
+}
+
+/// Publishes replicated deltas from the host to all in-process local peers.
+pub(crate) fn publish_local_peers(game: &mut Game, peers: &mut Vec<Peer>, host: &mut dyn GameHost) {
+    if peers.is_empty() {
+        return;
+    }
+    if game.has_pending_play_physics() {
+        game.wait_for_play_physics();
+    }
+    peers.retain_mut(|peer| {
+        let Some(slot) = game
+            .play
+            .as_ref()
+            .and_then(|p| p.client_ids.iter().position(|&id| id == peer.id))
+        else {
+            if let Some(s) = game.play.as_mut() {
+                peer.bodies.release(s);
+            }
+            return false;
+        };
+        game.server_front();
+        game.swap_client(slot);
+        let schemas = input::schemas(game, &mut peer.sent_fields);
+        let ack = peer.targets.capture(game);
+        let result = peer.publish(game.play.as_mut().unwrap(), schemas, ack);
+        game.shown_front();
+        if let Err(e) = result {
+            game.info(format!("Play peer {} left ({e})", peer.id));
+            if let Some(s) = game.play.as_mut() {
+                peer.bodies.release(s);
+            }
+            game.remove_play_client(slot, host);
+            return false;
+        }
+        true
+    });
 }
 
 /// These engine requests use the event queue but have no RemoteEvent
@@ -268,20 +517,35 @@ impl Peer {
             .and_then(|c| c.world.as_mut())
             .ok_or("missing player world")?;
         let proxy = w.play_peer.as_mut().ok_or("missing player link")?;
-        s.map.retain_published(|id| self.publisher.published(id));
-        let mut changes = self.publisher.collect(
-            doc,
-            std::mem::take(&mut proxy.attributes),
-            &proxy.authored_poses,
-            |id| s.map.parked_generation(id),
-        );
-        proxy.authored_poses.clear();
+        let local_welcome_doc = if !self.joined && self.link.is_local() {
+            doc.dom.share_properties();
+            let cloned = Document::from_play_dom(doc.dom.clone(), doc.title.clone());
+            self.publisher.seed(doc);
+            proxy.attributes.clear();
+            proxy.authored_poses.clear();
+            Some(cloned)
+        } else {
+            None
+        };
+        let mut changes = if local_welcome_doc.is_some() {
+            Vec::new()
+        } else {
+            s.map.retain_published(|id| self.publisher.published(id));
+            let c = self.publisher.collect(
+                doc,
+                std::mem::take(&mut proxy.attributes),
+                &proxy.authored_poses,
+                |id| s.map.parked_generation(id),
+            );
+            proxy.authored_poses.clear();
+            c
+        };
         wire::insert_events(&mut changes, std::mem::take(&mut proxy.sound_events));
         let departures = s.map.take_departures();
         if self.joined {
             changes.extend(departures.into_iter().map(wire::Change::Departure));
         }
-        let welcome = (!self.joined).then(|| (doc.title.clone(), player));
+        let welcome = (!self.joined && local_welcome_doc.is_none()).then(|| (doc.title.clone(), player));
         self.joined = true;
         let calls = proxy
             .calls
@@ -302,40 +566,40 @@ impl Peer {
         let lifecycle = std::mem::take(&mut proxy.lifecycle);
         let persistent_loaded = std::mem::take(&mut proxy.persistent_loaded);
         let bodies = self.bodies.publish(s, &mut changes);
-        send_update(
-            &self.link,
-            Update {
-                simulation,
-                lifecycle,
-                bodies,
-                ack,
-                welcome,
-                rtt,
-                persistent_loaded,
-                changes,
-                scripts,
-                calls,
-                streamed,
-                schemas,
-            },
-        )
+        let update = Update {
+            simulation,
+            lifecycle,
+            bodies,
+            ack,
+            welcome,
+            rtt,
+            persistent_loaded,
+            changes,
+            scripts,
+            calls,
+            streamed,
+            schemas,
+        };
+        if let Some(welcome_doc) = local_welcome_doc {
+            self.link.send_welcome_doc(welcome_doc, player, update)
+        } else {
+            self.link.send_update(update)
+        }
     }
 
     fn receive(&mut self, s: &mut PlaySession) -> Result<(), String> {
         let mut bytes = 0;
-        for _ in 0..32 {
-            let Some(data) = self.link.recv()? else { break };
-            if !self.joined || data.len() > MAX_GUEST_PACKET_BYTES {
-                return Err("invalid client packet".into());
-            }
-            bytes += data.len();
+        let limit = if self.link.is_local() { 64 } else { 32 };
+        for _ in 0..limit {
+            let Some((packet, nbytes)) = self.link.recv(self.joined)? else { break };
+            bytes += nbytes;
             let w = s
                 .client
                 .as_mut()
                 .and_then(|c| c.world.as_mut())
                 .ok_or("missing player world")?;
             let doc = s.other_doc.as_ref().ok_or("missing client replica")?;
-            match decode_within::<ToHost>(&data, MAX_GUEST_FRAME_BYTES)? {
+            match packet {
                 ToHost::Collected(ids) => s.map.release_parked(&ids),
                 ToHost::TouchInterest(ids) => {
                     // A guest can request overlap tests for visible objects.
@@ -516,7 +780,7 @@ impl Guest {
         });
         if !same && valid_tracks(&tracks) {
             if !tracks.is_empty() || self.tracks.as_ref().is_some_and(|(r, t)| *r == wire && !t.is_empty()) {
-                self.link.send(encode(&ToHost::Tracks(wire, tracks.clone()))?, false)?;
+                self.link.send(ToHost::Tracks(wire, tracks.clone()), false)?;
             }
             self.tracks = Some((wire, tracks));
         }
@@ -593,21 +857,68 @@ impl Guest {
         Ok(())
     }
 
+    fn deliver_msg(&mut self, game: &mut Game, msg: HostMsg) -> Result<(), String> {
+        match msg {
+            HostMsg::WelcomeDoc {
+                mut doc,
+                player,
+                mut update,
+            } => {
+                if game.play.is_some() {
+                    return Err("Duplicate Play join".into());
+                }
+                for id in &update.streamed {
+                    self.streams.finish(*id);
+                }
+                wire::materialize_local_terrain(&mut doc, &mut self.terrain);
+                Self::join(game, doc, player)?;
+                if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
+                    s.client_tag.clone_from(tag);
+                }
+                let delta = if update.changes.is_empty() {
+                    wire::Delta::default()
+                } else {
+                    wire::apply(&mut game.doc, std::mem::take(&mut update.changes), &mut self.terrain)?
+                };
+                self.finish_deliver(game, *update, true, delta)
+            }
+            HostMsg::Update(frame) => {
+                for id in &frame.streamed {
+                    self.streams.finish(*id);
+                }
+                self.deliver(game, *frame)
+            }
+        }
+    }
+
     fn deliver(&mut self, game: &mut Game, mut frame: Update) -> Result<(), String> {
         let joining = frame.welcome.is_some();
-        let delta = if let Some((title, player)) = frame.welcome {
+        let delta = if let Some((title, player)) = frame.welcome.take() {
             if game.play.is_some() {
                 return Err("Duplicate Play join".into());
             }
-            let mirror = wire::bootstrap(title, frame.changes)?;
+            let mirror = wire::bootstrap(title, std::mem::take(&mut frame.changes))?;
             Self::join(game, mirror, player)?;
+            if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
+                s.client_tag.clone_from(tag);
+            }
             wire::Delta::default()
         } else {
             if game.play.is_none() {
                 return Ok(());
             } // early unreliable datagram
-            wire::apply(&mut game.doc, frame.changes, &mut self.terrain)?
+            wire::apply(&mut game.doc, std::mem::take(&mut frame.changes), &mut self.terrain)?
         };
+        self.finish_deliver(game, frame, joining, delta)
+    }
+
+    fn finish_deliver(
+        &mut self,
+        game: &mut Game,
+        mut frame: Update,
+        joining: bool,
+        delta: wire::Delta,
+    ) -> Result<(), String> {
         self.bodies.deliver_with_mirror(game.play.as_mut().unwrap(), &game.doc, frame.bodies);
         let player = game.play.as_ref().unwrap().player;
         game.with_side(Side::Client, |rt, mirror, map| {
@@ -734,16 +1045,35 @@ impl Guest {
         dt: f32,
         shift: bool,
     ) -> Result<(), String> {
+        let keyboard = PlayKeyboard::read(ctx, game.gui.focus.is_some(), true, shift);
+        self.tick_with_keyboard(game, host, &keyboard, dt, true).map(|_| ())
+    }
+
+    /// Advances one guest frame using an already-captured `PlayKeyboard`.
+    /// Returns `Ok(true)` once joined and stepped, `Ok(false)` while still
+    /// waiting for the host's initial welcome.
+    pub(crate) fn tick_with_keyboard(
+        &mut self,
+        game: &mut Game,
+        host: &mut dyn GameHost,
+        keyboard: &PlayKeyboard,
+        dt: f32,
+        is_focused: bool,
+    ) -> Result<bool, String> {
         game.server_front();
-        for _ in 0..32 {
-            let Some(buf) = self.link.recv()? else { break };
-            let frame: Update = decode(&buf)?;
-            for id in &frame.streamed {
-                self.streams.finish(*id);
-            }
-            self.deliver(game, frame)?;
+        let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
+        for _ in 0..recv_limit {
+            let Some(msg) = self.link.recv()? else { break };
+            self.deliver_msg(game, msg)?;
         }
-        let Some(s) = game.play.as_mut() else { return Ok(()) };
+        let Some(s) = game.play.as_mut() else { return Ok(false) };
+        let menu_lua = std::mem::take(&mut s.game.menu.lua);
+        for code in menu_lua {
+            if let Some(e) = game.run_luau_as_active_client(&code, rustudio_engine::runtime::security::CORE) {
+                game.warn(format!("Settings: {e}"));
+            }
+        }
+        let Some(s) = game.play.as_mut() else { return Ok(false) };
         self.simulation.publish_motion(game.doc.id);
         self.bodies.prepare(s, &mut game.doc);
         s.time += dt as f64;
@@ -752,7 +1082,7 @@ impl Guest {
         if s.authority.streaming {
             if let Some(low) = replicate::sample_stream_pressure(s.time, &mut self.memory_check_at) {
                 if low != self.low_memory {
-                    self.link.send(encode(&ToHost::MemoryPressure(low))?, false)?;
+                    self.link.send(ToHost::MemoryPressure(low), false)?;
                     self.low_memory = low;
                     if low {
                         self.streams.abandon();
@@ -760,14 +1090,13 @@ impl Guest {
                 }
             }
         }
-        let keyboard = PlayKeyboard::read(ctx, game.gui.focus.is_some(), true, shift);
-        let mut keys = game.capture_play_keys(&keyboard);
+        let mut keys = game.capture_play_keys(keyboard);
         let held = |k: &str| i32::from(keys.keys.contains(k)) as f32;
         let forward = (game.cam.forward() * Vec3::new(1., 0., 1.)).normalize_or_zero();
         let mut direction = (forward * (held("W") - held("S")) + forward.cross(Vec3::Y) * (held("D") - held("A")))
             .clamp_length_max(1.);
         let jump = keys.began.iter().any(|(key, consumed)| key == "Space" && !consumed);
-        let sim_frames = input::step(game, dt, |frame| self.link.send(encode(&ToHost::Input(frame))?, false))?;
+        let sim_frames = input::step(game, dt, |frame| self.link.send(ToHost::Input(frame), false))?;
         if sim_frames.is_none() {
             // Classic guests have no host simulation phase of their own.
             // Run the same PreAnimation, Animator and PreSimulation work as
@@ -797,7 +1126,7 @@ impl Guest {
             &phase,
             dt,
             0,
-            true,
+            is_focused,
             &mut keys,
             &phase.velocities,
             &phase.state_names,
@@ -807,10 +1136,13 @@ impl Guest {
             self.send_tracks(game)?;
         }
         game.collect_garbage(dt, host);
+        game.with_side(Side::Client, |rt, _, _| {
+            rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua);
+        });
         let s = game.play.as_mut().unwrap();
         self.bodies.send(s, &self.link)?;
         for batch in s.map.guest_collected().chunks(4096) {
-            self.link.send(encode(&ToHost::Collected(batch.to_vec()))?, false)?;
+            self.link.send(ToHost::Collected(batch.to_vec()), false)?;
         }
         let w = s
             .client
@@ -823,7 +1155,7 @@ impl Guest {
                 loop {
                     let batch: Vec<_> = ids.by_ref().take(4096).collect();
                     if batch.is_empty() { break; }
-                    self.link.send(encode(&ToHost::TouchInterest(batch))?, false)?;
+                    self.link.send(ToHost::TouchInterest(batch), false)?;
                 }
             }
         }
@@ -837,7 +1169,7 @@ impl Guest {
                 .filter_map(|(r, v)| Some((*s.map.c2s.get(&r)?, v)))
                 .collect::<Vec<_>>();
             if !motions.is_empty() {
-                self.link.send(encode(&ToHost::Bodies(motions))?, false)?;
+                self.link.send(ToHost::Bodies(motions), false)?;
             }
         }
         let mut calls = w
@@ -846,20 +1178,20 @@ impl Guest {
             .filter_map(|m| Call::from_vm(m, &s.map.c2s))
             .collect::<Vec<_>>();
         for call in calls.extract_if(.., |c| matches!(c.kind, CallKind::Unreliable)) {
-            self.link.send(encode(&ToHost::Calls(vec![call]))?, true)?;
+            self.link.send(ToHost::Calls(vec![call]), true)?;
         }
         if !calls.is_empty() {
-            self.link.send(encode(&ToHost::Calls(calls))?, false)?;
+            self.link.send(ToHost::Calls(calls), false)?;
         }
         if !w.stream_requests.is_empty() {
             let local = s.map.s2c.get(&s.player).copied().filter(|_| !self.low_memory);
             self.streams.queue(&mut w.stream_requests, local);
         }
         for id in self.streams.cancellations() {
-            self.link.send(encode(&ToHost::CancelStream(id))?, false)?;
+            self.link.send(ToHost::CancelStream(id), false)?;
         }
         while let Some(message) = self.streams.take() {
-            self.link.send(encode(&message)?, false)?;
+            self.link.send(message, false)?;
         }
         let doc = s.other_doc.as_ref().unwrap();
         if let Some(&local) = s.map.s2c.get(&s.player) {
@@ -878,11 +1210,11 @@ impl Guest {
         }
         let movement = direction.to_array();
         if !s.authority.server && (self.movement != Some(movement) || jump) {
-            self.link.send(encode(&ToHost::Movement(movement, jump))?, false)?;
+            self.link.send(ToHost::Movement(movement, jump), false)?;
             self.movement = Some(movement);
         }
         game.shown_front();
-        Ok(())
+        Ok(true)
     }
 }
 

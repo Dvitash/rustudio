@@ -443,6 +443,16 @@ impl PlayKeyboard {
         self.perf_stats_toggle |= perf;
     }
 
+    /// Copies held focus/modifier flags without copying one-shot edge taps.
+    pub(crate) fn copy_held_from(&mut self, other: &Self) {
+        self.focused = other.focused;
+        self.blocked = other.blocked;
+        self.textbox = other.textbox;
+        self.modifiers = other.modifiers;
+        self.no_ui = other.no_ui;
+        self.shift = other.shift;
+    }
+
     pub(crate) fn read(ctx: &egui::Context, textbox: bool, no_ui: bool, shift: bool) -> Self {
         let (focused, modifiers, shift_tapped, perf_stats_toggle) = ctx.input(|i| {
             let taps = rustudio_engine::mouse_lock::shift_taps(false, &i.raw.events, i.modifiers.shift);
@@ -3180,7 +3190,7 @@ impl Game {
         self.add_play_slot(host, false)
     }
 
-    fn add_play_slot(&mut self, host: &mut dyn GameHost, remote: bool) -> Option<usize> {
+    pub(crate) fn add_play_slot(&mut self, host: &mut dyn GameHost, remote: bool) -> Option<usize> {
         if self.play_thread.is_some() {
             return self.add_worker_client(host);
         }
@@ -7168,6 +7178,14 @@ impl Game {
                 Some(Variant::Bool(false))
             )
         })
+    }
+
+    /// Whether an asynchronous server physics job is currently running.
+    pub(crate) fn has_pending_play_physics(&self) -> bool {
+        self.play
+            .as_ref()
+            .and_then(|s| s.pending_frame.as_ref())
+            .is_some_and(|p| p.job.is_some())
     }
 
     /// Join the outstanding job. Bench summaries also use this to read the
