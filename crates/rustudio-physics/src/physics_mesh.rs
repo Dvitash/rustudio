@@ -893,8 +893,11 @@ pub fn fidelity(d: &Document, r: Ref) -> Option<u32> {
 
 /// InitialSize → Size scale for the pieces (a flat axis keeps 1).
 pub fn scale(initial: Vec3, size: Vec3) -> Vec3 {
+    // Physics scales from the physical size (clamped to [0.05, 2048] per axis),
+    // not the visual 0.001 minimum.
+    let phys = size.clamp(Vec3::splat(0.05), Vec3::splat(2048.0));
     let s = |i: f32, z: f32| if i.abs() > 1e-5 { z / i } else { 1.0 };
-    Vec3::new(s(initial.x, size.x), s(initial.y, size.y), s(initial.z, size.z))
+    Vec3::new(s(initial.x, phys.x), s(initial.y, phys.y), s(initial.z, phys.z))
 }
 
 /// A one-hull blob: a 2×2×2 cube encoded as Studio does (8 vertices,
@@ -1412,6 +1415,65 @@ pub fn integrate_closed_mesh_mass_props(
     }
     let c_abs = (c_rel + ref_p).as_vec3();
     Some((total_vol as f32, c_abs, diags, off_diags))
+}
+
+/// Builds a `PhysicalConfig` for `CollisionFidelity.Box` from raw part-space
+/// bounds `[lo, hi]` and `initial_size` (preserving off-center bounds centers).
+pub fn build_box_physical_config_in_part_space(lo: Vec3, hi: Vec3, initial_size: Vec3) -> PhysicalConfig {
+    let mut cfg = build_box_physical_config(initial_size);
+    if lo.is_finite() && hi.is_finite() {
+        let centre = (lo + hi) * 0.5;
+        if centre.is_finite() && centre.length_squared() > 1e-10 {
+            cfg.unscaled_cofm = centre;
+        }
+    }
+    cfg
+}
+
+/// Computes `PhysicalConfigData` (`CSGPHS` v8) and `Unscaled*` mass/inertia
+/// properties for an `EditableMesh` directly in raw local coordinates
+/// (preserving off-center positions and loose-vertex bounds).
+pub fn build_editable_physical_config(
+    face_positions: &[Vec3],
+    all_verts: &[Vec3],
+    bounds_lo: Vec3,
+    bounds_hi: Vec3,
+    initial_size: Vec3,
+    fidelity: u32,
+) -> PhysicalConfig {
+    if fidelity == FIDELITY_BOX || face_positions.len() < 3 {
+        return build_box_physical_config_in_part_space(bounds_lo, bounds_hi, initial_size);
+    }
+    let has_loose_outside = {
+        let mut flo = Vec3::splat(f32::INFINITY);
+        let mut fhi = Vec3::splat(f32::NEG_INFINITY);
+        for &p in face_positions {
+            if p.is_finite() {
+                flo = flo.min(p);
+                fhi = fhi.max(p);
+            }
+        }
+        flo.is_finite()
+            && fhi.is_finite()
+            && ((bounds_lo - flo).abs().max_element() > 1e-4 || (bounds_hi - fhi).abs().max_element() > 1e-4)
+    };
+    if fidelity == FIDELITY_HULL || has_loose_outside {
+        if let Some(canon) = canonicalize_hull(all_verts) {
+            let hulls = vec![canon.verts.clone()];
+            if let Ok(data) = encode_hulls(fidelity, &hulls) {
+                let (vol, cofm, diags, off_diags) =
+                    integrate_hulls_mass_props(&[canon], initial_size.max(Vec3::splat(0.05)));
+                return PhysicalConfig {
+                    data,
+                    unscaled_volume: vol,
+                    unscaled_cofm: cofm,
+                    unscaled_vol_inertia_diags: diags,
+                    unscaled_vol_inertia_off_diags: off_diags,
+                };
+            }
+        }
+    }
+    build_physical_config_in_part_space(face_positions, &[], initial_size, fidelity)
 }
 
 /// Computes `PhysicalConfigData` (`CSGPHS` v8) and `Unscaled*` mass/inertia

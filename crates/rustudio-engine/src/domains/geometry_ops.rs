@@ -1177,7 +1177,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 Value::Nil => return Err(rt_err("ApplyMesh requires an MeshPart object")),
                 _ => opt_inst(&source).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
             };
-            let props: Vec<(&str, Variant)> = {
+            let (props, editable_mesh_id): (Vec<(&str, Variant)>, Option<Variant>) = {
                 let w = world(lua)?;
                 let d = w.d();
                 if !d.class_of(src).is_some_and(|k| k == "MeshPart") {
@@ -1186,6 +1186,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 let mut list: Vec<(&str, Variant)> = [
                     "MeshContent",
                     "InitialSize",
+                    "MeshSize",
                     "CollisionFidelity",
                     "PhysicalConfigData",
                     "PhysicsData",
@@ -1202,11 +1203,13 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                     .collect();
                 // Keep MeshId populated alongside MeshContent for URI meshes
                 // (storing MeshContent alone clears legacy MeshId in store_prop),
-                // without clobbering an EditableMesh Object MeshContent.
+                // and preserve generated EditableMesh MeshIds without clobbering
+                // the Object MeshContent.
                 let is_object_content = list.iter().any(|(k, v)| {
                     *k == "MeshContent"
                         && matches!(v, Variant::Content(c) if c.as_object().is_some())
                 });
+                let mut editable_mesh_id = None;
                 if !is_object_content {
                     if let Some(v) = d.prop(src, "MeshId") {
                         if rustudio_core::doc::content_string(Some(v.clone()))
@@ -1215,11 +1218,24 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                             list.push(("MeshId", v));
                         }
                     }
+                } else if let Some(v) = d.prop(src, "MeshId") {
+                    if rustudio_core::doc::content_string(Some(v.clone()))
+                        .is_some_and(|s| s.starts_with(rustudio_core::editable_source::MESH_OBJ_PREFIX))
+                    {
+                        editable_mesh_id = Some(v);
+                    }
                 }
-                list
+                (list, editable_mesh_id)
             };
             for (k, v) in props {
                 store_prop(lua, this, k, v)?;
+            }
+            if let Some(v) = editable_mesh_id {
+                let mut w = world(lua)?;
+                if let Some(inst) = w.dm().dom.get_by_ref_mut(this) {
+                    inst.properties.insert(rbx_dom_weak::ustr("MeshId"), v);
+                }
+                w.dm().mark_prop(this, rbx_dom_weak::ustr("MeshId"));
             }
             crate::runtime::editable::link_like(src, this);
             rustudio_render::skin::forget_lookup(this);

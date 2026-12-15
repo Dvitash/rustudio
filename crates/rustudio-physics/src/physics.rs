@@ -444,6 +444,9 @@ struct Sig {
     /// id, 0 = none) and their stretch (Size / InitialSize).
     pieces: u32,
     piece_scale: Vec3,
+    /// Local-space collider center offset when `pieces == 0` (off-center
+    /// EditableMesh Box / flat fallback).
+    box_offset: Vec3,
     /// The part's own friction and elasticity (its material's or its
     /// CustomPhysicalProperties': contacts mix both sides').
     friction: f32,
@@ -636,6 +639,7 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
     let collide = !matches!(doc.prop(r, "CanCollide"), Some(Variant::Bool(false)));
     let mut pieces = 0;
     let mut piece_scale = Vec3::ONE;
+    let mut box_offset = Vec3::ZERO;
     let (mesh, fidelity) = if class == "MeshPart" {
         let id = match doc.prop(r, "MeshId") {
             Some(Variant::ContentId(c)) => c.as_str().to_string(),
@@ -653,14 +657,20 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
         // precise instead of falling back to coarse Default V-HACD once the
         // render mesh downloads).
         fid = crate::physics_mesh::fidelity(doc, r).unwrap_or(fid);
+        let initial = vec3_of(doc.prop(r, "InitialSize"))
+            .or_else(|| vec3_of(doc.prop(r, "MeshSize")))
+            .filter(|v| v.max_element() > 0.0)
+            .unwrap_or(size);
         if let Some((crate::physics_mesh::Geometry::Pieces(p), pid)) = crate::physics_mesh::of_part_id(doc, r) {
             if p.fidelity == fid && pid != 0 {
                 pieces = pid;
-                let initial = vec3_of(doc.prop(r, "InitialSize"))
-                    .or_else(|| vec3_of(doc.prop(r, "MeshSize")))
-                    .filter(|v| v.max_element() > 0.0)
-                    .unwrap_or(size);
                 piece_scale = crate::physics_mesh::scale(initial, size);
+            }
+        }
+        if pieces == 0 && id.starts_with(rustudio_core::editable_source::MESH_OBJ_PREFIX) {
+            let cofm = vec3_of(doc.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO);
+            if cofm.is_finite() && cofm.length_squared() > 1e-10 {
+                box_offset = cofm * crate::physics_mesh::scale(initial, size);
             }
         }
         (
@@ -705,6 +715,7 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
             fidelity,
             pieces,
             piece_scale,
+            box_offset,
             friction: props.friction,
             elasticity: props.elasticity,
             friction_weight: props.friction_weight,
@@ -944,10 +955,13 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
         .unwrap_or_else(|| rp::ColliderBuilder::cuboid(h.x, h.y, h.z)),
         _ => rp::ColliderBuilder::cuboid(h.x, h.y, h.z),
     };
-    // An off-centre union (GeometryService keeps the main part's CFrame):
-    // its shape (mesh or Box fidelity) sits where its geometry is.
-    // (Stored pieces are already placed about the part's CFrame.)
-    let off = sig.mesh.as_deref().filter(|_| sig.pieces == 0).map(rustudio_core::mesh_bvh::union_offset).unwrap_or(Vec3::ZERO) * sig.size;
+    // An off-centre union or EditableMesh Box/flat collider: its shape sits
+    // where its geometry is. (Stored pieces are already placed about CFrame.)
+    let off = if sig.pieces == 0 && sig.box_offset != Vec3::ZERO {
+        sig.box_offset
+    } else {
+        sig.mesh.as_deref().filter(|_| sig.pieces == 0).map(rustudio_core::mesh_bvh::union_offset).unwrap_or(Vec3::ZERO) * sig.size
+    };
     if off != Vec3::ZERO {
         offset = rp::Pose::from_parts(rp::Vector::new(off.x, off.y, off.z), rp::Rotation::IDENTITY);
     }
@@ -3219,7 +3233,9 @@ impl Physics {
                 if let (Some(sv), Some(co)) = (self.studio.as_mut(), self.world.colliders.get(c)) {
                     sv.note_collider(c, *r, co.shape());
                 }
-                if sig.mesh.as_deref().is_some_and(|m| rustudio_core::mesh_bvh::union_offset(m) != Vec3::ZERO) {
+                if sig.box_offset != Vec3::ZERO
+                    || sig.mesh.as_deref().is_some_and(|m| rustudio_core::mesh_bvh::union_offset(m) != Vec3::ZERO)
+                {
                     self.union_offsets.insert(c, offset);
                 }
                 if let Some(f) = self.fresh.as_mut() {
@@ -3404,7 +3420,9 @@ impl Physics {
             if let (Some(sv), Some(co)) = (self.studio.as_mut(), self.world.colliders.get(c)) {
                 sv.note_collider(c, *r, co.shape());
             }
-            if sig.mesh.as_deref().is_some_and(|m| rustudio_core::mesh_bvh::union_offset(m) != Vec3::ZERO) {
+            if sig.box_offset != Vec3::ZERO
+                || sig.mesh.as_deref().is_some_and(|m| rustudio_core::mesh_bvh::union_offset(m) != Vec3::ZERO)
+            {
                 self.union_offsets.insert(c, offset);
             }
             if let Some(f) = self.fresh.as_mut() {

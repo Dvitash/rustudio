@@ -13,6 +13,7 @@ use crate::texture::Rgba;
 use crate::vertex::Vertex;
 
 pub const IMG_PREFIX: &str = "rbxtemp://rustudio/editable/img/";
+pub const MESH_OBJ_PREFIX: &str = "rbxtemp://rustudio/editable/mesh/";
 
 /// What the runtime keeps for EditableImages and EditableMeshes.
 pub trait EditableSource: Sync {
@@ -23,8 +24,10 @@ pub trait EditableSource: Sync {
     fn image_pixels(&self, id: &str) -> Option<(u64, Rgba)>;
     /// Whether `id` names a live EditableMesh copy.
     fn is_live(&self, id: &str) -> bool;
-    /// That copy's vertices and the extent of its bounds.
-    fn live_build(&self, id: &str) -> Option<(Vec<Vertex>, Vec3)>;
+    /// That copy's vertices, normalized extent, and bounds center in mesh space.
+    fn live_build(&self, id: &str) -> Option<(Vec<Vertex>, Vec3, Vec3)>;
+    /// Current bounds `(lo, hi)` of live EditableMesh `id` in mesh space.
+    fn live_bounds(&self, id: &str) -> Option<(Vec3, Vec3)>;
 }
 
 static SOURCE: std::sync::OnceLock<&'static dyn EditableSource> = std::sync::OnceLock::new();
@@ -50,8 +53,12 @@ pub fn is_live(id: &str) -> bool {
     source().is_some_and(|s| s.is_live(id))
 }
 
-pub fn live_build(id: &str) -> Option<(Vec<Vertex>, Vec3)> {
+pub fn live_build(id: &str) -> Option<(Vec<Vertex>, Vec3, Vec3)> {
     source()?.live_build(id)
+}
+
+pub fn live_bounds(id: &str) -> Option<(Vec3, Vec3)> {
+    source()?.live_bounds(id)
 }
 
 /// For a texture cache: `rbxtemp://rustudio/editable/img/<n>@<gen>` → the

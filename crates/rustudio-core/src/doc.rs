@@ -2036,7 +2036,19 @@ impl Document {
             Mark::Prop(_, name) => {
                 let s = name.as_str();
                 if j.filtered[0].is_some()
-                    && matches!(s, "CFrame" | "Size" | "CanCollide" | "CanQuery" | "SmoothGrid" | "Shape")
+                    && matches!(
+                        s,
+                        "CFrame"
+                            | "Size"
+                            | "CanCollide"
+                            | "CanQuery"
+                            | "SmoothGrid"
+                            | "Shape"
+                            | "PhysicalConfigData"
+                            | "MeshId"
+                            | "InitialSize"
+                            | "CollisionFidelity"
+                    )
                 {
                     push_slot(&mut j.filtered[0]);
                 }

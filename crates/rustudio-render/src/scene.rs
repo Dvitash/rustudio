@@ -1275,6 +1275,27 @@ impl Scene {
         self.visual_pose_rev = doc.visual_pose_revision;
     }
 
+    /// Updates a part's resolved draw bounds (e.g. after a live EditableMesh
+    /// vertex edit changes its bounding box) so picking and culling BVHs stay
+    /// aligned with the rendered geometry.
+    pub fn update_draw_bounds(&mut self, r: Ref, draw_offset: Vec3, draw_size: Vec3) {
+        let Some(&i) = self.index.get(&r) else {
+            return;
+        };
+        let p = &mut self.parts[i];
+        if p.draw_offset.abs_diff_eq(draw_offset, 1e-5) && p.draw.size.abs_diff_eq(draw_size, 1e-5) {
+            return;
+        }
+        p.draw_offset = draw_offset;
+        p.draw.size = draw_size;
+        p.draw.xf = Xform {
+            pos: p.xf.pos + p.xf.rot * draw_offset,
+            rot: p.xf.rot * p.draw_rot,
+        };
+        self.bounds[i] = bound_of(p);
+        self.bvh.get_mut().mark_updated(i, &self.parts[i]);
+    }
+
     /// Parts removed since `take_changes`, without taking them.
     pub fn peek_removed(&self) -> Vec<Ref> {
         self.changes.removed.clone()
@@ -2883,10 +2904,24 @@ fn part_draw_with_ctx(
             draw_offset = rustudio_core::mesh_bvh::union_offset_for_initial(&a.id, crate::skin::initial_size_of(doc, r), true) * size;
         }
     }
-    // GeometryService's MeshParts (fragments) are off-centre the same way.
+    // GeometryService's MeshParts (fragments) and EditableMesh MeshParts keep
+    // raw mesh coordinates in part space.
     if class == "MeshPart" {
         if let Some(a) = &mesh_asset {
-            draw_offset = rustudio_core::mesh_bvh::union_offset_for_initial(&a.id, crate::skin::initial_size_of(doc, r), false) * size;
+            let initial = crate::skin::initial_size_of(doc, r);
+            if a.id.starts_with(rustudio_core::editable_source::MESH_OBJ_PREFIX) {
+                if let Some((lo, hi)) = rustudio_core::editable_source::live_bounds(&a.id).or_else(|| {
+                    rustudio_core::assets::generated(&a.id)
+                        .and_then(|b| rustudio_core::mesh::parse(&b).ok())
+                        .map(|m| (m.min, m.max))
+                }) {
+                    let center = (lo + hi) * 0.5;
+                    let denom = initial.unwrap_or_else(|| (hi - lo).max(Vec3::splat(1e-4)));
+                    draw_offset = center * (size / denom);
+                }
+            } else {
+                draw_offset = rustudio_core::mesh_bvh::union_offset_for_initial(&a.id, initial, false) * size;
+            }
         }
     }
     // CharacterMesh (R6 package bodies): the model's CharacterMesh for this

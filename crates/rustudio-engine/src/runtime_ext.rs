@@ -2365,9 +2365,27 @@ impl QueryGrid {
     }
 }
 
-/// Where a part's Size box sits: its CFrame, except an off-centre union
-/// (GeometryService keeps the main part's CFrame; mesh_bvh::union_offset).
-fn geometry_box(d: &Document, r: Ref, class: &str, xf: Xform, size: Vec3) -> Xform {
+/// Computes a `BasePart`'s physics-collider extents `(local_center, extents_size)`
+/// in part-local space.
+fn part_extents_local(d: &Document, r: Ref, class: &str, size: Vec3) -> (Vec3, Vec3) {
+    if class != "MeshPart" && !doc::is_a(class, "PartOperation") {
+        return (Vec3::ZERO, size);
+    }
+    let initial = rustudio_render::scene::vec3_of(d.prop(r, "InitialSize"))
+        .or_else(|| rustudio_render::scene::vec3_of(d.prop(r, "MeshSize")))
+        .filter(|v| v.is_finite() && v.min_element() > 1e-4)
+        .unwrap_or(size);
+    let phys_scale = rustudio_physics::physics_mesh::scale(initial, size);
+    let fidelity = rustudio_physics::physics_mesh::fidelity(d, r);
+    if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) {
+        if let Some((rustudio_physics::physics_mesh::Geometry::Pieces(p), _)) =
+            rustudio_physics::physics_mesh::of_part_id(d, r)
+        {
+            if let Some((lo, hi)) = p.bounds() {
+                return (((lo + hi) * 0.5) * phys_scale, (hi - lo) * phys_scale);
+            }
+        }
+    }
     let id = if doc::is_a(class, "PartOperation") {
         rustudio_core::mesh::union_mesh(d, r).map(|m| m.id)
     } else if class == "MeshPart" {
@@ -2375,9 +2393,30 @@ fn geometry_box(d: &Document, r: Ref, class: &str, xf: Xform, size: Vec3) -> Xfo
     } else {
         None
     };
-    match id {
-        Some(id) => Xform { pos: xf.pos + xf.rot * (rustudio_core::mesh_bvh::union_offset(&id) * size), rot: xf.rot },
-        None => xf,
+    if let Some(id) = id {
+        if id.starts_with(rustudio_core::editable_source::MESH_OBJ_PREFIX) {
+            if let Some((lo, hi)) = super::editable::snapshot_bounds(&id) {
+                return (((lo + hi) * 0.5) * phys_scale, (hi - lo) * phys_scale);
+            }
+            let cofm = rustudio_render::scene::vec3_of(d.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO);
+            if cofm.is_finite() && cofm.length_squared() > 1e-10 {
+                return (cofm * phys_scale, size);
+            }
+            return (Vec3::ZERO, size);
+        }
+        return (rustudio_core::mesh_bvh::union_offset(&id) * size, size);
+    }
+    (Vec3::ZERO, size)
+}
+
+/// Where a part's Size box sits: its CFrame, shifted by any off-centre union
+/// or EditableMesh collider extents.
+fn geometry_box(d: &Document, r: Ref, class: &str, xf: Xform, size: Vec3) -> Xform {
+    let (local_center, _) = part_extents_local(d, r, class, size);
+    if local_center == Vec3::ZERO {
+        xf
+    } else {
+        Xform { pos: xf.pos + xf.rot * local_center, rot: xf.rot }
     }
 }
 
@@ -2790,9 +2829,14 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         rustudio_core::bench::add("rq_marks", 0.0, m.len() as u64);
         // (Names compared as interned pointers: a frame of animation
         // writes is thousands of marks, most of other properties.)
-        thread_local!(static NAMES: [rbx_dom_weak::Ustr; 8] =
-            ["CFrame", "Size", "CanCollide", "CanQuery", "SmoothGrid", "Shape", "Anchored", "CanTouch"].map(rbx_dom_weak::ustr));
-        let [n_cf, n_size, n_collide, n_query, n_smooth, n_shape, n_anchored, n_touch] = NAMES.with(|k| *k);
+        thread_local!(static NAMES: [rbx_dom_weak::Ustr; 12] = [
+            "CFrame", "Size", "CanCollide", "CanQuery", "SmoothGrid", "Shape", "Anchored", "CanTouch",
+            "PhysicalConfigData", "MeshId", "InitialSize", "CollisionFidelity",
+        ].map(rbx_dom_weak::ustr));
+        let [
+            n_cf, n_size, n_collide, n_query, n_smooth, n_shape, n_anchored, n_touch,
+            n_phys_cfg, n_mesh_id, n_init_size, n_coll_fid,
+        ] = NAMES.with(|k| *k);
         let ws = d.workspace();
         for &mark in &m {
             match mark {
@@ -2843,8 +2887,15 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     if bit == 0 && name == n_smooth {
                         c.terrain_valid = false;
                     }
-                    // A part's Shape: read the part again in full.
-                    if bit == 0 && name == n_shape {
+                    // A part's Shape or mesh/collision geometry (e.g. ApplyMesh):
+                    // read the part again in full.
+                    if bit == 0
+                        && (name == n_shape
+                            || name == n_phys_cfg
+                            || name == n_mesh_id
+                            || name == n_init_size
+                            || name == n_coll_fid)
+                    {
                         push_touched(r);
                     }
                 }
@@ -2900,6 +2951,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                 };
                 let old = parts[i];
                 let p = &mut parts[i];
+                let mut need_geom_box = false;
                 if bits & 1 != 0 {
                     // (Read in place: a stored CFrame is most of these.)
                     let cf = match inst.properties.get(&k_cf) {
@@ -2917,11 +2969,20 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         continue;
                     };
                     p.xf = xf.orthonormalized();
+                    need_geom_box = p.cvx == 0
+                        && (inst.class.as_str() == "MeshPart" || doc::is_a(inst.class.as_str(), "PartOperation"));
                 }
                 if bits & 2 != 0 {
                     p.size = rustudio_render::scene::vec3_of(get(k_size)).unwrap_or(Vec3::ONE);
                     if p.cvx != 0 {
                         p.box_offset = cvx_box_offset(p.cvx, p.initial, p.size);
+                    } else if inst.class.as_str() == "MeshPart" || doc::is_a(inst.class.as_str(), "PartOperation") {
+                        need_geom_box = true;
+                    }
+                }
+                if need_geom_box {
+                    if let Some(raw_xf) = rustudio_render::scene::xform_of(d, r) {
+                        p.xf = geometry_box(d, r, inst.class.as_str(), raw_xf, p.size);
                     }
                 }
                 if bits & 4 != 0 {
@@ -5683,10 +5744,15 @@ fn model_bounding_box(lua: &Lua, r: Ref) -> mlua::Result<(Xform, Vec3)> {
         }
         let xf = rustudio_render::scene::xform_of(d, p)?;
         let size = rustudio_render::scene::vec3_of(d.prop(p, "Size")).unwrap_or(Vec3::ONE);
-        let xf = geometry_box(d, p, class, xf, size);
+        let (local_center, ext_size) = part_extents_local(d, p, class, size);
+        let xf = if local_center == Vec3::ZERO {
+            xf
+        } else {
+            Xform { pos: xf.pos + xf.rot * local_center, rot: xf.rot }
+        };
         let rel_rot = inv_rot * xf.rot;
         let rel_pos = inv_rot * xf.pos + inv_pos;
-        let half = size * 0.5;
+        let half = ext_size * 0.5;
         let mut plo = Vec3::splat(f32::INFINITY);
         let mut phi = Vec3::splat(f32::NEG_INFINITY);
         for corner in 0..8 {
@@ -9424,12 +9490,21 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             "ExtentsCFrame" | "ExtentsSize" | "CenterOfMass" | "AssemblyCenterOfMass"
         )
     {
-        // One part: its own box; its centre of mass is its centre.
         let xf = part_xform(lua, r)?;
+        let size = part_size(lua, r)?;
+        let (local_center, ext_size) = {
+            let w = world(lua)?;
+            part_extents_local(w.d(), r, class, size)
+        };
+        let ext_xf = if local_center == Vec3::ZERO {
+            xf
+        } else {
+            Xform { pos: xf.pos + xf.rot * local_center, rot: xf.rot }
+        };
         return Ok(Some(match key {
-            "ExtentsSize" => vec3_value(lua, part_size(lua, r)?)?,
-            "CenterOfMass" | "AssemblyCenterOfMass" => vec3_value(lua, xf.pos)?,
-            _ => cframe_value(lua, xf)?,
+            "ExtentsSize" => vec3_value(lua, ext_size)?,
+            "CenterOfMass" | "AssemblyCenterOfMass" => vec3_value(lua, ext_xf.pos)?,
+            _ => cframe_value(lua, ext_xf)?,
         }));
     }
     if class == "Sound" {
@@ -12167,7 +12242,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             // A Content: a URI, or an EditableMesh (editable.rs snapshots it
             // as a generated mesh, sized to its bounds).
             let on_insert = inst_meta(lua, this)?.0 == "InsertService";
-            let mut editable_size = None;
+            let mut editable_meta: Option<super::editable::MeshPartSource> = None;
             // (an EditableMesh source: linked to the part, skinned when boned)
             let mut editable_src: Option<rbx_dom_weak::types::Content> = None;
             let content = match arg(args, 1) {
@@ -12184,8 +12259,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 v => match opt_ud::<super::editable::LContent>(&v) {
                     Some(c) => match super::editable::mesh_part_source(&c.0) {
                         Some(r) => {
-                            let (id, size) = r?;
-                            editable_size = Some(size);
+                            let meta = r?;
+                            let id = meta.id.clone();
+                            editable_meta = Some(meta);
                             editable_src = Some(c.0.clone());
                             id
                         }
@@ -12214,7 +12290,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             }
             // (a flat mesh's thin axis is 0.001, as from an EditableMesh:
             // Studio 0.747, data_model_content "mesh-part … Vector3(2 3 0.001)")
-            let size = editable_size.unwrap_or_else(|| {
+            let size = editable_meta.as_ref().map(|m| m.size).unwrap_or_else(|| {
                 parsed_mesh
                     .as_ref()
                     .map(|m| (m.max - m.min).max(Vec3::splat(0.001)))
@@ -12231,7 +12307,26 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 None => (fidelity("CollisionFidelity"), fidelity("RenderFidelity")),
             };
             let coll_fid = collision.unwrap_or(rustudio_physics::physics_mesh::FIDELITY_DEFAULT);
-            let physical_config = if coll_fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
+            let physical_config = if let Some(meta) = &editable_meta {
+                // EditableMesh keeps raw uncentered local coordinates in both
+                // visuals and physics.
+                #[cfg(target_arch = "wasm32")]
+                let compute_cfg = coll_fid == rustudio_physics::physics_mesh::FIDELITY_BOX
+                    || coll_fid == rustudio_physics::physics_mesh::FIDELITY_HULL;
+                #[cfg(not(target_arch = "wasm32"))]
+                let compute_cfg = true;
+                compute_cfg.then(|| {
+                    let face_pos = parsed_mesh.as_ref().map(|m| m.positions.as_slice()).unwrap_or(&[]);
+                    rustudio_physics::physics_mesh::build_editable_physical_config(
+                        face_pos,
+                        &meta.all_verts,
+                        meta.bounds_lo,
+                        meta.bounds_hi,
+                        size,
+                        coll_fid,
+                    )
+                })
+            } else if coll_fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
                 Some(rustudio_physics::physics_mesh::build_box_physical_config(size))
             } else {
                 // On single-threaded wasm32, bake fast single-hull PhysicalConfigData
@@ -12246,13 +12341,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         // Reuse collision.rs's background-decomposed & disk-cached unit
                         // hulls when ready so CreateMeshPartAsync never re-runs V-HACD
                         // synchronously on the Lua thread.
-                        let cached_hulls = if editable_src.is_none() {
-                            match rustudio_physics::collision::hulls(&content, coll_fid) {
-                                rustudio_physics::collision::Lookup::Ready(h) => Some(h),
-                                _ => None,
-                            }
-                        } else {
-                            None
+                        let cached_hulls = match rustudio_physics::collision::hulls(&content, coll_fid) {
+                            rustudio_physics::collision::Lookup::Ready(h) => Some(h),
+                            _ => None,
                         };
                         if let Some(h) = cached_hulls {
                             Some(rustudio_physics::physics_mesh::build_physical_config_from_hulls(
@@ -15758,5 +15849,345 @@ mod billboard_layout_tests {
             "expected child sized against drawn BillboardGui [150, 120] * 1.4 = [210, 42], got {:?}",
             b.size
         );
+    }
+}
+
+#[cfg(test)]
+mod editable_mesh_local_origin_parity_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    fn run_script(src: &str) -> (crate::runtime::Runtime, Vec<String>) {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let s = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Script")
+                .with_name("Probe")
+                .with_property("Source", src),
+        );
+        let rt = crate::runtime::Runtime::new().unwrap();
+        rt.enter(World::new(doc, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..8 {
+            rt.step(1.0 / 60.0);
+        }
+        let msgs: Vec<String> = rt
+            .lua
+            .app_data_mut::<World>()
+            .map(|mut w| std::mem::take(&mut w.output).into_iter().map(|(_, t)| t).collect())
+            .unwrap_or_default();
+        (rt, msgs)
+    }
+
+    #[test]
+    fn off_center_editable_mesh_matches_studio_extents_raycasts_scaling_and_apply_mesh() {
+        let src = r#"
+local AS = game:GetService("AssetService")
+
+local function nearV(a, b, eps, label)
+    eps = eps or 1e-2
+    assert(
+        math.abs(a.X - b.X) <= eps and math.abs(a.Y - b.Y) <= eps and math.abs(a.Z - b.Z) <= eps,
+        string.format("%s: got (%.4f, %.4f, %.4f), expected (%.4f, %.4f, %.4f)", label, a.X, a.Y, a.Z, b.X, b.Y, b.Z)
+    )
+end
+
+local function makeBox(lo, hi)
+    local em = AS:CreateEditableMesh()
+    local v = {
+        em:AddVertex(Vector3.new(lo.X, lo.Y, lo.Z)),
+        em:AddVertex(Vector3.new(hi.X, lo.Y, lo.Z)),
+        em:AddVertex(Vector3.new(hi.X, hi.Y, lo.Z)),
+        em:AddVertex(Vector3.new(lo.X, hi.Y, lo.Z)),
+        em:AddVertex(Vector3.new(lo.X, lo.Y, hi.Z)),
+        em:AddVertex(Vector3.new(hi.X, lo.Y, hi.Z)),
+        em:AddVertex(Vector3.new(hi.X, hi.Y, hi.Z)),
+        em:AddVertex(Vector3.new(lo.X, hi.Y, hi.Z)),
+    }
+    local faces = {
+        {1,4,3},{1,3,2}, {5,6,7},{5,7,8},
+        {1,2,6},{1,6,5}, {4,8,7},{4,7,3},
+        {1,5,8},{1,8,4}, {2,3,7},{2,7,6},
+    }
+    for _, f in ipairs(faces) do
+        em:AddTriangle(v[f[1]], v[f[2]], v[f[3]])
+    end
+    return em, v
+end
+
+local function ray(origin, dir, list)
+    local p = RaycastParams.new()
+    p.FilterType = Enum.RaycastFilterType.Include
+    p.FilterDescendantsInstances = list
+    return workspace:Raycast(origin, dir, p)
+end
+
+-- 1. Off-center 3D box across all 4 CollisionFidelities
+local em3 = makeBox(Vector3.new(10, 20, 30), Vector3.new(14, 24, 32))
+for _, cf in ipairs({
+    Enum.CollisionFidelity.Box,
+    Enum.CollisionFidelity.Hull,
+    Enum.CollisionFidelity.Default,
+    Enum.CollisionFidelity.PreciseConvexDecomposition,
+}) do
+    local mp = AS:CreateMeshPartAsync(Content.fromObject(em3), { CollisionFidelity = cf })
+    mp.Anchored = true
+    mp.CFrame = CFrame.new(0, 0, 0)
+    mp.Parent = workspace
+    nearV(mp.Size, Vector3.new(4, 4, 2), 1e-3, cf.Name .. " Size")
+    nearV(mp.MeshSize, Vector3.new(4, 4, 2), 1e-3, cf.Name .. " MeshSize")
+    nearV(mp.ExtentsCFrame.Position, Vector3.new(12, 22, 31), 1e-2, cf.Name .. " ExtCF")
+    nearV(mp.ExtentsSize, Vector3.new(4, 4, 2), 1e-2, cf.Name .. " ExtSz")
+    nearV(mp.AssemblyCenterOfMass, Vector3.new(12, 22, 31), 1e-2, cf.Name .. " AsmCoM")
+    assert(ray(Vector3.new(0, 0, -5), Vector3.new(0, 0, 10), {mp}) == nil, cf.Name .. " ray@origin should miss")
+    local h1 = ray(Vector3.new(12, 22, 25), Vector3.new(0, 0, 10), {mp})
+    assert(h1 ~= nil, cf.Name .. " ray@offset should hit")
+    nearV(h1.Position, Vector3.new(12, 22, 30), 1e-2, cf.Name .. " ray@offset hit")
+
+    -- Scale 2x
+    mp.Size = mp.Size * 2
+    nearV(mp.ExtentsCFrame.Position, Vector3.new(24, 44, 62), 1e-2, cf.Name .. " 2x ExtCF")
+    nearV(mp.ExtentsSize, Vector3.new(8, 8, 4), 1e-2, cf.Name .. " 2x ExtSz")
+    local h2 = ray(Vector3.new(24, 44, 55), Vector3.new(0, 0, 10), {mp})
+    assert(h2 ~= nil, cf.Name .. " ray@2x should hit")
+    nearV(h2.Position, Vector3.new(24, 44, 60), 1e-2, cf.Name .. " ray@2x hit")
+
+    -- Move + rotate Y 90 deg
+    mp.CFrame = CFrame.new(5, 10, 15) * CFrame.Angles(0, math.pi / 2, 0)
+    nearV(mp.ExtentsCFrame.Position, Vector3.new(67, 54, -9), 1e-2, cf.Name .. " rotY90 ExtCF")
+    nearV(mp.AssemblyCenterOfMass, Vector3.new(67, 54, -9), 1e-2, cf.Name .. " rotY90 AsmCoM")
+
+    -- Non-uniform scale (2, 0.5, 3)
+    mp.CFrame = CFrame.new(0, 0, 0)
+    mp.Size = Vector3.new(8, 2, 6)
+    nearV(mp.ExtentsCFrame.Position, Vector3.new(24, 11, 93), 1e-2, cf.Name .. " non-uniform ExtCF")
+    nearV(mp.ExtentsSize, Vector3.new(8, 2, 6), 1e-2, cf.Name .. " non-uniform ExtSz")
+    mp:Destroy()
+end
+
+-- 2. Off-center flat quad [10..14, 20..24, 30]: physical scale clamps Size to 0.05 -> 50x Z
+local emF = AS:CreateEditableMesh()
+local f1 = emF:AddVertex(Vector3.new(10, 20, 30))
+local f2 = emF:AddVertex(Vector3.new(14, 20, 30))
+local f3 = emF:AddVertex(Vector3.new(14, 24, 30))
+local f4 = emF:AddVertex(Vector3.new(10, 24, 30))
+emF:AddTriangle(f1, f2, f3)
+emF:AddTriangle(f1, f3, f4)
+for _, cf in ipairs({ Enum.CollisionFidelity.Box, Enum.CollisionFidelity.Default }) do
+    local mp = AS:CreateMeshPartAsync(Content.fromObject(emF), { CollisionFidelity = cf })
+    mp.Anchored = true
+    mp.CFrame = CFrame.new(0, 0, 0)
+    mp.Parent = workspace
+    nearV(mp.Size, Vector3.new(4, 4, 0.001), 1e-4, "flat " .. cf.Name .. " Size")
+    nearV(mp.ExtentsCFrame.Position, Vector3.new(12, 22, 1500), 1e-1, "flat " .. cf.Name .. " ExtCF")
+    nearV(mp.ExtentsSize, Vector3.new(4, 4, 0), 1e-3, "flat " .. cf.Name .. " ExtSz")
+    assert(ray(Vector3.new(12, 22, 25), Vector3.new(0, 0, 10), {mp}) == nil, "flat ray@30 should miss")
+    local hf = ray(Vector3.new(12, 22, 1495), Vector3.new(0, 0, 10), {mp})
+    assert(hf ~= nil, "flat " .. cf.Name .. " ray@1500 should hit")
+    nearV(hf.Position, Vector3.new(12, 22, 1500), 1e-1, "flat " .. cf.Name .. " ray@1500 hit")
+    mp.Size = Vector3.new(4, 4, 0.02)
+    nearV(mp.ExtentsCFrame.Position, Vector3.new(12, 22, 1500), 1e-1, "flat 0.02 ExtCF")
+    mp.Size = Vector3.new(4, 4, 0.1)
+    nearV(mp.ExtentsCFrame.Position, Vector3.new(12, 22, 3000), 1e-1, "flat 0.10 ExtCF")
+    mp:Destroy()
+end
+
+-- 3. Live vertex mutation leaves physics/extents frozen until ApplyMesh
+local emM, vM = makeBox(Vector3.new(10, 20, 30), Vector3.new(14, 24, 32))
+local mpM = AS:CreateMeshPartAsync(Content.fromObject(emM), { CollisionFidelity = Enum.CollisionFidelity.Default })
+mpM.Anchored = true
+mpM.CFrame = CFrame.new(0, 0, 0)
+local mdl = Instance.new("Model")
+mpM.Parent = mdl
+mdl.Parent = workspace
+local bcf0, bsz0 = mdl:GetBoundingBox()
+nearV(bcf0.Position, Vector3.new(12, 22, 31), 1e-2, "MdlBB before move")
+nearV(bsz0, Vector3.new(4, 4, 2), 1e-2, "MdlBB size before move")
+for _, vid in ipairs(vM) do
+    emM:SetPosition(vid, emM:GetPosition(vid) + Vector3.new(50, 0, 0))
+end
+local bcf1, _ = mdl:GetBoundingBox()
+nearV(mpM.ExtentsCFrame.Position, Vector3.new(12, 22, 31), 1e-2, "ExtCF frozen after SetPosition")
+nearV(bcf1.Position, Vector3.new(12, 22, 31), 1e-2, "MdlBB frozen after SetPosition")
+assert(ray(Vector3.new(12, 22, 25), Vector3.new(0, 0, 10), {mpM}) ~= nil, "ray@12 still hits before ApplyMesh")
+assert(ray(Vector3.new(62, 22, 25), Vector3.new(0, 0, 10), {mpM}) == nil, "ray@62 misses before ApplyMesh")
+
+local mpM2 = AS:CreateMeshPartAsync(Content.fromObject(emM), { CollisionFidelity = Enum.CollisionFidelity.Default })
+mpM:ApplyMesh(mpM2)
+local bcf2, _ = mdl:GetBoundingBox()
+nearV(mpM.ExtentsCFrame.Position, Vector3.new(62, 22, 31), 1e-2, "ExtCF updated after ApplyMesh")
+nearV(bcf2.Position, Vector3.new(62, 22, 31), 1e-2, "MdlBB updated after ApplyMesh")
+assert(ray(Vector3.new(62, 22, 25), Vector3.new(0, 0, 10), {mpM}) ~= nil, "ray@62 hits after ApplyMesh")
+mdl:Destroy()
+mpM2:Destroy()
+
+-- 4. Loose vertex shifting bounds
+local emL = makeBox(Vector3.new(10, 0, 0), Vector3.new(12, 2, 2))
+emL:AddVertex(Vector3.new(20, 0, 0))
+for _, cf in ipairs({ Enum.CollisionFidelity.Box, Enum.CollisionFidelity.Default }) do
+    local mpL = AS:CreateMeshPartAsync(Content.fromObject(emL), { CollisionFidelity = cf })
+    mpL.Anchored = true
+    mpL.CFrame = CFrame.new(0, 0, 0)
+    mpL.Parent = workspace
+    nearV(mpL.Size, Vector3.new(10, 2, 2), 1e-3, "loose " .. cf.Name .. " Size")
+    nearV(mpL.ExtentsCFrame.Position, Vector3.new(15, 1, 1), 1e-2, "loose " .. cf.Name .. " ExtCF")
+    nearV(mpL.ExtentsSize, Vector3.new(10, 2, 2), 1e-2, "loose " .. cf.Name .. " ExtSz")
+    assert(ray(Vector3.new(11, 1, -5), Vector3.new(0, 0, 10), {mpL}) ~= nil, "loose " .. cf.Name .. " ray@11")
+    assert(ray(Vector3.new(16, 1, -5), Vector3.new(0, 0, 10), {mpL}) ~= nil, "loose " .. cf.Name .. " ray@16")
+    mpL:Destroy()
+end
+
+-- 5. Destroyed EditableMesh preserves Extents and Raycast
+local emD = makeBox(Vector3.new(10, 20, 30), Vector3.new(14, 24, 32))
+local mpD = AS:CreateMeshPartAsync(Content.fromObject(emD), { CollisionFidelity = Enum.CollisionFidelity.Default })
+mpD.Anchored = true
+mpD.CFrame = CFrame.new(0, 0, 0)
+mpD.Parent = workspace
+emD:Destroy()
+nearV(mpD.ExtentsCFrame.Position, Vector3.new(12, 22, 31), 1e-2, "destroyed ExtCF")
+nearV(mpD.ExtentsSize, Vector3.new(4, 4, 2), 1e-2, "destroyed ExtSz")
+assert(ray(Vector3.new(12, 22, 25), Vector3.new(0, 0, 10), {mpD}) ~= nil, "destroyed ray@12")
+mpD:Destroy()
+
+print("ALL_OK")
+"#;
+        let (_rt, msgs) = run_script(src);
+        assert!(
+            msgs.iter().any(|m| m.contains("ALL_OK")),
+            "probe failed; output: {msgs:?}"
+        );
+    }
+
+    #[test]
+    fn live_build_tracks_moved_bounds_and_skinned_offset_stays_at_rest() {
+        let src = r#"
+local AS = game:GetService("AssetService")
+local em = AS:CreateEditableMesh()
+local v1 = em:AddVertex(Vector3.new(0, 0, 0))
+local v2 = em:AddVertex(Vector3.new(4, 0, 0))
+local v3 = em:AddVertex(Vector3.new(4, 4, 0))
+local v4 = em:AddVertex(Vector3.new(0, 4, 0))
+em:AddTriangle(v1, v2, v3)
+em:AddTriangle(v1, v3, v4)
+local mp = AS:CreateMeshPartAsync(Content.fromObject(em))
+mp.Name = "LiveQuad"
+mp.Parent = workspace
+shared.move_verts = function(dx, dy, dz)
+    for _, vid in ipairs({ v1, v2, v3, v4 }) do
+        em:SetPosition(vid, em:GetPosition(vid) + Vector3.new(dx, dy, dz))
+    end
+end
+
+-- Skinned off-center EditableMesh [18..22, 20..24, 30..32]
+local emS = AS:CreateEditableMesh()
+local sv = {
+    emS:AddVertex(Vector3.new(18, 20, 30)),
+    emS:AddVertex(Vector3.new(22, 20, 30)),
+    emS:AddVertex(Vector3.new(22, 24, 30)),
+    emS:AddVertex(Vector3.new(18, 24, 30)),
+    emS:AddVertex(Vector3.new(18, 20, 32)),
+    emS:AddVertex(Vector3.new(22, 20, 32)),
+    emS:AddVertex(Vector3.new(22, 24, 32)),
+    emS:AddVertex(Vector3.new(18, 24, 32)),
+}
+for _, f in ipairs({{1,4,3},{1,3,2},{5,6,7},{5,7,8},{1,2,6},{1,6,5},{4,8,7},{4,7,3},{1,5,8},{1,8,4},{2,3,7},{2,7,6}}) do
+    emS:AddTriangle(sv[f[1]], sv[f[2]], sv[f[3]])
+end
+local bId = emS:AddBone({ Name = "Root", CFrame = CFrame.new(20, 22, 31), Virtual = false })
+for _, vid in ipairs(sv) do
+    emS:SetVertexBones(vid, { bId })
+    emS:SetVertexBoneWeights(vid, { 1.0 })
+end
+local mpS = AS:CreateMeshPartAsync(Content.fromObject(emS))
+mpS.Name = "SkinnedRest"
+mpS.CFrame = CFrame.new(0, 0, 0)
+local bone = Instance.new("Bone")
+bone.Name = "Root"
+bone.CFrame = CFrame.new(20, 22, 31)
+bone.Parent = mpS
+mpS.Parent = workspace
+
+local mpS2 = AS:CreateMeshPartAsync(Content.fromObject(emS))
+mpS2.Name = "SkinnedMoved"
+mpS2.CFrame = CFrame.new(0, 0, 0)
+local bone2 = Instance.new("Bone")
+bone2.Name = "Root"
+bone2.CFrame = CFrame.new(20, 27, 31)
+bone2.Parent = mpS2
+mpS2.Parent = workspace
+print("READY")
+"#;
+        let (rt, msgs) = run_script(src);
+        assert!(msgs.iter().any(|m| m.contains("READY")), "output: {msgs:?}");
+
+        // 1. Live build returns exact center (2, 2, 0) initially.
+        let (live_id, live_ref, sk_rest, sk_moved, sk_id) = {
+            let w = rt.lua.app_data_ref::<World>().unwrap();
+            let d = w.d();
+            let ws = d.workspace().unwrap();
+            let lr = d.find_named(ws, "LiveQuad").unwrap();
+            let lid = rustudio_render::scene::content_string(d.prop(lr, "MeshId")).unwrap();
+            let sr = d.find_named(ws, "SkinnedRest").unwrap();
+            let sm = d.find_named(ws, "SkinnedMoved").unwrap();
+            let sid = rustudio_render::scene::content_string(d.prop(sr, "MeshId")).unwrap();
+            (lid, lr, sr, sm, sid)
+        };
+        super::editable::live_user(&live_id, live_ref);
+        let (_, ext0, ctr0) = super::editable::live_build(&live_id).expect("initial live_build");
+        assert!(ctr0.abs_diff_eq(Vec3::new(2.0, 2.0, 0.0), 1e-4), "ctr0={ctr0:?}");
+        assert!(ext0.x > 3.99 && ext0.y > 3.99, "ext0={ext0:?}");
+
+        // Move vertices +10X, +15Y, +30Z -> escapes [0..4, 0..4, 0] -> sync_live triggers Rebuild!
+        rt.lua.load("shared.move_verts(10, 15, 30)").exec().unwrap();
+        let patches = super::editable::sync_live();
+        assert!(
+            patches.iter().any(|(id, p)| id == &live_id && matches!(p, super::editable::LivePatch::Rebuild { .. })),
+            "expected Rebuild when vertices escape normalization box"
+        );
+        let (verts1, ext1, ctr1) = super::editable::live_build(&live_id).expect("rebuilt live_build");
+        assert!(ctr1.abs_diff_eq(Vec3::new(12.0, 17.0, 30.0), 1e-4), "ctr1={ctr1:?}");
+        for v in &verts1 {
+            assert!(
+                v.pos.iter().all(|&c| c.abs() <= 0.5001),
+                "rebuilt vertex outside unit box: {:?}",
+                v.pos
+            );
+            // World reconstruction: ctr1 + v.pos * ext1 must equal moved vertex!
+            let p = ctr1 + Vec3::from(v.pos) * ext1;
+            assert!(p.x >= 9.99 && p.x <= 14.01 && p.y >= 14.99 && p.y <= 19.01 && (p.z - 30.0).abs() < 1e-3, "p={p:?}");
+        }
+
+        // Small flutter (+0.05) stays inside padded bounds -> fast in-place LivePatch::Ranges!
+        rt.lua.load("shared.move_verts(0.05, 0, 0)").exec().unwrap();
+        let patches2 = super::editable::sync_live();
+        assert!(
+            patches2.iter().any(|(id, p)| id == &live_id && matches!(p, super::editable::LivePatch::Ranges(_))),
+            "expected in-place Ranges patch for small animation inside padded box"
+        );
+
+        // 2. Skinned off-center EditableMesh: rest pose returns None (identity), +5Y shifts by +5Y!
+        let bytes = rustudio_core::assets::generated(&sk_id).expect("skinned mesh bytes");
+        let base = rustudio_render::skin::base(&sk_id, &bytes).expect("skin base");
+        assert!(base.center.abs_diff_eq(Vec3::new(20.0, 22.0, 31.0), 1e-3), "base.center={:?}", base.center);
+        let draw_offset = base.center; // scale = (1,1,1)
+        let w = rt.lua.app_data_ref::<World>().unwrap();
+        assert!(
+            rustudio_render::skin::pose_with_offset(w.d(), sk_rest, &base, draw_offset).is_none(),
+            "bone at bind CFrame (20,22,31) must be at rest"
+        );
+        let (palette, scale, origin) =
+            rustudio_render::skin::pose_with_offset(w.d(), sk_moved, &base, draw_offset)
+                .expect("moved bone should produce pose");
+        let (deformed, _) = rustudio_render::skin::deform(&base, &palette, scale, origin);
+        let (mut dlo, mut dhi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for p in deformed {
+            let world = draw_offset + p * base.extent;
+            dlo = dlo.min(world);
+            dhi = dhi.max(world);
+        }
+        assert!(dlo.abs_diff_eq(Vec3::new(18.0, 25.0, 30.0), 1e-2), "dlo={dlo:?}");
+        assert!(dhi.abs_diff_eq(Vec3::new(22.0, 29.0, 32.0), 1e-2), "dhi={dhi:?}");
     }
 }

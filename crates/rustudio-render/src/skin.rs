@@ -583,6 +583,11 @@ static BONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// per-model joint groups and bone lookups without re-walking the whole DOM).
 static RIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Current rigid/articulated joint topology generation.
+pub fn rig_gen() -> u64 {
+    RIG_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn rig_changed() {
     BONE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RIG_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -607,9 +612,20 @@ pub fn bone_class(class: &str) -> bool {
     matches!(class, "Bone" | "FaceControls")
 }
 
-/// Whether instances of this class change which Bones skin a part.
+/// Whether instances of this class change which Bones/parts skin a part
+/// (including articulating ragdoll constraints like `BallSocketConstraint`).
 pub fn rig_class(class: &str) -> bool {
-    bone_class(class) || rustudio_core::body::is_rigid_joint(class)
+    bone_class(class)
+        || rustudio_core::body::is_rigid_joint(class)
+        || matches!(
+            class,
+            "BallSocketConstraint"
+                | "HingeConstraint"
+                | "UniversalConstraint"
+                | "CylindricalConstraint"
+                | "PrismaticConstraint"
+                | "RodConstraint"
+        )
 }
 
 /// What drives one mesh bone: a Bone instance, or a BasePart in the same
@@ -947,6 +963,19 @@ impl Frames<'_> {
 /// The skinning matrices (current × bind⁻¹, in part space), or None when
 /// every bone is at its bind pose.
 pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<Vec<Xform>> {
+    matrices_with_offset(doc, part, base, scale, Vec3::ZERO)
+}
+
+/// `matrices`, shifted into a draw space whose origin is `part.CFrame * draw_offset`
+/// (off-center EditableMesh MeshParts whose `PartDraw.xf.pos` is shifted by
+/// `base.center * scale` so bones at `b.pos * scale` stay at rest).
+pub fn matrices_with_offset(
+    doc: &Document,
+    part: Ref,
+    base: &Base,
+    scale: Vec3,
+    draw_offset: Vec3,
+) -> Option<Vec<Xform>> {
     let look = lookup(doc, part, base);
     let facs = if base.facs.is_some() { facs_offsets(doc, part, base, scale) } else { HashMap::new() };
     let mut world = WORLD.lock().unwrap_or_else(|e| e.into_inner());
@@ -974,7 +1003,13 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
         .collect();
     let bind_inv: Vec<Xform> = bind.iter().map(inv).collect();
     let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-    let part_inv = inv(&rustudio_core::doc::xform_of(doc, part).unwrap_or(ident));
+    let part_xf = rustudio_core::doc::xform_of(doc, part).unwrap_or(ident);
+    let draw_xf = if draw_offset == Vec3::ZERO {
+        part_xf
+    } else {
+        Xform { pos: part_xf.pos + part_xf.rot * draw_offset, rot: part_xf.rot }
+    };
+    let part_inv = inv(&draw_xf);
     let mut mats: Vec<Option<Xform>> = vec![None; n];
     // Parents come before children in Roblox meshes; resolve in passes.
     for _ in 0..n.max(1) {
@@ -1094,9 +1129,19 @@ pub fn deform(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> (Vec<Ve
 
 /// The world origin in a part's space (studs).
 pub fn origin_of(doc: &Document, part: Ref) -> Vec3 {
+    origin_of_with_offset(doc, part, Vec3::ZERO)
+}
+
+/// The world origin in a draw-offset part's space (studs).
+pub fn origin_of_with_offset(doc: &Document, part: Ref, draw_offset: Vec3) -> Vec3 {
     let xf = rustudio_core::doc::xform_of(doc, part)
         .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-    inv(&xf).pos
+    let draw_xf = if draw_offset == Vec3::ZERO {
+        xf
+    } else {
+        Xform { pos: xf.pos + xf.rot * draw_offset, rot: xf.rot }
+    };
+    inv(&draw_xf).pos
 }
 
 /// Explicit `InitialSize` or `MeshSize` stored on `part` (ignoring reflection
@@ -1197,10 +1242,14 @@ pub fn cpu_skinning() -> bool {
 /// This frame's pose of a skinned part: the palette (current × bind⁻¹ per
 /// mesh bone, part space) and the part's scale, or None at rest.
 pub fn pose(doc: &Document, part: Ref, base: &Base) -> Option<(Vec<Xform>, Vec3, Vec3)> {
+    pose_with_offset(doc, part, base, Vec3::ZERO)
+}
+
+pub fn pose_with_offset(doc: &Document, part: Ref, base: &Base, draw_offset: Vec3) -> Option<(Vec<Xform>, Vec3, Vec3)> {
     let scale = scale_of(doc, part, base);
     let _sc = rustudio_core::bench::scope("skin_matrices");
-    let mats = matrices(doc, part, base, scale)?;
-    Some((mats, scale, origin_of(doc, part)))
+    let mats = matrices_with_offset(doc, part, base, scale, draw_offset)?;
+    Some((mats, scale, origin_of_with_offset(doc, part, draw_offset)))
 }
 
 /// The part's deformed-copy slot from an earlier frame.

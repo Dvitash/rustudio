@@ -4659,11 +4659,11 @@ impl MeshCache {
         if let Some(Some(m)) = self.entries.get(id) {
             return Some(*m);
         }
-        let (verts, extent) = crate::editable_source::live_build(id)?;
+        let (verts, extent, center) = crate::editable_source::live_build(id)?;
         if verts.is_empty() {
             return None;
         }
-        let m = LoadedMesh { index: upload(&verts), extent, center: Vec3::ZERO };
+        let m = LoadedMesh { index: upload(&verts), extent, center };
         self.entries.insert(id.to_string(), Some(m));
         bump_mesh_generation();
         Some(m)
