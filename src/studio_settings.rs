@@ -124,6 +124,7 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("PhysicsSettings", "AllowSleep"),
     ("PhysicsSettings", "AreAnchorsShown"),
     ("RenderSettings", "ShowBoundingBoxes"),
+    ("RenderSettings", "GraphicsMode"),
 ];
 
 pub fn has_effect(d: &Def) -> bool {
@@ -183,7 +184,11 @@ impl Def {
 }
 
 fn default_dir(name: &str) -> String {
-    rustudio_core::paths::data().join("rustudio").join(name).display().to_string()
+    let dir = match name {
+        "Plugins" => rustudio_core::paths::plugins(),
+        _ => rustudio_core::paths::data().join("rustudio").join(name),
+    };
+    dir.display().to_string()
 }
 
 /// Index of (class, member) in DEFS.
@@ -220,6 +225,8 @@ fn default_file() -> PathBuf {
     rustudio_core::paths::config().join("rustudio").join("studio-settings.json")
 }
 
+static STARTUP_GRAPHICS_MODE: OnceLock<u32> = OnceLock::new();
+
 /// Startup: a run a person drives reads and keeps the user's settings
 /// (RUSTUDIO_STUDIO_SETTINGS already chose a file otherwise).
 pub fn init(persist: bool) {
@@ -230,6 +237,13 @@ pub fn init(persist: bool) {
         load_into(&mut s, &f);
         s.file = Some(f);
     }
+    let startup_mode = index("RenderSettings", "GraphicsMode")
+        .and_then(|i| match s.vals[i] {
+            Val::Enum(v) => Some(v),
+            _ => None,
+        })
+        .unwrap_or(GRAPHICS_MODE_AUTOMATIC);
+    let _ = STARTUP_GRAPHICS_MODE.set(startup_mode);
     drop(s);
     apply_all();
 }
@@ -380,16 +394,26 @@ pub fn set(class: &str, prop: &str, v: Val) -> bool {
         s.vals[i] = v;
         s.dirty = Some(Instant::now());
     }
+    #[cfg(target_os = "android")]
+    if (DEFS[i].class, DEFS[i].prop) == ("RenderSettings", "GraphicsMode") {
+        crate::native_loop::clear_android_graphics_startup_marker();
+    }
     apply(i);
     true
 }
 
 /// Every setting back to its default (Reset all settings).
 pub fn reset_all() {
+    #[cfg(target_os = "android")]
+    let prev_graphics_mode = graphics_mode();
     {
         let mut s = store().write().unwrap();
         s.vals = DEFS.iter().map(Def::default_val).collect();
         s.dirty = Some(Instant::now());
+    }
+    #[cfg(target_os = "android")]
+    if prev_graphics_mode != GRAPHICS_MODE_AUTOMATIC {
+        crate::native_loop::clear_android_graphics_startup_marker();
     }
     apply_all();
 }
@@ -415,6 +439,86 @@ pub(crate) const GIZMO_PERCENT: std::ops::RangeInclusive<i32> = 50..=200;
 pub(crate) fn gizmo_factor(prop: &str) -> f32 {
     let pct = num("Studio", prop, 100.0) as i32;
     pct.clamp(*GIZMO_PERCENT.start(), *GIZMO_PERCENT.end()) as f32 / 100.0
+}
+
+pub const GRAPHICS_MODE_AUTOMATIC: u32 = 1;
+pub const GRAPHICS_MODE_DIRECT3D11: u32 = 2;
+pub const GRAPHICS_MODE_OPENGL: u32 = 4;
+pub const GRAPHICS_MODE_METAL: u32 = 5;
+pub const GRAPHICS_MODE_VULKAN: u32 = 6;
+pub const GRAPHICS_MODE_NO_GRAPHICS: u32 = 9;
+
+pub fn graphics_mode() -> u32 {
+    match get("RenderSettings", "GraphicsMode") {
+        Some(Val::Enum(v)) => v,
+        _ => GRAPHICS_MODE_AUTOMATIC,
+    }
+}
+
+pub fn graphics_mode_name(mode: u32) -> &'static str {
+    match mode {
+        GRAPHICS_MODE_AUTOMATIC => "Automatic",
+        GRAPHICS_MODE_DIRECT3D11 => "Direct3D11",
+        GRAPHICS_MODE_OPENGL => "OpenGL",
+        GRAPHICS_MODE_METAL => "Metal",
+        GRAPHICS_MODE_VULKAN => "Vulkan",
+        GRAPHICS_MODE_NO_GRAPHICS => "NoGraphics",
+        _ => "Unknown",
+    }
+}
+
+/// Maps `RenderSettings.GraphicsMode` to a wgpu backend override for `os`
+/// (`std::env::consts::OS`), or `None` for Automatic / unsupported modes.
+pub fn graphics_mode_backends(mode: u32, os: &str) -> Option<egui_wgpu::wgpu::Backends> {
+    use egui_wgpu::wgpu::Backends;
+    match mode {
+        GRAPHICS_MODE_AUTOMATIC => None,
+        // wgpu has no D3D11 backend; map Studio's Direct3D11 choice to DX12 on Windows.
+        GRAPHICS_MODE_DIRECT3D11 => matches!(os, "windows").then_some(Backends::DX12),
+        GRAPHICS_MODE_OPENGL => matches!(os, "android" | "linux" | "windows").then_some(Backends::GL),
+        GRAPHICS_MODE_METAL => matches!(os, "macos" | "ios").then_some(Backends::METAL),
+        GRAPHICS_MODE_VULKAN => matches!(os, "android" | "linux" | "windows").then_some(Backends::VULKAN),
+        _ => None,
+    }
+}
+
+/// Applies `RenderSettings.GraphicsMode` to `options` when `WGPU_BACKEND` is unset.
+pub fn apply_graphics_mode(options: &mut egui_wgpu::WgpuConfiguration) {
+    use egui_wgpu::{wgpu::Backends, WgpuSetup};
+    if Backends::from_env().is_some() {
+        return;
+    }
+    let mode = graphics_mode();
+    if mode == GRAPHICS_MODE_AUTOMATIC {
+        return;
+    }
+    let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup else {
+        return;
+    };
+    match graphics_mode_backends(mode, std::env::consts::OS) {
+        Some(backends) => {
+            setup.instance_descriptor.backends = backends;
+            log::info!(
+                target: "rustudio::gpu",
+                "RenderSettings.GraphicsMode={} -> wgpu backend {:?}",
+                graphics_mode_name(mode),
+                backends
+            );
+        }
+        None => {
+            log::warn!(
+                target: "rustudio::gpu",
+                "RenderSettings.GraphicsMode={} is not supported on {}; using Automatic",
+                graphics_mode_name(mode),
+                std::env::consts::OS
+            );
+        }
+    }
+}
+
+fn restart_pending(d: &Def) -> bool {
+    (d.class, d.prop) == ("RenderSettings", "GraphicsMode")
+        && STARTUP_GRAPHICS_MODE.get().is_some_and(|&at_start| graphics_mode() != at_start)
 }
 
 pub fn num(class: &str, prop: &str, or: f64) -> f64 {
@@ -1038,17 +1142,34 @@ impl Dialog {
         let dim = ro || no_effect;
         let tc = if dim { c::text_dim() } else { c::text() };
         let font = FontId::proportional(FONT);
+        let restart = restart_pending(d);
+        let restart_reserve = if restart {
+            let rw = p.text(
+                Pos2::new(r.min.x + col - 8.0, inner.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "Restart",
+                font.clone(),
+                c::warn(),
+            ).width();
+            rw + 8.0
+        } else {
+            0.0
+        };
         let label_rect = Rect::from_min_max(
             Pos2::new(r.min.x + 22.0, inner.min.y),
-            Pos2::new((r.min.x + col - 6.0).max(r.min.x + 22.0), inner.max.y),
+            Pos2::new((r.min.x + col - 6.0 - restart_reserve).max(r.min.x + 22.0), inner.max.y),
         );
         let label_elided = paint_elided_text(ui, &p, label_rect, d.label, &font, tc);
         if label_elided && no_effect {
             resp.on_hover_text(format!("{}\n\n{NO_EFFECT_TIP}", d.label));
+        } else if label_elided && restart {
+            resp.on_hover_text(format!("{}\n\nTakes effect after restarting rustudio.", d.label));
         } else if label_elided {
             resp.on_hover_text(d.label);
         } else if no_effect {
             resp.on_hover_text(NO_EFFECT_TIP);
+        } else if restart {
+            resp.on_hover_text("Takes effect after restarting rustudio.");
         }
         let v = store().read().unwrap().vals[i].clone();
         let vx = r.min.x + col;
@@ -2325,5 +2446,37 @@ mod tests {
             assert!(rendered_w <= 120.5, "elided text width {rendered_w} exceeded 120.0: {elided:?}");
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn graphics_mode_has_effect_and_maps_per_platform() {
+        use egui_wgpu::wgpu::Backends;
+        let d = &DEFS[index("RenderSettings", "GraphicsMode").unwrap()];
+        assert!(has_effect(d));
+
+        // Automatic / NoGraphics / unknown never override the platform default.
+        for os in ["android", "linux", "windows", "macos", "ios"] {
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_AUTOMATIC, os), None);
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_NO_GRAPHICS, os), None);
+            assert_eq!(graphics_mode_backends(99, os), None);
+        }
+
+        // OpenGL & Vulkan on Android / Linux / Windows, ignored on Apple platforms.
+        for os in ["android", "linux", "windows"] {
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_OPENGL, os), Some(Backends::GL));
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_VULKAN, os), Some(Backends::VULKAN));
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_METAL, os), None);
+        }
+        for os in ["macos", "ios"] {
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_METAL, os), Some(Backends::METAL));
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_OPENGL, os), None);
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_VULKAN, os), None);
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, os), None);
+        }
+
+        // Direct3D11 maps to DX12 on Windows only.
+        assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "windows"), Some(Backends::DX12));
+        assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "android"), None);
+        assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "linux"), None);
     }
 }

@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ahash::HashSet;
 use tracing::{info, warn};
@@ -142,9 +142,11 @@ pub struct WindowState {
     frame_callback_state: FrameCallbackState,
 
     /// rustudio: frame callbacks requested and not yet done, and how many
-    /// may be: redraws are held while that many are out (1 upstream).
+    /// may be: redraws are held while that many are out (1 upstream; 0 means
+    /// unthrottled probe mode while the compositor keeps answering callbacks).
     frame_callbacks_in_flight: u8,
     max_frame_callbacks_in_flight: u8,
+    frame_callback_sent_at: Option<Instant>,
 
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
@@ -203,6 +205,7 @@ impl WindowState {
             frame_callback_state: FrameCallbackState::None,
             frame_callbacks_in_flight: 0,
             max_frame_callbacks_in_flight: 1,
+            frame_callback_sent_at: None,
             seat_focus: Default::default(),
             has_pending_move: None,
             ime_allowed: false,
@@ -243,6 +246,20 @@ impl WindowState {
 
     /// Get the current state of the frame callback.
     pub fn frame_callback_state(&self) -> FrameCallbackState {
+        if self.max_frame_callbacks_in_flight == 0 {
+            const PROBE_FRAME_CALLBACK_STALL: Duration = Duration::from_millis(200);
+            if self.frame_callbacks_in_flight > 0
+                && self
+                    .frame_callback_sent_at
+                    .is_some_and(|sent| sent.elapsed() >= PROBE_FRAME_CALLBACK_STALL)
+            {
+                return FrameCallbackState::Requested;
+            }
+            return match self.frame_callback_state {
+                FrameCallbackState::Requested => FrameCallbackState::None,
+                other => other,
+            };
+        }
         self.frame_callback_state
     }
 
@@ -250,7 +267,14 @@ impl WindowState {
     /// fewer than the allowed callbacks are in flight.
     pub fn frame_callback_received(&mut self) {
         self.frame_callbacks_in_flight = self.frame_callbacks_in_flight.saturating_sub(1);
-        if self.frame_callbacks_in_flight < self.max_frame_callbacks_in_flight {
+        if self.frame_callbacks_in_flight == 0 {
+            self.frame_callback_sent_at = None;
+        } else {
+            self.frame_callback_sent_at = Some(Instant::now());
+        }
+        if self.max_frame_callbacks_in_flight == 0
+            || self.frame_callbacks_in_flight < self.max_frame_callbacks_in_flight
+        {
             self.frame_callback_state = FrameCallbackState::Received;
         }
     }
@@ -262,7 +286,22 @@ impl WindowState {
 
     /// Request a frame callback unless the allowed number are in flight.
     pub fn request_frame_callback(&mut self) {
+        if self.max_frame_callbacks_in_flight == 0 {
+            // Probe mode: keep at most one `wl_surface.frame` in flight so we
+            // still notice when the compositor stops showing the surface
+            // (hidden workspace / minimized) without holding redraws to vblank.
+            if self.frame_callbacks_in_flight == 0 {
+                self.frame_callbacks_in_flight = 1;
+                self.frame_callback_sent_at = Some(Instant::now());
+                let surface = self.window.wl_surface();
+                surface.frame(&self.queue_handle, surface.clone());
+            }
+            return;
+        }
         if self.frame_callbacks_in_flight < self.max_frame_callbacks_in_flight {
+            if self.frame_callbacks_in_flight == 0 {
+                self.frame_callback_sent_at = Some(Instant::now());
+            }
             self.frame_callbacks_in_flight += 1;
             let surface = self.window.wl_surface();
             surface.frame(&self.queue_handle, surface.clone());
@@ -273,11 +312,17 @@ impl WindowState {
     }
 
     /// rustudio: how many frame callbacks may be in flight before redraws are
-    /// held (at least 1). With 2, a frame can begin before the compositor
-    /// has shown the one before it.
+    /// held. With 2, a frame can begin before the compositor has shown the one
+    /// before it. With 0, redraws are not throttled to vblank while the
+    /// compositor keeps answering callbacks (pauses once a probe callback goes
+    /// unanswered so hidden windows still stop redrawing).
     pub fn set_max_frame_callbacks_in_flight(&mut self, frames: u8) {
-        self.max_frame_callbacks_in_flight = frames.max(1);
-        if self.frame_callbacks_in_flight >= self.max_frame_callbacks_in_flight {
+        self.max_frame_callbacks_in_flight = frames;
+        if frames == 0 {
+            if self.frame_callback_state == FrameCallbackState::Requested {
+                self.frame_callback_state = FrameCallbackState::Received;
+            }
+        } else if self.frame_callbacks_in_flight >= self.max_frame_callbacks_in_flight {
             self.frame_callback_state = FrameCallbackState::Requested;
         } else if self.frame_callback_state == FrameCallbackState::Requested {
             self.frame_callback_state = FrameCallbackState::Received;

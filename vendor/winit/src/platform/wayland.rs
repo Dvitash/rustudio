@@ -85,7 +85,9 @@ pub trait WindowExtWayland {
     /// rustudio: how many `wl_surface.frame` callbacks may be outstanding
     /// before `RedrawRequested` is held back (1, upstream's, by default).
     /// With 2 a frame can begin while the compositor has yet to show the one
-    /// before it. No effect on X11.
+    /// before it. With 0 redraws are not throttled to vblank while the
+    /// compositor keeps answering callbacks (pauses once unanswered so hidden
+    /// windows still stop redrawing). No effect on X11.
     fn set_max_frame_callbacks_in_flight(&self, frames: u8);
 }
 
