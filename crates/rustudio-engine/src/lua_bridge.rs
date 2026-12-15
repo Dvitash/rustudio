@@ -64,7 +64,9 @@ pub fn site(lua: &mlua::Lua, kind: &'static str, name: &str) {
     let mut near: Option<(String, usize)> = None;
     let mut game: Option<(String, usize)> = None;
     for level in 0..24 {
-        let Some((src, line)) = frame(level) else { break };
+        let Some((src, line)) = frame(level) else {
+            break;
+        };
         if src.is_empty() || src == "[C]" {
             continue;
         }
@@ -104,12 +106,23 @@ fn mix(base: u64, n: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Under --fixed-dt: gives this VM its seed base (one per Play side) and
-/// seeds its math.random from it. No-op on the wall clock.
+/// The run's `--seed` folded into a seed base (0 without one, so a plain
+/// --fixed-dt run keeps the seeds it always had).
+fn with_run_seed(base: u64) -> u64 {
+    match sim_clock::seed() {
+        Some(s) => base ^ mix(s, 0x5eed),
+        None => base,
+    }
+}
+
+/// Under --fixed-dt or --seed: gives this VM its seed base (one per Play
+/// side, mixed with the run's --seed) and seeds its math.random from it.
+/// No-op on the wall clock without a seed.
 pub fn seed_vm(lua: &mlua::Lua, base: u64) {
-    if !sim_clock::on() {
+    if !sim_clock::seeded() {
         return;
     }
+    let base = with_run_seed(base);
     lua.set_app_data(Seeds { base, n: 0 });
     let s = mix(base, 0) % (1u64 << 52);
     let _ = lua.load(format!("math.randomseed({s})")).exec();
@@ -119,7 +132,7 @@ pub fn seed_vm(lua: &mlua::Lua, base: u64) {
 /// BrickColor.Random()): `fallback` on the wall clock, this VM's next seed
 /// under --fixed-dt.
 pub fn seed(lua: &mlua::Lua, fallback: u64) -> u64 {
-    if !sim_clock::on() {
+    if !sim_clock::seeded() {
         return fallback;
     }
     match lua.app_data_mut::<Seeds>() {
@@ -130,7 +143,7 @@ pub fn seed(lua: &mlua::Lua, fallback: u64) -> u64 {
         None => {
             // (a VM outside Play: the edit document's --luau)
             let n = SEEDS.fetch_add(1, Ordering::Relaxed) + 1;
-            mix(0x5eed, n)
+            mix(with_run_seed(0x5eed), n)
         }
     }
 }
