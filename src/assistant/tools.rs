@@ -455,19 +455,19 @@ pub fn build_studio_context_reminder(ed: &Editor) -> String {
 }
 
 /// Executes one Assistant tool call against `Editor`.
-pub(crate) fn execute_tool(ed: &mut Editor, name: &str, args: &J) -> ToolExec {
+pub(crate) fn execute_tool(ed: &mut Editor, ctx: &egui::Context, name: &str, args: &J) -> ToolExec {
     match name {
         "get_studio_state" => exec_get_studio_state(ed),
         "search_game_tree" => exec_search_game_tree(&ed.game.doc, args),
-        "inspect_instance" => exec_inspect_instance(ed, args),
-        "script_read" => exec_script_read(ed, args),
+        "inspect_instance" => exec_inspect_instance(ed, ctx, args),
+        "script_read" => exec_script_read(ed, ctx, args),
         "script_search" => exec_script_search(&ed.game.doc, args),
-        "script_grep" => exec_script_grep(ed, args),
+        "script_grep" => exec_script_grep(ed, ctx, args),
         "multi_edit" => exec_multi_edit(ed, args),
-        "execute_luau" => exec_luau(ed, args),
-        "get_console_output" => exec_console_output(ed, args),
-        "start_stop_play" => exec_start_stop_play(ed, args),
-        "screen_capture" => exec_screen_capture(ed),
+        "execute_luau" => exec_luau(ed, ctx, args),
+        "get_console_output" => exec_console_output(ed, ctx, args),
+        "start_stop_play" => exec_start_stop_play(ed, ctx, args),
+        "screen_capture" => exec_screen_capture(ed, ctx),
         "search_asset" => exec_search_asset(args),
         "insert_asset" => exec_insert_asset(args),
         "update_plan" => exec_update_plan(ed, args),
@@ -478,7 +478,7 @@ pub(crate) fn execute_tool(ed: &mut Editor, name: &str, args: &J) -> ToolExec {
             // Full Rustudio MCP passthrough for BYOK providers (40+ desktop / 24+ web tools).
             if crate::mcp::tools::find(other).is_some() {
                 let is_screenshot = other == "screenshot";
-                match ed.mcp_call(other, args) {
+                match ed.mcp_call(ctx, other, args) {
                     Step::Done(r) => {
                         let (content, is_error) = mcp_result_to_content(r, is_screenshot);
                         ToolExec::Done { content, is_error }
@@ -673,7 +673,7 @@ fn exec_search_game_tree(doc: &Document, args: &J) -> ToolExec {
     ToolExec::ok_text(text)
 }
 
-fn exec_inspect_instance(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_inspect_instance(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let Some(path) = str_arg(args, &["path"]) else {
         return ToolExec::err("Error: missing required 'path' argument.");
     };
@@ -681,7 +681,7 @@ fn exec_inspect_instance(ed: &mut Editor, args: &J) -> ToolExec {
         .strip_prefix("game.")
         .or_else(|| path.strip_prefix("DataModel."))
         .unwrap_or(path);
-    match ed.mcp_call("get_properties", &json!({ "path": clean })) {
+    match ed.mcp_call(ctx, "get_properties", &json!({ "path": clean })) {
         Step::Done(r) => {
             // Also append immediate children summary like Roblox's InspectInstanceTool
             if !r.is_error {
@@ -725,7 +725,7 @@ fn exec_inspect_instance(ed: &mut Editor, args: &J) -> ToolExec {
     }
 }
 
-fn exec_script_read(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_script_read(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let Some(path) = str_arg(args, &["target_file", "file_path", "path"]) else {
         return ToolExec::err("Error: missing required 'target_file' argument.");
     };
@@ -733,20 +733,26 @@ fn exec_script_read(ed: &mut Editor, args: &J) -> ToolExec {
         .strip_prefix("game.")
         .or_else(|| path.strip_prefix("DataModel."))
         .unwrap_or(path);
+    let start_arg = args.get("start_line_one_indexed").or_else(|| args.get("start_line"));
+    let end_arg = args.get("end_line_one_indexed_inclusive").or_else(|| args.get("end_line"));
+    let has_line_bounds = start_arg.is_some() || end_arg.is_some();
     let entire = args
         .get("should_read_entire_file")
         .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let mut mcp_args = json!({ "path": clean });
-    if !entire {
-        if let Some(s) = args.get("start_line_one_indexed").or_else(|| args.get("start_line")) {
+        .unwrap_or(!has_line_bounds);
+    let mut mcp_args = json!({
+        "path": clean,
+        "max_bytes": super::MAX_TOOL_RESULT_CHARS,
+    });
+    if !entire || has_line_bounds {
+        if let Some(s) = start_arg {
             mcp_args["start_line"] = s.clone();
         }
-        if let Some(e) = args.get("end_line_one_indexed_inclusive").or_else(|| args.get("end_line")) {
+        if let Some(e) = end_arg {
             mcp_args["end_line"] = e.clone();
         }
     }
-    match ed.mcp_call("get_source", &mcp_args) {
+    match ed.mcp_call(ctx, "get_source", &mcp_args) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -800,11 +806,11 @@ fn exec_script_search(doc: &Document, args: &J) -> ToolExec {
     }
 }
 
-fn exec_script_grep(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_script_grep(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let Some(query) = str_arg(args, &["query", "pattern"]) else {
         return ToolExec::err("Error: missing required 'query' argument.");
     };
-    match ed.mcp_call("grep_scripts", &json!({ "pattern": query, "limit": 200 })) {
+    match ed.mcp_call(ctx, "grep_scripts", &json!({ "pattern": query, "limit": 200 })) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -965,7 +971,7 @@ fn exec_multi_edit(ed: &mut Editor, args: &J) -> ToolExec {
     ))
 }
 
-fn exec_luau(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_luau(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let Some(code) = str_arg(args, &["code"]) else {
         return ToolExec::err("Error: missing required 'code' argument.");
     };
@@ -979,7 +985,7 @@ fn exec_luau(ed: &mut Editor, args: &J) -> ToolExec {
         _ => "edit",
     };
     let timeout = args.get("timeout").and_then(|v| v.as_f64()).unwrap_or(15.0);
-    match ed.mcp_call("run_luau", &json!({ "code": code, "target": target, "timeout": timeout })) {
+    match ed.mcp_call(ctx, "run_luau", &json!({ "code": code, "target": target, "timeout": timeout })) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -992,9 +998,9 @@ fn exec_luau(ed: &mut Editor, args: &J) -> ToolExec {
     }
 }
 
-fn exec_console_output(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_console_output(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100);
-    match ed.mcp_call("read_output", &json!({ "limit": limit })) {
+    match ed.mcp_call(ctx, "read_output", &json!({ "limit": limit })) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -1007,7 +1013,7 @@ fn exec_console_output(ed: &mut Editor, args: &J) -> ToolExec {
     }
 }
 
-fn exec_start_stop_play(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_start_stop_play(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let mode_str = str_arg(args, &["mode"]).map(|s| s.to_ascii_lowercase());
     let is_start = args
         .get("is_start")
@@ -1015,14 +1021,14 @@ fn exec_start_stop_play(ed: &mut Editor, args: &J) -> ToolExec {
         .unwrap_or_else(|| !matches!(mode_str.as_deref(), Some("stop")));
 
     let step = if !is_start || mode_str.as_deref() == Some("stop") {
-        ed.mcp_call("stop", &json!({}))
+        ed.mcp_call(ctx, "stop", &json!({}))
     } else {
         let play_mode = if mode_str.as_deref() == Some("run") {
             "run"
         } else {
             "play"
         };
-        ed.mcp_call("play", &json!({ "mode": play_mode }))
+        ed.mcp_call(ctx, "play", &json!({ "mode": play_mode }))
     };
     match step {
         Step::Done(r) => ToolExec::Done {
@@ -1037,8 +1043,8 @@ fn exec_start_stop_play(ed: &mut Editor, args: &J) -> ToolExec {
     }
 }
 
-fn exec_screen_capture(ed: &mut Editor) -> ToolExec {
-    match ed.mcp_call("screenshot", &json!({})) {
+fn exec_screen_capture(ed: &mut Editor, ctx: &egui::Context) -> ToolExec {
+    match ed.mcp_call(ctx, "screenshot", &json!({})) {
         Step::Done(r) => {
             let (content, is_error) = mcp_result_to_content(r, true);
             ToolExec::Done { content, is_error }

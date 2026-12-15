@@ -23,6 +23,8 @@ mod asset_upload;
 pub mod assets_cloud;
 pub mod avatar;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod badges;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod characters;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cloud;

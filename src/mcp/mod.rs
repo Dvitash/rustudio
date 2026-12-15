@@ -24,6 +24,8 @@
 //! tick until done.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod badges;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
 mod bee;
 mod exec;
@@ -275,6 +277,9 @@ pub(crate) enum Op {
     /// Batch asset upload running in a worker pool on background threads.
     #[cfg(not(target_arch = "wasm32"))]
     UploadBatch { rx: Receiver<BatchUploadOutcome> },
+    /// Generic background JSON operation (Roblox Badges API, etc.).
+    #[cfg(not(target_arch = "wasm32"))]
+    BgJson { rx: Receiver<Result<J, String>>, label: &'static str },
     /// Live MicroProfiler + optional Script Profiler recording.
     Profile {
         started: Instant,
@@ -811,7 +816,7 @@ impl crate::app::Editor {
                     ctx.request_repaint();
                     self.mcp.confirm.push_back((job, act, Instant::now()));
                 }
-                Ok(false) => self.mcp_run(job, act),
+                Ok(false) => self.mcp_run(ctx, job, act),
             }
         }
         // Calls the person didn't answer in time.
@@ -847,8 +852,8 @@ impl crate::app::Editor {
     }
 
     /// Runs a call (allowed, confirmed).
-    pub(crate) fn mcp_run(&mut self, job: Job, act: u64) {
-        let step = self.mcp_call(&job.tool, &job.args);
+    pub(crate) fn mcp_run(&mut self, ctx: &egui::Context, job: Job, act: u64) {
+        let step = self.mcp_call(ctx, &job.tool, &job.args);
         match step {
             Step::Done(r) => self.mcp_finish(job.reply, act, r),
             Step::Wait(op, limit) => self.mcp.pending.push(Pending { reply: job.reply, act, op, deadline: Instant::now() + limit }),
@@ -856,11 +861,11 @@ impl crate::app::Editor {
     }
 
     /// The person answered a confirmation.
-    pub fn mcp_answer(&mut self, act: u64, allow: bool) {
+    pub fn mcp_answer(&mut self, ctx: &egui::Context, act: u64, allow: bool) {
         let Some(i) = self.mcp.confirm.iter().position(|(_, a, _)| *a == act) else { return };
         let (job, act, _) = self.mcp.confirm.remove(i).unwrap();
         if allow {
-            self.mcp_run(job, act);
+            self.mcp_run(ctx, job, act);
         } else {
             self.mcp_finish(job.reply, act, ToolResult::error("The person in rustudio declined this call."));
         }
@@ -1020,5 +1025,33 @@ mod tests {
         // Nothing new: nothing added.
         m.sync(&log, 2);
         assert_eq!(m.next, 6);
+    }
+
+    #[test]
+    fn ui_action_dispatches_menu_and_publish_actions() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx, None, None, None, crate::app::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+
+        let before = ed.show_wireframe;
+        let Step::Done(res) = ed.mcp_call(&ctx, "ui_action", &serde_json::json!({ "action": "wireframe" })) else {
+            panic!("expected synchronous ui_action");
+        };
+        assert!(!res.is_error, "{res:?}");
+        assert_eq!(ed.show_wireframe, !before);
+
+        assert!(ed.cloud_upload_mode().is_none());
+        let Step::Done(res) = ed.mcp_call(&ctx, "ui_action", &serde_json::json!({ "action": "publish" })) else {
+            panic!("expected synchronous ui_action");
+        };
+        assert!(!res.is_error, "{res:?}");
+        assert_eq!(ed.cloud_upload_mode(), Some(rustudio_account::VersionType::Published));
+
+        let Step::Done(res) = ed.mcp_call(&ctx, "ui_action", &serde_json::json!({ "action": "not_a_real_action" })) else {
+            panic!("expected synchronous ui_action");
+        };
+        assert!(res.is_error);
     }
 }

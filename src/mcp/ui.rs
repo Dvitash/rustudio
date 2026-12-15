@@ -1111,7 +1111,7 @@ impl Editor {
             ui.add_space(6.0);
         }
         if let Some((id, allow)) = answer {
-            self.mcp_answer(id, allow);
+            self.mcp_answer(ui.ctx(), id, allow);
         }
     }
 
@@ -1232,10 +1232,10 @@ impl Editor {
                 self.mcp.allow_all = true;
                 let ids: Vec<u64> = self.mcp.confirm.iter().map(|(_, id, _)| *id).collect();
                 for id in ids {
-                    self.mcp_answer(id, true);
+                    self.mcp_answer(ctx, id, true);
                 }
             }
-            Some(a) => self.mcp_answer(act, a == 1),
+            Some(a) => self.mcp_answer(ctx, act, a == 1),
             None => {}
         }
     }

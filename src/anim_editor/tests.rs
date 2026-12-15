@@ -2999,7 +2999,7 @@ fn bee_mcp_r15_author_sample_history_and_save() {
     crate::anim_editor::rig::save_clip_to_anim_saves(&mut doc,&mut rig,&existing,"Existing").unwrap();
     ed.game.doc=doc;
     let mut call=|name:&str,args:J|->Result<J,String>{
-        let Step::Done(response)=ed.mcp_call(name,&args) else{panic!("async")};
+        let Step::Done(response)=ed.mcp_call(&context,name,&args) else{panic!("async")};
         if response.is_error{return Err(response.summary())}
         Ok(serde_json::from_str(response.content[0]["text"].as_str().unwrap()).unwrap())
     };

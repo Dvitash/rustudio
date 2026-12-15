@@ -62,7 +62,7 @@ fn class_exists(class: &str) -> bool {
 }
 
 impl Editor {
-    pub(crate) fn mcp_call(&mut self, tool: &str, a: &J) -> Step {
+    pub(crate) fn mcp_call(&mut self, ctx: &egui::Context, tool: &str, a: &J) -> Step {
         let r: R<Step> = match tool {
             "bee_inspect" | "bee_open" | "bee_edit" | "bee_sample" | "bee_seek" | "bee_clip" =>
                 self.mcp_writable().and_then(|_| self.mcp_bee(tool, a)).map(|j| ToolResult::text(j.to_string()).into()),
@@ -108,7 +108,7 @@ impl Editor {
             "undo" | "redo" => self.mcp_writable().and_then(|_| self.mcp_undo(tool == "undo")).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "load_plugin" | "reload_plugin" | "unload_plugin" => self.mcp_plugin(tool, a).map(Into::into),
-            "ui_action" => self.mcp_ui_action(a).map(Into::into),
+            "ui_action" => self.mcp_ui_action(ctx, a).map(Into::into),
             "play" => self.mcp_play(a),
             "stop" => self.mcp_stop(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -124,6 +124,28 @@ impl Editor {
             "upload_asset" => self.mcp_upload_asset(a),
             #[cfg(not(target_arch = "wasm32"))]
             "upload_assets" => self.mcp_upload_assets(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_badge" => self.mcp_get_badge(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "list_badges" => self.mcp_list_badges(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_badge_metadata" => self.mcp_get_badge_metadata(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_user_badges" => self.mcp_get_user_badges(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_badge_icons" => self.mcp_get_badge_icons(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_badge_localizations" => self.mcp_get_badge_localizations(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "create_badge" => self.mcp_create_badge(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "update_badge" => self.mcp_update_badge(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "reorder_badges" => self.mcp_reorder_badges(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "manage_badge_localization" => self.mcp_manage_badge_localization(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "remove_user_badge" => self.mcp_remove_user_badge(a),
             "team_create_commit_drafts" => self.mcp_drafts(a, true).map(Into::into),
             "team_create_discard_drafts" => self.mcp_drafts(a, false).map(Into::into),
             "team_create_wait" => self.mcp_tc_wait(a),
@@ -320,17 +342,44 @@ impl Editor {
     fn mcp_get_source(&self, a: &J) -> R<ToolResult> {
         let r = self.mcp_resolve(req(a, "path")?)?;
         let doc = &self.game.doc;
-        let Some(Variant::String(src)) = doc.prop(r, "Source") else {
-            return Err(format!("{} has no Source (a {})", tree::path(doc, r), doc.class_of(r).map(|c| c.to_string()).unwrap_or_default()));
+        // Borrow `&str` directly from the DOM when present so reading a huge
+        // script (especially on memory-constrained iOS) never clones the full
+        // source string before slicing/capping it.
+        let owned_fallback;
+        let src: &str = match doc
+            .dom
+            .get_by_ref(r)
+            .and_then(|inst| inst.properties.get(&ustr("Source")))
+        {
+            Some(Variant::String(s)) => s.as_str(),
+            _ => match doc.prop(r, "Source") {
+                Some(Variant::String(s)) => {
+                    owned_fallback = s;
+                    owned_fallback.as_str()
+                }
+                _ => {
+                    return Err(format!(
+                        "{} has no Source (a {})",
+                        tree::path(doc, r),
+                        doc.class_of(r).map(|c| c.to_string()).unwrap_or_default()
+                    ));
+                }
+            },
         };
-        let lines: Vec<&str> = src.lines().collect();
+        let path_str = tree::path(doc, r);
+        let default_cap: usize = if cfg!(target_os = "ios") {
+            256 * 1024
+        } else {
+            2 * 1024 * 1024
+        };
+        let max_bytes = num(a, "max_bytes")
+            .map(|n| (n.max(1024.0) as usize).min(default_cap))
+            .unwrap_or(default_cap);
         let first = num(a, "start_line").map_or(1, |n| n.max(1.0) as usize);
-        let last = num(a, "end_line").map_or(lines.len(), |n| (n as usize).min(lines.len()));
-        let mut out = format!("-- {} ({} lines)\n", tree::path(doc, r), lines.len());
-        for (i, l) in lines.iter().enumerate().take(last).skip(first.saturating_sub(1)) {
-            out += &format!("{:5}\t{l}\n", i + 1);
-        }
-        Ok(ToolResult::text(out))
+        let last = num(a, "end_line").map(|n| n.max(0.0) as usize);
+        Ok(ToolResult::text(format_script_source_window(
+            &path_str, src, first, last, max_bytes,
+        )))
     }
 
     fn mcp_get_bytecode(&self, a: &J) -> R<ToolResult> {
@@ -938,7 +987,7 @@ impl Editor {
         }
     }
 
-    fn mcp_ui_action(&mut self, a: &J) -> R<ToolResult> {
+    fn mcp_ui_action(&mut self, ctx: &egui::Context, a: &J) -> R<ToolResult> {
         let name = req(a, "action")?;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(t) = crate::plugin_host::Trigger::parse(name) {
@@ -952,7 +1001,7 @@ impl Editor {
         if !enabled {
             return Err(format!("{name:?} isn't available now (unknown, or greyed out in this state)"));
         }
-        self.run_action(name);
+        self.ui_action(ctx, name);
         Ok(ToolResult::text(format!("Ran {name}")))
     }
 
@@ -1744,6 +1793,15 @@ impl Editor {
                     Some(ToolResult::error("Batch asset upload thread stopped unexpectedly"))
                 }
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::BgJson { rx, label } => match rx.try_recv() {
+                Ok(Ok(val)) => Some(ToolResult::json(&val)),
+                Ok(Err(e)) => Some(ToolResult::error(e)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(ToolResult::error(format!("{label} thread stopped unexpectedly")))
+                }
+            },
             Op::Profile { started, duration, top, spikes, save_path, capture_scripts, guard } => {
                 ctx.request_repaint();
                 if started.elapsed() < *duration {
@@ -1846,6 +1904,8 @@ impl Editor {
             Op::Upload { .. } => ToolResult::error("Asset upload timed out after 3 minutes"),
             #[cfg(not(target_arch = "wasm32"))]
             Op::UploadBatch { .. } => ToolResult::error("Batch asset upload timed out"),
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::BgJson { label, .. } => ToolResult::error(format!("{label} timed out")),
             Op::Profile { .. } => ToolResult::error("Profile capture timed out"),
             Op::PixelInspect { .. } => ToolResult::error(if self.app_suspended {
                 "Pixel inspect timed out because Rustudio is in the background"
@@ -2158,6 +2218,74 @@ fn parse_asset_type(s: &str) -> R<(&'static str, crate::asset_manager::AssetKind
     }
 }
 
+/// Formats a line-numbered window of `src` without cloning the full script or
+/// exceeding `max_bytes` (so reading gigantic or minified scripts on iOS never
+/// spikes RAM). When truncated, appends a pagination hint with exact line info.
+fn format_script_source_window(
+    path: &str,
+    src: &str,
+    first_line: usize,
+    last_line: Option<usize>,
+    max_bytes: usize,
+) -> String {
+    use std::fmt::Write as _;
+
+    let total_lines = src.lines().count();
+    let first = first_line.max(1);
+    let last = last_line.map_or(total_lines, |n| n.min(total_lines));
+    let budget = max_bytes.max(512);
+    let mut out = String::with_capacity(src.len().min(budget).saturating_add(256));
+    let _ = writeln!(out, "-- {path} ({total_lines} lines)");
+
+    let mut shown_lines = 0usize;
+    let mut last_shown_line = 0usize;
+    let mut truncated_next_line: Option<usize> = None;
+    let mut truncated_single_line: Option<(usize, usize)> = None;
+
+    for (i, line) in src.lines().enumerate() {
+        let line_no = i + 1;
+        if line_no < first {
+            continue;
+        }
+        if line_no > last {
+            break;
+        }
+        let prefix_len = if line_no >= 100_000 { 8 } else { 6 };
+        let needed = prefix_len + line.len() + 1;
+        let remaining = budget.saturating_sub(out.len());
+        if needed <= remaining {
+            let _ = writeln!(out, "{line_no:5}\t{line}");
+            shown_lines += 1;
+            last_shown_line = line_no;
+        } else if shown_lines == 0 {
+            // Single oversized line (e.g. minified Luau bundle / serialized data):
+            // return a UTF-8-safe prefix rather than allocating megabytes.
+            let slice_cap = remaining.saturating_sub(prefix_len + 24);
+            let cut = line.floor_char_boundary(slice_cap);
+            let _ = writeln!(out, "{line_no:5}\t{}… [line truncated]", &line[..cut]);
+            truncated_single_line = Some((line_no, line.len()));
+            break;
+        } else {
+            truncated_next_line = Some(line_no);
+            break;
+        }
+    }
+
+    if let Some((line_no, line_len)) = truncated_single_line {
+        let _ = writeln!(
+            out,
+            "-- [Truncated line {line_no} of {total_lines} ({line_len} bytes; limit {budget} bytes). Use script_grep to search within this script.]"
+        );
+    } else if let Some(next_line) = truncated_next_line {
+        let _ = writeln!(
+            out,
+            "-- [Truncated at line {last_shown_line} of {total_lines} ({} bytes total; limit {budget} bytes). Pass should_read_entire_file=false with start_line_one_indexed={next_line} to read further lines, or use script_grep.]",
+            src.len()
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -2322,5 +2450,30 @@ mod tests {
             serde_json::from_str(err_res.content[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(err_body["ok"], false);
         assert_eq!(err_body["error"]["line"], 2);
+    }
+
+    #[test]
+    fn format_script_source_window_bounds_large_and_minified_scripts() {
+        // Normal small script is returned intact with standard header.
+        let small = "local a = 1\nlocal b = 2\n";
+        let out = super::format_script_source_window("ServerScriptService.Main", small, 1, None, 4096);
+        assert!(out.starts_with("-- ServerScriptService.Main (2 lines)\n"));
+        assert!(out.contains("    1\tlocal a = 1\n"));
+        assert!(out.contains("    2\tlocal b = 2\n"));
+        assert!(!out.contains("Truncated"));
+
+        // Large multi-line script stops cleanly at budget and reports next line.
+        let big = (1..=500).map(|i| format!("local v{i} = \"{}\"\n", "x".repeat(40))).collect::<String>();
+        let capped = super::format_script_source_window("ReplicatedStorage.Big", &big, 1, None, 2048);
+        assert!(capped.len() < 2600, "output must stay bounded, got {} bytes", capped.len());
+        assert!(capped.contains("Truncated at line"));
+        assert!(capped.contains("start_line_one_indexed="));
+
+        // Single huge minified UTF-8 line truncates cleanly on a char boundary.
+        let minified = format!("local s = \"{}\"", "😀".repeat(2000));
+        let min_out = super::format_script_source_window("ReplicatedStorage.Min", &minified, 1, None, 1024);
+        assert!(min_out.len() < 1500, "minified output must stay bounded, got {} bytes", min_out.len());
+        assert!(min_out.contains("[line truncated]"));
+        assert!(min_out.contains("Truncated line 1 of 1"));
     }
 }

@@ -1144,7 +1144,7 @@ impl Editor {
         self.assistant_poll_active_tool(ctx);
 
         // Advance queued tool calls or fire follow-up conversation turn.
-        self.assistant_advance_tool_queue();
+        self.assistant_advance_tool_queue(ctx);
 
         // Keep redrawing smoothly while streaming, running tools, or discovering models.
         if self.assistant.is_busy()
@@ -2122,7 +2122,7 @@ impl Editor {
         }
     }
 
-    fn assistant_advance_tool_queue(&mut self) {
+    fn assistant_advance_tool_queue(&mut self, ctx: &egui::Context) {
         if self.assistant.stream.is_some() || self.assistant.active_tool.is_some() {
             return;
         }
@@ -2155,7 +2155,7 @@ impl Editor {
                 // Wait for the user to click Allow or Deny in the UI.
             }
             Some((tool_idx, tool_id, tool_name, tool_input, ToolCallStatus::Running)) => {
-                self.assistant_run_one_tool(&thread_id, msg_index, tool_idx, &tool_id, &tool_name, &tool_input);
+                self.assistant_run_one_tool(ctx, &thread_id, msg_index, tool_idx, &tool_id, &tool_name, &tool_input);
             }
             None => {
                 // Every tool call in this turn has completed! Send results back to the LLM.
@@ -2170,6 +2170,7 @@ impl Editor {
 
     fn assistant_run_one_tool(
         &mut self,
+        ctx: &egui::Context,
         thread_id: &str,
         msg_index: usize,
         tool_index: usize,
@@ -2177,7 +2178,7 @@ impl Editor {
         name: &str,
         input: &J,
     ) {
-        match tools::execute_tool(self, name, input) {
+        match tools::execute_tool(self, ctx, name, input) {
             tools::ToolExec::Done { content, is_error } => {
                 if (name == "screen_capture" || name == "screenshot") && !is_error {
                     let active = ActiveToolOp {
