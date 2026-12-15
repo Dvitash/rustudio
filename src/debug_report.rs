@@ -209,16 +209,75 @@ fn read_diagnostics_tail(verbose: bool) -> String {
     let Some(path) = rustudio_core::diagnostics::path() else {
         return String::new();
     };
+    read_diag_file_tail(path, verbose)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_diag_file_tail(path: &std::path::Path, verbose: bool) -> String {
     let Ok(text) = std::fs::read_to_string(path) else {
         return String::new();
     };
     let limit = if verbose { DIAG_TAIL_LINES_VERBOSE } else { DIAG_TAIL_LINES_NORMAL };
     let filtered: Vec<&str> = text
         .lines()
-        .filter(|l| verbose || l.contains(" WARN ") || l.contains(" ERROR ") || l.contains("rustudio::crash"))
+        .filter(|l| {
+            verbose
+                || l.contains(" WARN ")
+                || l.contains(" ERROR ")
+                || l.contains("rustudio::crash")
+                || l.contains("rustudio::gpu")
+        })
         .collect();
     let start = filtered.len().saturating_sub(limit);
     core_log::scrub_secrets(&filtered[start..].join("\n"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crash_pid_from_name(crash_name: &str) -> Option<&str> {
+    let stem = crash_name.strip_suffix(".txt")?;
+    let (_, pid) = stem.rsplit_once('-')?;
+    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(pid)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_previous_session_diag_tail_in(
+    diag_dir: &std::path::Path,
+    current_log: Option<&std::path::Path>,
+    crash_name: Option<&str>,
+    verbose: bool,
+) -> String {
+    let Some(pid) = crash_name.and_then(crash_pid_from_name) else {
+        return String::new();
+    };
+    let suffix = format!("-{pid}.log");
+    let chosen = std::fs::read_dir(diag_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            current_log != Some(p.as_path())
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("rustudio-") && n.ends_with(&suffix))
+        })
+        .max();
+    let Some(path) = chosen else {
+        return String::new();
+    };
+    read_diag_file_tail(&path, verbose)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_previous_session_diag_tail(crash_name: Option<&str>, verbose: bool) -> String {
+    let Some(current) = rustudio_core::diagnostics::path() else {
+        return String::new();
+    };
+    let Some(dir) = current.parent() else {
+        return String::new();
+    };
+    read_previous_session_diag_tail_in(dir, Some(current), crash_name, verbose)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -252,6 +311,7 @@ pub fn build_desktop_report(
     let verbose = rustudio_core::rustudio_settings::debug_logging();
     let output_tail = format_output_tail(output, verbose);
     let diag_tail = read_diagnostics_tail(verbose);
+    let prev_diag_tail = read_previous_session_diag_tail(crash.map(|(name, _)| name.as_str()), verbose);
     let crash_block = crash.map(|(name, body)| format!("file={name}\n{body}"));
 
     let mut sections: Vec<(&str, &str)> = Vec::new();
@@ -260,6 +320,9 @@ pub fn build_desktop_report(
     }
     if !diag_tail.is_empty() {
         sections.push(("diag", &diag_tail));
+    }
+    if !prev_diag_tail.is_empty() {
+        sections.push(("prev_diag", &prev_diag_tail));
     }
     if let Some(ref c) = crash_block {
         sections.push(("crash", c));
@@ -361,9 +424,8 @@ impl DebugReportDialog {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.latest_crash = latest_crash_report();
-            if self.latest_crash.is_some() && (include_crash_by_default || !self.unseen_crashes.is_empty()) {
-                self.include_crash = true;
-            }
+            self.include_crash = self.latest_crash.is_some()
+                && (include_crash_by_default || !self.unseen_crashes.is_empty());
         }
     }
 
@@ -1000,5 +1062,31 @@ mod tests {
         assert!(!report.contains("SECRET123"));
         assert!(report.contains("Physics warning"));
         assert!(report.contains("[nat-1a2b] [crash] panic at foo.rs:42"));
+    }
+
+    #[test]
+    fn crash_session_diag_tail_finds_matching_pid_log() {
+        let dir = std::env::temp_dir().join(format!("rustudio-prev-diag-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = dir.join("rustudio-20261214-085300-000-26503.log");
+        let cur = dir.join("rustudio-20261214-085321-000-27000.log");
+        std::fs::write(
+            &prev,
+            "2026-12-14T08:53:01Z INFO rustudio::gpu \"GPU: PowerVR Rogue GE8320\"\n\
+             2026-12-14T08:53:17Z ERROR rustudio::gpu \"out of GPU memory: In Device::create_buffer\"\n",
+        )
+        .unwrap();
+        std::fs::write(&cur, "2026-12-14T08:53:21Z INFO rustudio \"boot\"\n").unwrap();
+
+        let tail = read_previous_session_diag_tail_in(&dir, Some(&cur), Some("20261214-155318-26503.txt"), false);
+        assert!(tail.contains("PowerVR Rogue GE8320"));
+        assert!(tail.contains("In Device::create_buffer"));
+
+        for name in [None, Some("unknown.txt"), Some("crash-123.txt"), Some("crash-27000.txt")] {
+            assert!(read_previous_session_diag_tail_in(&dir, Some(&cur), name, false).is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

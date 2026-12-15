@@ -394,7 +394,7 @@ pub fn autosave_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("RUSTUDIO_AUTOSAVE_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    rustudio_core::paths::state().join("rustudio").join("AutoSaves")
+    rustudio_core::paths::autosaves()
 }
 
 /// Effective autosave interval from Studio Settings (or `RUSTUDIO_AUTOSAVE_INTERVAL_SECS` override).

@@ -55,15 +55,15 @@ impl BetaFeatures {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn path() -> io::Result<std::path::PathBuf> {
-        Ok(dirs::config_dir()
-            .ok_or_else(|| io::Error::other("No configuration directory"))?
-            .join("rustudio/beta_features.json"))
+    fn path() -> std::path::PathBuf {
+        crate::paths::config()
+            .join("rustudio")
+            .join("beta_features.json")
     }
 
     fn load() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(data) = Self::path().ok().and_then(|path| std::fs::read(path).ok()) {
+        if let Ok(data) = std::fs::read(Self::path()) {
             return serde_json::from_slice(&data).unwrap_or_default();
         }
         Self::default()
@@ -77,8 +77,10 @@ impl BetaFeatures {
         let mut state = STATE.write().unwrap();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let path = Self::path()?;
-            std::fs::create_dir_all(path.parent().unwrap())?;
+            let path = Self::path();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
             std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
             std::fs::rename(tmp, path)?;

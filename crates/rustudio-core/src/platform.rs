@@ -348,11 +348,7 @@ pub fn open_path(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(target_os = "android")]
     {
-        let _ = path;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "opening local folders is not supported on Android",
-        ))
+        crate::android_ffi::open_path(path).map_err(std::io::Error::other)
     }
     #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
     {

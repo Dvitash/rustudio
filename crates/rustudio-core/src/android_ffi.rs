@@ -242,6 +242,22 @@ fn call_void(method: &str) {
     });
 }
 
+fn call_void_bool(method: &str, arg: bool) {
+    let Ok(m) = CString::new(method) else { return };
+    let sig = c"(Z)V";
+    let _ = with_activity(|env, act, cls| unsafe {
+        let (Some(get_mid), Some(call)) = ((**env).GetMethodID, (**env).CallVoidMethod) else {
+            return;
+        };
+        let mid = get_mid(env, cls, m.as_ptr(), sig.as_ptr());
+        if mid.is_null() || clear_exc(env) {
+            return;
+        }
+        call(env, act, mid, jni_sys::jint::from(arg));
+        clear_exc(env);
+    });
+}
+
 fn call_void_int(method: &str, arg: i32) {
     let Ok(m) = CString::new(method) else { return };
     let sig = c"(I)V";
@@ -460,6 +476,10 @@ pub fn hide_keyboard() {
 
 pub fn reset_ime_composition() {
     call_void("resetImeComposition");
+}
+
+pub fn set_keyboard_autocorrect(enabled: bool) {
+    call_void_bool("setKeyboardAutocorrect", enabled);
 }
 
 /// Engages or releases Android API 26+ hardware pointer capture on `RustudioActivity`.
@@ -784,4 +804,60 @@ pub fn install_apk(apk_path: &std::path::Path) -> Result<(), String> {
         Some(other) => Err(other.to_string()),
         None => Err("Android installer bridge unavailable".into()),
     }
+}
+
+/// Calls a `String -> String` method on `RustudioActivity`.
+fn call_string_with_string(method: &str, arg: &str) -> Option<String> {
+    let Ok(m) = CString::new(method) else {
+        return None;
+    };
+    with_activity(|env, act, cls| unsafe {
+        let (Some(get_mid), Some(call)) = ((**env).GetMethodID, (**env).CallObjectMethod) else {
+            return None;
+        };
+        let mid = get_mid(
+            env,
+            cls,
+            m.as_ptr(),
+            c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr(),
+        );
+        if mid.is_null() || clear_exc(env) {
+            return None;
+        }
+        let ja = new_jstring(env, arg);
+        let out = if !ja.is_null() {
+            let obj = call(env, act, mid, ja);
+            if clear_exc(env) {
+                None
+            } else {
+                take_jstring(env, obj as jstring)
+            }
+        } else {
+            None
+        };
+        delete_local_ref(env, ja);
+        out
+    })
+    .flatten()
+}
+
+/// Opens an exposed Rustudio folder or file in Android's Files app via
+/// `RustudioDocumentsProvider`.
+pub fn open_path(path: &std::path::Path) -> Result<(), String> {
+    let Some(path_str) = path.to_str() else {
+        return Err("invalid path".into());
+    };
+    match call_string_with_string("openLocalPath", path_str).as_deref() {
+        Some("OK") => Ok(()),
+        Some(s) if s.starts_with("ERR:") => Err(s[4..].to_string()),
+        Some(other) => Err(other.to_string()),
+        None => Err("Android file manager bridge unavailable".into()),
+    }
+}
+
+/// Copies a saved PNG screenshot into Android's shared `Pictures/Rustudio`
+/// gallery via `MediaStore` (API 29+). Returns the gallery path when published.
+pub fn save_screenshot_to_gallery(path: &std::path::Path) -> Option<String> {
+    let path_str = path.to_str()?;
+    call_string_with_string("saveScreenshotToGallery", path_str)
 }

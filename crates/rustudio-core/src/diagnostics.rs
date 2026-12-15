@@ -30,11 +30,7 @@ struct Session {
 }
 
 fn dir() -> PathBuf {
-    #[cfg(target_os = "android")]
-    if let Some(ext) = crate::android_ffi::logs_dir() {
-        return ext;
-    }
-    crate::paths::cache().join("rustudio").join("logs")
+    crate::paths::logs()
 }
 
 pub fn path() -> Option<&'static Path> {

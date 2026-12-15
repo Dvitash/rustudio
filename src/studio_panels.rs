@@ -526,7 +526,14 @@ impl Editor {
         if let (Some(image), Some(path)) = (shot, self.pending_user_shot.clone()) {
             self.pending_user_shot = None;
             match crate::app::save_png(&image, &path) {
-                Ok(()) => self.info(format!("Screenshot saved to {}", path.display())),
+                Ok(()) => {
+                    #[cfg(target_os = "android")]
+                    if let Some(gallery_path) = rustudio_core::android_ffi::save_screenshot_to_gallery(&path) {
+                        self.info(format!("Screenshot saved to {gallery_path}"));
+                        return;
+                    }
+                    self.info(format!("Screenshot saved to {}", path.display()));
+                }
                 Err(e) => self.warn(format!("Screenshot failed: {e}")),
             }
         }

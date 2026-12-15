@@ -7,6 +7,8 @@ import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -20,11 +22,13 @@ import android.hardware.input.InputManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
@@ -101,6 +105,7 @@ public class RustudioActivity extends NativeActivity {
 
     private ImeBridgeView imeView = null;
     private volatile boolean imeDesired = false;
+    private volatile boolean imeAutocorrect = false;
     private volatile long lastShowKeyboardUptimeMs = 0L;
     private volatile long imeDropSinceUptimeMs = 0L;
     private volatile float lastImeHeightDp = 0.0f;
@@ -688,6 +693,7 @@ public class RustudioActivity extends NativeActivity {
             }
             try {
                 imeView = new ImeBridgeView(RustudioActivity.this, imeQueue);
+                imeView.setAutocorrectEnabled(imeAutocorrect);
                 ViewGroup.LayoutParams lp = new ViewGroup.LayoutParams(1, 1);
                 addContentView(imeView, lp);
             } catch (Throwable t) {
@@ -1255,6 +1261,25 @@ public class RustudioActivity extends NativeActivity {
         });
     }
 
+    public void setKeyboardAutocorrect(final boolean enabled) {
+        if (imeAutocorrect == enabled) {
+            return;
+        }
+        imeAutocorrect = enabled;
+        runOnUiThread(() -> {
+            if (imeView != null) {
+                imeView.setAutocorrectEnabled(imeAutocorrect);
+                if (imeDesired && imeView.hasFocus()) {
+                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imeView.resetComposition();
+                        imm.restartInput(imeView);
+                    }
+                }
+            }
+        });
+    }
+
     public void hideKeyboard() {
         imeDesired = false;
         imeDropSinceUptimeMs = 0L;
@@ -1296,6 +1321,7 @@ public class RustudioActivity extends NativeActivity {
         private int batchDepth = 0;
         private int pendingExtraBefore = 0;
         private int pendingExtraAfter = 0;
+        private boolean autocorrectEnabled = false;
 
         ImeBridgeView(Context context, ConcurrentLinkedQueue<String> queue) {
             super(context);
@@ -1308,6 +1334,10 @@ public class RustudioActivity extends NativeActivity {
             setClickable(false);
             setLongClickable(false);
             setAlpha(0.0f);
+        }
+
+        void setAutocorrectEnabled(boolean enabled) {
+            autocorrectEnabled = enabled;
         }
 
         void setImeActive(boolean active) {
@@ -1450,13 +1480,22 @@ public class RustudioActivity extends NativeActivity {
             if (!isFocusable()) {
                 return null;
             }
-            // TYPE_TEXT_VARIATION_VISIBLE_PASSWORD is required alongside
-            // TYPE_TEXT_FLAG_NO_SUGGESTIONS to stop Samsung Keyboard / Gboard
-            // from auto-correcting or auto-spacing after `.` + uppercase (e.g.
-            // `game.R` -> `game R`, `Replicated.` -> `Replica `).
-            outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
-                | EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                | EditorInfo.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            if (autocorrectEnabled) {
+                // Natural-language input (e.g. AI Assistant chat composer):
+                // enable OS predictive suggestion strip, autocorrect, and
+                // sentence auto-capitalization.
+                outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
+                    | EditorInfo.TYPE_TEXT_FLAG_CAP_SENTENCES
+                    | EditorInfo.TYPE_TEXT_FLAG_AUTO_CORRECT;
+            } else {
+                // TYPE_TEXT_VARIATION_VISIBLE_PASSWORD is required alongside
+                // TYPE_TEXT_FLAG_NO_SUGGESTIONS to stop Samsung Keyboard / Gboard
+                // from auto-correcting or auto-spacing after `.` + uppercase (e.g.
+                // `game.R` -> `game R`, `Replicated.` -> `Replica `).
+                outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
+                    | EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    | EditorInfo.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            }
             outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN;
@@ -2635,6 +2674,146 @@ public class RustudioActivity extends NativeActivity {
         } catch (Exception e) {
             Log.e(TAG, "installApk failed", e);
             return "ERR:" + e.getMessage();
+        }
+    }
+
+    /**
+     * Opens a Rustudio folder or file in Android's Files app via
+     * {@link RustudioDocumentsProvider}.
+     */
+    public String openLocalPath(String pathStr) {
+        if (pathStr == null || pathStr.isEmpty()) {
+            return "ERR:empty path";
+        }
+        File target = new File(pathStr);
+        String docId = RustudioDocumentsProvider.documentIdForPath(this, target);
+        if (docId == null) {
+            return "ERR:Folder is in private app storage and cannot be opened in Files";
+        }
+        if (target.isDirectory() && !target.exists()) {
+            target.mkdirs();
+        }
+        Uri docUri = DocumentsContract.buildDocumentUri(RustudioDocumentsProvider.AUTHORITY, docId);
+        Uri rootUri = DocumentsContract.buildRootUri(
+            RustudioDocumentsProvider.AUTHORITY,
+            RustudioDocumentsProvider.ROOT_ID
+        );
+        boolean isDir = target.isDirectory() || !target.isFile();
+        final String[] result = new String[] { "ERR:No Files app available to open this folder" };
+        CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(() -> {
+            try {
+                if (isDir) {
+                    Intent viewDoc = new Intent(Intent.ACTION_VIEW);
+                    viewDoc.setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR);
+                    viewDoc.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            | Intent.FLAG_ACTIVITY_NEW_TASK
+                    );
+                    try {
+                        startActivity(viewDoc);
+                        result[0] = "OK";
+                        return;
+                    } catch (Exception first) {
+                        Log.d(TAG, "ACTION_VIEW on document dir failed, trying root URI", first);
+                    }
+                    Intent viewRoot = new Intent(Intent.ACTION_VIEW, rootUri);
+                    viewRoot.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            | Intent.FLAG_ACTIVITY_NEW_TASK
+                    );
+                    try {
+                        startActivity(viewRoot);
+                        result[0] = "OK";
+                        return;
+                    } catch (Exception second) {
+                        Log.w(TAG, "ACTION_VIEW on DocumentsProvider root failed", second);
+                        result[0] = "ERR:Open the Files app and choose Rustudio to browse this folder";
+                    }
+                } else {
+                    Intent viewFile = new Intent(Intent.ACTION_VIEW, docUri);
+                    viewFile.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try {
+                        startActivity(viewFile);
+                        result[0] = "OK";
+                    } catch (Exception e) {
+                        Intent share = new Intent(Intent.ACTION_SEND);
+                        share.setType("*/*");
+                        share.putExtra(Intent.EXTRA_STREAM, docUri);
+                        share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(Intent.createChooser(share, target.getName()));
+                        result[0] = "OK";
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "openLocalPath failed for " + pathStr, e);
+                result[0] = "ERR:" + e.getMessage();
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(2000, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+        }
+        return result[0];
+    }
+
+    /**
+     * Copies a saved PNG screenshot into Android's shared {@code Pictures/Rustudio}
+     * gallery folder via {@link MediaStore} (Android 10+ / API 29+, no storage
+     * permission required). Returns the relative gallery path on success or empty
+     * string on older APIs / failure.
+     */
+    public String saveScreenshotToGallery(String pngPath) {
+        if (pngPath == null || pngPath.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return "";
+        }
+        File src = new File(pngPath);
+        if (!src.isFile() || src.length() <= 0) {
+            return "";
+        }
+        ContentResolver resolver = getContentResolver();
+        String relDir = Environment.DIRECTORY_PICTURES + File.separator + "Rustudio";
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.Images.Media.DISPLAY_NAME, src.getName());
+        values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+        values.put(MediaStore.Images.Media.RELATIVE_PATH, relDir);
+        values.put(MediaStore.Images.Media.IS_PENDING, 1);
+
+        Uri itemUri = null;
+        try {
+            itemUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+            if (itemUri == null) {
+                return "";
+            }
+            try (InputStream in = new FileInputStream(src);
+                 OutputStream out = resolver.openOutputStream(itemUri)) {
+                if (out == null) {
+                    resolver.delete(itemUri, null, null);
+                    return "";
+                }
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Images.Media.IS_PENDING, 0);
+            resolver.update(itemUri, done, null, null);
+            return "Pictures/Rustudio/" + src.getName();
+        } catch (Exception e) {
+            Log.w(TAG, "saveScreenshotToGallery failed", e);
+            if (itemUri != null) {
+                try {
+                    resolver.delete(itemUri, null, null);
+                } catch (Exception ignored) {
+                }
+            }
+            return "";
         }
     }
 }
