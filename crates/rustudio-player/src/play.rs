@@ -5119,11 +5119,17 @@ impl Game {
     fn replicate_owner_props(&mut self, before_step: bool) {
         let Some(s) = self.play.as_ref() else { return };
         let Some(cd) = s.other_doc.as_ref() else { return };
+        let peer = s
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .and_then(|w| w.play_peer.as_deref())
+            .filter(|p| p.has_control);
         let mut keys: Vec<(Ref, &'static str)> = Vec::new();
         let mut jumped = false;
         if let Some(ch) = s.character.as_ref().filter(|c| !c.dead) {
             keys.extend(OWNER_HUMANOID_PROPS.iter().map(|p| (ch.humanoid, *p)));
-            jumped = ch.jump_request;
+            jumped = ch.jump_request || (before_step && s.game.jump);
         }
         if s.player.is_some() {
             keys.push((s.player, "GameplayPaused"));
@@ -5131,6 +5137,20 @@ impl Game {
         let now: Vec<((Ref, &'static str), Variant)> = keys
             .into_iter()
             .filter_map(|k| {
+                if let Some(peer) = peer {
+                    let v = match k.1 {
+                        "MoveDirection" => Variant::Vector3(rbx_dom_weak::types::Vector3::new(
+                            peer.direction.x,
+                            peer.direction.y,
+                            peer.direction.z,
+                        )),
+                        "Jump" => Variant::Bool(jumped),
+                        "Sit" => Variant::Bool(peer.humanoid.as_ref().is_some_and(|h| h.sit)),
+                        "GameplayPaused" => Variant::Bool(peer.gameplay_paused),
+                        _ => owner_prop_default(k.1),
+                    };
+                    return Some((k, v));
+                }
                 let c = *s.map.s2c.get(&k.0)?;
                 let v = cd.prop(c, k.1).unwrap_or_else(|| owner_prop_default(k.1));
                 // A Jump set and cleared again within the frame (the
@@ -6465,6 +6485,32 @@ impl Game {
         if self.character_server_owned() {
             return self.doc.prop(h, name);
         }
+        if let Some(peer) = self
+            .play
+            .as_ref()
+            .filter(|s| s.character.as_ref().is_some_and(|c| c.humanoid == h))
+            .and_then(|s| s.client.as_ref()?.world.as_ref()?.play_peer.as_deref())
+        {
+            if let Some(ph) = peer.humanoid.as_ref() {
+                let over = match name {
+                    "WalkSpeed" => ph.walk_speed.map(Variant::Float32),
+                    "JumpPower" => ph.jump_power.map(Variant::Float32),
+                    "JumpHeight" => ph.jump_height.map(Variant::Float32),
+                    "UseJumpPower" => ph.use_jump_power.map(Variant::Bool),
+                    "HipHeight" => ph.hip_height.map(Variant::Float32),
+                    "MaxSlopeAngle" => ph.max_slope_angle.map(Variant::Float32),
+                    "AutoRotate" => Some(Variant::Bool(ph.auto_rotate)),
+                    "PlatformStand" => Some(Variant::Bool(ph.platform_stand)),
+                    "Sit" => Some(Variant::Bool(ph.sit)),
+                    "EvaluateStateMachine" => Some(Variant::Bool(ph.evaluate_state_machine)),
+                    "Health" => ph.health.map(Variant::Float32),
+                    _ => None,
+                };
+                if over.is_some() {
+                    return over;
+                }
+            }
+        }
         let client = self
             .play
             .as_ref()
@@ -6473,6 +6519,51 @@ impl Game {
             Some((cd, ch)) => cd.prop(ch, name),
             None => self.doc.prop(h, name),
         }
+    }
+
+    /// Applies validated `VehicleSeat` driving input received from a networked
+    /// or parallel-local peer while seated in that `VehicleSeat`.
+    fn apply_peer_vehicle_input(&mut self) {
+        let Some((seat, tf, sf)) = self.play.as_ref().and_then(|s| {
+            if s.authority.server {
+                return None;
+            }
+            let peer = s.client.as_ref()?.world.as_ref()?.play_peer.as_deref()?;
+            let (wire_seat, tf, sf) = peer.vehicle_input?;
+            if !(tf.is_finite() && sf.is_finite()) {
+                return None;
+            }
+            let server_seat = *s.map.c2s.get(&wire_seat)?;
+            let seated = s.character.as_ref().and_then(|c| c.seat);
+            if seated != Some(server_seat) || self.doc.class_of(server_seat).as_deref() != Some("VehicleSeat") {
+                return None;
+            }
+            Some((server_seat, tf.clamp(-1.0, 1.0), sf.clamp(-1.0, 1.0)))
+        }) else {
+            return;
+        };
+        let f = |k: &str| match self.doc.prop(seat, k) {
+            Some(Variant::Float32(v)) => v,
+            Some(Variant::Int32(n)) => n as f32,
+            _ => 0.0,
+        };
+        let mut changed = Vec::new();
+        if (f("ThrottleFloat") - tf).abs() > 1e-4 {
+            changed.push(("ThrottleFloat", "Throttle", tf));
+        }
+        if (f("SteerFloat") - sf).abs() > 1e-4 {
+            changed.push(("SteerFloat", "Steer", sf));
+        }
+        if changed.is_empty() {
+            return;
+        }
+        self.with_side(Side::Server, |rt, _, _| {
+            for (name, int_name, val) in changed {
+                rt.apply_prop_from_client(seat, name, Variant::Float32(val));
+                rt.apply_prop_from_client(seat, int_name, Variant::Int32(vehicle_seat_int(val)));
+            }
+            rt.dispatch();
+        });
     }
 
     fn owned_humanoid_f32(&self, h: Ref, name: &str, default: f32) -> f32 {
@@ -6936,7 +7027,9 @@ impl Game {
                 .or_else(|| tool_mouse.and_then(|m| content(m, "Icon")))
                 .or_else(|| mouse.and_then(|m| content(m, "Icon")));
         }
-        if let Some(c) = s.client.as_ref() {
+        if let Some(peer) = s.client.as_ref().and_then(|c| c.world.as_ref()).and_then(|w| w.play_peer.as_deref()) {
+            s.camera_relative = peer.camera_yaw.is_some();
+        } else if let Some(c) = s.client.as_ref() {
             let rot: Option<String> = c
                 .runtime
                 .lua
@@ -6993,8 +7086,15 @@ impl Game {
         let Some(s) = self.play.as_ref() else {
             return (Vec3::ZERO, true);
         };
-        if let Some(peer) = s.client.as_ref().and_then(|c| c.world.as_ref()).and_then(|w| w.play_peer.as_deref()).filter(|_| !s.authority.server) {
-            return (peer.direction, true);
+        if let Some(peer) = s
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .and_then(|w| w.play_peer.as_deref())
+            .filter(|_| !s.authority.server && !s.character_server_owned(&self.doc))
+        {
+            let auto = peer.humanoid.as_ref().map_or(true, |h| h.auto_rotate);
+            return (peer.direction, auto);
         }
         // Server Authority or explicit SetNetworkOwner(nil): read the server's
         // Humanoid (which still receives client WASD MoveDirection via
@@ -8026,8 +8126,27 @@ impl Game {
             // physics_client_link.rs). Disabled under Server Authority and multi-client.
             if studio_path() && mode == RunMode::Play && !s.authority.server && s.client_count <= 1 {
                 let _l = rustudio_core::bench::scope("p1b_client_link");
+                if s.character_server_owned(&self.doc) {
+                    s.physics.clear_remote_client_link();
+                } else if let Some(peer) = s
+                    .client
+                    .as_mut()
+                    .and_then(|c| c.world.as_mut())
+                    .and_then(|w| w.play_peer.as_deref_mut())
+                {
+                    if peer.client_link_dirty {
+                        peer.client_link_dirty = false;
+                        if let Some(sync) = peer.client_link.as_ref() {
+                            s.physics.apply_remote_client_link(&s.map.c2s, sync);
+                        } else {
+                            s.physics.clear_remote_client_link();
+                        }
+                    }
+                }
                 let model = s.character.as_ref().map(|c| c.model);
                 s.physics.link_client_bodies(&s.client_sim, &s.map.c2s, model);
+            } else if s.authority.server || s.client_count > 1 {
+                s.physics.clear_remote_client_link();
             }
             s.time += dt as f64;
         }
@@ -8068,7 +8187,19 @@ impl Game {
                 // Replicate client MoveDirection / Jump / Sit changes made in
                 // PreAnimation before stepping a server-owned character.
                 if !self.server_authority() {
+                    self.apply_peer_vehicle_input();
                     self.replicate_owner_props(true);
+                    if studio_path()
+                        && self.play.as_ref().is_some_and(|s| {
+                            s.client
+                                .as_ref()
+                                .and_then(|c| c.world.as_ref())
+                                .and_then(|w| w.play_peer.as_deref())
+                                .is_some_and(|p| p.camera_yaw.is_some())
+                        })
+                    {
+                        self.hum_face_camera();
+                    }
                 }
                 if self.play_has_character()
                     && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
@@ -9108,10 +9239,33 @@ impl Game {
             v
         };
         drop(prep);
-        let vehicle_input: Option<(Ref, Ref, f32, f32)> = current_seat
+        // A connected peer drives its own VehicleSeat (`apply_peer_vehicle_input`);
+        // its host-side proxy has no keys of its own to write over it.
+        let peer_proxy = self
+            .play
+            .as_ref()
+            .and_then(|s| s.client.as_ref()?.world.as_ref())
+            .is_some_and(|w| w.play_peer.is_some());
+        let seat_pair: Option<(Ref, Ref)> = current_seat
+            .filter(|_| !peer_proxy)
             .filter(|&seat| self.doc.class_of(seat).as_deref() == Some("VehicleSeat"))
             .and_then(|seat| map_s2c.get(&seat).copied().map(|cseat| (seat, cseat)))
-            .map(|(seat, cseat)| {
+            .or_else(|| {
+                // On a Guest (`s.server.is_none()`), `s.character` is None; resolve
+                // the VehicleSeat directly from the client Humanoid's SeatPart.
+                let s = self.play.as_ref().filter(|s| s.server.is_none())?;
+                let cd = s.other_doc.as_ref()?;
+                let local = *s.map.s2c.get(&s.player)?;
+                let Variant::Ref(model) = cd.prop(local, "Character")? else { return None };
+                let hum = cd.find_child(model, "Humanoid")?;
+                let Variant::Ref(cseat) = cd.prop(hum, "SeatPart")? else { return None };
+                if cd.class_of(cseat).as_deref() != Some("VehicleSeat") {
+                    return None;
+                }
+                let wire_seat = s.map.c2s.get(&cseat).copied().unwrap_or(cseat);
+                Some((wire_seat, cseat))
+            });
+        let vehicle_input: Option<(Ref, Ref, f32, f32)> = seat_pair.map(|(seat, cseat)| {
                 let fwd = keys.contains("W") || keys.contains("Up");
                 let back = keys.contains("S") || keys.contains("Down");
                 let right = keys.contains("D") || keys.contains("Right");

@@ -1520,8 +1520,19 @@ impl Game {
             match side {
                 Side::Server => s.client_of_humanoid(h),
                 Side::Client => {
-                    let mine = s.character.as_ref().map(|c| c.humanoid)?;
-                    (ed.client_of(mine) == Some(h)).then_some(s.active_client)
+                    let mine = s
+                        .character
+                        .as_ref()
+                        .and_then(|c| ed.client_of(c.humanoid))
+                        .or_else(|| {
+                            let cd = s.other_doc.as_ref()?;
+                            let local = *s.map.s2c.get(&s.player)?;
+                            let Variant::Ref(model) = cd.prop(local, "Character")? else {
+                                return None;
+                            };
+                            cd.find_child(model, "Humanoid")
+                        })?;
+                    (mine == h).then_some(s.active_client)
                 }
             }
         };

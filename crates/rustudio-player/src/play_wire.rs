@@ -57,6 +57,68 @@ pub(super) enum Motion {
     Angular(Vec3, bool),
 }
 
+/// Steady-state client-owned Humanoid properties synced in `CharacterControl`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct HumanoidState {
+    pub walk_speed: Option<f32>,
+    pub jump_power: Option<f32>,
+    pub jump_height: Option<f32>,
+    pub use_jump_power: Option<bool>,
+    pub hip_height: Option<f32>,
+    pub max_slope_angle: Option<f32>,
+    pub auto_rotate: bool,
+    pub platform_stand: bool,
+    pub sit: bool,
+    pub evaluate_state_machine: bool,
+    pub health: Option<f32>,
+    pub move_direction: [f32; 3],
+    pub states_off: Vec<String>,
+}
+
+/// Steady-state client character control envelope (diff-gated on Guest).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterState {
+    pub workspace_gravity: Option<f32>,
+    pub gameplay_paused: bool,
+    pub camera_yaw: Option<f32>,
+    pub humanoid: Option<HumanoidState>,
+    pub root_anchored: Option<bool>,
+    pub in_workspace: bool,
+    pub collision_group: Option<String>,
+    pub movers: Vec<rustudio_physics::physics::ClientMoverSpec>,
+    pub vehicle_input: Option<(Ref, f32, f32)>,
+}
+
+/// One-shot client character impulses/requests carried alongside `CharacterState`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterImpulse {
+    pub jump: bool,
+    pub forced_state: Option<String>,
+    pub move_target: Option<[f32; 3]>,
+    pub sit_on: Option<Ref>,
+    pub root_pose: Option<Xform>,
+    pub linear_velocity: Option<[f32; 3]>,
+    pub angular_velocity: Option<[f32; 3]>,
+}
+
+impl CharacterImpulse {
+    pub fn is_empty(&self) -> bool {
+        !self.jump
+            && self.forced_state.is_none()
+            && self.move_target.is_none()
+            && self.sit_on.is_none()
+            && self.root_pose.is_none()
+            && self.linear_velocity.is_none()
+            && self.angular_velocity.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterControl {
+    pub state: CharacterState,
+    pub impulse: CharacterImpulse,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) enum ToHost {
     Simulated(Vec<super::bodies::State>),
@@ -65,6 +127,8 @@ pub(super) enum ToHost {
     Bodies(Vec<(Ref, Motion)>),
     Calls(Vec<Call>),
     Movement([f32; 3], bool),
+    CharacterControl(Box<CharacterControl>),
+    ClientLinkSync(Box<rustudio_physics::physics::ClientLinkSync>),
     Stream(u64, [f32; 3]),
     CancelStream(u64),
     Tracks(Ref, Vec<rustudio_engine::anim_replicate::ClientTrackSnap>),

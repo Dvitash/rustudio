@@ -24,6 +24,9 @@ mod joints;
 #[path = "physics_humanoid.rs"]
 pub mod hum_body;
 
+pub use client_link::{ClientLinkSync, LinkShape, RemoteLinkCollider, RemoteLinkProxy};
+pub use hum_body::{ClientMoverProp, ClientMoverSpec, extract_client_movers};
+
 // Fixed hasher (FxHash): iteration over these maps decides body creation, removal and
 // stepping order, and under RUSTUDIO_DETERMINISTIC (counter refs) must be the same on every
 // run; std's RandomState differs per process.

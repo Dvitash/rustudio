@@ -447,6 +447,40 @@ impl Game {
                 }
             }
         }
+        // Peer-sent one-shot character velocity writes and client movers.
+        let peer_movers = if !char_server_owned {
+            if let Some(peer) = s
+                .client
+                .as_mut()
+                .and_then(|c| c.world.as_mut())
+                .and_then(|w| w.play_peer.as_deref_mut())
+            {
+                if let Some(v) = peer.linear_velocity.take() {
+                    s.physics.set_humanoid_velocity(model, Some(v), None);
+                }
+                if let Some(w) = peer.angular_velocity.take() {
+                    s.physics.set_humanoid_velocity(model, None, Some(w));
+                }
+                if peer.movers.is_empty() {
+                    None
+                } else {
+                    Some(peer.movers.clone())
+                }
+            } else {
+                None
+            }
+        } else {
+            if let Some(peer) = s
+                .client
+                .as_mut()
+                .and_then(|c| c.world.as_mut())
+                .and_then(|w| w.play_peer.as_deref_mut())
+            {
+                peer.linear_velocity = None;
+                peer.angular_velocity = None;
+            }
+            None
+        };
         // Movers on assemblies owned by THIS player and on THIS player's character
         // (both client-created and client-edited replicated movers like
         // VectorForce on HumanoidRootPart). Client-owned: a server script's
@@ -464,7 +498,11 @@ impl Game {
             s.physics.add_grouped_movers(cd, &s.map.s2c, &s.map.c2s, &grouped, &owned);
             s.physics.owned_joint_edits(&self.doc, cd, &s.map.s2c, &s.map.c2s);
             if !char_server_owned {
-                s.physics.set_client_movers(cd, &s.map.c2s, mc);
+                if let Some(specs) = peer_movers {
+                    s.physics.apply_remote_client_movers(&self.doc, &s.map.c2s, model, &specs);
+                } else {
+                    s.physics.set_client_movers(cd, &s.map.c2s, mc);
+                }
             }
         }
     }
@@ -517,16 +555,27 @@ impl Game {
         if matches!(self.owned_humanoid_prop(humanoid, "EvaluateStateMachine"), Some(Variant::Bool(false))) {
             return;
         }
-        // (rapier path: the view camera's look, as before)
-        let look = if rustudio_physics::solver::kind() != rustudio_physics::solver::SolverKind::Rapier {
-            self.client_camera_heading().unwrap_or_else(|| self.cam.forward())
+        let peer_yaw = self.play.as_ref().and_then(|s| {
+            let peer = s.client.as_ref()?.world.as_ref()?.play_peer.as_deref()?;
+            Some(peer.camera_yaw)
+        });
+        let cam_yaw = if let Some(yaw) = peer_yaw {
+            let Some(yaw) = yaw.filter(|y| y.is_finite()) else {
+                return;
+            };
+            yaw
         } else {
-            self.cam.forward()
+            // (rapier path: the view camera's look, as before)
+            let look = if rustudio_physics::solver::kind() != rustudio_physics::solver::SolverKind::Rapier {
+                self.client_camera_heading().unwrap_or_else(|| self.cam.forward())
+            } else {
+                self.cam.forward()
+            };
+            if look.x.abs() + look.z.abs() < 1e-4 {
+                return;
+            }
+            rustudio_physics::humanoid::yaw_of_look(look)
         };
-        if look.x.abs() + look.z.abs() < 1e-4 {
-            return;
-        }
-        let cam_yaw = rustudio_physics::humanoid::yaw_of_look(look);
         let Some(s) = self.play.as_mut() else { return };
         let Some((root_xf, _, _)) = s.physics.humanoid_root_shown(model) else { return };
         // Replication and the client render callbacks run after the body's
@@ -613,7 +662,7 @@ impl Game {
 
     /// The heading CameraRelative turns the root to (`hum_face_camera`): from the
     /// client camera's position to its Focus, else its look.
-    fn client_camera_heading(&self) -> Option<Vec3> {
+    pub(super) fn client_camera_heading(&self) -> Option<Vec3> {
         let (cf, focus) = self.client_camera()?;
         let d = focus.map(|f| f.pos - cf.pos).filter(|d| d.x.abs() + d.z.abs() > 1e-4);
         Some(d.unwrap_or(-cf.rot.z_axis))
@@ -628,6 +677,18 @@ impl Game {
         let root = ch.rig.root;
         let server = rustudio_render::scene::xform_of(doc, root);
         // Server Authority or SetNetworkOwner(nil): a client's write to its copy moves nothing.
+        let peer_pose = || {
+            if s.character_server_owned(doc) {
+                return None;
+            }
+            s.client
+                .as_ref()?
+                .world
+                .as_ref()?
+                .play_peer
+                .as_deref()?
+                .root_pose
+        };
         let client = || {
             if s.character_server_owned(doc) {
                 return None;
@@ -637,7 +698,10 @@ impl Game {
         let changed = |xf: &Xform| {
             (xf.pos - last.pos).length() > 1e-4 || !(xf.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
         };
-        let next = server.filter(changed).or_else(|| client().filter(changed));
+        let next = server
+            .filter(changed)
+            .or_else(|| peer_pose().filter(changed))
+            .or_else(|| client().filter(changed));
         if let Some(xf) = next {
             if rustudio_physics::physics::hum_debug() {
                 eprintln!("HUMDBG teleport from {:?} to {:?} (client {:?} server {:?})",
@@ -658,6 +722,16 @@ impl Game {
     /// there, it fell below FallenPartsDestroyHeight and died for good, and
     /// every later round was lost at its start.
     pub(super) fn owner_has_character(&self, model: Ref) -> bool {
+        if let Some(in_ws) = self
+            .play
+            .as_ref()
+            .filter(|s| !s.character_server_owned(&self.doc))
+            .and_then(|s| s.client.as_ref()?.world.as_ref()?.play_peer.as_deref())
+            .filter(|p| p.has_control)
+            .map(|p| p.in_workspace)
+        {
+            return in_ws;
+        }
         let client = self
             .play
             .as_ref()
@@ -691,6 +765,17 @@ impl Game {
             matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
                 || (joints && rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, r)))
         };
+        if !s.character_server_owned(doc) {
+            if let Some(peer_anc) = s
+                .client
+                .as_ref()
+                .and_then(|c| c.world.as_ref())
+                .and_then(|w| w.play_peer.as_deref())
+                .and_then(|p| p.root_anchored)
+            {
+                return peer_anc || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root));
+            }
+        }
         match s.map.s2c.get(&root).copied().zip(s.other_doc.as_ref()).filter(|(c, cd)| cd.exists(*c) && !s.character_server_owned(doc)) {
             Some((c, cd)) => {
                 anchored(cd, c) || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root))
@@ -854,6 +939,14 @@ impl Game {
         {
             let s = self.play.as_mut().expect("playing");
             let script_root = Self::hum_written_root(&self.doc, s);
+            if let Some(peer) = s
+                .client
+                .as_mut()
+                .and_then(|c| c.world.as_mut())
+                .and_then(|w| w.play_peer.as_deref_mut())
+            {
+                peer.root_pose = None;
+            }
             // An Anchored root or a root rigidly welded to an Anchored part (e.g.
             // Motor6D to a moving anchored craft) holds the body where its root
             // is; seated characters use seat_humanoid.
@@ -887,11 +980,20 @@ impl Game {
         let use_power = matches!(self.owned_humanoid_prop(humanoid, "UseJumpPower"), Some(Variant::Bool(true)));
         let server_gravity = self.play.as_ref().map(|s| s.physics.gravity).unwrap_or(mech::GRAVITY);
         let char_server_owned = self.character_server_owned();
-        let client_gravity = self.play.as_ref()
+        let peer_gravity = self
+            .play
+            .as_ref()
             .filter(|_| !char_server_owned)
-            .and_then(|s| s.other_doc.as_ref())
-            .and_then(|cd| cd.workspace().and_then(|w| rustudio_render::scene::f32_of(cd.prop(w, "Gravity"))))
+            .and_then(|s| s.client.as_ref()?.world.as_ref()?.play_peer.as_deref()?.workspace_gravity)
             .filter(|g| g.is_finite());
+        let client_gravity = peer_gravity.or_else(|| {
+            self.play
+                .as_ref()
+                .filter(|_| !char_server_owned)
+                .and_then(|s| s.other_doc.as_ref())
+                .and_then(|cd| cd.workspace().and_then(|w| rustudio_render::scene::f32_of(cd.prop(w, "Gravity"))))
+                .filter(|g| g.is_finite())
+        });
         let gravity = client_gravity.unwrap_or(server_gravity);
         // GetJumpVelocity.
         let jump_velocity = if use_power {
@@ -989,10 +1091,16 @@ impl Game {
             let s = self.play.as_ref().expect("playing");
             // Server Authority or server-owned character: client CameraRelative
             // yaw does not drive the server's root directly.
-            (s.camera_relative && !char_server_owned).then(|| {
-                let look = self.cam.forward();
-                rustudio_physics::humanoid::yaw_of_look(look)
-            })
+            if let Some(peer) = s.client.as_ref().and_then(|c| c.world.as_ref()).and_then(|w| w.play_peer.as_deref()) {
+                (!char_server_owned)
+                    .then(|| peer.camera_yaw.filter(|y| y.is_finite()))
+                    .flatten()
+            } else {
+                (s.camera_relative && !char_server_owned).then(|| {
+                    let look = self.cam.forward();
+                    rustudio_physics::humanoid::yaw_of_look(look)
+                })
+            }
         };
         // The character collides as its HumanoidRootPart's CollisionGroup.
         {
@@ -1001,13 +1109,28 @@ impl Game {
                 Some(Variant::String(g)) if !g.is_empty() => Some(g),
                 _ => None,
             };
-            let g = s
-                .map
-                .s2c
-                .get(&root)
-                .filter(|_| !char_server_owned)
-                .and_then(|c| s.other_doc.as_ref().and_then(|cd| from(cd, *c)))
-                .filter(|g| g != rustudio_core::collision_groups::DEFAULT)
+            let peer_group = (!char_server_owned)
+                .then(|| {
+                    s.client
+                        .as_ref()?
+                        .world
+                        .as_ref()?
+                        .play_peer
+                        .as_deref()?
+                        .collision_group
+                        .clone()
+                })
+                .flatten()
+                .filter(|g| !g.is_empty() && g != rustudio_core::collision_groups::DEFAULT);
+            let g = peer_group
+                .or_else(|| {
+                    s.map
+                        .s2c
+                        .get(&root)
+                        .filter(|_| !char_server_owned)
+                        .and_then(|c| s.other_doc.as_ref().and_then(|cd| from(cd, *c)))
+                        .filter(|g| g != rustudio_core::collision_groups::DEFAULT)
+                })
                 .or_else(|| from(&self.doc, root))
                 .unwrap_or_else(|| rustudio_core::collision_groups::DEFAULT.to_string());
             s.physics.char_group = g;

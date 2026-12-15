@@ -2238,7 +2238,7 @@ impl Physics {
         let all_movers: Vec<Ref> = cd
             .dom
             .descendants_of(client_model)
-            .filter(|i| is_mover_class(&i.class))
+            .filter(|i| is_mover_class(&i.class) || (self.studio.is_some() && i.class == "LineForce"))
             .map(|i| i.referent())
             .collect();
         for r in all_movers {
@@ -2285,6 +2285,21 @@ impl Physics {
                     }
                 } else {
                     self.movers.remove(&sr);
+                }
+                continue;
+            }
+            if self.studio.is_some() && cd.class_of(r).as_deref() == Some("LineForce") {
+                if !bool_prop(cd, r, "Enabled", true) {
+                    continue;
+                }
+                let a0 = ref_prop(cd, r, "Attachment0");
+                let a1 = ref_prop(cd, r, "Attachment1");
+                let parts = [a0, a1].into_iter().flatten().filter_map(|a| rustudio_core::body::attachment_part(cd, a));
+                self.hums.desc_remap.extend(parts.filter_map(|p| c2s.get(&p).map(|s| (p, *s))));
+                let desc = self.studio_desc(cd, cws, r);
+                self.hums.desc_remap.clear();
+                if let Some(desc) = desc {
+                    self.hums.foreign_descs.push((r, desc));
                 }
                 continue;
             }
@@ -2338,6 +2353,131 @@ impl Physics {
             }
             self.hums.foreign.insert(r, m);
         }
+    }
+
+    /// Applies serialized character movers received from a remote/local guest
+    /// (`ClientMoverSpec`) onto `allowed_model`, reusing the same Rapier and
+    /// Studio solver paths as `set_client_movers`.
+    pub fn apply_remote_client_movers(
+        &mut self,
+        server: &Document,
+        c2s: &rustudio_core::RefMap,
+        allowed_model: Ref,
+        specs: &[ClientMoverSpec],
+    ) {
+        if specs.is_empty() {
+            return;
+        }
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let model = dom.insert(ws, InstanceBuilder::new("Model"));
+        let mut tmp_c2s: rustudio_core::RefMap = rustudio_core::RefMap::default();
+        let mut part_stubs: HashMap<Ref, Ref> = HashMap::default();
+
+        let ensure_part = |dom: &mut WeakDom,
+                           tmp_c2s: &mut rustudio_core::RefMap,
+                           part_stubs: &mut HashMap<Ref, Ref>,
+                           wire_part: Ref|
+         -> Option<Ref> {
+            let sp = *c2s.get(&wire_part)?;
+            if let Some(&stub) = part_stubs.get(&sp) {
+                return Some(stub);
+            }
+            let mut b = InstanceBuilder::new("Part");
+            if let Some(cf) = server.prop(sp, "CFrame") {
+                b = b.with_property("CFrame", cf);
+            }
+            if let Some(sz) = server.prop(sp, "Size") {
+                b = b.with_property("Size", sz);
+            }
+            let stub = dom.insert(model, b);
+            tmp_c2s.insert(stub, sp);
+            part_stubs.insert(sp, stub);
+            Some(stub)
+        };
+
+        let mut used_refs: HashSet<Ref> = HashSet::default();
+        for spec in specs.iter().take(64) {
+            if !(is_mover_class(&spec.class) || spec.class == "LineForce") {
+                continue;
+            }
+            let Some(&sp) = c2s.get(&spec.part) else { continue };
+            if self.hums.of_part.get(&sp) != Some(&allowed_model) {
+                continue;
+            }
+            let Some(parent_stub) = ensure_part(&mut dom, &mut tmp_c2s, &mut part_stubs, spec.part) else {
+                continue;
+            };
+            let att0_ref = match spec.att0 {
+                Some((wp, xf)) if xf.pos.is_finite() && xf.rot.is_finite() => {
+                    let Some(pstub) = ensure_part(&mut dom, &mut tmp_c2s, &mut part_stubs, wp) else {
+                        continue;
+                    };
+                    Some(dom.insert(
+                        pstub,
+                        InstanceBuilder::new("Attachment").with_property("CFrame", xf.orthonormalized().to_cframe()),
+                    ))
+                }
+                Some(_) => continue,
+                None => None,
+            };
+            let att1_ref = match spec.att1 {
+                Some((wp, xf)) if xf.pos.is_finite() && xf.rot.is_finite() => {
+                    ensure_part(&mut dom, &mut tmp_c2s, &mut part_stubs, wp).map(|pstub| {
+                        dom.insert(
+                            pstub,
+                            InstanceBuilder::new("Attachment").with_property("CFrame", xf.orthonormalized().to_cframe()),
+                        )
+                    })
+                }
+                _ => None,
+            };
+            let mut b = InstanceBuilder::new(spec.class.as_str());
+            if spec.inst.is_some() && dom.get_by_ref(spec.inst).is_none() && used_refs.insert(spec.inst) {
+                b = b.with_referent(spec.inst);
+            }
+            if let Some(a0) = att0_ref {
+                b = b.with_property("Attachment0", Variant::Ref(a0));
+            }
+            if let Some(a1) = att1_ref {
+                b = b.with_property("Attachment1", Variant::Ref(a1));
+            }
+            for (k, v) in &spec.props {
+                let variant = match v {
+                    ClientMoverProp::Bool(x) => Variant::Bool(*x),
+                    ClientMoverProp::Float(x) if !x.is_nan() => Variant::Float32(*x),
+                    ClientMoverProp::Enum(x) => Variant::Enum(rbx_dom_weak::types::Enum::from_u32(*x)),
+                    ClientMoverProp::Vec2([x, y]) if !x.is_nan() && !y.is_nan() => {
+                        Variant::Vector2(rbx_dom_weak::types::Vector2::new(*x, *y))
+                    }
+                    ClientMoverProp::Vec3([x, y, z]) if !x.is_nan() && !y.is_nan() && !z.is_nan() => {
+                        Variant::Vector3(rbx_dom_weak::types::Vector3::new(*x, *y, *z))
+                    }
+                    ClientMoverProp::CFrame(xf) if xf.pos.is_finite() && xf.rot.is_finite() => {
+                        Variant::CFrame(xf.orthonormalized().to_cframe())
+                    }
+                    ClientMoverProp::Ref(wr) => {
+                        if let Some(pstub) = ensure_part(&mut dom, &mut tmp_c2s, &mut part_stubs, *wr) {
+                            Variant::Ref(pstub)
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                };
+                b = b.with_property(k.as_str(), variant);
+            }
+            let mover_ref = dom.insert(parent_stub, b);
+            if let Some(wr) = spec.wire_inst {
+                if let Some(&sr) = c2s.get(&wr) {
+                    tmp_c2s.insert(mover_ref, sr);
+                }
+            }
+        }
+        let tmp_doc = Document::from_play_dom(dom, String::new());
+        self.set_client_movers(&tmp_doc, &tmp_c2s, model);
     }
 
     /// Clears all per-frame client-owned / foreign movers before populating
@@ -3485,4 +3625,129 @@ fn box_kept(lo: Vec3, hi: Vec3, v: Vec3, w: Vec3, t: f32) -> f32 {
         return 0.0;
     }
     o.x * o.y * o.z / vol
+}
+
+/// One serialized property of a client-owned character mover.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ClientMoverProp {
+    Bool(bool),
+    Float(f32),
+    Enum(u32),
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+    CFrame(Xform),
+    Ref(Ref),
+}
+
+/// Serializable description of a client-created or client-edited character
+/// mover (`VectorForce`, `LinearVelocity`, `AlignPosition`, `AlignOrientation`,
+/// `AngularVelocity`, `Torque`, `LineForce`, or legacy `Body*` / `RocketPropulsion`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClientMoverSpec {
+    pub inst: Ref,
+    /// Wire `Ref` when this mover is a replicated instance on the character;
+    /// `None` when created locally by the client.
+    pub wire_inst: Option<Ref>,
+    pub class: String,
+    /// Wire `Ref` of the attached/parent character part.
+    pub part: Ref,
+    pub att0: Option<(Ref, Xform)>,
+    pub att1: Option<(Ref, Xform)>,
+    pub props: Vec<(String, ClientMoverProp)>,
+}
+
+/// Extracts all active client-created or client-edited movers under
+/// `client_model` with attachment/part refs resolved into wire `Ref`s via `c2s`.
+pub fn extract_client_movers(
+    cd: &Document,
+    c2s: &rustudio_core::RefMap,
+    client_model: Ref,
+) -> Vec<ClientMoverSpec> {
+    let Some(cws) = cd.workspace() else {
+        return Vec::new();
+    };
+    if !cd.is_ancestor(cws, client_model) {
+        return Vec::new();
+    }
+    let att_local = |a: Ref| match cd.prop(a, "CFrame") {
+        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).orthonormalized(),
+        _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+    };
+    let mut specs = Vec::new();
+    for inst in cd.dom.descendants_of(client_model) {
+        let class = inst.class.as_str();
+        if !(is_mover_class(class) || class == "LineForce") {
+            continue;
+        }
+        let r = inst.referent();
+        let wire_inst = c2s.get(&r).copied();
+        let legacy = is_legacy_mover(class);
+        if !legacy && wire_inst.is_none() && !bool_prop(cd, r, "Enabled", true) {
+            continue;
+        }
+        let (wire_part, att0, att1) = if legacy {
+            let parent = inst.parent();
+            let Some(&wp) = c2s.get(&parent) else { continue };
+            (wp, None, None)
+        } else {
+            let Some(a0) = ref_prop(cd, r, "Attachment0") else { continue };
+            let Some(p0) = rustudio_core::body::attachment_part(cd, a0) else { continue };
+            let Some(&wp0) = c2s.get(&p0) else { continue };
+            let att1 = ref_prop(cd, r, "Attachment1").and_then(|a1| {
+                let p1 = rustudio_core::body::attachment_part(cd, a1)?;
+                let wp1 = *c2s.get(&p1)?;
+                Some((wp1, att_local(a1)))
+            });
+            (wp0, Some((wp0, att_local(a0))), att1)
+        };
+        let mut props: Vec<(String, ClientMoverProp)> = Vec::new();
+        for (k, v) in &inst.properties {
+            let ks = k.as_str();
+            if matches!(ks, "Attachment0" | "Attachment1" | "Name" | "Parent" | "Archivable") {
+                continue;
+            }
+            let cv = match v {
+                Variant::Bool(b) => ClientMoverProp::Bool(*b),
+                Variant::Float32(f) if !f.is_nan() => ClientMoverProp::Float(*f),
+                Variant::Float64(f) if !f.is_nan() => ClientMoverProp::Float(*f as f32),
+                Variant::Int32(n) => ClientMoverProp::Float(*n as f32),
+                Variant::Enum(e) => ClientMoverProp::Enum(e.to_u32()),
+                Variant::Vector2(v2) if !v2.x.is_nan() && !v2.y.is_nan() => {
+                    ClientMoverProp::Vec2([v2.x, v2.y])
+                }
+                Variant::Vector3(v3) if !v3.x.is_nan() && !v3.y.is_nan() && !v3.z.is_nan() => {
+                    ClientMoverProp::Vec3([v3.x, v3.y, v3.z])
+                }
+                Variant::CFrame(cf) => {
+                    let xf = Xform::from_cframe(cf);
+                    if xf.pos.is_finite() && xf.rot.is_finite() {
+                        ClientMoverProp::CFrame(xf.orthonormalized())
+                    } else {
+                        continue;
+                    }
+                }
+                Variant::Ref(t) if ks == "Target" => {
+                    let Some(&wt) = c2s.get(t) else { continue };
+                    ClientMoverProp::Ref(wt)
+                }
+                _ => continue,
+            };
+            props.push((ks.to_string(), cv));
+        }
+        props.sort_by(|a, b| a.0.cmp(&b.0));
+        specs.push(ClientMoverSpec {
+            inst: r,
+            wire_inst,
+            class: class.to_string(),
+            part: wire_part,
+            att0,
+            att1,
+            props,
+        });
+        if specs.len() >= 64 {
+            break;
+        }
+    }
+    specs.sort_by_key(|s| rbx_dom_weak::ref_order(s.inst));
+    specs
 }

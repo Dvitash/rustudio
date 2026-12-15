@@ -201,6 +201,22 @@ pub struct PlayTouch {
 
 /// A network playtest keeps a filtered replica for interest management
 /// and character simulation on the host. Its game scripts and incoming
+/// Client-owned Humanoid steady-state synced from a Guest peer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerHumanoidState {
+    pub walk_speed: Option<f32>,
+    pub jump_power: Option<f32>,
+    pub jump_height: Option<f32>,
+    pub use_jump_power: Option<bool>,
+    pub hip_height: Option<f32>,
+    pub max_slope_angle: Option<f32>,
+    pub auto_rotate: bool,
+    pub platform_stand: bool,
+    pub sit: bool,
+    pub evaluate_state_machine: bool,
+    pub health: Option<f32>,
+}
+
 /// calls run exactly once, in the connected player's process.
 #[derive(Default)]
 pub struct PlayPeer {
@@ -222,6 +238,35 @@ pub struct PlayPeer {
     pub scripts: Vec<Ref>,
     pub calls: Vec<RemoteMsg>,
     pub direction: glam::Vec3,
+    /// True once the guest has sent at least one `CharacterControl` frame.
+    pub has_control: bool,
+    /// Client `Workspace.Gravity` override (None = server gravity).
+    pub workspace_gravity: Option<f32>,
+    /// Client `Player.GameplayPaused` value.
+    pub gameplay_paused: bool,
+    /// Client `RotationType == CameraRelative` target yaw (radians).
+    pub camera_yaw: Option<f32>,
+    /// Client-owned Humanoid properties & flags.
+    pub humanoid: Option<PeerHumanoidState>,
+    /// Character root `Anchored` (or grounded by client joint) on client.
+    pub root_anchored: Option<bool>,
+    /// Whether the character model is in the client's Workspace (`owner_has_character`).
+    pub in_workspace: bool,
+    /// Client `HumanoidRootPart.CollisionGroup` override (if non-default).
+    pub collision_group: Option<String>,
+    /// One-shot client character root `CFrame` write (teleport / PivotTo).
+    pub root_pose: Option<rustudio_core::math::Xform>,
+    /// One-shot client character `AssemblyLinearVelocity` write.
+    pub linear_velocity: Option<glam::Vec3>,
+    /// One-shot client character `AssemblyAngularVelocity` write.
+    pub angular_velocity: Option<glam::Vec3>,
+    /// Client-created or client-edited character movers.
+    pub movers: Vec<rustudio_physics::physics::ClientMoverSpec>,
+    /// Active `VehicleSeat` driving input `(wire_seat_ref, throttle_float, steer_float)`.
+    pub vehicle_input: Option<(Ref, f32, f32)>,
+    /// Latest `ClientLinkSync` snapshot from the guest (Studio solver path).
+    pub client_link: Option<rustudio_physics::physics::ClientLinkSync>,
+    pub client_link_dirty: bool,
     pub inputs: std::collections::VecDeque<crate::input_stream::InputFrame>,
     pub last_input: Option<u64>,
     pub consumed_input: Option<u64>,

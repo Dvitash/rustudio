@@ -303,7 +303,6 @@ pub(crate) struct Guest {
     link: GuestLink,
     bodies: bodies::Guest,
     terrain: wire::TerrainMirror,
-    movement: Option<[f32; 3]>,
     tracks: Option<(Ref, Vec<ClientTrackSnap>)>,
     camera_subject: Option<Ref>,
     targets: sync::Targets,
@@ -318,6 +317,16 @@ pub(crate) struct Guest {
     /// once a delegated body or a client-owned part needs neighbouring
     /// colliders (`ensure_physics`).
     physics_ready: bool,
+    /// Last steady-state `CharacterState` sent to host (diff-gating).
+    last_char_state: Option<wire::CharacterState>,
+    /// Last `ClientLinkSync` sent to host (diff-gating).
+    last_link_sync: Option<rustudio_physics::physics::ClientLinkSync>,
+    /// Replicated wire `Ref`s currently hidden outside Workspace on client.
+    link_hidden: rustc_hash::FxHashMap<Ref, Ref>,
+    /// Replicated wire `Ref`s currently `CanCollide=false` on client while colliding on mirror.
+    link_nocollide: rustc_hash::FxHashSet<Ref>,
+    /// Whether `Reader::ClientPhysics` marks have been initialized on the client doc.
+    link_scanned: bool,
 }
 
 impl Guest {
@@ -330,7 +339,6 @@ impl Guest {
             simulation: Default::default(),
             link,
             bodies: Default::default(),
-            movement: None,
             terrain: Default::default(),
             tracks: None,
             targets: Default::default(),
@@ -341,6 +349,11 @@ impl Guest {
             client_tag,
             bootstrap: None,
             physics_ready: false,
+            last_char_state: None,
+            last_link_sync: None,
+            link_hidden: Default::default(),
+            link_nocollide: Default::default(),
+            link_scanned: false,
         }
     }
 
@@ -438,13 +451,17 @@ impl Network {
                             let ack = peer.targets.capture(game);
                             peer.publish(game.play.as_mut().unwrap(), schemas, ack)
                         } else {
-                            peer.receive(game.play.as_mut().unwrap())
+                            let server_doc = &game.doc;
+                            peer.receive(game.play.as_mut().unwrap(), server_doc)
                         };
                         game.shown_front();
                         if let Err(e) = result {
                             game.info(format!("Play peer {} left ({e})", peer.id));
                             if let Some(s) = game.play.as_mut() {
                                 peer.bodies.release(s);
+                                if s.client_count <= 1 {
+                                    s.physics.clear_remote_client_link();
+                                }
                             }
                             game.remove_play_client(slot, host);
                             return false;
@@ -511,12 +528,18 @@ pub(crate) fn receive_local_peers(game: &mut Game, peers: &mut Vec<Peer>, host: 
         };
         game.server_front();
         game.swap_client(slot);
-        let result = peer.receive(game.play.as_mut().unwrap());
+        let result = {
+            let server_doc = &game.doc;
+            peer.receive(game.play.as_mut().unwrap(), server_doc)
+        };
         game.shown_front();
         if let Err(e) = result {
             game.info(format!("Play peer {} left ({e})", peer.id));
             if let Some(s) = game.play.as_mut() {
                 peer.bodies.release(s);
+                if s.client_count <= 1 {
+                    s.physics.clear_remote_client_link();
+                }
             }
             game.remove_play_client(slot, host);
             return false;
@@ -716,12 +739,13 @@ impl Peer {
         }
     }
 
-    fn receive(&mut self, s: &mut PlaySession) -> Result<(), String> {
+    fn receive(&mut self, s: &mut PlaySession, server_doc: &Document) -> Result<(), String> {
         let mut bytes = 0;
         let limit = if self.link.is_local() { 64 } else { 32 };
         for _ in 0..limit {
             let Some((packet, nbytes)) = self.link.recv(self.joined)? else { break };
             bytes += nbytes;
+            let char_server_owned = s.character_server_owned(server_doc);
             let w = s
                 .client
                 .as_mut()
@@ -802,6 +826,124 @@ impl Peer {
                     }
                     w.play_peer.as_mut().ok_or("missing peer")?.direction = dir.clamp_length_max(1.0);
                     s.game.jump |= jump;
+                }
+                ToHost::CharacterControl(ctrl) => {
+                    if s.authority.server {
+                        continue;
+                    }
+                    let server_owned = char_server_owned;
+                    let peer = w.play_peer.as_mut().ok_or("missing peer")?;
+                    peer.has_control = true;
+                    peer.gameplay_paused = ctrl.state.gameplay_paused;
+                    if let Some(hum) = &ctrl.state.humanoid {
+                        let dir = Vec3::from_array(hum.move_direction);
+                        if !dir.is_finite() {
+                            return Err("invalid character move direction".into());
+                        }
+                        peer.direction = dir.clamp_length_max(1.0);
+                    } else {
+                        peer.direction = Vec3::ZERO;
+                    }
+                    if server_owned {
+                        // Server-owned character: keep only replicated owner props
+                        // (MoveDirection / Jump / Sit / GameplayPaused), ignore
+                        // physics overrides, movers, pose/velocity writes, and yaw.
+                        if let Some(hum) = ctrl.state.humanoid {
+                            peer.humanoid = Some(rustudio_engine::runtime::PeerHumanoidState {
+                                walk_speed: None,
+                                jump_power: None,
+                                jump_height: None,
+                                use_jump_power: None,
+                                hip_height: None,
+                                max_slope_angle: None,
+                                auto_rotate: true,
+                                platform_stand: false,
+                                sit: hum.sit,
+                                evaluate_state_machine: true,
+                                health: None,
+                            });
+                        }
+                        peer.workspace_gravity = None;
+                        peer.camera_yaw = None;
+                        peer.root_anchored = None;
+                        peer.collision_group = None;
+                        peer.root_pose = None;
+                        peer.linear_velocity = None;
+                        peer.angular_velocity = None;
+                        peer.movers.clear();
+                        peer.vehicle_input = ctrl.state.vehicle_input.filter(|(_, tf, sf)| tf.is_finite() && sf.is_finite());
+                        continue;
+                    }
+                    peer.workspace_gravity = ctrl.state.workspace_gravity.filter(|g| g.is_finite());
+                    peer.camera_yaw = ctrl.state.camera_yaw.filter(|y| y.is_finite());
+                    peer.root_anchored = ctrl.state.root_anchored;
+                    peer.in_workspace = ctrl.state.in_workspace;
+                    peer.collision_group = ctrl.state.collision_group;
+                    peer.movers = ctrl.state.movers;
+                    peer.vehicle_input = ctrl.state.vehicle_input.filter(|(_, tf, sf)| tf.is_finite() && sf.is_finite());
+                    if let Some(hum) = ctrl.state.humanoid {
+                        s.game.states_off = hum.states_off.into_iter().take(32).collect();
+                        peer.humanoid = Some(rustudio_engine::runtime::PeerHumanoidState {
+                            walk_speed: hum.walk_speed.filter(|v| v.is_finite()),
+                            jump_power: hum.jump_power.filter(|v| v.is_finite()),
+                            jump_height: hum.jump_height.filter(|v| v.is_finite()),
+                            use_jump_power: hum.use_jump_power,
+                            hip_height: hum.hip_height.filter(|v| v.is_finite()),
+                            max_slope_angle: hum.max_slope_angle.filter(|v| v.is_finite()),
+                            auto_rotate: hum.auto_rotate,
+                            platform_stand: hum.platform_stand,
+                            sit: hum.sit,
+                            evaluate_state_machine: hum.evaluate_state_machine,
+                            health: hum.health.filter(|v| v.is_finite()),
+                        });
+                    } else {
+                        peer.humanoid = None;
+                    }
+                    let imp = ctrl.impulse;
+                    s.game.jump |= imp.jump;
+                    if let Some(st) = imp.forced_state {
+                        s.game.forced_state = Some(st);
+                    }
+                    if let Some(mt) = imp.move_target {
+                        let v = Vec3::from_array(mt);
+                        if v.is_finite() {
+                            s.game.move_target = Some(v);
+                        }
+                    }
+                    if let Some(seat_w) = imp.sit_on {
+                        if let Some(&seat_s) = s.map.c2s.get(&seat_w) {
+                            s.game.sit_on = Some(seat_s);
+                        }
+                    }
+                    if let Some(xf) = imp.root_pose {
+                        if xf.pos.is_finite()
+                            && xf.rot.is_finite()
+                            && (xf.rot.determinant() - 1.0).abs() < 0.01
+                            && (xf.rot.transpose() * xf.rot).abs_diff_eq(glam::Mat3::IDENTITY, 0.01)
+                        {
+                            peer.root_pose = Some(xf.orthonormalized());
+                        }
+                    }
+                    if let Some(lv) = imp.linear_velocity {
+                        let v = Vec3::from_array(lv);
+                        if v.is_finite() {
+                            peer.linear_velocity = Some(v);
+                        }
+                    }
+                    if let Some(av) = imp.angular_velocity {
+                        let v = Vec3::from_array(av);
+                        if v.is_finite() {
+                            peer.angular_velocity = Some(v);
+                        }
+                    }
+                }
+                ToHost::ClientLinkSync(sync) => {
+                    if s.authority.server || char_server_owned {
+                        continue;
+                    }
+                    let peer = w.play_peer.as_mut().ok_or("missing peer")?;
+                    peer.client_link = Some(*sync);
+                    peer.client_link_dirty = true;
                 }
                 ToHost::CancelStream(id) => {
                     // IDs are scoped to this peer. A late cancellation can
@@ -1273,7 +1415,7 @@ impl Guest {
         let mut keys = game.capture_play_keys(keyboard);
         let held = |k: &str| i32::from(keys.keys.contains(k)) as f32;
         let forward = (game.cam.forward() * Vec3::new(1., 0., 1.)).normalize_or_zero();
-        let mut direction = (forward * (held("W") - held("S")) + forward.cross(Vec3::Y) * (held("D") - held("A")))
+        let direction = (forward * (held("W") - held("S")) + forward.cross(Vec3::Y) * (held("D") - held("A")))
             .clamp_length_max(1.);
         let jump = keys.began.iter().any(|(key, consumed)| key == "Space" && !consumed);
         let sim_frames = input::step(game, dt, |frame| self.link.send(ToHost::Input(frame), false))?;
@@ -1319,82 +1461,365 @@ impl Guest {
         game.with_side(Side::Client, |rt, _, _| {
             rustudio_engine::runtime::domains::gui_input::restyle(&rt.lua);
         });
-        let s = game.play.as_mut().unwrap();
-        self.bodies.send(s, &self.link)?;
-        for batch in s.map.guest_collected().chunks(4096) {
-            self.link.send(ToHost::Collected(batch.to_vec()), false)?;
-        }
-        let w = s
-            .client
-            .as_mut()
-            .and_then(|c| c.world.as_mut())
-            .ok_or("missing Play client")?;
-        if let Some(pending) = &mut w.guest_touch_interest {
-            if !pending.is_empty() {
-                let mut ids = pending.drain(..).filter_map(|r| s.map.c2s.get(&r).copied());
-                loop {
-                    let batch: Vec<_> = ids.by_ref().take(4096).collect();
-                    if batch.is_empty() { break; }
-                    self.link.send(ToHost::TouchInterest(batch), false)?;
-                }
+        let (char_model, char_hum, char_root) = {
+            let s = game.play.as_ref().unwrap();
+            let doc = s.other_doc.as_ref().unwrap();
+            let model = s
+                .map
+                .s2c
+                .get(&s.player)
+                .and_then(|&local| match doc.prop(local, "Character") {
+                    Some(Variant::Ref(m)) if m.is_some() && doc.exists(m) => Some(m),
+                    _ => None,
+                });
+            let hum = model.and_then(|m| doc.find_child(m, "Humanoid"));
+            let root = model.and_then(|m| {
+                doc.find_named(m, "HumanoidRootPart")
+                    .or_else(|| match doc.prop(m, "PrimaryPart") {
+                        Some(Variant::Ref(r)) if r.is_some() && doc.exists(r) => Some(r),
+                        _ => None,
+                    })
+            });
+            (model, hum, root)
+        };
+        let mut char_root_pose: Option<Xform> = None;
+        let mut char_lin_vel: Option<[f32; 3]> = None;
+        let mut char_ang_vel: Option<[f32; 3]> = None;
+        {
+            let s = game.play.as_mut().unwrap();
+            self.bodies.send(s, &self.link)?;
+            for batch in s.map.guest_collected().chunks(4096) {
+                self.link.send(ToHost::Collected(batch.to_vec()), false)?;
             }
-        }
-        if let Some(writes) = &mut w.guest_writes {
-            let motions = writes
-                .poses
-                .drain()
-                .map(|(r, x)| (r, Motion::Pose(x)))
-                .chain(writes.linear.drain(..).map(|(r, v)| (r, Motion::Linear(v))))
-                .chain(writes.angular.drain(..).map(|(r, v, add)| (r, Motion::Angular(v, add))))
-                .filter_map(|(r, v)| Some((*s.map.c2s.get(&r)?, v)))
-                .collect::<Vec<_>>();
-            if !motions.is_empty() {
-                self.link.send(ToHost::Bodies(motions), false)?;
-            }
-        }
-        let mut calls = w
-            .outbox
-            .drain(..)
-            .filter_map(|m| Call::from_vm(m, &s.map.c2s))
-            .collect::<Vec<_>>();
-        for call in calls.extract_if(.., |c| matches!(c.kind, CallKind::Unreliable)) {
-            self.link.send(ToHost::Calls(vec![call]), true)?;
-        }
-        if !calls.is_empty() {
-            self.link.send(ToHost::Calls(calls), false)?;
-        }
-        if !w.stream_requests.is_empty() {
-            let local = s.map.s2c.get(&s.player).copied().filter(|_| !self.low_memory);
-            self.streams.queue(&mut w.stream_requests, local);
-        }
-        for id in self.streams.cancellations() {
-            self.link.send(ToHost::CancelStream(id), false)?;
-        }
-        while let Some(message) = self.streams.take() {
-            self.link.send(message, false)?;
-        }
-        let doc = s.other_doc.as_ref().unwrap();
-        if let Some(&local) = s.map.s2c.get(&s.player) {
-            if let Some(Variant::Ref(model)) = doc.prop(local, "Character") {
-                if let Some(h) = doc.find_child(model, "Humanoid") {
-                    if let Some(Variant::Vector3(v)) = doc.prop(h, "MoveDirection") {
-                        if direction == Vec3::ZERO && v.x.is_finite() && v.z.is_finite() {
-                            direction = Vec3::new(v.x, 0., v.z).clamp_length_max(1.);
-                        }
+            let doc_ref = s.other_doc.as_ref().unwrap();
+            let doc_id = doc_ref.id;
+            let is_char_part = |r: Ref| char_model.is_some_and(|m| doc_ref.is_ancestor(m, r));
+            let w = s
+                .client
+                .as_mut()
+                .and_then(|c| c.world.as_mut())
+                .ok_or("missing Play client")?;
+            if let Some(pending) = &mut w.guest_touch_interest {
+                if !pending.is_empty() {
+                    let mut ids = pending.drain(..).filter_map(|r| s.map.c2s.get(&r).copied());
+                    loop {
+                        let batch: Vec<_> = ids.by_ref().take(4096).collect();
+                        if batch.is_empty() { break; }
+                        self.link.send(ToHost::TouchInterest(batch), false)?;
                     }
                 }
             }
+            if !w.velocity_requests.is_empty() {
+                if let Some((_, v)) = w.velocity_requests.iter().rev().find(|(r, _)| is_char_part(*r)) {
+                    if v.is_finite() {
+                        char_lin_vel = Some(v.to_array());
+                    }
+                }
+                w.velocity_requests.retain(|(r, _)| !is_char_part(*r));
+            }
+            let spins = rustudio_physics::physics::live::take_spin_sets_of(doc_id, |r| is_char_part(r));
+            if let Some((_, av)) = spins.last() {
+                if av.is_finite() {
+                    char_ang_vel = Some(av.to_array());
+                }
+            }
+            if let Some(writes) = &mut w.guest_writes {
+                if let Some(cr) = char_root {
+                    if let Some(xf) = writes.poses.remove(&cr) {
+                        char_root_pose = Some(xf);
+                    }
+                }
+                let mut other_lin = Vec::new();
+                for (r, v) in writes.linear.drain(..) {
+                    if is_char_part(r) {
+                        if v.is_finite() {
+                            char_lin_vel = Some(v.to_array());
+                        }
+                    } else {
+                        other_lin.push((r, v));
+                    }
+                }
+                let mut other_ang = Vec::new();
+                for (r, v, add) in writes.angular.drain(..) {
+                    if is_char_part(r) {
+                        if !add && v.is_finite() {
+                            char_ang_vel = Some(v.to_array());
+                        }
+                    } else {
+                        other_ang.push((r, v, add));
+                    }
+                }
+                let motions = writes
+                    .poses
+                    .drain()
+                    .map(|(r, x)| (r, Motion::Pose(x)))
+                    .chain(other_lin.into_iter().map(|(r, v)| (r, Motion::Linear(v))))
+                    .chain(other_ang.into_iter().map(|(r, v, add)| (r, Motion::Angular(v, add))))
+                    .filter_map(|(r, v)| Some((*s.map.c2s.get(&r)?, v)))
+                    .collect::<Vec<_>>();
+                if !motions.is_empty() {
+                    self.link.send(ToHost::Bodies(motions), false)?;
+                }
+            }
+            let mut calls = w
+                .outbox
+                .drain(..)
+                .filter_map(|m| Call::from_vm(m, &s.map.c2s))
+                .collect::<Vec<_>>();
+            for call in calls.extract_if(.., |c| matches!(c.kind, CallKind::Unreliable)) {
+                self.link.send(ToHost::Calls(vec![call]), true)?;
+            }
+            if !calls.is_empty() {
+                self.link.send(ToHost::Calls(calls), false)?;
+            }
+            if !w.stream_requests.is_empty() {
+                let local = s.map.s2c.get(&s.player).copied().filter(|_| !self.low_memory);
+                self.streams.queue(&mut w.stream_requests, local);
+            }
+            for id in self.streams.cancellations() {
+                self.link.send(ToHost::CancelStream(id), false)?;
+            }
+            while let Some(message) = self.streams.take() {
+                self.link.send(message, false)?;
+            }
         }
-        if let Some(cam) = Game::camera_from_doc(doc) {
-            game.cam = cam;
-        }
-        let movement = direction.to_array();
-        if !s.authority.server && (self.movement != Some(movement) || jump) {
-            self.link.send(ToHost::Movement(movement, jump), false)?;
-            self.movement = Some(movement);
+        // Camera & diff-gated CharacterControl + ClientLinkSync.
+        let camera_yaw = {
+            let cam_rel = game.play.as_ref().is_some_and(|s| s.camera_relative);
+            if let Some(cam) = game.play.as_ref().and_then(|s| s.other_doc.as_ref()).and_then(Game::camera_from_doc) {
+                game.cam = cam;
+            }
+            cam_rel
+                .then(|| game.client_camera_heading().unwrap_or_else(|| game.cam.forward()))
+                .filter(|l| l.x.abs() + l.z.abs() >= 1e-4)
+                .map(rustudio_physics::humanoid::yaw_of_look)
+        };
+        let mirror_gravity = game
+            .doc
+            .workspace()
+            .and_then(|ws| rustudio_render::scene::f32_of(game.doc.prop(ws, "Gravity")))
+            .filter(|g| g.is_finite())
+            .unwrap_or(mech::GRAVITY);
+        let server_authority = game.play.as_ref().is_some_and(|s| s.authority.server);
+        if !server_authority {
+            let (state, impulse) = {
+                let s = game.play.as_mut().unwrap();
+                let doc = s.other_doc.as_ref().unwrap();
+                let local_player = s.map.s2c.get(&s.player).copied();
+                let has_player_module = local_player
+                    .and_then(|lp| doc.find_child(lp, "PlayerScripts"))
+                    .and_then(|ps| doc.find_named(ps, "PlayerModule"))
+                    .is_some();
+                let workspace_gravity = doc
+                    .workspace()
+                    .and_then(|ws| rustudio_render::scene::f32_of(doc.prop(ws, "Gravity")))
+                    .filter(|&g| g.is_finite() && (g - mirror_gravity).abs() > 1e-4);
+                let gameplay_paused = local_player
+                    .is_some_and(|lp| matches!(doc.prop(lp, "GameplayPaused"), Some(Variant::Bool(true))));
+                let mut prop_jump = false;
+                let mut vehicle_input = None;
+                let humanoid = char_hum.map(|h| {
+                    let f32p = |k: &str| rustudio_render::scene::f32_of(doc.prop(h, k)).filter(|v| v.is_finite());
+                    let boolp = |k: &str| match doc.prop(h, k) {
+                        Some(Variant::Bool(b)) => Some(b),
+                        _ => None,
+                    };
+                    prop_jump = boolp("Jump").unwrap_or(false);
+                    let mut move_dir = match doc.prop(h, "MoveDirection") {
+                        Some(Variant::Vector3(v)) if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() => {
+                            Vec3::new(v.x, v.y, v.z).clamp_length_max(1.0)
+                        }
+                        _ => Vec3::ZERO,
+                    };
+                    if move_dir == Vec3::ZERO && !has_player_module && direction != Vec3::ZERO {
+                        move_dir = direction;
+                    }
+                    if let Some(Variant::Ref(cseat)) = doc.prop(h, "SeatPart") {
+                        if doc.class_of(cseat).as_deref() == Some("VehicleSeat") {
+                            if let Some(&wire_seat) = s.map.c2s.get(&cseat) {
+                                let sf32 = |k: &str| match doc.prop(cseat, k) {
+                                    Some(Variant::Float32(v)) if v.is_finite() => v,
+                                    Some(Variant::Int32(n)) => n as f32,
+                                    _ => 0.0,
+                                };
+                                vehicle_input = Some((wire_seat, sf32("ThrottleFloat"), sf32("SteerFloat")));
+                            }
+                        }
+                    }
+                    let mut states_off: Vec<String> = s.game.states_off.iter().cloned().collect();
+                    states_off.sort();
+                    wire::HumanoidState {
+                        walk_speed: f32p("WalkSpeed"),
+                        jump_power: f32p("JumpPower"),
+                        jump_height: f32p("JumpHeight"),
+                        use_jump_power: boolp("UseJumpPower"),
+                        hip_height: f32p("HipHeight"),
+                        max_slope_angle: f32p("MaxSlopeAngle"),
+                        auto_rotate: boolp("AutoRotate").unwrap_or(true),
+                        platform_stand: boolp("PlatformStand").unwrap_or(false),
+                        sit: boolp("Sit").unwrap_or(false),
+                        evaluate_state_machine: boolp("EvaluateStateMachine").unwrap_or(true),
+                        health: f32p("Health"),
+                        move_direction: move_dir.to_array(),
+                        states_off,
+                    }
+                });
+                let root_anchored = char_root.map(|cr| {
+                    matches!(doc.prop(cr, "Anchored"), Some(Variant::Bool(true)))
+                        || rustudio_engine::runtime::domains::world::part::with_graph(doc, |g| g.grounded(doc, cr))
+                });
+                let in_workspace = char_model
+                    .is_some_and(|m| doc.workspace().is_some_and(|ws| doc.is_ancestor(ws, m)));
+                let collision_group = char_root.and_then(|cr| match doc.prop(cr, "CollisionGroup") {
+                    Some(Variant::String(g)) if !g.is_empty() && g != rustudio_core::collision_groups::DEFAULT => Some(g),
+                    _ => None,
+                });
+                let movers = char_model
+                    .map(|m| rustudio_physics::physics::extract_client_movers(doc, &s.map.c2s, m))
+                    .unwrap_or_default();
+                let req_jump = std::mem::take(&mut s.game.jump);
+                let any_jump = req_jump || prop_jump || (!has_player_module && jump);
+                let impulse = wire::CharacterImpulse {
+                    jump: any_jump,
+                    forced_state: s.game.forced_state.take(),
+                    move_target: s.game.move_target.take().filter(|v| v.is_finite()).map(|v| v.to_array()),
+                    sit_on: s.game.sit_on.take().and_then(|r| s.map.c2s.get(&r).copied()),
+                    root_pose: char_root_pose,
+                    linear_velocity: char_lin_vel,
+                    angular_velocity: char_ang_vel,
+                };
+                let state = wire::CharacterState {
+                    workspace_gravity,
+                    gameplay_paused,
+                    camera_yaw,
+                    humanoid,
+                    root_anchored,
+                    in_workspace,
+                    collision_group,
+                    movers,
+                    vehicle_input,
+                };
+                (state, impulse)
+            };
+            if self.last_char_state.as_ref() != Some(&state) || !impulse.is_empty() {
+                self.link.send(
+                    ToHost::CharacterControl(Box::new(wire::CharacterControl {
+                        state: state.clone(),
+                        impulse,
+                    })),
+                    false,
+                )?;
+                self.last_char_state = Some(state);
+            }
+            // Diff-gated ClientLinkSync (Studio solver path only).
+            if studio_path() && !rustudio_physics::physics::client_link::off() {
+                let sync = self.collect_client_link_sync(game, char_root);
+                let empty = sync.hidden.is_empty() && sync.statics.is_empty() && sync.proxies.is_empty();
+                if (!empty || self.last_link_sync.is_some()) && self.last_link_sync.as_ref() != Some(&sync) {
+                    self.link.send(ToHost::ClientLinkSync(Box::new(sync.clone())), false)?;
+                    self.last_link_sync = if empty { None } else { Some(sync) };
+                }
+            }
         }
         game.shown_front();
         Ok(true)
+    }
+
+    /// Incrementally collects replicated parts hidden or set `CanCollide=false`
+    /// on the client and nearby client-local colliders from `ClientSim` for
+    /// `ToHost::ClientLinkSync`.
+    fn collect_client_link_sync(
+        &mut self,
+        game: &mut Game,
+        char_root: Option<Ref>,
+    ) -> rustudio_physics::physics::ClientLinkSync {
+        let mirror = &game.doc;
+        let Some(s) = game.play.as_mut() else {
+            return Default::default();
+        };
+        let Some(cd) = s.other_doc.as_mut() else {
+            return Default::default();
+        };
+        let can_collide = ustr("CanCollide");
+        let mut trees: Vec<Ref> = Vec::new();
+        let mut collide: Vec<Ref> = Vec::new();
+        let mut all = false;
+        if !self.link_scanned {
+            self.link_scanned = true;
+            cd.discard_marks_for(rustudio_core::doc::Reader::ClientPhysics);
+        } else if !cd.visit_marks_for(rustudio_core::doc::Reader::ClientPhysics, |m| match *m {
+            rustudio_core::doc::Mark::Tree(c) => trees.push(c),
+            rustudio_core::doc::Mark::Prop(c, name) if name == can_collide => collide.push(c),
+            _ => {}
+        }) {
+            all = true;
+        }
+        let ws = cd.workspace();
+        let is_part = |d: &Document, r: Ref| d.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain");
+        let inside = |c: Ref| ws.is_some_and(|w| cd.dom.get_by_ref(c).is_some() && cd.is_ancestor(w, c));
+        if all {
+            self.link_hidden.clear();
+            self.link_nocollide.clear();
+            let off = |d: &Document, r: Ref| matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
+            for (&c, &w) in &s.map.c2s {
+                if !is_part(mirror, w) {
+                    continue;
+                }
+                if !inside(c) {
+                    self.link_hidden.insert(w, c);
+                } else if off(cd, c) && !off(mirror, w) {
+                    self.link_nocollide.insert(w);
+                }
+            }
+        } else {
+            if !self.link_hidden.is_empty() {
+                self.link_hidden.retain(|w, c| mirror.exists(*w) && !inside(*c));
+            }
+            for c in trees {
+                let Some(&w) = s.map.c2s.get(&c) else { continue };
+                if inside(c) {
+                    continue;
+                }
+                for d in mirror.subtree(w) {
+                    if is_part(mirror, d) {
+                        self.link_hidden.insert(d, c);
+                    }
+                }
+            }
+            let off = |d: &Document, r: Ref| matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
+            for c in collide {
+                if let Some(&w) = s.map.c2s.get(&c) {
+                    if is_part(mirror, w) && off(cd, c) && !off(mirror, w) {
+                        self.link_nocollide.insert(w);
+                    } else {
+                        self.link_nocollide.remove(&w);
+                    }
+                }
+            }
+            self.link_nocollide.retain(|w| mirror.exists(*w));
+        }
+        let mut hidden: Vec<Ref> = self
+            .link_hidden
+            .keys()
+            .copied()
+            .chain(self.link_nocollide.iter().copied())
+            .collect();
+        hidden.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        hidden.dedup();
+        let (char_pos, char_speed) = char_root
+            .and_then(|cr| {
+                let pos = rustudio_render::scene::xform_of(cd, cr)?.pos;
+                let speed = s
+                    .client
+                    .as_ref()
+                    .and_then(|c| c.world.as_ref())
+                    .and_then(|w| w.velocities.get(&cr))
+                    .map_or(0.0, |v| v.length());
+                Some((pos, speed))
+            })
+            .map_or((None, 0.0), |(p, sp)| (Some(p), sp));
+        let (statics, proxies) = s.client_sim.extract_remote_link(&s.map.c2s, char_pos, char_speed);
+        rustudio_physics::physics::ClientLinkSync { hidden, statics, proxies }
     }
 }
 
