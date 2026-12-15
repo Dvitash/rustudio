@@ -358,6 +358,7 @@ mod tests {
             calls: Vec::new(),
             scripts: Vec::new(),
             streamed: Vec::new(),
+            welcome_more: false,
         };
         host.shown_front();
         let mut guest = Game::new(None);

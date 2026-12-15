@@ -87,7 +87,56 @@ pub(super) struct Update {
     pub scripts: Vec<Ref>,
     pub calls: Vec<Call>,
     pub streamed: Vec<u64>,
+    /// More join snapshot frames follow this one: a large place's initial
+    /// snapshot crosses in parent-before-child chunks of `Change::Create`.
+    /// Only the first carries `welcome`; the guest joins on the last.
+    #[serde(default)]
+    pub welcome_more: bool,
 }
+
+impl Update {
+    /// An update carrying nothing.
+    pub fn empty() -> Self {
+        Self {
+            simulation: None,
+            lifecycle: Vec::new(),
+            bodies: Vec::new(),
+            ack: None,
+            schemas: Vec::new(),
+            welcome: None,
+            rtt: None,
+            persistent_loaded: false,
+            changes: Vec::new(),
+            scripts: Vec::new(),
+            calls: Vec::new(),
+            streamed: Vec::new(),
+            welcome_more: false,
+        }
+    }
+
+    /// Whether this update carries only join snapshot data (`welcome`,
+    /// `welcome_more` and `changes`), as a partial join frame must.
+    pub fn bootstrap_only(&self) -> bool {
+        self.simulation.is_none()
+            && self.lifecycle.is_empty()
+            && self.bodies.is_empty()
+            && self.ack.is_none()
+            && self.schemas.is_empty()
+            && self.rtt.is_none()
+            && !self.persistent_loaded
+            && self.scripts.is_empty()
+            && self.calls.is_empty()
+            && self.streamed.is_empty()
+    }
+}
+
+/// Places with more instances than this join in several snapshot frames.
+pub(super) const JOIN_CHUNK_INSTANCES: usize = 4096;
+/// A snapshot frame stops growing once its estimated plain size reaches
+/// this (a single larger instance, such as a big terrain grid, still goes).
+pub(super) const JOIN_CHUNK_MAX_PLAIN_BYTES: usize = 4 * 1024 * 1024;
+/// Largest number of instances a guest accepts in its join snapshot.
+const MAX_BOOTSTRAP_INSTANCES: usize = 4_000_000;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Change {
@@ -233,14 +282,7 @@ impl Publisher {
             self.children.entry(i.parent()).or_default().insert(r);
         }
         if old.is_none() || resync {
-            let props = i
-                .properties
-                .iter()
-                .filter_map(|(key, _)| match self.property(d, r, *key, false)? {
-                    Change::Set(_, name, Some(v)) => Some((name, v)),
-                    _ => None,
-                })
-                .collect();
+            let props = self.snapshot_props(d, r);
             if old.is_none() {
                 out.push(Change::Create {
                     id: r,
@@ -253,6 +295,53 @@ impl Publisher {
                 out.push(Change::Refresh(r, i.name.clone(), props));
             }
         }
+    }
+
+    /// Every property of `r` as a join snapshot or refresh carries it.
+    fn snapshot_props(&mut self, d: &Document, r: Ref) -> Vec<(String, Variant)> {
+        let Some(i) = d.dom.get_by_ref(r) else { return Vec::new() };
+        i.properties
+            .iter()
+            .filter_map(|(key, _)| match self.property(d, r, *key, false)? {
+                Change::Set(_, name, Some(v)) => Some((name, v)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The next join snapshot frame of `snapshot` (a frozen copy of the
+    /// replica already `seed`ed into this publisher): `Change::Create`s for
+    /// the refs at the front of `pending`, in its parent-before-child order,
+    /// up to `max_count` instances or about `max_bytes` of plain encoding.
+    pub fn snapshot_chunk(
+        &mut self,
+        snapshot: &Document,
+        pending: &mut std::collections::VecDeque<Ref>,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Vec<Change> {
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        while out.len() < max_count {
+            let Some(&r) = pending.front() else { break };
+            let Some(i) = snapshot.dom.get_by_ref(r) else {
+                pending.pop_front();
+                continue;
+            };
+            let (parent, class, name) = (i.parent(), i.class.to_string(), i.name.clone());
+            let props = self.snapshot_props(snapshot, r);
+            let size = 48
+                + class.len()
+                + name.len()
+                + props.iter().map(|(k, v)| k.len() + approx_variant_bytes(v)).sum::<usize>();
+            if !out.is_empty() && bytes + size > max_bytes {
+                break;
+            }
+            pending.pop_front();
+            bytes += size;
+            out.push(Change::Create { id: r, parent, class, name, props });
+        }
+        out
     }
 
     fn unlink(&mut self, parent: Ref, r: Ref) {
@@ -460,6 +549,19 @@ pub(super) fn insert_events(changes: &mut Vec<Change>, events: Vec<(Ref, &'stati
     changes.splice(at..at, events.into_iter().map(|(r, name)| Change::Event(r, name.to_string())));
 }
 
+/// A rough size of `v` as plain MessagePack, for splitting join frames.
+fn approx_variant_bytes(v: &Variant) -> usize {
+    match v {
+        Variant::String(s) => s.len() + 5,
+        Variant::BinaryString(b) => AsRef::<[u8]>::as_ref(b).len() + 5,
+        Variant::SharedString(s) => s.data().len() + 5,
+        Variant::Content(_) | Variant::ContentId(_) => 64,
+        Variant::Attributes(a) => 16 + a.iter().map(|(k, v)| k.len() + approx_variant_bytes(v)).sum::<usize>(),
+        Variant::Tags(t) => 8 + t.iter().map(|s| s.len() + 2).sum::<usize>(),
+        _ => 32,
+    }
+}
+
 fn builder(id: Ref, class: String, name: String, props: Vec<(String, Variant)>) -> InstanceBuilder {
     InstanceBuilder::new(class)
         .with_referent(id)
@@ -467,39 +569,61 @@ fn builder(id: Ref, class: String, name: String, props: Vec<(String, Variant)>) 
         .with_properties(props)
 }
 
-pub(super) fn bootstrap(title: String, changes: Vec<Change>) -> Result<Document, String> {
-    let mut changes = changes.into_iter();
-    let Some(Change::Create {
-        id,
-        parent,
-        class,
-        name,
-        props,
-    }) = changes.next()
-    else {
-        return Err("Missing Play root".into());
-    };
-    if id.is_none() || parent.is_some() || class != "DataModel" {
-        return Err("Invalid Play root".into());
+/// A guest's join snapshot as it arrives, frame by frame, built straight
+/// into its DOM (parents before children, the root first).
+pub(super) struct BootstrapAcc {
+    title: String,
+    dom: Option<WeakDom>,
+}
+
+impl BootstrapAcc {
+    pub fn new(title: String) -> Self {
+        Self { title, dom: None }
     }
-    let mut dom = WeakDom::new(builder(id, class, name, props));
-    for change in changes {
-        let Change::Create {
-            id,
-            parent,
-            class,
-            name,
-            props,
-        } = change
-        else {
-            return Err("Invalid join data".into());
-        };
-        if id.is_none() || dom.get_by_ref(id).is_some() || dom.get_by_ref(parent).is_none() {
-            return Err("Invalid join tree".into());
+
+    pub fn push(&mut self, changes: Vec<Change>) -> Result<(), String> {
+        for change in changes {
+            let Change::Create {
+                id,
+                parent,
+                class,
+                name,
+                props,
+            } = change
+            else {
+                return Err("Invalid join data".into());
+            };
+            match &mut self.dom {
+                None => {
+                    if id.is_none() || parent.is_some() || class != "DataModel" {
+                        return Err("Invalid Play root".into());
+                    }
+                    self.dom = Some(WeakDom::new(builder(id, class, name, props)));
+                }
+                Some(dom) => {
+                    if dom.len() >= MAX_BOOTSTRAP_INSTANCES {
+                        return Err("Play join snapshot too large".into());
+                    }
+                    if id.is_none() || dom.get_by_ref(id).is_some() || dom.get_by_ref(parent).is_none() {
+                        return Err("Invalid join tree".into());
+                    }
+                    dom.insert(parent, builder(id, class, name, props));
+                }
+            }
         }
-        dom.insert(parent, builder(id, class, name, props));
+        Ok(())
     }
-    Ok(Document::from_play_dom(dom, title))
+
+    pub fn finish(self) -> Result<Document, String> {
+        let dom = self.dom.ok_or("Missing Play root")?;
+        Ok(Document::from_play_dom(dom, self.title))
+    }
+}
+
+pub(super) fn bootstrap(title: String, changes: Vec<Change>) -> Result<Document, String> {
+    let mut acc = BootstrapAcc::new(title);
+    acc.push(changes)?;
+    acc.finish()
 }
 
 #[derive(Default)]

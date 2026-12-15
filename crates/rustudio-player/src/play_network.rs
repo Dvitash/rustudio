@@ -4,6 +4,7 @@
 use super::*;
 use crate::play_link::{Link, Listener};
 use rustudio_engine::anim_replicate::{collect_client_tracks, ClientTrackSnap, SLOTS};
+use rustudio_core::time::{Duration, Instant};
 use rustudio_engine::runtime::RemoteMsg;
 use std::net::SocketAddr;
 use std::sync::{
@@ -28,6 +29,10 @@ use wire::{decode, decode_within, encode, Call, CallKind, Motion, ToHost, Update
 /// not expand past `MAX_GUEST_FRAME_BYTES`.
 const MAX_GUEST_PACKET_BYTES: usize = 1024 * 1024;
 const MAX_GUEST_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Server time a chunked join may spend encoding its frames each tick.
+const JOIN_TICK_BUDGET: Duration = Duration::from_millis(4);
+/// Reliable queue slots a chunked join leaves free on its link.
+const JOIN_MIN_FREE_SLOTS: usize = 64;
 
 pub(crate) enum Network {
     Host(Listener, Vec<Peer>),
@@ -97,6 +102,14 @@ impl PeerLink {
         }
     }
 
+    /// Free reliable queue slots and bytes; local links never fill.
+    fn reliable_headroom(&self) -> (usize, usize) {
+        match self {
+            Self::Quic(link) => link.reliable_headroom(),
+            Self::Local { .. } => (usize::MAX, usize::MAX),
+        }
+    }
+
     fn send_update(&self, update: Update) -> Result<(), String> {
         match self {
             Self::Quic(link) => send_update(link, update),
@@ -107,6 +120,13 @@ impl PeerLink {
                 tx.send(HostMsg::Update(Box::new(update)))
                     .map_err(|_| "Play client disconnected".to_string())
             }
+        }
+    }
+
+    fn send_frame(&self, frame: Vec<u8>) -> Result<(), String> {
+        match self {
+            Self::Quic(link) => link.send(frame, false),
+            Self::Local { .. } => Err("Encoded frames are only sent on network links".into()),
         }
     }
 
@@ -176,10 +196,85 @@ pub(crate) struct Peer {
     joined: bool,
     invokes: HashSet<u64>,
     streams: Vec<(u64, Arc<AtomicBool>)>,
+    /// A large place's join snapshot on its way over the network.
+    join_stream: Option<ChunkedJoin>,
+    /// Most snapshot frames a chunked join sends in one tick.
+    join_frames_per_tick: usize,
+    /// ControlState schemas taken while a chunked join was on its way: they
+    /// go with the first update after it.
+    deferred_schemas: input::Schemas,
+}
+
+/// A large place's join snapshot crossing in several frames. The snapshot
+/// is a frozen copy-on-write copy of the replica taken when the join began;
+/// the publisher was seeded from it then, so whatever the replica does
+/// meanwhile stays in its journal and follows the last frame as ordinary
+/// changes, as do the calls, scripts and signals held back until then.
+struct ChunkedJoin {
+    snapshot: Document,
+    /// The snapshot's instances still to send, parents before children.
+    pending: std::collections::VecDeque<Ref>,
+    title: String,
+    player: Ref,
+    sent_header: bool,
+    /// An encoded frame waiting for room on the link, and whether more follow.
+    frame: Option<(Vec<u8>, bool)>,
+}
+
+impl ChunkedJoin {
+    fn new(snapshot: Document, player: Ref) -> Self {
+        let pending = snapshot.dom.descendants().map(|i| i.referent()).collect();
+        let title = snapshot.title.clone();
+        Self { snapshot, pending, title, player, sent_header: false, frame: None }
+    }
+
+    /// Sends the next frames within this tick's budget and the link's room.
+    /// Returns true once the last frame is on its way.
+    fn pump(&mut self, publisher: &mut wire::Publisher, link: &PeerLink, max_frames: usize) -> Result<bool, String> {
+        let started = Instant::now();
+        let mut sent = 0;
+        loop {
+            if self.frame.is_none() {
+                let changes = publisher.snapshot_chunk(
+                    &self.snapshot,
+                    &mut self.pending,
+                    wire::JOIN_CHUNK_INSTANCES,
+                    wire::JOIN_CHUNK_MAX_PLAIN_BYTES,
+                );
+                let more = !self.pending.is_empty();
+                let mut update = Update::empty();
+                if !self.sent_header {
+                    self.sent_header = true;
+                    update.welcome = Some((self.title.clone(), self.player));
+                }
+                update.welcome_more = more;
+                update.changes = changes;
+                self.frame = Some((encode(&update)?, more));
+            }
+            let (slots, bytes) = link.reliable_headroom();
+            let fits = self.frame.as_ref().is_some_and(|(frame, _)| frame.len() <= bytes);
+            if slots < JOIN_MIN_FREE_SLOTS || !fits {
+                return Ok(false);
+            }
+            let (frame, more) = self.frame.take().expect("encoded join frame");
+            link.send_frame(frame)?;
+            sent += 1;
+            if !more {
+                return Ok(true);
+            }
+            if sent >= max_frames || started.elapsed() >= JOIN_TICK_BUDGET {
+                return Ok(false);
+            }
+        }
+    }
 }
 
 impl Peer {
     pub(crate) fn new_local(id: u64, link: PeerLink) -> Self {
+        Self::new(id, link)
+    }
+
+    fn new(id: u64, link: PeerLink) -> Self {
         Self {
             next_ping: 0.0,
             simulation: Default::default(),
@@ -192,6 +287,9 @@ impl Peer {
             joined: false,
             invokes: HashSet::new(),
             streams: Vec::new(),
+            join_stream: None,
+            join_frames_per_tick: usize::MAX,
+            deferred_schemas: Vec::new(),
         }
     }
 
@@ -213,6 +311,8 @@ pub(crate) struct Guest {
     memory_check_at: f64,
     low_memory: bool,
     client_tag: Option<String>,
+    /// A chunked join snapshot arriving (the joining player and the DOM so far).
+    bootstrap: Option<(Ref, wire::BootstrapAcc)>,
     /// The mirror's collider world was built. The guest neither simulates
     /// the server's world nor its character, so the world is only needed
     /// once a delegated body or a client-owned part needs neighbouring
@@ -239,6 +339,7 @@ impl Guest {
             low_memory: false,
             streams: streams::Requests::default(),
             client_tag,
+            bootstrap: None,
             physics_ready: false,
         }
     }
@@ -309,19 +410,7 @@ impl Network {
                 if let Some(link) = listener.accept() {
                     if let Some(slot) = game.add_play_slot(host, true) {
                         let id = game.play.as_ref().unwrap().client_ids[slot];
-                        peers.push(Peer {
-                            next_ping: 0.0,
-                            simulation: Default::default(),
-                            id,
-                            link: PeerLink::Quic(link),
-                            bodies: Default::default(),
-                            publisher: Default::default(),
-                            targets: Default::default(),
-                            sent_fields: HashMap::new(),
-                            joined: false,
-                            invokes: HashSet::new(),
-                            streams: Vec::new(),
-                        });
+                        peers.push(Peer::new(id, PeerLink::Quic(link)));
                     }
                 }
                 for publish in [false, true] {
@@ -388,24 +477,12 @@ fn update_is_empty(update: &Update) -> bool {
 fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
     // Unreliable signals bypass the ordered stream. The initial snapshot
     // always travels reliably, before peers can address its instances.
-    if update.welcome.is_none() {
-        for call in update.calls.extract_if(.., |c| matches!(c.kind, CallKind::Unreliable)) {
-            let frame = Update {
-                simulation: None,
-                lifecycle: vec![],
-                bodies: vec![],
-                ack: None,
-                welcome: None,
-                rtt: None,
-                persistent_loaded: false,
-                changes: vec![],
-                calls: vec![call],
-                scripts: vec![],
-                streamed: vec![],
-                schemas: vec![],
-            };
-            link.send(encode(&frame)?, true)?;
-        }
+        if update.welcome.is_none() {
+            for call in update.calls.extract_if(.., |c| matches!(c.kind, CallKind::Unreliable)) {
+                let mut frame = Update::empty();
+                frame.calls.push(call);
+                link.send(encode(&frame)?, true)?;
+            }
         if update_is_empty(&update) {
             return Ok(());
         }
@@ -515,6 +592,40 @@ impl Peer {
         if s.join_pending.is_some() {
             return Ok(());
         }
+        if !self.joined && !self.link.is_local() {
+            let doc = s.other_doc.as_mut().ok_or("missing player replica")?;
+            if self.join_stream.is_none() && doc.dom.len() > wire::JOIN_CHUNK_INSTANCES {
+                let proxy = s
+                    .client
+                    .as_mut()
+                    .and_then(|c| c.world.as_mut())
+                    .and_then(|w| w.play_peer.as_mut())
+                    .ok_or("missing player link")?;
+                doc.dom.share_properties();
+                let snapshot = Document::from_play_dom(doc.dom.clone(), doc.title.clone());
+                self.publisher.seed(doc);
+                proxy.attributes.clear();
+                proxy.authored_poses.clear();
+                // (as on a single-frame join: what left before the snapshot is not in it)
+                let _ = s.map.take_departures();
+                self.join_stream = Some(ChunkedJoin::new(snapshot, player));
+            }
+            if let Some(join) = self.join_stream.as_mut() {
+                self.deferred_schemas.extend(schemas);
+                if join.pump(&mut self.publisher, &self.link, self.join_frames_per_tick)? {
+                    self.join_stream = None;
+                    self.joined = true;
+                }
+                return Ok(());
+            }
+        }
+        let schemas = if self.deferred_schemas.is_empty() {
+            schemas
+        } else {
+            let mut all = std::mem::take(&mut self.deferred_schemas);
+            all.extend(schemas);
+            all
+        };
         // Only the host samples the connection. Both VMs read the same
         // RTT, including any configured asymmetric test delay exactly once.
         let rtt = if s.time >= self.next_ping {
@@ -596,6 +707,7 @@ impl Peer {
             calls,
             streamed,
             schemas,
+            welcome_more: false,
         };
         if let Some(welcome_doc) = local_welcome_doc {
             self.link.send_welcome_doc(welcome_doc, player, update)
@@ -910,10 +1022,41 @@ impl Guest {
     }
 
     fn deliver(&mut self, game: &mut Game, mut frame: Update) -> Result<(), String> {
+        if let Some((player, acc)) = self.bootstrap.as_mut() {
+            // The rest of a chunked join snapshot: nothing else travels
+            // with it, and the guest joins on its last frame.
+            if frame.welcome.is_some() || !frame.bootstrap_only() {
+                return Err("Invalid Play join data".into());
+            }
+            acc.push(std::mem::take(&mut frame.changes))?;
+            if frame.welcome_more {
+                return Ok(());
+            }
+            let player = *player;
+            let (_, acc) = self.bootstrap.take().expect("chunked join");
+            let mirror = acc.finish()?;
+            Self::join(game, mirror, player)?;
+            if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
+                s.client_tag.clone_from(tag);
+            }
+            return self.finish_deliver(game, frame, true, wire::Delta::default());
+        }
+        if frame.welcome_more && frame.welcome.is_none() {
+            return Err("Invalid Play join data".into());
+        }
         let joining = frame.welcome.is_some();
         let delta = if let Some((title, player)) = frame.welcome.take() {
             if game.play.is_some() {
                 return Err("Duplicate Play join".into());
+            }
+            if frame.welcome_more {
+                if !frame.bootstrap_only() {
+                    return Err("Invalid Play join data".into());
+                }
+                let mut acc = wire::BootstrapAcc::new(title);
+                acc.push(std::mem::take(&mut frame.changes))?;
+                self.bootstrap = Some((player, acc));
+                return Ok(());
             }
             let mirror = wire::bootstrap(title, std::mem::take(&mut frame.changes))?;
             Self::join(game, mirror, player)?;
@@ -1317,6 +1460,102 @@ mod join_tests {
         assert!(guest.physics_ready);
         assert!(game.play.as_ref().unwrap().physics.part_count() >= floors.len());
         game.shown_front();
+    }
+
+    /// A place larger than one join frame joins over several frames, and
+    /// what the server does while they are on their way reaches the guest
+    /// after its last one.
+    #[test]
+    fn chunked_remote_join_catches_up_on_changes_made_during_it() {
+        let dt = 1.0 / 60.0;
+        let mut host = Game::new(None);
+        host.fixed_dt = Some(dt);
+        let ws = host.doc.workspace().unwrap();
+        host.doc
+            .dom
+            .get_by_ref_mut(ws)
+            .unwrap()
+            .properties
+            .insert(ustr("StreamingEnabled"), Variant::Bool(false));
+        let count = wire::JOIN_CHUNK_INSTANCES * 2;
+        let folder = host.doc.dom.insert(ws, InstanceBuilder::new("Folder").with_name("Bulk"));
+        for i in 0..count {
+            host.doc.dom.insert(
+                folder,
+                InstanceBuilder::new("Part")
+                    .with_name(format!("P{i}"))
+                    .with_property("Anchored", true)
+                    .with_property(
+                        "CFrame",
+                        CFrame::new(Vector3::new(i as f32 * 4.0, -50.0, 0.0), CFrame::identity().orientation),
+                    ),
+            );
+        }
+        for name in ["Doomed", "Before"] {
+            host.doc.dom.insert(ws, InstanceBuilder::new("Part").with_name(name).with_property("Anchored", true));
+        }
+
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (addr, invite) = (listener.addr(), listener.invite());
+        let mut server = Network::Host(listener, Vec::new());
+        let Network::Guest(mut guest) = Network::connect(addr, &invite).unwrap() else { unreachable!() };
+        let mut guest_game = Game::new(None);
+        guest_game.fixed_dt = Some(dt);
+        let ctx = egui::Context::default();
+        let keyboard = PlayKeyboard::unfocused();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut chunk_ticks = 0;
+        let mut mutated = false;
+        loop {
+            server.tick(&mut host, &mut (), &ctx, dt, false).unwrap();
+            let streaming = {
+                let Network::Host(_, peers) = &mut server else { unreachable!() };
+                peers.first_mut().is_some_and(|p| {
+                    p.join_frames_per_tick = 1;
+                    p.join_stream.is_some()
+                })
+            };
+            if streaming {
+                chunk_ticks += 1;
+                if !mutated {
+                    mutated = true;
+                    assert_eq!(
+                        host.run_luau(
+                            Side::Server,
+                            r#"
+                            workspace.Doomed:Destroy()
+                            workspace.Before.Name = "After"
+                            local p = Instance.new("Part")
+                            p.Name = "LateArrival"
+                            p.Anchored = true
+                            p.Parent = workspace
+                            "#,
+                        ),
+                        None
+                    );
+                }
+            }
+            let joined = guest.tick_with_keyboard(&mut guest_game, &mut (), &keyboard, dt, false).unwrap();
+            if mutated && joined {
+                let d = &guest_game.doc;
+                let ws = d.workspace().unwrap();
+                let bulk = d.find_named(ws, "Bulk");
+                if d.find_named(ws, "LateArrival").is_some()
+                    && d.find_named(ws, "After").is_some()
+                    && d.find_named(ws, "Doomed").is_none()
+                    && d.find_named(ws, "Before").is_none()
+                    && bulk.is_some_and(|b| d.dom.get_by_ref(b).unwrap().children().len() == count)
+                {
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "guest never caught up after a chunked join");
+            std::thread::yield_now();
+        }
+        assert!(chunk_ticks >= 2, "the join crossed in several frames ({chunk_ticks})");
+        let Network::Host(_, peers) = &server else { unreachable!() };
+        assert!(peers.first().is_some_and(|p| p.joined && p.join_stream.is_none()));
     }
 }
 
