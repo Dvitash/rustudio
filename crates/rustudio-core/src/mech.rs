@@ -70,9 +70,9 @@ pub const NAV_MAX_SLOPE_DEG: f32 = 45.0;
 pub const SHAPECAST_MAX_SIZE: f32 = 512.0; // FInt ShapecastMaxSize (registered Studio, value at .data Studio): sphere diameter (radius + radius, compared at Studio), block / part side length
 pub const SHAPECAST_MAX_DISTANCE: f32 = 1024.0; // FInt ShapecastMaxDistance (registered Studio, value at .data Studio): the cast direction's length (Studio)
 pub const MOUSE_RAY_LENGTH: f32 = 10000.0; // studs: how far Mouse.Hit / Mouse.Target look for terrain in Play
-pub const DEFAULT_GLOW_INTENSITY: f32 = 1.0; // Studio glows over-bright pixels (Neon) without a BloomEffect; BloomEffect's own defaults (Intensity 1, Size 24, Threshold 2) are the starting point, checked against the control shots (estimated)
-pub const DEFAULT_GLOW_SIZE_PX: f32 = 24.0; // (BloomEffect.Size default)
-pub const DEFAULT_GLOW_THRESHOLD: f32 = 2.0; // (BloomEffect.Threshold default)
+pub const DEFAULT_GLOW_INTENSITY: f32 = 1.0; // Studio glows over-bright pixels (Neon) without an enabled BloomEffect; BloomEffect's own constructor defaults are Intensity 0.4, Size 24, Threshold 0.95
+pub const DEFAULT_GLOW_SIZE_PX: f32 = 24.0; // default Neon glow size without a BloomEffect
+pub const DEFAULT_GLOW_THRESHOLD: f32 = 2.0; // default Neon glow threshold without a BloomEffect
 pub const BLOOM_SIGMAS_PX: [f32; 2] = [3.28, 8.72]; // Studio's glow at Size 24 is two Gaussians of these widths (screen pixels, the same for a ball at 30 and 60 studs) mixed by BLOOM_WIDE_SHARE: fitted to tools/fidelity bloom (Neon balls of 1, 2, 4 studs at 15–60 studs, 863×675 view), RMS 1.06 levels on R and G out to 32 px (round 19)
 pub const BLOOM_WIDE_SHARE: f32 = 0.533; // (the same fit)
 pub const BLOOM_GAIN: f32 = 1.49; // halo strength per unit over Threshold: a Neon part (4× its colour) glows at 2.98 of its colour value next to it at Intensity 1 (the same fit)
@@ -242,6 +242,17 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
             v.clamp(0.0, ENV_SCALE_MAX)
         }
         ("Lighting", "ShadowSoftness") => v.clamp(0.0, SHADOW_SOFTNESS_MAX),
+        // DepthOfFieldEffect setter clamps.
+        ("DepthOfFieldEffect", "FarIntensity" | "NearIntensity") => v.clamp(0.0, 1.0),
+        ("DepthOfFieldEffect", "FocusDistance") => v.clamp(0.0, 500.0),
+        ("DepthOfFieldEffect", "InFocusRadius") => v.clamp(-500.0, 500.0),
+        // Atmosphere setter clamps.
+        ("Atmosphere", "Density" | "Offset") => v.clamp(0.0, 1.0),
+        ("Atmosphere", "Glare" | "Haze") => v.clamp(0.0, 10.0),
+        // Sky setter clamps.
+        ("Sky", "SunAngularSize" | "MoonAngularSize") => v.clamp(0.0, 60.0),
+        // Clouds setter clamps.
+        ("Clouds", "Cover" | "Density") => v.clamp(0.0, 1.0),
         // Fire / Smoke / legacy particle clamps (
         // Fire::setSize, Fire::setHeat, Fire::setLTM,
         // Smoke::setSize, Smoke::setRiseVelocity,
@@ -260,6 +271,15 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
         ("Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
             v.clamp(0.0, 1.0)
         }
+        _ => return None,
+    })
+}
+
+/// What Studio's integer property setters clamp before storing.
+pub fn setter_clamp_i32(class: &str, prop: &str, v: i32) -> Option<i32> {
+    Some(match (class, prop) {
+        // Sky.StarCount clamps to [0, 5000].
+        ("Sky", "StarCount") => v.clamp(0, 5000),
         _ => return None,
     })
 }
@@ -288,7 +308,6 @@ pub const LIGHT_CELL_MID_STUDS: f32 = 160.0; // light_cells.rs: mid cascade cell
 pub const LIGHT_CELL_MID_DIMS: [usize; 3] = [24, 12, 24]; // mid cascade cells around the camera (3840 × 1920 × 3840 studs)
 pub const LIGHT_CELL_FAR_DIMS: [usize; 3] = [16, 8, 16]; // far cascade cells fitted to the tight AABB of any light reaching past the mid box
 pub const LIGHT_CELL_MAX_ENTRIES: usize = 65536; // light listings the cell buffer holds across all cascades; with more the grid is off for the frame
-pub const SCENE_PREPASS_DEPTH_BIAS: i32 = -4; // render.rs depth prepass: its depth this many float depth units farther than the surface, so the opaque draws' Greater test passes for the nearest surface (estimate; vs_part's position is @invariant)
 pub const SHADOW_MAP_TEXELS: u32 = 2048; // the depth map the sun's cascades are drawn into one at a time: the largest tile (SUN_CASCADE_TILES)
 pub const SHADOW_LOD_SCALE: f32 = 2.0; // casters can be this much smaller on screen than drawn parts before they're skipped
 pub const ENV_SPEC_ROUGHNESS: f32 = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * 0.6; // Plastic perceptual roughness (0.6356): 0.089 + 0.911 × Plastic's 0.6 roughness parameter (matches DefaultUnifiedPlasticFS and flat decal gloss byte 16)
@@ -544,7 +563,6 @@ pub const DYNAMIC_SETTLE_S: f32 = 5.0; // a per-frame part this long without cha
 pub const STATIC_CELL_BUDGET_MS: f32 = 2.0; // static cells snapshotted and written per frame for at most this long, nearest the camera first (the sorting runs on a worker); the rest wait (estimated; Roblox gives part updates FIntGfxPartInvalidationBudgetMs = 4 a frame, the draw resolve has 4 of its own here)
 pub const STATIC_CELL_BUILDS: usize = 64; // static cells being sorted on the worker at once (estimated)
 pub const STATIC_COMPACT_MIN: usize = 16; // a cell is rebuilt without its removed parts' slots once this many and a quarter of its slots are such (estimated)
-pub const DEPTH_BIAS_STEP: f32 = 4e-7; // per-part relative depth nudge (16 steps) against coplanar flicker
 pub const DECAL_DEPTH_BIAS: i32 = 16; // Decals / Textures sit on their face's plane and win its depth test by this depth bias toward the camera: Studio's decal technique's RasterizerState depthBias (MaterialGenerator::createDecalMaterial)
 pub const DEPTH_BIAS_SLOPE_PER_UNIT: f32 = 1.0 / 32.0; // a depth bias's slope scale per unit of bias: Studio's Metal setDepthBias slopeScale and GL glPolygonOffset factor (depthBias × 0.03125)
 pub const DEPTH_BIAS_CLAMP_PER_UNIT: f32 = 1.0 / 524_288.0; // a depth bias's clamp per unit of bias: Studio's Metal setDepthBias clamp (depthBias × 2^-19)
@@ -1607,6 +1625,28 @@ mod tests {
         assert_eq!(service_class_for_name("ScriptEditorService"), None);
         assert_eq!(service_class_for_name("DataStoreService"), None);
         assert_eq!(service_class_for_name("NotAService"), None);
+    }
+
+    #[test]
+    fn studio_lighting_setter_clamps() {
+        assert_eq!(setter_clamp("DepthOfFieldEffect", "FarIntensity", 2.0), Some(1.0));
+        assert_eq!(setter_clamp("DepthOfFieldEffect", "NearIntensity", -1.0), Some(0.0));
+        assert_eq!(setter_clamp("DepthOfFieldEffect", "FocusDistance", 999.0), Some(500.0));
+        assert_eq!(setter_clamp("DepthOfFieldEffect", "InFocusRadius", -700.0), Some(-500.0));
+        assert_eq!(setter_clamp("DepthOfFieldEffect", "InFocusRadius", -120.0), Some(-120.0));
+        assert_eq!(setter_clamp("Atmosphere", "Density", 2.0), Some(1.0));
+        assert_eq!(setter_clamp("Atmosphere", "Offset", -0.5), Some(0.0));
+        assert_eq!(setter_clamp("Atmosphere", "Glare", 25.0), Some(10.0));
+        assert_eq!(setter_clamp("Atmosphere", "Haze", -2.0), Some(0.0));
+        assert_eq!(setter_clamp("Sky", "SunAngularSize", 90.0), Some(60.0));
+        assert_eq!(setter_clamp("Sky", "MoonAngularSize", -5.0), Some(0.0));
+        assert_eq!(setter_clamp_i32("Sky", "StarCount", 9999), Some(5000));
+        assert_eq!(setter_clamp_i32("Sky", "StarCount", -10), Some(0));
+        assert_eq!(setter_clamp("Clouds", "Cover", 3.0), Some(1.0));
+        assert_eq!(setter_clamp("Clouds", "Density", -1.0), Some(0.0));
+        // Unclamped in Studio:
+        assert_eq!(setter_clamp("ColorCorrectionEffect", "Contrast", -2.0), None);
+        assert_eq!(setter_clamp("SunRaysEffect", "Spread", 3.0), None);
     }
 }
 

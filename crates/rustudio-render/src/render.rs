@@ -213,12 +213,14 @@ pub struct LightShadows {
 
 impl LightShadows {
     fn new(device: &wgpu::Device, caps: &crate::gpu_caps::GpuCaps, reduced: bool, storage_buffers: bool) -> Self {
-        // Reduced-binding / mobile devices never bind or render the local light
-        // shadow atlas; avoid allocating unused VRAM. On capable desktop GPUs,
-        // double the atlas to 4096 (128 px small / 256 px big faces, matching
-        // Studio's 128-384 px charts) while keeping the 160-block capacity and
-        // storing static caches in 16-bit linear depth + a 1024² scratch grid
-        // (~174 MB total vs Studio's ~220-250 MB local shadow budget).
+        // Reduced-binding, low-RAM mobile, and mobile web devices skip the
+        // local light shadow atlas to save VRAM (shadowed Realistic local
+        // lights fall back to `light_occlusion`). Capable mobile devices use
+        // the compact 1024² atlas (~11 MB total via R16Float statics + 256²
+        // scratch). Capable desktop GPUs double the atlas to 4096 (128 px small
+        // / 256 px big faces, matching Studio's 128-384 px charts) while
+        // keeping the 160-block capacity (~174 MB total vs Studio's ~220-250 MB
+        // local shadow budget).
         let scale = if !reduced
             && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && !rustudio_core::rustudio_settings::weak_gpu()
@@ -1184,7 +1186,8 @@ mod gpu_tests {
         for alpha in [1.0, 0.5] {
             let decal = PartDraw { custom_mesh: Some(0), texture: Some(0), tex_mode: TexMode::Decal, cast_shadow: false, alpha, ..host };
             assert_eq!(pass_of(&decal), None, "a decal at alpha {alpha} in a caster pass");
-            assert_ne!(to_raw(&decal, 0.0).extra[1] as u32 & NO_SHADOW_BIT, 0);
+            assert_ne!(to_raw(&decal).extra[1] as u32 & NO_SHADOW_BIT, 0);
+            assert_eq!(to_raw(&decal).size[3], 0.0);
         }
     }
 
@@ -2346,6 +2349,74 @@ mod cull_tests {
         }
         assert!(max_luma > min_luma.saturating_add(20), "expected lit & shadowed floor contrast, got min={min_luma} max={max_luma}");
     }
+
+    /// Studio's part shaders and depth pass apply zero per-part depth bias. Two
+    /// coplanar cylinders of different radii must therefore Z-fight visibly
+    /// rather than one artificially masking the other.
+    #[test]
+    fn coplanar_cylinders_show_z_fighting_without_per_part_depth_bias() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let rot = glam::Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut dark = part(block, MeshKind::Cylinder, Vec3::new(0.0, -2.0, 0.0), Vec3::new(4.0, 436.0, 436.0));
+        dark.xf.rot = rot;
+        dark.color = [0.1, 0.05, 0.05];
+        let mut white = part(block, MeshKind::Cylinder, Vec3::new(0.0, -3.0, 0.0), Vec3::new(6.0, 420.0, 420.0));
+        white.xf.rot = rot;
+        white.color = [1.0, 1.0, 1.0];
+        r.set_item(Ref::new(), vec![dark]);
+        r.set_item(Ref::new(), vec![white]);
+
+        let cam_pos = Vec3::new(-21.50, 11.63, 142.11);
+        let look = Vec3::new(-24.0, 0.0, 96.0);
+        let dir = (look - cam_pos).normalize();
+        let mut cam = crate::camera::Camera::default();
+        cam.pos = cam_pos;
+        cam.yaw = (-dir.x).atan2(-dir.z);
+        cam.pitch = dir.y.clamp(-0.99, 0.99).asin();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(256.0, 144.0));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.6); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        let frame = Frame {
+            globals: fl.globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: cam.view_proj(rect),
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: false,
+            immediate_shadows: false,
+            sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [0.5, 0.5], fl.sun, 0.2),
+            lines: &[],
+            sky: false,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+        };
+        r.render(&rs, [256, 144], &frame);
+        r.finish_frame(&rs);
+        crate::render_thread::wait();
+        let (_, _, px) = r.read_frame(&rs).expect("read_frame");
+        let (mut dark_px, mut bright_px) = (0usize, 0usize);
+        // Sample lower half (strictly inside both cylinders' 210-stud overlap).
+        for y in 72..144 {
+            for x in 0..256 {
+                let o = (y * 256 + x) * 4;
+                let luma = (px[o] as u16 + px[o + 1] as u16 + px[o + 2] as u16) / 3;
+                if luma < 80 {
+                    dark_px += 1;
+                } else if luma > 160 {
+                    bright_px += 1;
+                }
+            }
+        }
+        assert!(
+            dark_px > 200 && bright_px > 200,
+            "expected both coplanar cylinders to show (Z-fighting parity with Studio), got dark_px={dark_px}, bright_px={bright_px}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2499,7 +2570,6 @@ enum ItemState {
 /// One part's draws (the part itself plus its decals).
 struct Item {
     draws: Vec<PartDraw>,
-    bias: f32,
     state: ItemState,
     /// Last time the part changed place or look (Dynamic parts quiet for
     /// DYNAMIC_SETTLE_S go back to the static batches).
@@ -2661,21 +2731,6 @@ pub struct RenderStats {
     /// Moving instances drawn into the sun cascades redrawn this frame.
     pub shadow_casters: usize,
     pub rebuilds: u64,
-}
-
-/// A small, stable depth nudge per part so exactly coplanar faces of two
-/// parts always resolve the same way instead of flickering. From the part's
-/// own size and placement, not its Ref (Refs are random per run: which of
-/// two coplanar floors showed changed from run to run).
-fn bias_of(draws: &[PartDraw]) -> f32 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    if let Some(d) = draws.first() {
-        for v in d.size.to_array().into_iter().chain(d.xf.pos.to_array()) {
-            v.to_bits().hash(&mut h);
-        }
-    }
-    (h.finish() % 16) as f32 * rustudio_core::mech::DEPTH_BIAS_STEP
 }
 
 fn spread(v: u64) -> u64 {
@@ -3095,8 +3150,12 @@ impl MaterialArrays {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                // (COPY_SRC: growing the arrays copies the layers across)
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                // (COPY_SRC: growing the arrays copies the layers across;
+                // RENDER_ATTACHMENT: GPU mipmap generation for non-ACR packs)
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             })
         };
@@ -3152,8 +3211,66 @@ impl MaterialArrays {
         queue.submit(Some(enc.finish()));
     }
 
-    fn upload(&self, queue: &wgpu::Queue, layer: u32, maps: &crate::matpack::Pixels) {
-        for (tex, data, channels) in [(&self.albedo, &maps.albedo, 4), (&self.surface, &maps.surface, 4), (&self.emission, &maps.emission_tint, 2)] {
+    fn upload(
+        &self,
+        queue: &wgpu::Queue,
+        layer: u32,
+        maps: &crate::matpack::Pixels,
+        pending_mips: &mut Vec<egui_wgpu::mipgen::MipJob>,
+    ) {
+        let base_texels = (crate::matpack::LAYER_SIZE * crate::matpack::LAYER_SIZE) as usize;
+        for (tex, data, channels, mode) in [
+            (&self.albedo, &maps.albedo, 4u32, egui_wgpu::mipgen::MipMode::Squared),
+            (&self.surface, &maps.surface, 4u32, egui_wgpu::mipgen::MipMode::Linear),
+            (&self.emission, &maps.emission_tint, 2u32, egui_wgpu::mipgen::MipMode::Linear),
+        ] {
+            let level0_bytes = base_texels * channels as usize;
+            if data.len() == level0_bytes {
+                // Non-ACR / MaterialVariant pack: upload level 0 only and generate mips on GPU.
+                let level0: std::borrow::Cow<'_, [u8]> = if self.size == crate::matpack::LAYER_SIZE {
+                    std::borrow::Cow::Borrowed(data)
+                } else {
+                    std::borrow::Cow::Owned(downscale_material_level0(
+                        crate::matpack::LAYER_SIZE,
+                        self.size,
+                        channels,
+                        mode == egui_wgpu::mipgen::MipMode::Squared,
+                        data,
+                    ))
+                };
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &level0,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(self.size * channels),
+                        rows_per_image: Some(self.size),
+                    },
+                    wgpu::Extent3d {
+                        width: self.size,
+                        height: self.size,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                if tex.mip_level_count() > 1 {
+                    pending_mips.push(egui_wgpu::mipgen::MipJob {
+                        texture: tex.clone(),
+                        array_layer: layer,
+                        mode,
+                        dirty: None,
+                    });
+                }
+                continue;
+            }
             for (mip, (at, size)) in crate::matpack::mip_levels()
                 .into_iter()
                 .filter(|&(_, s)| s <= self.size)
@@ -3273,11 +3390,14 @@ pub(crate) struct MeshPool {
     /// object each on ANV: thousands of meshes took seconds on the first
     /// frame), so `flush` writes adjacent ones as one.
     pending: Vec<(std::sync::Arc<Slab>, u8, u64, Vec<u8>)>,
+    /// False on adapters where suballocated `mapped_at_creation` slabs and
+    /// non-zero `dstOffset` writes trigger driver OOM (`GpuCaps::use_mesh_pool`).
+    enabled: bool,
 }
 
 impl MeshPool {
-    fn new(queue: &wgpu::Queue) -> Self {
-        MeshPool { queue: queue.clone(), slabs: Vec::new(), pending: Vec::new() }
+    fn new(queue: &wgpu::Queue, enabled: bool) -> Self {
+        MeshPool { queue: queue.clone(), slabs: Vec::new(), pending: Vec::new(), enabled }
     }
 
     /// Writes the pending uploads, adjacent ones merged into one write.
@@ -3307,7 +3427,7 @@ impl MeshPool {
     /// Room for `vlen` vertex bytes and `ilen` index bytes in one slab (a
     /// new slab when none has it); None when they exceed a slab.
     fn place(&mut self, device: &wgpu::Device, vlen: u64, ilen: u64) -> Option<SlabRange> {
-        if vlen == 0 || vlen > SLAB_VERTEX_BYTES || ilen > SLAB_INDEX_BYTES {
+        if !self.enabled || vlen == 0 || vlen > SLAB_VERTEX_BYTES || ilen > SLAB_INDEX_BYTES {
             return None;
         }
         for slab in &self.slabs {
@@ -3923,6 +4043,7 @@ struct ViewportPipelines {
     ssao_blur_x: std::sync::OnceLock<wgpu::RenderPipeline>,
     ssao_blur_y: std::sync::OnceLock<wgpu::RenderPipeline>,
     ssao_apply: std::sync::OnceLock<wgpu::RenderPipeline>,
+    ssao_apply_msaa: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain_low: Option<std::sync::OnceLock<wgpu::RenderPipeline>>,
     grass: std::sync::OnceLock<wgpu::RenderPipeline>,
@@ -4246,6 +4367,7 @@ impl ViewportPipelines {
             ssao_blur_x: std::sync::OnceLock::new(),
             ssao_blur_y: std::sync::OnceLock::new(),
             ssao_apply: std::sync::OnceLock::new(),
+            ssao_apply_msaa: std::sync::OnceLock::new(),
             terrain: std::sync::OnceLock::new(),
             terrain_low: (samples == 1).then(std::sync::OnceLock::new),
             grass: std::sync::OnceLock::new(),
@@ -4427,7 +4549,7 @@ impl ViewportPipelines {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -4479,7 +4601,7 @@ impl ViewportPipelines {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -4517,7 +4639,7 @@ impl ViewportPipelines {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -4537,12 +4659,13 @@ impl ViewportPipelines {
         }))
     }
 
-    fn build_ssao_pipe_targets(
+    fn build_ssao_pipe_targets_samples(
         &self,
         device: &wgpu::Device,
         label: &str,
         fs: &str,
         targets: &[Option<wgpu::ColorTargetState>],
+        samples: u32,
     ) -> wgpu::RenderPipeline {
         crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -4555,7 +4678,10 @@ impl ViewportPipelines {
             },
             primitive: Default::default(),
             depth_stencil: None,
-            multisample: Default::default(),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                ..Default::default()
+            },
             fragment: Some(wgpu::FragmentState {
                 module: &self.shader,
                 entry_point: Some(fs),
@@ -4565,6 +4691,16 @@ impl ViewportPipelines {
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
         }))
+    }
+
+    fn build_ssao_pipe_targets(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        fs: &str,
+        targets: &[Option<wgpu::ColorTargetState>],
+    ) -> wgpu::RenderPipeline {
+        self.build_ssao_pipe_targets_samples(device, label, fs, targets, 1)
     }
 
     fn build_ssao_pipe(
@@ -4589,14 +4725,14 @@ impl ViewportPipelines {
     fn opaque(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.opaque.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make(device, "parts", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Greater, None)
+            self.make(device, "parts", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::GreaterEqual, None)
         })
     }
 
     fn opaque_two_sided(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.opaque_two_sided.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make(device, "parts-two-sided", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::Greater, None)
+            self.make(device, "parts-two-sided", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::GreaterEqual, None)
         })
     }
 
@@ -4606,21 +4742,20 @@ impl ViewportPipelines {
             let entry = if shadowed == 0 { "fs_part_opaque_low" } else { "fs_part_opaque_shadowed" };
             let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
             let buffers = part_vertex_buffers();
-            self.make(device, entry, "vs_part_opaque_low", entry, &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None)
+            self.make(device, entry, "vs_part_opaque_low", entry, &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::GreaterEqual, None)
         }))
     }
 
-    // Depth prepass: a few depth ulps farther than the surface (reversed
-    // Z), so the opaque draws' own Greater test still passes for the
-    // nearest surface and picks it exactly as without the prepass.
+    // Depth prepass: GreaterEqual with zero depth
+    // bias. Both passes use @invariant vs_part, so the nearest surface passes
+    // the opaque pass's GreaterEqual test without bias.
     fn depth_prepass(&self, device: &wgpu::Device, two_sided: usize) -> &wgpu::RenderPipeline {
         self.depth_prepass[two_sided].get_or_init(|| {
             let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
             let buffers = part_vertex_buffers();
-            self.make_c(
+            self.make(
                 device, "depth prepass", "vs_part", "fs_depth_prepass", &buffers,
-                wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None, &[],
-                wgpu::DepthBiasState { constant: rustudio_core::mech::SCENE_PREPASS_DEPTH_BIAS, slope_scale: 0.0, clamp: 0.0 },
+                wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::GreaterEqual, None,
             )
         })
     }
@@ -4675,14 +4810,14 @@ impl ViewportPipelines {
     fn decal_depth(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.decal_depth.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make(device, "decal opaque texel depth", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::Greater, None)
+            self.make(device, "decal opaque texel depth", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::GreaterEqual, None)
         })
     }
 
     fn decal_depth_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.decal_depth_culled.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make(device, "decal opaque texel depth culled", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Greater, None)
+            self.make(device, "decal opaque texel depth culled", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::GreaterEqual, None)
         })
     }
 
@@ -4690,7 +4825,7 @@ impl ViewportPipelines {
         self.decal_depth_biased[cull_back].get_or_init(|| {
             let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
             let buffers = part_vertex_buffers();
-            self.make_c(device, "decal opaque texel depth (biased)", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None, &[], self.decal_bias())
+            self.make_c(device, "decal opaque texel depth (biased)", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::GreaterEqual, None, &[], self.decal_bias())
         })
     }
 
@@ -4811,7 +4946,7 @@ impl ViewportPipelines {
         self.ssao_blur_y.get_or_init(|| self.build_ssao_pipe(device, "ssao blur down", "fs_ssao_blur_y", self.ao_format, None))
     }
 
-    // SSAOApply: the sqrt-encoded scene × the occlusion.
+    // SSAOApply: the sqrt-encoded scene × the occlusion (1x resolved target).
     fn ssao_apply(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.ssao_apply.get_or_init(|| self.build_ssao_pipe(
             device,
@@ -4829,17 +4964,42 @@ impl ViewportPipelines {
         ))
     }
 
+    // SSAOApply onto the MSAA opaque target before transparents/water/glass draw.
+    fn ssao_apply_msaa(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        if self.samples <= 1 {
+            return self.ssao_apply(device);
+        }
+        self.ssao_apply_msaa.get_or_init(|| self.build_ssao_pipe_targets_samples(
+            device,
+            "ssao apply msaa",
+            "fs_ssao_apply",
+            &[Some(wgpu::ColorTargetState {
+                format: SCENE_FORMAT,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::Src,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent::OVER,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            self.samples,
+        ))
+    }
+
     pub(crate) fn linear_opaque(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.linear_opaque.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make_linear(device, "parts-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Greater, None, Default::default())
+            self.make_linear(device, "parts-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::GreaterEqual, None, Default::default())
         })
     }
 
     pub(crate) fn linear_opaque_two_sided(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.linear_opaque_two_sided.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make_linear(device, "parts-linear-two-sided", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::Greater, None, Default::default())
+            self.make_linear(device, "parts-linear-two-sided", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::GreaterEqual, None, Default::default())
         })
     }
 
@@ -4919,6 +5079,7 @@ impl ViewportPipelines {
         let _ = self.ssao_blur_x(device);
         let _ = self.ssao_blur_y(device);
         let _ = self.ssao_apply(device);
+        let _ = self.ssao_apply_msaa(device);
         let _ = self.linear_opaque(device);
         let _ = self.linear_opaque_two_sided(device);
         let _ = self.linear_cutout(device);
@@ -5029,7 +5190,7 @@ fn opaque_part_pipeline_inner(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Greater),
+            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
             stencil: Default::default(),
             bias: Default::default(),
         }),
@@ -5369,6 +5530,9 @@ pub struct Renderer {
     texture_budget_warned: bool,
     /// Unsubmitted texture upload bytes since the last staging flush.
     pending_upload_bytes: usize,
+    /// Shared GPU mipmap generator and queued level-0 textures awaiting mip generation.
+    mipgen: egui_wgpu::mipgen::MipGenerator,
+    pending_mips: Vec<egui_wgpu::mipgen::MipJob>,
     /// See-through draws in Studio's encoded blend (SeeThrough).
     /// Per-frame instances: moving and see-through parts, overlay.
     instance_buf: wgpu::Buffer,
@@ -5511,6 +5675,7 @@ impl Renderer {
         let storage_lights = caps.storage_buffers();
         let full_mat = full_mat_params(caps);
         let texture_vram_budget = caps.texture_vram_budget();
+        let use_mesh_pool = caps.use_mesh_pool();
         let caps = caps.clone();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rustudio viewport"),
@@ -5855,12 +6020,16 @@ impl Renderer {
             anisotropy_clamp: low_aniso,
             ..Default::default()
         });
+        let lshadow_disabled = reduced
+            || (cfg!(target_os = "ios") && crate::gpu_caps::ios_is_low_ram())
+            || (cfg!(target_os = "android")
+                && (crate::gpu_caps::android_is_low_ram()
+                    || !crate::gpu_caps::rgba16f_renderable_and_filterable()))
+            || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui());
         let lshadow = LightShadows::new(
             device,
             &caps,
-            reduced
-                || cfg!(any(target_os = "ios", target_os = "android"))
-                || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
+            lshadow_disabled,
             storage_lights,
         );
         let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view);
@@ -6412,7 +6581,7 @@ impl Renderer {
             sky_size: 0,
             meshes,
             free_skin_slots: Vec::new(),
-            pool: MeshPool::new(queue),
+            pool: MeshPool::new(queue, use_mesh_pool),
             cull_alias: HashMap::new(),
             wire_indices: HashMap::new(),
             wire_seq: None,
@@ -6424,6 +6593,8 @@ impl Renderer {
             texture_vram_budget,
             texture_budget_warned: false,
             pending_upload_bytes: 0,
+            mipgen: egui_wgpu::mipgen::MipGenerator::new(device),
+            pending_mips: Vec::new(),
             black_view,
             instance_buf: Self::make_buf(
                 device,
@@ -6786,12 +6957,36 @@ impl Renderer {
         self.add_texture_surface(device, queue, width, height, rgba, mask, None)
     }
 
+    /// Encodes all queued GPU mipmap generation jobs into `encoder`.
+    pub(crate) fn encode_pending_mips(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+        if self.pending_mips.is_empty() {
+            return;
+        }
+        let cache = crate::pipeline_cache::current();
+        for job in self.pending_mips.drain(..) {
+            self.mipgen.encode_job(device, encoder, &job, cache);
+        }
+    }
+
+    /// Submits any queued GPU mipmap generation jobs immediately.
+    pub fn flush_pending_mips(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.pending_mips.is_empty() {
+            return;
+        }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gpu mipgen flush"),
+        });
+        self.encode_pending_mips(device, &mut enc);
+        queue.submit([enc.finish()]);
+    }
+
     pub fn add_texture_surface(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         width: u32, height: u32, rgba: &[u8],
         mask: Option<(u32, u32, &[u8])>, surface: Option<(u32, u32, &[u8])>,
     ) -> u32 {
         let reuse = REUSE_TEXTURE_SLOT.with(|c| c.take());
+        let tint_mask = TINT_MASK_TEXTURE.with(|c| c.take());
         let fallback_slot = reuse.filter(|&i| (i as usize) < self.textures.len()).unwrap_or(0);
         // Never allocate past the soft part-texture VRAM budget (except slot 0,
         // the 1×1 white fallback made during init). Under an earlier OOM we
@@ -6823,100 +7018,137 @@ impl Renderer {
                 max_dim = max_dim.min(256);
             }
         }
-        let (sw0, sh0, sp) = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
-        let (sw0, sh0) = (sw0.max(1), sh0.max(1));
-        let s_full_levels = mip_levels(sw0, sh0);
-        let (surface_mips, s_levels) = if sp.len() == (sw0 * sh0 * 4) as usize {
-            (std::borrow::Cow::Owned(rustudio_core::texture::data_mip_chain(sw0, sh0, sp)), s_full_levels)
-        } else {
-            let full_size: usize = (0..s_full_levels)
-                .map(|l| ((sw0 >> l).max(1) * (sh0 >> l).max(1) * 4) as usize)
-                .sum();
-            let levels = if sp.len() == full_size { s_full_levels } else { 1 };
-            (std::borrow::Cow::Borrowed(sp), levels)
-        };
-        let (sw, sh, s_levels, surface_slice) =
-            downscale_mip_chain(sw0, sh0, s_levels, &surface_mips, max_dim);
-
-        let mask_down = mask.map(|(mw, mh, px)| {
-            let (mw, mh, cow) = downscale_rgba_once(mw.max(1), mh.max(1), px, max_dim);
-            (mw, mh, cow)
-        });
-
-        let (w0, h0) = (width.max(1), height.max(1));
-        let full_levels = mip_levels(w0, h0);
-        let (mips, levels) = if rgba.len() == (w0 * h0 * 4) as usize {
-            let ready = rustudio_core::texture::ready_mips(rgba);
-            let mips = ready.unwrap_or_else(|| rustudio_core::texture::mip_chain(w0, h0, rgba));
-            (std::borrow::Cow::Owned(mips), full_levels)
-        } else {
-            let full_size: usize = (0..full_levels).map(|level| {
-                ((w0 >> level).max(1) * (h0 >> level).max(1) * 4) as usize
-            }).sum();
-            let levels = if rgba.len() == full_size { full_levels } else { 1 };
-            (std::borrow::Cow::Borrowed(rgba), levels)
-        };
-        let (w, h, levels, mips_slice) = downscale_mip_chain(w0, h0, levels, &mips, max_dim);
 
         // Guard texture + bind group creation so an OutOfMemory failure never
         // pushes an invalid BindGroup into `self.textures` (which would
         // invalidate the entire main 3D CommandEncoder and freeze the world).
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut local_jobs: Vec<egui_wgpu::mipgen::MipJob> = Vec::new();
+        let mut uploaded = 0usize;
 
-        let surface_view = device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
-            label: Some("SurfaceAppearance normal roughness metalness"),
-            size: wgpu::Extent3d { width: sw, height: sh, depth_or_array_layers: 1 },
-            mip_level_count: s_levels, sample_count: 1,
-            dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-        }, wgpu::util::TextureDataOrder::LayerMajor, surface_slice)
-            .create_view(&Default::default());
-        let mask_view = mask_down.as_ref().map(|(mw, mh, px)| {
-            device
-                .create_texture_with_data(
+        let upload_rgba_or_chain = |label: &str,
+                                    w0: u32,
+                                    h0: u32,
+                                    data: &[u8],
+                                    format: wgpu::TextureFormat,
+                                    mode: egui_wgpu::mipgen::MipMode,
+                                    jobs: &mut Vec<egui_wgpu::mipgen::MipJob>|
+         -> (wgpu::Texture, usize) {
+            let full_levels = mip_levels(w0, h0);
+            let level0_bytes = (w0 as usize).saturating_mul(h0 as usize).saturating_mul(4);
+            if data.len() == level0_bytes {
+                // Single level-0 image: upload level 0 and generate mips on GPU.
+                let (w, h, cow) = downscale_rgba_once(w0, h0, data, max_dim);
+                let levels = mip_levels(w, h);
+                let usage = if levels > 1 {
+                    wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT
+                } else {
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+                };
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: levels,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &cow,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                if levels > 1 {
+                    jobs.push(egui_wgpu::mipgen::MipJob {
+                        texture: tex.clone(),
+                        array_layer: 0,
+                        mode,
+                        dirty: None,
+                    });
+                }
+                let bytes = mip_chain_bytes_rgba(w, h, levels);
+                (tex, bytes)
+            } else {
+                // Pre-authored mip chain (e.g. Studio ACR SurfaceAppearance KTX2) or fallback.
+                let full_size = mip_chain_bytes_rgba(w0, h0, full_levels);
+                let levels = if data.len() == full_size { full_levels } else { 1 };
+                let (w, h, levels, slice) = downscale_mip_chain(w0, h0, levels, data, max_dim);
+                let tex = device.create_texture_with_data(
                     queue,
                     &wgpu::TextureDescriptor {
-                        label: Some("emissive mask"),
-                        size: wgpu::Extent3d {
-                            width: *mw,
-                            height: *mh,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
+                        label: Some(label),
+                        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                        mip_level_count: levels,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        format,
                         usage: wgpu::TextureUsages::TEXTURE_BINDING,
                         view_formats: &[],
                     },
                     wgpu::util::TextureDataOrder::LayerMajor,
-                    px,
-                )
-                .create_view(&Default::default())
-        });
-        let tex = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("part texture"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: levels,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            mips_slice,
+                    slice,
+                );
+                (tex, slice.len())
+            }
+        };
+
+        let (sw0, sh0, sp) = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
+        let (surface_tex, surface_bytes) = upload_rgba_or_chain(
+            "SurfaceAppearance normal roughness metalness",
+            sw0.max(1),
+            sh0.max(1),
+            sp,
+            wgpu::TextureFormat::Rgba8Unorm,
+            egui_wgpu::mipgen::MipMode::Linear,
+            &mut local_jobs,
         );
-        let uploaded = mips_slice.len()
-            + surface_slice.len()
-            + mask_down.as_ref().map_or(0, |(_, _, px)| px.len());
+        uploaded += surface_bytes;
+        let surface_view = surface_tex.create_view(&Default::default());
+
+        let mask_view = mask.map(|(mw, mh, px)| {
+            let (tex, bytes) = upload_rgba_or_chain(
+                "emissive mask",
+                mw.max(1),
+                mh.max(1),
+                px,
+                wgpu::TextureFormat::Rgba8Unorm,
+                egui_wgpu::mipgen::MipMode::Linear,
+                &mut local_jobs,
+            );
+            uploaded += bytes;
+            tex.create_view(&Default::default())
+        });
+
+        let albedo_mode = if tint_mask {
+            egui_wgpu::mipgen::MipMode::Srgb
+        } else {
+            egui_wgpu::mipgen::MipMode::SrgbAlphaWeighted
+        };
+        let (tex, albedo_bytes) = upload_rgba_or_chain(
+            "part texture",
+            width.max(1),
+            height.max(1),
+            rgba,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            albedo_mode,
+            &mut local_jobs,
+        );
+        uploaded += albedo_bytes;
         let view = tex.create_view(&Default::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("part texture"),
@@ -6951,6 +7183,7 @@ impl Renderer {
             return fallback_slot;
         }
 
+        self.pending_mips.extend(local_jobs);
         self.pending_upload_bytes += uploaded;
         let upload_flush_limit = if cfg!(any(target_os = "ios", target_os = "android")) {
             8 * 1024 * 1024
@@ -6963,7 +7196,11 @@ impl Renderer {
             // limits, or after an OOM) also waits for that here: the wait held
             // the frame for as long as the GPU's queued frames took, 8-50 ms
             // on a lobby whose textures stream in (measured at 2560x1440).
-            queue.submit(std::iter::empty());
+            if self.pending_mips.is_empty() {
+                queue.submit(std::iter::empty());
+            } else {
+                self.flush_pending_mips(device, queue);
+            }
             if cfg!(any(target_os = "ios", target_os = "android")) || self.caps.is_low_vram() || crate::gpu_health::oom_seen() {
                 let _ = device.poll(wgpu::PollType::wait_indefinitely());
             }
@@ -7766,6 +8003,9 @@ impl Renderer {
             let mut grown = MaterialArrays::with_params(device, target_size, cap, param_layers, params);
             grown.layers = std::mem::take(&mut self.materials.layers);
             grown.cpu = std::mem::take(&mut self.materials.cpu);
+            // Ensure any pending GPU mipmaps on existing layers are materialized
+            // before copying them into the grown array textures.
+            self.flush_pending_mips(device, queue);
             // The layers already there are copied on the GPU (their maps
             // are no longer in memory).
             grown.copy_layers(device, queue, &self.materials, layer);
@@ -7783,7 +8023,7 @@ impl Renderer {
             self.rebind_globals(device);
         }
         let _upload = rustudio_core::bench::scope("mat_layer_upload");
-        self.materials.upload(queue, layer, &pixels);
+        self.materials.upload(queue, layer, &pixels, &mut self.pending_mips);
         // On the GPU now: the 14 MB of maps go (see matpack::Maps).
         maps.release_pixels();
         layer as i32
@@ -8249,6 +8489,15 @@ impl Renderer {
         self.pixel_probe.poll(&rs.device)
     }
 
+    /// Whether the renderer actively draws the EVSM local light shadow atlas
+    /// (`LightShadows`). When false (reduced bindings, mobile web, or low-RAM
+    /// mobile), callers clear `LightRaw.extra[3]` to `-1.0` so shadowed
+    /// Realistic local lights fall back to `light_occlusion` instead of
+    /// sampling a dummy atlas.
+    pub fn has_local_light_shadows(&self) -> bool {
+        !self.reduced && !self.lshadow.disabled
+    }
+
     /// Returns `(backend_name, binding_tier, current_msaa_samples)` for metadata.
     pub fn pixel_inspect_env_info(&self) -> (String, String, u32) {
         let backend = format!("{:?}", self.caps.backend);
@@ -8666,9 +8915,12 @@ impl Renderer {
                 }
             }
         }
+        let use_staging_belt = self.caps.use_world_gui_staging_belt();
         let pass = self.world_gui[slot].get_or_insert_with(|| {
             crate::with_shader_stack(|| {
-                crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, samples, use_storage)
+                let mut p = crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, samples, use_storage);
+                p.set_direct_queue(!use_staging_belt);
+                p
             })
         });
         pass.sun_atlas = self.sun.atlas_view.clone();
@@ -9011,7 +9263,7 @@ impl Renderer {
                             r0: [rot.x_axis.x, rot.x_axis.y, rot.x_axis.z, pos.x],
                             r1: [rot.y_axis.x, rot.y_axis.y, rot.y_axis.z, pos.y],
                             r2: [rot.z_axis.x, rot.z_axis.y, rot.z_axis.z, pos.z],
-                            size: [d.size.x, d.size.y, d.size.z, item.bias],
+                            size: [d.size.x, d.size.y, d.size.z, 0.0],
                         },
                     ));
                 }
@@ -9352,7 +9604,7 @@ impl Renderer {
                                 continue;
                             }
                             let Some((olo, ohi)) = m.occluder else { continue };
-                            let raw = to_raw(d, item.bias);
+                            let raw = to_raw(d);
                             if !raw_is_solid_occluder(&raw) {
                                 continue;
                             }
@@ -9666,7 +9918,7 @@ impl Renderer {
                 // Match the static batch's nearest box distance at the draw
                 // boundary, including broad, thin Parts that face the camera.
                 let beyond_limit = dist > draw_distance && (dist - rad > draw_distance
-                    || mesh_lod_view.distance_squared(&to_raw(d, item.bias)) > draw_dist_sq);
+                    || mesh_lod_view.distance_squared(&to_raw(d)) > draw_dist_sq);
                 if !in_view || occluded_draw || beyond_limit || rad < lod_k * (dist - rad).max(0.0) {
                     stats.lod_skipped += usize::from(in_view && !occluded_draw);
                     let pass = pass_of(d);
@@ -9674,7 +9926,7 @@ impl Renderer {
                         // (a skinned mesh's vertices can leave its box: kept)
                         if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) || casts_into(d.xf.pos, rad) {
                             let list = if pass == Some(Pass::Opaque) { &mut *shadow_opaque } else { &mut *shadow_cutout };
-                            list.push((draw_key(d), to_raw(d, item.bias), rad));
+                            list.push((draw_key(d), to_raw(d), rad));
                         }
                     }
                     continue;
@@ -9697,7 +9949,7 @@ impl Renderer {
                         }
                         false
                     });
-                let raw = to_raw(d, item.bias);
+                let raw = to_raw(d);
                 match pass_of(d) {
                     Some(Pass::Opaque) => dyn_opaque.push((draw_key(d), raw, rad)),
                     Some(Pass::Cutout) => dyn_cutout.push((draw_key(d), raw, rad)),
@@ -10095,6 +10347,14 @@ impl Renderer {
         // anything samples the grid.
         for up in self.grid_uploads.drain(..) {
             up.encode(queue, &mut encoder, &self.lightgrid_tex, &self.localgrid_tex);
+        }
+        // Generate GPU mipmaps for any textures uploaded since the last frame
+        // before any shadow, probe, or main pass samples them.
+        if !self.pending_mips.is_empty() {
+            let cache = crate::pipeline_cache::current();
+            for job in self.pending_mips.drain(..) {
+                self.mipgen.encode_job(device, &mut encoder, &job, cache);
+            }
         }
         // Skinned parts' vertices for this frame, before anything draws them.
         self.skin.encode(&mut encoder);
@@ -11388,18 +11648,25 @@ impl Renderer {
         // A stable opaque depth buffer can supply the effects' exact MSAA
         // samples while the scene renders into the unused water depth buffer.
         // This keeps effects in draw order without storing and reloading MSAA
-        // colour. Refraction, capture and changed depth still split the pass.
-        let inline_fx = same_depth && effects.is_some() && !snapshot && !fx_depth_copy && !inspect_scene;
-        let split = snapshot || (effects.is_some() && !inline_fx);
+        // colour. Refraction, capture, changed depth, and SSAO (which must run
+        // on opaque geometry before transparents/water/glass/effects) split the pass.
+        let has_post_ao_draws = has_water
+            || has_glass
+            || has_static_decals
+            || !decal_runs.is_empty()
+            || !blend_runs.is_empty()
+            || effects.is_some()
+            || !frame.lines.is_empty();
+        let inline_fx = same_depth && effects.is_some() && !snapshot && !fx_depth_copy && !inspect_scene && !run_ao;
+        let split = snapshot || (effects.is_some() && !inline_fx) || (run_ao && has_post_ao_draws);
         let scene_pass = |encoder: &mut wgpu::CommandEncoder, label: &str, first: bool, last: bool| {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &target.msaa,
                     depth_slice: None,
-                    // Effects alone read depth, not the intermediate colour.
-                    // Keep the MSAA samples live and resolve only the final pass.
-                    resolve_target: (samples > 1 && (last || snapshot || inspect_scene))
+                    // Resolve on the final pass, or after Pass 1 when SSAO / snapshot / pixel probe reads hdr_view.
+                    resolve_target: (samples > 1 && (last || snapshot || inspect_scene || run_ao))
                         .then_some(&target.hdr_view),
                     ops: wgpu::Operations {
                         load: if first { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
@@ -11808,6 +12075,86 @@ impl Renderer {
             }
         }
         drop(r_scope);
+        // SSAO runs on opaque geometry ONLY (before water, glass, transparents,
+        // waterfalls, beams, and particles) so behind-surface opaque depth never
+        // bleeds dark AO onto foreground transparents.
+        if run_ao {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ssao depth"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &target.ssao_depth_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &target.ssao_scene_half_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                        }),
+                    ],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(normal_viewport.ssao_down(device));
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let apply_pipe = if split {
+                normal_viewport.ssao_apply_msaa(device)
+            } else {
+                normal_viewport.ssao_apply(device)
+            };
+            let apply_view = if split { &target.msaa } else { &target.hdr_view };
+            let apply_resolve = (split && samples > 1 && (snapshot || inspect_scene))
+                .then_some(&target.hdr_view);
+            let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, Option<&wgpu::TextureView>, bool); 4] = [
+                ("ssao", normal_viewport.ssao_main(device), 1, &target.ssao_views[0], None, true),
+                ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &target.ssao_views[1], None, true),
+                ("ssao blur down", normal_viewport.ssao_blur_y(device), 3, &target.ssao_views[0], None, true),
+                ("ssao apply", apply_pipe, 4, apply_view, apply_resolve, false),
+            ];
+            for (label, pipeline, bg, view, resolve_target, clear) in steps.into_iter().skip(if reuse_ao { 3 } else { 0 }) {
+                if label == "ssao apply" && (std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some() || std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some()) { continue; }
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target,
+                        ops: wgpu::Operations {
+                            load: if clear { wgpu::LoadOp::Clear(wgpu::Color::WHITE) } else { wgpu::LoadOp::Load },
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(1, &target.ssao_bgs[bg], &[]);
+                pass.draw(0..3, 0..1);
+            }
+            if self.pixel_probe.is_recording() {
+                self.pixel_probe.tap_tex(
+                    &mut encoder,
+                    crate::pixel_probe::TAP_SSAO,
+                    &target.hdr,
+                    target.size,
+                    crate::pixel_probe::TapFormat::SceneRgb10a2,
+                    String::new(),
+                );
+            }
+        }
+        crate::gpu_timing::mark(&mut encoder, "gpu: ssao");
         if split {
             // A separate immutable snapshot prevents sampling an active depth attachment.
             if resolve_glass && !(same_depth && target.depth_history.glass) {
@@ -11963,81 +12310,6 @@ impl Renderer {
             }
         }
         stats.draw_calls = calls;
-        // SSAO, then its multiply into the scene.
-        // Performance > Ambient occlusion Off skips both (a full-resolution
-        // pass on a weak chip).
-        if run_ao {
-            // The blur result depends only on depth. The downsample and
-            // composition still need this frame's colour, including effects.
-            // Downsample depth + encoded scene to half-res RGBA8_UNORM in one MRT pass
-            // (matching Studio event 358 without copying the full-res scene buffer).
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("ssao depth"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &target.ssao_depth_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &target.ssao_scene_half_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                        }),
-                    ],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(normal_viewport.ssao_down(device));
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
-                pass.draw(0..3, 0..1);
-            }
-            let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, bool); 4] = [
-                ("ssao", normal_viewport.ssao_main(device), 1, &target.ssao_views[0], true),
-                ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &target.ssao_views[1], true),
-                ("ssao blur down", normal_viewport.ssao_blur_y(device), 3, &target.ssao_views[0], true),
-                ("ssao apply", normal_viewport.ssao_apply(device), 4, &target.hdr_view, false),
-            ];
-            for (label, pipeline, bg, view, clear) in steps.into_iter().skip(if reuse_ao { 3 } else { 0 }) {
-                if label == "ssao apply" && (std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some() || std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some()) { continue; }
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(label),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: if clear { wgpu::LoadOp::Clear(wgpu::Color::WHITE) } else { wgpu::LoadOp::Load },
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &target.ssao_bgs[bg], &[]);
-                pass.draw(0..3, 0..1);
-            }
-            if self.pixel_probe.is_recording() {
-                self.pixel_probe.tap_tex(
-                    &mut encoder,
-                    crate::pixel_probe::TAP_SSAO,
-                    &target.hdr,
-                    target.size,
-                    crate::pixel_probe::TapFormat::SceneRgb10a2,
-                    String::new(),
-                );
-            }
-        }
         let history = &mut self.target.as_mut()?.depth_history;
         if same_depth {
             history.glass |= resolve_glass;
@@ -12045,7 +12317,6 @@ impl Renderer {
         } else {
             history.record(depth_key, &static_ranges, resolve_glass, run_ao);
         }
-        crate::gpu_timing::mark(&mut encoder, "gpu: ssao");
         // The post chain (PostFx) waits for the world GUIs and effects
         // (`draw_world_gui`): `finish_frame` records it once, after them.
         self.post_due = true;
@@ -12807,10 +13078,9 @@ impl Renderer {
         }
         if let Some(layer) = self.vf.layer_of.get(&r).copied() {
             // A ViewportFrame's part: drawn by its frame's pass only.
-            let bias = bias_of(&draws);
             self.vf.touch(layer);
-            self.vf.prepare(layer, r, &draws, bias);
-            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: Instant::now(), cell: NO_CELL });
+            self.vf.prepare(layer, r, &draws);
+            self.items.insert(r, Item { draws, state: ItemState::Dynamic, moved: Instant::now(), cell: NO_CELL });
             return;
         }
         let Renderer {
@@ -12838,10 +13108,8 @@ impl Renderer {
         let static_ok = draws.iter().all(|d| !shows(d) || pass_of(d).is_some());
         let Some(item) = items.get_mut(&r) else {
             push_caster_spheres(dynamic_caster_dirty, &draws);
-            let bias = bias_of(&draws);
             let item = items.entry(r).or_insert(Item {
                 draws,
-                bias,
                 state: ItemState::Pending,
                 moved: Instant::now(),
                 cell: NO_CELL,
@@ -13125,7 +13393,7 @@ impl Renderer {
         self.meshes.truncate(BUILTIN_MESHES);
         self.free_skin_slots.clear();
         self.cull_alias.clear();
-        let old_pool = std::mem::replace(&mut self.pool, MeshPool::new(queue));
+        let old_pool = std::mem::replace(&mut self.pool, MeshPool::new(queue, self.caps.use_mesh_pool()));
         #[cfg(any(target_os = "ios", target_os = "android"))]
         for slab in &old_pool.slabs {
             slab.vbuf.destroy();
@@ -13144,6 +13412,7 @@ impl Renderer {
         self.texture_vram_bytes = self.texture_slot_bytes.first().copied().unwrap_or(0);
         self.texture_budget_warned = false;
         self.pending_upload_bytes = 0;
+        self.pending_mips.clear();
 
         // Shrink MaterialArrays back to the initial 1x1x1 placeholder so a
         // previous place's 100+ MiB PBR material array does not stay pinned.
@@ -13296,7 +13565,7 @@ fn update_item_slots(
         ItemState::Static(slots) if same_place && static_ok => {
             for (d, &s) in item.draws.iter().zip(slots) {
                 if s != u32::MAX {
-                    let raw = to_raw(d, item.bias);
+                    let raw = to_raw(d);
                     if !casts_same(&st.raw[s as usize], &raw) {
                         st.caster_writes = true;
                         st.caster_dirty.push(raw_sphere(&st.raw[s as usize], st.radii[s as usize]));
@@ -13375,17 +13644,17 @@ fn terrain_water_instance_raw(rgb: [u8; 3], transparency: f32, reflectance: f32)
         surface_tint: None,
         cast_shadow: false,
     };
-    to_raw(&draw, 0.0)
+    to_raw(&draw)
 }
 
-fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
+fn to_raw(p: &PartDraw) -> InstanceRaw {
     let r = p.xf.rot;
     let pos = p.xf.pos;
     InstanceRaw {
         r0: [r.x_axis.x, r.x_axis.y, r.x_axis.z, pos.x],
         r1: [r.y_axis.x, r.y_axis.y, r.y_axis.z, pos.y],
         r2: [r.z_axis.x, r.z_axis.y, r.z_axis.z, pos.z],
-        size: [p.size.x, p.size.y, p.size.z, bias],
+        size: [p.size.x, p.size.y, p.size.z, 0.0],
         color: [
             p.color[0], p.color[1], p.color[2],
             // scene::part_draw currently halves ForceField opacity.
@@ -14026,6 +14295,57 @@ pub fn shape_triangles(kind: MeshKind) -> Option<Vec<[Vec3; 3]>> {
 
 thread_local! {
     static REUSE_TEXTURE_SLOT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static TINT_MASK_TEXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the immediately following `Renderer::add_texture_surface` call as a
+/// `SurfaceAppearance` `AlphaMode::TintMask` texture so its GPU mipmaps average
+/// RGB unweighted (alpha is a tint mask, not opacity).
+pub fn tint_mask_texture(is_tint_mask: bool) {
+    TINT_MASK_TEXTURE.with(|c| c.set(is_tint_mask));
+}
+
+fn mip_chain_bytes_rgba(w: u32, h: u32, levels: u32) -> usize {
+    (0..levels)
+        .map(|l| ((w >> l).max(1) as usize).saturating_mul((h >> l).max(1) as usize).saturating_mul(4))
+        .sum()
+}
+
+/// Downscales a square `src_size` material level-0 buffer (`channels` bytes per
+/// texel) by powers of two down to `dst_size` (used only when low-VRAM arrays
+/// are smaller than `matpack::LAYER_SIZE`).
+fn downscale_material_level0(
+    mut size: u32,
+    dst_size: u32,
+    channels: u32,
+    squared: bool,
+    data: &[u8],
+) -> Vec<u8> {
+    let ch = channels as usize;
+    let mut cur = data.to_vec();
+    while size > dst_size && size > 1 {
+        let half = size / 2;
+        let mut next = vec![0u8; (half * half) as usize * ch];
+        for y in 0..half {
+            for x in 0..half {
+                for c in 0..ch {
+                    let at = |dx: u32, dy: u32| {
+                        cur[(((y * 2 + dy) * size + x * 2 + dx) as usize) * ch + c] as f32 / 255.0
+                    };
+                    let v = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+                    let avg = if squared && c < 3 {
+                        (v.iter().map(|v| v * v).sum::<f32>() * 0.25).sqrt()
+                    } else {
+                        v.iter().sum::<f32>() * 0.25
+                    };
+                    next[((y * half + x) as usize) * ch + c] = (avg * 255.0 + 0.5) as u8;
+                }
+            }
+        }
+        cur = next;
+        size = half;
+    }
+    cur
 }
 
 /// Drop top mip levels from a packed RGBA8 mip chain until both dimensions fit
@@ -14121,6 +14441,189 @@ mod texture_budget_tests {
         assert_eq!((w, h), (8, 4));
         assert_eq!(out.len(), 8 * 4 * 4);
         assert!(out.iter().all(|&b| b == 100));
+    }
+
+    #[test]
+    fn gpu_mipgen_modes_and_npot_verify_on_device() {
+        let inst = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+            return;
+        };
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: limits,
+            ..Default::default()
+        }))
+        .unwrap();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut mipgen = egui_wgpu::mipgen::MipGenerator::new(&device);
+
+        let run_mip = |mipgen: &mut egui_wgpu::mipgen::MipGenerator,
+                       w: u32,
+                       h: u32,
+                       layers: u32,
+                       layer: u32,
+                       format: wgpu::TextureFormat,
+                       mode: egui_wgpu::mipgen::MipMode,
+                       level0: &[u8],
+                       read_mip: u32|
+         -> Vec<u8> {
+            let bpp = match format {
+                wgpu::TextureFormat::Rg8Unorm => 2u32,
+                _ => 4u32,
+            };
+            let levels = mip_levels(w, h);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mipgen test"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: layers },
+                mip_level_count: levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                level0,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * bpp),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            let rw = (w >> read_mip).max(1);
+            let rh = (h >> read_mip).max(1);
+            let padded_bpr = (rw * bpp).div_ceil(256) * 256;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mipgen readback"),
+                size: u64::from(padded_bpr * rh),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mipgen test") });
+            mipgen.encode_layer(&device, &mut enc, &tex, layer, mode, None, None);
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: read_mip,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bpr),
+                        rows_per_image: Some(rh),
+                    },
+                },
+                wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+            );
+            queue.submit([enc.finish()]);
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let mut out = Vec::with_capacity((rw * rh * bpp) as usize);
+            for y in 0..rh as usize {
+                let row = y * padded_bpr as usize;
+                out.extend_from_slice(&mapped[row..row + (rw * bpp) as usize]);
+            }
+            drop(mapped);
+            buf.unmap();
+            out
+        };
+
+        // 1. SrgbAlphaWeighted: linear light (black + white -> ~188 sRGB, not 128).
+        let bw = [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255];
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8UnormSrgb, egui_wgpu::mipgen::MipMode::SrgbAlphaWeighted, &bw, 1);
+        assert!(m[0].abs_diff(188) <= 2, "expected linear-light sRGB ~188, got {m:?}");
+        assert_eq!(m[3], 255);
+
+        // 2. SrgbAlphaWeighted: cutout green next to [0,0,0,0] keeps pure green (no dark fringe).
+        let cutout = [0, 255, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8UnormSrgb, egui_wgpu::mipgen::MipMode::SrgbAlphaWeighted, &cutout, 1);
+        assert!(m[0] <= 1 && m[1] >= 254 && m[2] <= 1, "cutout RGB bled black: {m:?}");
+        assert!(m[3].abs_diff(64) <= 1, "expected alpha ~64, got {m:?}");
+
+        // 3. Srgb (TintMask): unweighted so untinted a=0 RGB contributes equally.
+        let tint = [255, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0, 0, 0, 255, 255];
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8UnormSrgb, egui_wgpu::mipgen::MipMode::Srgb, &tint, 1);
+        assert!(m[0].abs_diff(188) <= 2 && m[2].abs_diff(188) <= 2 && m[3].abs_diff(128) <= 1, "tint mask mip wrong: {m:?}");
+
+        // 4. Linear (Rgba8Unorm & Rg8Unorm).
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, &bw, 1);
+        assert!(m[0].abs_diff(128) <= 1 && m[1].abs_diff(128) <= 1 && m[2].abs_diff(128) <= 1 && m[3] == 255, "linear rgba8 wrong: {m:?}");
+        let rg = [0, 255, 255, 0, 0, 255, 255, 0];
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rg8Unorm, egui_wgpu::mipgen::MipMode::Linear, &rg, 1);
+        assert!(m[0].abs_diff(128) <= 1 && m[1].abs_diff(128) <= 1, "linear rg8 wrong: {m:?}");
+
+        // 5. Squared on D2Array layer 1 (Studio gamma-2.0 albedo + linear alpha).
+        let sq = [0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255];
+        let m = run_mip(&mut mipgen, 2, 2, 2, 1, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
+        assert!(m[0].abs_diff(180) <= 2 && m[3].abs_diff(128) <= 1, "squared D2Array mip wrong: {m:?}");
+
+        // 6. PremulSrgb (egui GUI): opaque B+W -> ~188; white + transparent -> [128,128,128,128].
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::PremulSrgb, &bw, 1);
+        assert!(m[0].abs_diff(188) <= 2 && m[3] == 255, "premul opaque B+W wrong: {m:?}");
+        let wt = [255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0];
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::PremulSrgb, &wt, 1);
+        assert!(m.iter().all(|&v| v.abs_diff(128) <= 2), "premul white+transparent wrong: {m:?}");
+
+        // 7. StraightSrgb (3D FX): straight green + transparent black keeps straight green.
+        let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::StraightSrgb, &cutout, 1);
+        assert!(m[0] <= 1 && m[1] >= 254 && m[2] <= 1 && m[3].abs_diff(64) <= 1, "straight FX mip wrong: {m:?}");
+
+        // 8. NPOT 5x3: odd edge column (x=4) and row (y=2) must contribute to mip 1 (2x1).
+        let mut npot = vec![0u8; 5 * 3 * 4];
+        for y in 0..3 {
+            for x in 0..5 {
+                let o = (y * 5 + x) * 4;
+                if x == 4 && y == 2 {
+                    npot[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+                } else {
+                    npot[o..o + 4].copy_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let m = run_mip(&mut mipgen, 5, 3, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, &npot, 1);
+        // Right texel (x=1, y=0) has x-weight 2/5 on x=4 and y-weight 1/3 on y=2 -> 2/15 * 255 = 34.
+        assert!(m[4].abs_diff(34) <= 2, "NPOT odd edge texel (4,2) was dropped or misweighted: {m:?}");
+
+        // 9. egui_wgpu::Renderer native mipmap integration.
+        let mut egui_r = egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Bgra8Unorm, Default::default());
+        let id = egui::TextureId::Managed(42);
+        let img = egui::ColorImage::filled([32, 32], egui::Color32::from_rgba_premultiplied(200, 100, 50, 255));
+        let delta = egui::epaint::ImageDelta::full(
+            img,
+            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+        );
+        egui_r.update_texture(&device, &queue, id, &delta);
+        assert_eq!(egui_r.texture(&id).unwrap().texture.as_ref().unwrap().mip_level_count(), 6);
+        let mut enc = device.create_command_encoder(&Default::default());
+        egui_r.update_buffers(
+            &device,
+            &queue,
+            &mut enc,
+            &[],
+            &egui_wgpu::ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: 1.0 },
+        );
+        queue.submit([enc.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        assert!(crate::gpu_caps::pop_error_scope(scope).is_none(), "wgpu validation error during GPU mipgen tests");
     }
 }
 

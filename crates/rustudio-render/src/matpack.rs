@@ -416,7 +416,17 @@ pub fn preview_levels() -> Vec<(usize, u32)> {
 impl Maps {
     fn new(pack: u64, found: [bool; 5], color: u32, pixels: Pixels) -> Maps {
         let standalone = is_surface_appearance_pack(pack);
-        let from = mip_levels().into_iter().find(|(_, s)| *s <= PREVIEW_SIZE).map_or(0, |(at, _)| at);
+        let preview = if standalone {
+            Vec::new()
+        } else {
+            let level0_bytes = (LAYER_SIZE * LAYER_SIZE * 4) as usize;
+            if pixels.albedo.len() == level0_bytes {
+                preview_from_level0(&pixels.albedo)
+            } else {
+                let from = mip_levels().into_iter().find(|(_, s)| *s <= PREVIEW_SIZE).map_or(0, |(at, _)| at);
+                pixels.albedo.get(from..).unwrap_or_default().to_vec()
+            }
+        };
         Maps {
             pack,
             // Texture-pack <tiling> is a 0..2 layout enum, not a UV scale
@@ -424,7 +434,7 @@ impl Maps {
             // Repeat density comes from uvScale and PartMaterialConsts instead.
             tiling: 1.0,
             found,
-            preview: if standalone { Vec::new() } else { pixels.albedo.get(from..).unwrap_or_default().to_vec() },
+            preview,
             mean: if standalone { [1.0; 3] } else { top_level_mean(&pixels.albedo) },
             color,
             source_maps: pixels.source_maps,
@@ -936,7 +946,6 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         let n = (LAYER_SIZE * LAYER_SIZE) as usize;
         let albedo = vec![255u8; n * 4];
         let mut surface = vec![0u8; n * 4];
-        let emissive = vec![0u8; n * 4];
         for i in 0..n {
             // DXT5nm layout: normal X in alpha, normal Y in green.
             surface[i * 4] = img.pixels[i * 4 + 3];
@@ -950,13 +959,10 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
                 size: LAYER_SIZE,
                 size_y: LAYER_SIZE,
                 source_maps: None,
-                albedo: mip_chain(&albedo, true),
-                surface: mip_chain(&surface, false),
-                height: height_chain(None),
-                emission_tint: mip_chain(&emissive, false)
-                    .chunks_exact(4)
-                    .flat_map(|pixel| [pixel[0], 0])
-                    .collect(),
+                albedo,
+                surface,
+                height: vec![128u8; n],
+                emission_tint: vec![0u8; n * 2],
                 _held: Held::new(),
             },
         ));
@@ -1009,7 +1015,8 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
     let [r, g, b] = rgb(color);
     let mut albedo = vec![0u8; n * 4];
     let mut surface = vec![0u8; n * 4];
-    let mut emissive = vec![0u8; n * 4];
+    let mut emission_tint = vec![0u8; n * 2];
+    let mut height_level0 = vec![128u8; n];
     for i in 0..n {
         let px = |m: &Option<rustudio_core::texture::Rgba>, c: usize, none: u8| {
             m.as_ref().map_or(none, |m| m.pixels[i * 4 + c])
@@ -1018,25 +1025,65 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         albedo[i * 4 + 1] = px(&colour, 1, g);
         albedo[i * 4 + 2] = px(&colour, 2, b);
         albedo[i * 4 + 3] = px(&colour, 3, 255);
-        emissive[i * 4] = px(&emission, 0, 0);
+        emission_tint[i * 2] = px(&emission, 0, 0);
         surface[i * 4] = px(&normal, 0, 128);
         surface[i * 4 + 1] = px(&normal, 1, 128);
         surface[i * 4 + 2] = px(&rough, 0, 255);
         surface[i * 4 + 3] = px(&metal, 0, 0);
+        if let Some(h) = &height {
+            height_level0[i] = h.pixels[i * 4];
+        }
     }
+    // Level 0 only: GPU `MipGenerator` builds the mip chain on upload
+    // (`MipMode::Squared` for albedo, `MipMode::Linear` for surface & emission).
     Ok((found, Pixels {
         size: LAYER_SIZE,
         size_y: LAYER_SIZE,
         source_maps: None,
-        albedo: mip_chain(&albedo, true),
-        surface: mip_chain(&surface, false),
-        height: height_chain(height.as_ref()),
-        emission_tint: mip_chain(&emissive, false).chunks_exact(4).flat_map(|pixel| [pixel[0], 0]).collect(),
+        albedo,
+        surface,
+        height: height_level0,
+        emission_tint,
         _held: Held::new(),
     }))
 }
 
+/// Builds the small `PREVIEW_SIZE²`..`1×1` squared-albedo mip chain for
+/// `Maps::preview` directly from a `LAYER_SIZE²` level-0 buffer.
+fn preview_from_level0(level0: &[u8]) -> Vec<u8> {
+    let mut size = LAYER_SIZE;
+    let mut cur = level0.to_vec();
+    while size > PREVIEW_SIZE && size > 1 {
+        cur = halve_rgba_squared(&cur, size);
+        size /= 2;
+    }
+    mip_chain_from(&cur, size, true)
+}
+
+fn halve_rgba_squared(src: &[u8], size: u32) -> Vec<u8> {
+    let half = size / 2;
+    let mut next = vec![0u8; (half * half * 4) as usize];
+    for y in 0..half {
+        for x in 0..half {
+            for c in 0..4 {
+                let at = |dx: u32, dy: u32| {
+                    src[(((y * 2 + dy) * size + x * 2 + dx) * 4) as usize + c] as f32 / 255.0
+                };
+                let v = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+                let avg = if c < 3 {
+                    (v.iter().map(|v| v * v).sum::<f32>() * 0.25).sqrt()
+                } else {
+                    v.iter().sum::<f32>() * 0.25
+                };
+                next[((y * half + x) * 4) as usize + c] = (avg * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+    next
+}
+
 /// Keep height linear through every mip; colour alpha remains a part tint mask.
+#[cfg(test)]
 fn height_chain(image: Option<&rustudio_core::texture::Rgba>) -> Vec<u8> {
     let n = (LAYER_SIZE * LAYER_SIZE) as usize;
     let mut rgba = vec![128; n * 4];
@@ -1074,13 +1121,28 @@ fn terrain_key(pack: u64) -> u64 {
 
 /// LAYER_SIZE² RGBA8 plus its mips down to 1×1. `squared`: RGB averaged as
 /// squares (Studio squares colour texels), else plain averages.
+#[cfg(test)]
 fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
-    let mut out = level0.to_vec();
-    let mut prev = level0.to_vec();
-    let mut size = LAYER_SIZE;
+    mip_chain_from(level0, LAYER_SIZE, squared)
+}
+
+fn mip_chain_from(level0: &[u8], start_size: u32, squared: bool) -> Vec<u8> {
+    let mut total = level0.len();
+    let mut s = start_size;
+    while s > 1 {
+        s /= 2;
+        total += (s * s * 4) as usize;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(level0);
+    let mut prev_start = 0usize;
+    let mut size = start_size;
     while size > 1 {
         let half = size / 2;
-        let mut next = vec![0u8; (half * half * 4) as usize];
+        let next_start = out.len();
+        out.resize(next_start + (half * half * 4) as usize, 0);
+        let (head, next) = out.split_at_mut(next_start);
+        let prev = &head[prev_start..];
         for y in 0..half {
             for x in 0..half {
                 for c in 0..4 {
@@ -1097,8 +1159,7 @@ fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
                 }
             }
         }
-        out.extend_from_slice(&next);
-        prev = next;
+        prev_start = next_start;
         size = half;
     }
     out
@@ -1324,11 +1385,15 @@ fn top_level_mean(albedo: &[u8]) -> [f32; 3] {
 
 
 /// The three representations: (priority list, base64 of
-/// [{"format":"ktx2","majorVersion":"7rdo","fidelity":…}], fidelity bytes).
+/// [{"format":"ktx2","majorVersion":"8","fidelity":…},
+///  {"format":"ktx2","majorVersion":"7rdo","fidelity":…}], fidelity bytes).
+/// Roblox transcodes newly created TexturePacks as `majorVersion: "8"`
+/// while older packs also serve `"7rdo"`; preferring `"8"` with `"7rdo"` fallback
+/// hits KTX2 directly for both legacy and 2026+ packs.
 const ACR_REPS: [(&str, &str); 3] = [
-    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjdyZG8iLCJmaWRlbGl0eSI6IkFrQT0ifV0=", "0240"),
-    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjdyZG8iLCJmaWRlbGl0eSI6IklrQT0ifV0=", "2240"),
-    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjdyZG8iLCJmaWRlbGl0eSI6IlFrQT0ifV0=", "4240"),
+    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjgiLCJmaWRlbGl0eSI6IkFrQT0ifSx7ImZvcm1hdCI6Imt0eDIiLCJtYWpvclZlcnNpb24iOiI3cmRvIiwiZmlkZWxpdHkiOiJBa0E9In1d", "0240"),
+    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjgiLCJmaWRlbGl0eSI6IklrQT0ifSx7ImZvcm1hdCI6Imt0eDIiLCJtYWpvclZlcnNpb24iOiI3cmRvIiwiZmlkZWxpdHkiOiJJa0E9In1d", "2240"),
+    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjgiLCJmaWRlbGl0eSI6IlFrQT0ifSx7ImZvcm1hdCI6Imt0eDIiLCJtYWpvclZlcnNpb24iOiI3cmRvIiwiZmlkZWxpdHkiOiJRa0E9In1d", "4240"),
 ];
 
 fn acr_enabled() -> bool {
@@ -1716,16 +1781,15 @@ fn build_surface_appearance_loose(source: &rustudio_core::texture_pack::Pack) ->
         surface_top[i * 4 + 3] = px(&metal, 0, 0);
     }
     let found = [color.is_some(), normal.is_some(), rough.is_some(), metal.is_some(), false];
-    let albedo = rustudio_core::texture::mip_chain(w, h, &albedo_top);
-    let surface = rustudio_core::texture::data_mip_chain(w, h, &surface_top);
+    // Level 0 only: `add_texture_surface` generates both mip chains on the GPU.
     Ok((
         found,
         Pixels {
             size: w,
             size_y: h,
             source_maps: Some([source.color, source.normal, source.roughness, source.metalness]),
-            albedo,
-            surface,
+            albedo: albedo_top,
+            surface: surface_top,
             height: Vec::new(),
             emission_tint: Vec::new(),
             _held: Held::new(),

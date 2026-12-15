@@ -70,7 +70,7 @@ impl Layers {
     }
 
     /// Part `r`'s draws changed (`set_item`).
-    pub(super) fn prepare(&mut self, layer: Ref, r: Ref, draws: &[super::PartDraw], bias: f32) {
+    pub(super) fn prepare(&mut self, layer: Ref, r: Ref, draws: &[super::PartDraw]) {
         let solid_host = draws.first().is_none_or(|h| {
             h.tex_mode != TexMode::Decal && (!shows(h) || (h.alpha >= 0.999 && h.material_id != 1584))
         });
@@ -88,7 +88,7 @@ impl Layers {
                 None if solid_host && d.tex_mode == TexMode::Decal && d.texture.is_some() => Class::SurfaceDecal,
                 None => Class::Blended,
             };
-            out.push(Prep { class, key: draw_key(d), raw: to_raw(d, bias), pos: d.xf.pos, radius: radius_of(d) });
+            out.push(Prep { class, key: draw_key(d), raw: to_raw(d), pos: d.xf.pos, radius: radius_of(d) });
         }
         self.items.entry(layer).or_default().insert(r, out);
     }
@@ -416,7 +416,9 @@ impl Renderer {
             let _s = rustudio_core::bench::scope("vf_draw");
             self.vf.drawn += 1;
             let enc = encoder.get_or_insert_with(|| {
-                rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") })
+                let mut e = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") });
+                self.encode_pending_mips(&rs.device, &mut e);
+                e
             });
             self.draw_vf(rs, enc, vf, req, size, base, &glass_bg);
         }

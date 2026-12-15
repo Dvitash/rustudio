@@ -27,7 +27,26 @@ static OOM_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The first GPU error nothing captured (out of memory, validation), for the
 /// editor's Output; taken once.
 static UNCAPTURED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Most recent uncaptured GPU error summary, kept so `check()` can include
+/// the exact failing `wgpu` call and label if the device is subsequently lost.
+static LAST_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static UNCAPTURED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn summarize_error(detail: &str) -> String {
+    let mut summary = String::new();
+    for line in detail.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !summary.is_empty() {
+            summary.push_str(" | ");
+        }
+        summary.push_str(line);
+        if summary.len() >= 320 {
+            summary.truncate(summary.floor_char_boundary(320));
+            summary.push('…');
+            break;
+        }
+    }
+    summary
+}
 
 fn describe(info: &wgpu::AdapterInfo) -> String {
     format!(
@@ -62,20 +81,13 @@ pub fn watch(adapter: &wgpu::Adapter, device: &wgpu::Device) {
         if n < 200 {
             log::error!(target: "rustudio::gpu", "{kind} on {gpu}: {error:?}");
         }
-        if n == 0 {
-            let detail = error.to_string();
-            let mut summary = String::new();
-            for line in detail.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                if !summary.is_empty() {
-                    summary.push_str(" | ");
-                }
-                summary.push_str(line);
-                if summary.len() >= 320 {
-                    summary.truncate(summary.floor_char_boundary(320));
-                    summary.push('…');
-                    break;
-                }
+        let summary = summarize_error(&error.to_string());
+        if !summary.is_empty() {
+            if let Ok(mut last) = LAST_ERROR.lock() {
+                *last = Some(format!("{kind}: {summary}"));
             }
+        }
+        if n == 0 {
             if let Ok(mut slot) = UNCAPTURED.lock() {
                 if slot.is_none() {
                     *slot = Some(format!(
@@ -207,15 +219,28 @@ pub fn lost() -> Option<&'static str> {
     LOST.get().map(String::as_str)
 }
 
+fn format_device_lost_panic(why: &str, last_error: Option<&str>) -> String {
+    let context = last_error
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" (last GPU error: {s})"))
+        .unwrap_or_default();
+    #[cfg(target_arch = "wasm32")]
+    {
+        format!("{why}{context}. The browser lost the WebGPU device; reload with ?webgl=1 to use WebGL2.")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        format!("{why}{context}. Update the graphics driver; WGPU_BACKEND=dx12 or WGPU_BACKEND=vulkan picks the other graphics API.")
+    }
+}
+
 /// Call at the top of a frame: once the device is lost nothing more can be
 /// drawn, so stop with the reason in the crash report (shown on the next
 /// start) instead of a frozen window.
 pub fn check() {
     if let Some(why) = lost() {
-        #[cfg(target_arch = "wasm32")]
-        panic!("{why}. The browser lost the WebGPU device; reload with ?webgl=1 to use WebGL2.");
-        #[cfg(not(target_arch = "wasm32"))]
-        panic!("{why}. Update the graphics driver; WGPU_BACKEND=dx12 or WGPU_BACKEND=vulkan picks the other graphics API.");
+        let last = LAST_ERROR.lock().ok().and_then(|g| g.clone());
+        panic!("{}", format_device_lost_panic(why, last.as_deref()));
     }
 }
 
@@ -250,5 +275,18 @@ mod tests {
 
         OOM_SEEN.store(prev_oom, Ordering::SeqCst);
         PRESSURE_SEEN.store(prev_pressure, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn device_lost_panic_includes_last_uncaptured_gpu_error() {
+        let with_err = format_device_lost_panic(
+            "GPU device lost on PowerVR Rogue GE8320: Out of memory",
+            Some("out of GPU memory: In Device::create_render_pipeline, label = 'effects particles'"),
+        );
+        assert!(with_err.contains("GPU device lost on PowerVR Rogue GE8320: Out of memory"));
+        assert!(with_err.contains("last GPU error: out of GPU memory: In Device::create_render_pipeline"));
+
+        let without_err = format_device_lost_panic("GPU device lost: Out of memory", None);
+        assert!(!without_err.contains("last GPU error:"));
     }
 }

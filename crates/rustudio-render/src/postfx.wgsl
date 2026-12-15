@@ -369,7 +369,8 @@ fn fs_dof_cheap(in: PostOut) -> @location(0) vec4<f32> {
     }
     let blurred = sum * clamp(1.0 / (weight + 0.001), 0.0, 1.0);
     let blend = select(0.0, coc2, u.extra.x > 0.0 && c > 0.0);
-    return vec4<f32>(mix(center.rgb, blurred.rgb, blend), 1.0);
+    let lin = mix(center.rgb, blurred.rgb, blend);
+    return vec4<f32>(sqrt(clamp(lin * 0.25, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
 }
 
 // DOFDownSampleColor2xFS: vertical 2-tap downsample of (rgb, coc).
@@ -561,15 +562,22 @@ fn fs_image_process(in: PostOut) -> @location(0) vec4<f32> {
         return vec4<f32>(dbg, 1.0);
     }
 
-    let scene_lin = scene_post_exp_linear(raw);
-    let bloom = textureSampleLevel(tex1, samp_lin, in.uv, 0.0).rgb;
-    let sunrays = textureSampleLevel(tex2, samp_lin, in.uv, 0.0).rgb;
-    var x = scene_lin + bloom + sunrays * u.p0.x;
-
-    if (u.p0.y > 0.0) {
+    var x: vec3<f32>;
+    if (u.p0.y >= 1.0) {
+        // Blur buffer already contains Bloom + SunRays from the linear compositing pass.
         let blur_dims = vec2<f32>(textureDimensions(tex3));
         let blur_enc = textureSampleLevel(tex3, samp_lin, uv_clamp(in.uv, blur_dims), 0.0).rgb;
-        x = mix(x, blur_enc * blur_enc * 4.0, u.p0.y);
+        x = blur_enc * blur_enc * 4.0;
+    } else {
+        let scene_lin = scene_post_exp_linear(raw);
+        let bloom = textureSampleLevel(tex1, samp_lin, in.uv, 0.0).rgb;
+        let sunrays = textureSampleLevel(tex2, samp_lin, in.uv, 0.0).rgb;
+        x = scene_lin + bloom + sunrays * u.p0.x;
+        if (u.p0.y > 0.0) {
+            let blur_dims = vec2<f32>(textureDimensions(tex3));
+            let blur_enc = textureSampleLevel(tex3, samp_lin, uv_clamp(in.uv, blur_dims), 0.0).rgb;
+            x = mix(x, blur_enc * blur_enc * 4.0, u.p0.y);
+        }
     }
 
     let tm = apply_tonemap(x);

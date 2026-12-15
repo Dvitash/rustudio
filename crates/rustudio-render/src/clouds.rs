@@ -75,25 +75,39 @@ fn child_of_class(d: &Document, parent: rbx_dom_weak::types::Ref, class: &str) -
     d.dom.get_by_ref(parent)?.children().iter().copied().find(|r| d.class_of(*r).is_some_and(|c| c == class))
 }
 
-fn last_child_of_class(d: &Document, parent: rbx_dom_weak::types::Ref, class: &str) -> Option<rbx_dom_weak::types::Ref> {
-    d.dom.get_by_ref(parent)?.children().iter().rev().copied().find(|r| d.class_of(*r).is_some_and(|c| c == class))
+fn first_descendant_of_class(
+    d: &Document,
+    parent: rbx_dom_weak::types::Ref,
+    class: &str,
+) -> Option<rbx_dom_weak::types::Ref> {
+    // Studio uses a forward depth-first pre-order search under Terrain.
+    let children = d.dom.get_by_ref(parent)?.children();
+    for &r in children {
+        if d.class_of(r).is_some_and(|c| c == class) {
+            return Some(r);
+        }
+        if let Some(found) = first_descendant_of_class(d, r, class) {
+            return Some(found);
+        }
+    }
+    None
 }
 
-/// The place's active clouds (Workspace.Terrain's newest Clouds, Enabled).
+/// The place's active clouds (first descendant Clouds under Workspace.Terrain, if Enabled).
 pub fn look(d: &Document) -> Option<CloudsLook> {
     let ws = d.workspace()?;
     let terrain = child_of_class(d, ws, "Terrain")?;
-    let c = last_child_of_class(d, terrain, "Clouds")?;
-    if matches!(d.prop(c, "Enabled"), Some(Variant::Bool(false))) {
+    let c = first_descendant_of_class(d, terrain, "Clouds")?;
+    if matches!(d.visual_prop(c, "Enabled"), Some(Variant::Bool(false))) {
         return None;
     }
-    let f = |n: &str, dflt: f32| crate::scene::f32_of(d.prop(c, n)).unwrap_or(dflt);
-    let color = match d.prop(c, "Color") {
+    let f = |n: &str, dflt: f32| crate::scene::f32_of(d.visual_prop(c, n)).unwrap_or(dflt);
+    let color = match d.visual_prop(c, "Color") {
         Some(Variant::Color3(c)) => [c.r, c.g, c.b],
         Some(Variant::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
         _ => [1.0; 3],
     };
-    let wind = crate::scene::vec3_of(d.prop(ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
+    let wind = crate::scene::vec3_of(d.visual_prop(ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
     let lighting = d.find_child(d.dom.root_ref(), "Lighting");
     let fog = match crate::lighting::active_atmosphere(d, lighting) {
         // (0, Offset, −0.14427 · clamp(Density)⁴, 0): fog_k is that in natural log.
@@ -846,6 +860,31 @@ mod tests {
         assert!((shadow_softness(0.2, 1.0) - 0.2).abs() < 1e-6);
         assert!((shadow_softness(0.0, 0.506) - 0.494).abs() < 1e-6);
         assert_eq!(shadow_softness(0.9, 0.5), 1.0);
+    }
+
+    #[test]
+    fn clouds_picks_first_descendant_under_terrain() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let dom = WeakDom::new(
+            InstanceBuilder::new("DataModel")
+                .with_child(
+                    InstanceBuilder::new("Workspace")
+                        .with_name("Workspace")
+                        .with_child(
+                            InstanceBuilder::new("Terrain")
+                                .with_child(
+                                    InstanceBuilder::new("Folder").with_child(
+                                        InstanceBuilder::new("Clouds").with_property("Cover", 0.25f32),
+                                    ),
+                                )
+                                .with_child(
+                                    InstanceBuilder::new("Clouds").with_property("Cover", 0.9f32),
+                                ),
+                        ),
+                ),
+        );
+        let doc = Document::from_play_dom(dom, "clouds order".into());
+        assert!((look(&doc).unwrap().cover - 0.25).abs() < 1e-6);
     }
 
     #[test]

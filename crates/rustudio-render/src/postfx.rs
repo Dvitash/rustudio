@@ -169,7 +169,8 @@ pub fn studio_sun_rays_params(
 ) -> (f32, f32, [f32; 3]) {
     let sun_factor = (sun_dir.y * 10.0).clamp(0.0, 1.0) * cam_forward.dot(sun_dir).clamp(0.0, 1.0);
     let cb_intensity = sun_factor * intensity.max(0.0) * 0.05;
-    let g = 0.99 - spread.clamp(0.0, 1.0) * 0.39;
+    // Spread is floored at 0.0 with no upper clamp at 1.0.
+    let g = 0.99 - spread.max(0.0) * 0.39;
     let t = ((sun_dir.y - 0.25) * 6.6666665).clamp(0.0, 1.0);
     let r = 1.0 - 0.25 * t;
     let gr = 0.6196079 + 0.1803921 * t;

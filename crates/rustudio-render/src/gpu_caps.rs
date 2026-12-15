@@ -488,15 +488,11 @@ impl GpuCaps {
         self.backend != wgpu::Backend::Gl && self.downlevel.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP)
     }
 
-    /// Whether the opaque pass should run a biased `Depth32Float` depth prepass
-    /// before shading (`render.rs`). Disabled on mobile TBDR GPUs (Android/iOS,
-    /// Mali, Adreno, PowerVR, Immortalis, Xclipse, Maleoon) and OpenGL/GLES:
-    /// TBDR hardware already performs hidden-surface removal / forward pixel
-    /// kill in tile memory (so a prepass doubles vertex/tiler cost), and ARM
-    /// Mali (e.g. Mali-G52 on Vivo Y27) fails `CompareFunction::Greater`
-    /// against `SCENE_PREPASS_DEPTH_BIAS = -4` at `Depth32Float` exponent
-    /// boundaries (`z_ndc = 2^-8, 2^-9, 2^-10`), leaving black horizontal bands
-    /// on large grazing faces like the Baseplate.
+    /// Whether the opaque pass should run a `Depth32Float` depth prepass before
+    /// shading (`render.rs`). Disabled on mobile TBDR GPUs (Android/iOS, Mali,
+    /// Adreno, PowerVR, Immortalis, Xclipse, Maleoon) and OpenGL/GLES: TBDR
+    /// hardware already performs hidden-surface removal / forward pixel kill in
+    /// tile memory (so a prepass doubles vertex/tiler cost).
     pub fn use_depth_prepass(&self) -> bool {
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
@@ -506,6 +502,27 @@ impl GpuCaps {
         {
             self.backend != wgpu::Backend::Gl && !is_mobile_gpu_renderer(&self.name, "")
         }
+    }
+
+    /// Whether loaded meshes should be suballocated into `MeshPool`'s shared
+    /// vertex/index slabs (`render.rs`). Disabled only on legacy PowerVR Rogue
+    /// Vulkan drivers (e.g. GE8320 on budget MediaTek devices), where creating
+    /// 12 MiB `mapped_at_creation` slabs and writing to suballocated buffers at
+    /// non-zero `dstOffset` can trigger `VK_ERROR_OUT_OF_DEVICE_MEMORY` /
+    /// `DeviceLost: Out of memory` on first custom-mesh upload (e.g. avatar on
+    /// Play). Dedicated per-mesh `create_buffer_init` buffers avoid both.
+    pub fn use_mesh_pool(&self) -> bool {
+        !(self.backend == wgpu::Backend::Vulkan && is_powervr_rogue_gpu(&self.name))
+    }
+
+    /// Whether `WorldGuiPass` should stream per-frame effect/GUI updates via
+    /// `wgpu::util::StagingBelt` (`world_gui.rs`). Disabled on `wasm32` (WebKit
+    /// WebGPU validation bug) and legacy PowerVR Rogue Vulkan drivers (where
+    /// multi-offset staging copies and `map_async` / `vkMapMemory` can trip
+    /// `DeviceLost: Out of memory` on first Play/ForceField frame).
+    pub fn use_world_gui_staging_belt(&self) -> bool {
+        !cfg!(target_arch = "wasm32")
+            && !(self.backend == wgpu::Backend::Vulkan && is_powervr_rogue_gpu(&self.name))
     }
 
     /// Multisampled textures the shaders read (the 3D view's MSAA colour,
@@ -1619,6 +1636,8 @@ mod tests {
             vram_bytes: None,
         };
         assert!(pvr_vk_caps.tight_bindings());
+        assert!(!pvr_vk_caps.use_mesh_pool());
+        assert!(!pvr_vk_caps.use_world_gui_staging_belt());
 
         let dxt_vk_caps = GpuCaps {
             name: "PowerVR DXT-48-1536".into(),
@@ -1629,14 +1648,25 @@ mod tests {
             ..pvr_vk_caps.clone()
         };
         assert!(!dxt_vk_caps.tight_bindings());
+        assert!(dxt_vk_caps.use_mesh_pool());
+        assert!(dxt_vk_caps.use_world_gui_staging_belt());
 
         let low_vk_caps = GpuCaps {
             name: "Mali-G52".into(),
             backend: wgpu::Backend::Vulkan,
             limits: vk_limits,
-            ..pvr_vk_caps
+            ..pvr_vk_caps.clone()
         };
         assert!(low_vk_caps.tight_bindings());
+        assert!(low_vk_caps.use_mesh_pool());
+        assert!(low_vk_caps.use_world_gui_staging_belt());
+
+        let pvr_gl_caps = GpuCaps {
+            backend: wgpu::Backend::Gl,
+            ..pvr_vk_caps
+        };
+        assert!(pvr_gl_caps.use_mesh_pool());
+        assert!(pvr_gl_caps.use_world_gui_staging_belt());
     }
 
     #[test]

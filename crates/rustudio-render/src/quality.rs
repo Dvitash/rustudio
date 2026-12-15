@@ -222,14 +222,52 @@ pub struct Automatic {
 
 const AUTO_QUALITY_KEY: &str = "auto_quality_level";
 
-fn max_auto_level() -> u8 {
-    if cfg!(target_arch = "wasm32") {
-        if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 13 }
-    } else if cfg!(any(target_os = "ios", target_os = "android")) {
-        10
+/// Maximum automatic / Play-slider quality level for the current platform:
+/// - Mobile web (`wasm32` + `mobile_ui`): L3 by default so iOS Safari stays
+///   under its per-tab Jetsam memory limit (explicit Manual mode is still honored).
+/// - Desktop web (`wasm32` + `!mobile_ui`): L15 (reaches `detail() == 2.0` for
+///   full PBR and Realistic per-pixel local lights while staying below
+///   DoF/SunRays [L16], MSAA [L17/18], and SSAO [L20] so Automatic never
+///   oscillates into target reallocations or shader recompiles).
+/// - Native iOS/Android: L15 on normal-RAM devices (full PBR and Realistic
+///   lighting, 1× MSAA, no DoF/SunRays/SSAO); L10 on ultra-low-RAM iOS
+///   (<= 2.5 GB) and low-RAM Android (<= 4 GB / 32-bit).
+/// - Native desktop: L21.
+pub fn max_auto_level() -> u8 {
+    max_auto_level_for(
+        cfg!(target_arch = "wasm32"),
+        cfg!(any(target_os = "ios", target_os = "android")),
+        rustudio_core::rustudio_settings::mobile_ui(),
+        if cfg!(target_os = "ios") {
+            rustudio_core::platform::ios_is_ultra_low_ram()
+        } else if cfg!(target_os = "android") {
+            crate::gpu_caps::android_is_low_ram()
+        } else {
+            false
+        },
+    )
+}
+
+pub fn max_auto_level_for(
+    is_wasm: bool,
+    is_mobile_native: bool,
+    mobile_ui: bool,
+    mobile_low_ram: bool,
+) -> u8 {
+    if is_wasm {
+        if mobile_ui { 3 } else { 15 }
+    } else if is_mobile_native {
+        if mobile_low_ram { 10 } else { 15 }
     } else {
         MAX_LEVEL
     }
+}
+
+/// Applies the platform ceiling to an Automatic / Play-slider `Profile`.
+/// `None` (explicit Manual quality mode) is preserved so the user's Manual
+/// settings (`detail`, `shadows`, `bloom`, `grass`, `ssao`) are honored.
+pub fn cap_profile(profile: Option<Profile>, cap: u8) -> Option<Profile> {
+    profile.map(|p| Profile::at(p.level().min(cap)))
 }
 
 /// Weak-GPU mode's first level: the lowest, with HBAO, sun and light
@@ -451,6 +489,36 @@ mod tests {
             Profile(21).particle_budget(),
             rustudio_core::mech::FX_PARTICLES_MAX
         );
+    }
+
+    #[test]
+    fn platform_auto_caps_allow_realistic_lighting_and_preserve_manual_mode() {
+        // Explicit Manual mode (`None`) must never be replaced with a capped
+        // Automatic profile on iOS, Android, or Web.
+        assert!(cap_profile(None, 3).is_none());
+        assert!(cap_profile(None, 10).is_none());
+        assert!(cap_profile(None, 15).is_none());
+
+        // Normal-RAM native mobile & desktop web cap Automatic/Play-slider at
+        // L15: full PBR + Realistic per-pixel local lights (`detail == 2.0`)
+        // without MSAA, SSAO, DoF, or SunRays.
+        let mobile_cap = max_auto_level_for(false, true, true, false);
+        let desktop_web_cap = max_auto_level_for(true, false, false, false);
+        assert_eq!(mobile_cap, 15);
+        assert_eq!(desktop_web_cap, 15);
+        let p15 = cap_profile(Some(Profile::at(21)), mobile_cap).unwrap();
+        assert_eq!(p15.level(), 15);
+        assert_eq!(p15.detail(), 2.0);
+        assert_eq!(p15.samples(), 1);
+        assert!(!p15.ssao());
+        assert!(!p15.depth_of_field());
+        assert!(!p15.sun_rays());
+
+        // Low-RAM native mobile and mobile web keep their conservative caps
+        // for Automatic mode.
+        assert_eq!(max_auto_level_for(false, true, true, true), 10);
+        assert_eq!(max_auto_level_for(true, false, true, false), 3);
+        assert_eq!(max_auto_level_for(false, false, false, false), 21);
     }
 
     #[test]

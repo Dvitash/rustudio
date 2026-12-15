@@ -5521,7 +5521,7 @@ pub static STUBS: [Stub; 7458] = [
     Stub { class: "ColorCorrectionEffect", member: "ColorLutIntensity", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "ColorCorrectionEffect", member: "Contrast", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "ColorCorrectionEffect", member: "Saturation", kind: Kind::Property, read_only: false, default: "0" },
-    Stub { class: "ColorCorrectionEffect", member: "TintColor", kind: Kind::Property, read_only: false, default: "Color3.new()" },
+    Stub { class: "ColorCorrectionEffect", member: "TintColor", kind: Kind::Property, read_only: false, default: "Color3.new(1, 1, 1)" },
     Stub { class: "ColorGradingEffect", member: "TonemapperPreset", kind: Kind::Property, read_only: false, default: "Enum.TonemapperPreset.Default" },
     Stub { class: "DepthOfFieldEffect", member: "FarIntensity", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "DepthOfFieldEffect", member: "FocusDistance", kind: Kind::Property, read_only: false, default: "0" },

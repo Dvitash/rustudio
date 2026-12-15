@@ -955,9 +955,6 @@ fn part_out(v: PartIn) -> PartOut {
     let n = v.r0.xyz * (v.normal.x / s.x) + v.r1.xyz * (v.normal.y / s.y) + v.r2.xyz * (v.normal.z / s.z);
     var o: PartOut;
     o.clip = g.view_proj * vec4<f32>(rel, 1.0);
-    // Reverse-Z: a tiny stable nudge per part (size.w) so coplanar faces of
-    // two parts don't flicker.
-    o.clip.z = o.clip.z * (1.0 + v.size.w);
     var part_color = v.color;
     var has_vtint = 0u;
     var vcol_rgb = vec3<f32>(1.0);
@@ -1829,7 +1826,7 @@ fn low_light(world: vec3<f32>, n: vec3<f32>, nl: f32, lobe: f32, use_shadow_map:
         shadow = select(shadow, mapped, mapped >= 0.0);
     }
     let lamp = g.sun_color.rgb * g.sun_dir.w;
-    let direct = lamp * ndl + g.lamp1.rgb * back_light;
+    let direct = lamp * ndl + select(vec3<f32>(0.0), g.lamp1.rgb * back_light, !use_shadow_map);
     var out: LowLight;
     out.light = g.low_ambient.rgb + g.low_outdoor.rgb * grid.x * sky_gain()
         + local_grid_light(world, n) + direct * shadow * sun_cover();
@@ -2417,8 +2414,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let sv = lg.x;
         let shadow = sun_visibility_with_voxel(in_world, in_world, lg.y) * sun_cover();
         let med_env = select(vec3<f32>(0.0), env_cube(n, sv), spec_pred(32u, g.env_spec.z > 0.5));
+        let med_voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
         let med_sun = g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover()
-            + g.lamp1.rgb * clamp(-dot(n, l) * shadow, 0.0, 1.0);
+            + select(vec3<f32>(0.0), g.lamp1.rgb * clamp(-dot(n, l) * shadow, 0.0, 1.0), med_voxel_sun);
         let med_out = g.outdoor.rgb * sv * sky_gain();
         var med_loc = vec3<f32>(0.0);
         c = base * (g.ambient.rgb + med_out + med_env + med_sun);
@@ -2491,12 +2489,12 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             sun_spec = fs * dterm * ndl * shadow * g.sun_color.rgb * g.sun_dir.w * spec_cover;
         }
         let sun_light = g.sun_color.rgb * g.sun_dir.w * ndl * shadow;
-        // Studio 0.750 DefaultUnifiedPlasticFS.3 applies visibility to
-        // the signed dot product before splitting Lamp0 and Lamp1. A
-        // back face can receive light when its Part does not cast shadows.
-        // GlassTransparentFS.8 has only a positive sun lobe in Realistic
-        // lighting. The Soft shader also uses Lamp1 on the reverse side.
-        let back = select(clamp(-dot(n, l) * shadow, 0.0, 1.0), 0.0, is_glass && !spec_pred(16u, g.sun_color.w > 0.5));
+        // CPU always writes Lamp1, but only
+        // the non-EVSM Voxel part shaders (variant .3: LightingStyle = Soft,
+        // PrioritizeLightingQuality = false) read Lamp1; every EVSM ShadowMap
+        // and Realistic variant (.4..8) omits Lamp1 completely.
+        let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
+        let back = select(0.0, clamp(-dot(n, l) * shadow, 0.0, 1.0), voxel_sun);
         // LQ TiledFS.0 uses AmbientColorNoIBL / SkyAmbientNoIBL and
         // geometric (vertex) normals, with no environment BRDF contribution.
         // Studio 0.750 GlassTransparentFS.8 scales diffuse irradiance
@@ -2535,7 +2533,6 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             c += env_spec_term + sun_spec;
         }
 //#if PIXEL_PROBE
-        let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
         pp_flags |= 1u
             | select(0u, 2u, material_lq)
             | select(0u, 4u, voxel_sun)
@@ -3385,9 +3382,9 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     let sun_diffuse = (1.0 - fr * sS) * g.sun_color.rgb * g.sun_dir.w * ndl * shadow;
     var light = (sky_diffuse + sun_diffuse) * (1.0 - metal)
         + g.ambient.rgb + g.outdoor.rgb * sv * sky_gain() + glow;
-    // The legacy terrain path lights back faces with Lamp1. The
-    // Realistic SmoothCluster fragment pass only reads Lamp0.
-    if (g.sun_color.w > 0.5) {
+    // The Voxel terrain path lights back faces with Lamp1; EVSM ShadowMap and
+    // Realistic terrain passes only read Lamp0.
+    if (g.sun_color.w > 0.5 && g.env_spec.z <= 0.5) {
         light += g.lamp1.rgb * max(-dot(n, l), 0.0);
     }
     let terrain_local = local_pbr(in_world, select(n, n0, g.sun_color.w > 0.5), v, rough, f0, 1.0 - metal, sS);
@@ -3585,7 +3582,6 @@ fn vs_part_wireframe(v: PartIn) -> WireOut {
     var o: WireOut;
     let rel = part_rel(v, g.cam_pos.xyz);
     o.clip = g.view_proj * vec4<f32>(rel, 1.0);
-    o.clip.z = o.clip.z * (1.0 + v.size.w);
     var col = v.color;
     if (v.vcol.a > 0.5) {
         col = vec4<f32>(sq(v.vcol.rgb), v.color.a);
@@ -4134,11 +4130,10 @@ fn fs_post(in: PostOut) -> @location(0) vec4<f32> {
     }
     c = tonemap(c * g.params.y);
 
-    // ColorCorrectionEffect (display space).
+    // ColorCorrectionEffect (display space; legacy fs_post fallback — Contrast -> Brightness -> Saturation -> TintColor).
     if (g.cc.w > 0.5) {
-        c = c + vec3<f32>(g.cc.x);
-        c = (c - vec3<f32>(0.5)) * (1.0 + g.cc.y) + vec3<f32>(0.5);
-        let luma = dot(c, vec3<f32>(0.299, 0.587, 0.114));
+        c = (c - vec3<f32>(0.5)) * (1.0 + g.cc.y) + vec3<f32>(0.5) + vec3<f32>(g.cc.x);
+        let luma = dot(c, vec3<f32>(0.34, 0.55, 0.11));
         c = mix(vec3<f32>(luma), c, 1.0 + g.cc.z);
         c = c * g.cc_tint.rgb;
     }
@@ -4282,21 +4277,25 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
         }
     }
     let d = ssao_lin(raw);
+    if (raw <= 0.0 || d > 0.99) {
+        return vec4<f32>(1.0);
+    }
     let o = 2.0 / full;
     let c = ssao_load(in.uv);
     let n0 = ssao_load(in.uv + vec2<f32>(o.x, 0.0));
     let n1 = ssao_load(in.uv - vec2<f32>(o.x, 0.0));
     let n2 = ssao_load(in.uv + vec2<f32>(0.0, o.y));
     let n3 = ssao_load(in.uv - vec2<f32>(0.0, o.y));
-    let k0 = select(0.0, 1.0, abs(n0.y - d) < SSAO_UPSAMPLE_DEPTH);
-    let k1 = select(0.0, 1.0, abs(n1.y - d) < SSAO_UPSAMPLE_DEPTH);
-    let k2 = select(0.0, 1.0, abs(n2.y - d) < SSAO_UPSAMPLE_DEPTH);
-    let k3 = select(0.0, 1.0, abs(n3.y - d) < SSAO_UPSAMPLE_DEPTH);
+    let th = max(SSAO_UPSAMPLE_DEPTH, d * 0.02);
+    let k0 = select(0.0, 1.0, abs(n0.y - d) < th);
+    let k1 = select(0.0, 1.0, abs(n1.y - d) < th);
+    let k2 = select(0.0, 1.0, abs(n2.y - d) < th);
+    let k3 = select(0.0, 1.0, abs(n3.y - d) < th);
     let m = k0 + k1 + k2 + k3;
     let s = n0.x * k0 + n1.x * k1 + n2.x * k2 + n3.x * k3;
     var ao = c.x;
-    if (any(textureDimensions(ssao_in) != vec2<u32>(full)) && abs(c.y - d) * m > 0.00004) {
-        ao = s / m;
+    if (any(textureDimensions(ssao_in) != vec2<u32>(full)) && abs(c.y - d) > th) {
+        ao = select(1.0, s / m, m > 0.0);
     }
     if (all(textureDimensions(ssao_in) == vec2<u32>(full))) {
         // Native event498: blend linear AO with a four-texel gather mean.

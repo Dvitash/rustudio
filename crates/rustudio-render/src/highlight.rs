@@ -112,14 +112,12 @@ struct In {
 
 @vertex
 fn vs_mask(v: In) -> @builtin(position) vec4<f32> {
-    // (as the part shader: camera-relative position, then the same depth nudge,
-    // so the adornee's own surfaces pass the depth test against the scene)
+    // (as the part shader: camera-relative position, so the adornee's own
+    // surfaces pass the GreaterEqual depth test against the scene)
     let l = v.pos * v.size.xyz;
     let origin = vec3<f32>(v.r0.w, v.r1.w, v.r2.w);
     let rel = (origin - p.cam_pos.xyz) + (v.r0.xyz * l.x + v.r1.xyz * l.y + v.r2.xyz * l.z);
-    var c = p.view_proj * vec4<f32>(rel, 1.0);
-    c.z = c.z * (1.0 + v.size.w);
-    return c;
+    return p.view_proj * vec4<f32>(rel, 1.0);
 }
 
 @fragment

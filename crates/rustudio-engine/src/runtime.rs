@@ -5185,7 +5185,10 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
             Variant::Float32(mech::setter_clamp(class, canon, f).unwrap_or(f))
         }
         (VariantType::Float64, FastVal::Num(n)) => Variant::Float64(n),
-        (VariantType::Int32, FastVal::Num(n)) => Variant::Int32(roblox_i32(n)),
+        (VariantType::Int32, FastVal::Num(n)) => {
+            let i = roblox_i32(n);
+            Variant::Int32(mech::setter_clamp_i32(class, canon, i).unwrap_or(i))
+        }
         (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(roblox_i64(n)),
         (VariantType::Bool, FastVal::Bool(b)) => Variant::Bool(b),
         (VariantType::Vector3, FastVal::Vec3(v)) => {
@@ -5382,7 +5385,10 @@ pub(crate) fn typed_write_direct(
             Variant::Float32(mech::setter_clamp(class, canon, f).unwrap_or(f))
         }
         (VariantType::Float64, FastVal::Num(n)) => Variant::Float64(n),
-        (VariantType::Int32, FastVal::Num(n)) => Variant::Int32(roblox_i32(n)),
+        (VariantType::Int32, FastVal::Num(n)) => {
+            let i = roblox_i32(n);
+            Variant::Int32(mech::setter_clamp_i32(class, canon, i).unwrap_or(i))
+        }
         (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(roblox_i64(n)),
         (VariantType::Bool, FastVal::Bool(b)) => Variant::Bool(b),
         (VariantType::Vector3, FastVal::Vec3(v)) => {
@@ -8837,6 +8843,10 @@ fn newindex_routed(
     if let Variant::Float32(f) = v {
         if let Some(c) = mech::setter_clamp(class, canon, f) {
             v = Variant::Float32(c);
+        }
+    } else if let Variant::Int32(i) = v {
+        if let Some(c) = mech::setter_clamp_i32(class, canon, i) {
+            v = Variant::Int32(c);
         }
     }
     // A write to either zoom limit is bounded by the other limit.
