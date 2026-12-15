@@ -1,0 +1,29 @@
+extends = ["base/shop-open"]
+description = "With the promo-code box focused, Space types instead of jumping: the TextBox takes the input"
+tags = ["input"]
+
+[[input]]
+name = "focus-promo"
+at = 2.5
+click = [450, 215]
+
+[[input]]
+name = "jump"
+at = 3.5
+key = "Space"
+hold = 0.2
+
+[[probe]]
+kind = "gui"
+filter = "Shop"
+at = [3.0]
+
+[[expect]]
+value = "gui"
+field = "focus"
+equals = "HUD.Shop.PromoCode"
+
+[[expect]]
+input = "jump"
+outcome = "gui"
+culprit = "PromoCode"
