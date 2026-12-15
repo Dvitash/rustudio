@@ -1660,25 +1660,6 @@ impl Streaming {
             })
     }
 
-    pub fn arrivals(&self, mapped: &rustudio_core::RefMap) -> Vec<Ref> {
-        self.arrivals_unseen(mapped, &FxHashSet::default())
-    }
-
-    pub fn arrivals_unseen(&self, mapped: &rustudio_core::RefMap, queued: &FxHashSet<Ref>) -> Vec<Ref> {
-        let mut order = Vec::new();
-        for (index, node) in self.nodes.iter().enumerate() {
-            if !self.visible[index] || mapped.contains_key(&node.id) || queued.contains(&node.id) {
-                continue;
-            }
-            let Some(parent) = node.parent else { continue };
-            if mapped.contains_key(&self.nodes[parent].id) {
-                order.push((self.priority[index], node.id));
-            }
-        }
-        order.sort_by(|(a, _), (b, _)| a.total_cmp(b));
-        order.into_iter().map(|(_, r)| r).collect()
-    }
-
     pub fn take_arrivals_unseen(
         &mut self,
         mapped: &rustudio_core::RefMap,
