@@ -4839,6 +4839,7 @@ local function start_dialog_ui()
         rg = Instance.new("ScreenGui")
         rg.Name = "RobloxGui"
         rg.ResetOnSpawn = false
+        rg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
         rg.DisplayOrder = 100000
         local cf = Instance.new("Frame")
         cf.Name = "ControlFrame"

@@ -1460,7 +1460,8 @@ pub fn initial_streamed_client_cow(mirror: &mut Document, player: Ref) -> (Docum
     let mut strip: Vec<(Ref, Ustr)> = Vec::new();
     let mut with_refs: Vec<Ref> = Vec::new();
     let mut animators: Vec<Ref> = Vec::new();
-    let mut stack = vec![dom.root_ref()];
+    let root = dom.root_ref();
+    let mut stack = vec![root];
     while let Some(r) = stack.pop() {
         let Some(i) = dom.get_by_ref(r) else { continue };
         let class = i.class.as_str();
@@ -1482,6 +1483,13 @@ pub fn initial_streamed_client_cow(mirror: &mut Document, player: Ref) -> (Docum
         }
         if class == "Animator" {
             animators.push(r);
+        }
+        // Match `initial_copy`: keep server-only and non-replicated service
+        // shells linked, but never inherit their children (e.g. a host
+        // proxy's CoreGui stand-ins or ServerStorage / ServerScriptService).
+        if i.parent() == root && (SERVER_ONLY.contains(&class) || !REPLICATED_SERVICES.contains(&class)) {
+            removed_roots.extend(i.children().iter().copied());
+            continue;
         }
         stack.extend(i.children().iter().rev().copied());
     }
@@ -3091,6 +3099,68 @@ mod tests {
             assert!(a.ptr_eq(b), "part properties were copied");
         }
     }
+
+    #[test]
+    fn cow_guest_client_strips_non_replicated_service_children() {
+        let mut mirror = Document::new_place();
+        mirror.ensure_services();
+        let root = mirror.dom.root_ref();
+        let ws = mirror.workspace().unwrap();
+        let rs = mirror.find_child(root, "ReplicatedStorage").unwrap();
+        let players = mirror.find_child(root, "Players").unwrap();
+        let player = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Me"));
+        let ws_part = mirror.dom.insert(ws, InstanceBuilder::new("Part").with_name("Floor"));
+        let rs_folder = mirror.dom.insert(rs, InstanceBuilder::new("Folder").with_name("Shared"));
+
+        // Non-replicated & server-only services holding children that must not
+        // leak from a host proxy into a guest DataModel.
+        let core_gui = mirror
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| mirror.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let standin_rg = mirror.dom.insert(
+            core_gui,
+            InstanceBuilder::new("ScreenGui")
+                .with_name("RobloxGui")
+                .with_property("DisplayOrder", Variant::Int32(100000)),
+        );
+        let standin_child = mirror
+            .dom
+            .insert(standin_rg, InstanceBuilder::new("Frame").with_name("ControlFrame"));
+        let server_storage = mirror.find_child(root, "ServerStorage").unwrap();
+        let secret_item = mirror
+            .dom
+            .insert(server_storage, InstanceBuilder::new("Folder").with_name("Secret"));
+        let sss = mirror.find_child(root, "ServerScriptService").unwrap();
+        let server_script = mirror
+            .dom
+            .insert(sss, InstanceBuilder::new("Script").with_name("ServerMain"));
+
+        let (client, map) = initial_streamed_client_cow(&mut mirror, player);
+
+        // Empty service shells stay present and linked.
+        for svc in [core_gui, server_storage, sss] {
+            assert_eq!(map.s2c.get(&svc), Some(&svc));
+            assert_eq!(map.c2s.get(&svc), Some(&svc));
+            assert!(client.dom.get_by_ref(svc).is_some());
+            assert!(
+                client.dom.get_by_ref(svc).unwrap().children().is_empty(),
+                "non-replicated service children must be stripped"
+            );
+        }
+        // Children of CoreGui / ServerStorage / ServerScriptService are stripped.
+        for leaked in [standin_rg, standin_child, secret_item, server_script] {
+            assert!(!map.s2c.contains_key(&leaked));
+            assert!(!map.c2s.contains_key(&leaked));
+            assert!(client.dom.get_by_ref(leaked).is_none());
+            assert!(mirror.dom.get_by_ref(leaked).is_some(), "mirror keeps its own");
+        }
+        // Replicated services keep their children.
+        for kept in [ws_part, rs_folder] {
+            assert_eq!(map.s2c.get(&kept), Some(&kept));
+            assert!(client.dom.get_by_ref(kept).is_some());
+        }
+    }
+
 
     /// A server and a client runtime over a fresh place, as Play pairs them.
     fn pair() -> (Runtime, Runtime, RepMap) {
