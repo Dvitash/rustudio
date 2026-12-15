@@ -1073,6 +1073,24 @@ impl Guest {
                 game.warn(format!("Settings: {e}"));
             }
         }
+        // Mirror `receive_point` in play.rs: resume legacy `wait()` / `delay()` /
+        // `spawn()` threads on the client right after receiving updates and
+        // before PreAnimation / PreSimulation / Heartbeat.
+        game.with_side(Side::Client, |rt, _, _| {
+            rt.resume_legacy(dt as f64);
+            rt.dispatch();
+        });
+        if rustudio_core::profiler::active() {
+            use rustudio_core::profiler::{counter_unit, Cat, Unit};
+            if let Some(heap) = game
+                .play
+                .as_ref()
+                .and_then(|s| s.client.as_ref())
+                .map(|c| c.runtime.lua.used_memory())
+            {
+                counter_unit("Luau heap (client)", Cat::Script, Unit::Bytes, heap as f64);
+            }
+        }
         let Some(s) = game.play.as_mut() else { return Ok(false) };
         self.simulation.publish_motion(game.doc.id);
         self.bodies.prepare(s, &mut game.doc);

@@ -744,8 +744,13 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
                     local plr = game:GetService("Players").LocalPlayer
                     local ping = game:GetService("ReplicatedStorage"):WaitForChild("Ping")
                     _G.reply = nil
+                    _G.waited = false
                     ping.OnClientEvent:Connect(function(msg)
                         _G.reply = msg
+                    end)
+                    task.spawn(function()
+                        wait()
+                        _G.waited = true
                     end)
                     ping:FireServer(plr.Name)
                     "#,
@@ -767,24 +772,34 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
             let r1 = game
                 .threaded_luau_client(
                     0,
-                    "error('R=' .. tostring(_G.reply), 0)",
+                    "error('R=' .. tostring(_G.reply) .. ':' .. tostring(_G.waited), 0)",
                     rustudio_engine::runtime::security::GAME,
                 )
                 .unwrap_or_default();
             let r2 = game
                 .threaded_luau_client(
                     1,
-                    "error('R=' .. tostring(_G.reply), 0)",
+                    "error('R=' .. tostring(_G.reply) .. ':' .. tostring(_G.waited), 0)",
                     rustudio_engine::runtime::security::GAME,
                 )
                 .unwrap_or_default();
-            if r1.contains("R=pong:Player1") && r2.contains("R=pong:Player2") {
+            if r1.contains("R=pong:Player1:true") && r2.contains("R=pong:Player2:true") {
                 ok = true;
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(ok, "both parallel client threads should complete RemoteEvent round-trips");
+
+        assert!(
+            game.log.iter().any(|l| l.text.contains("1 server and 2 clients running")),
+            "expected startup banner with 2 clients"
+        );
+        assert!(
+            !game.doc.title.contains("(Play: Server) (Play:"),
+            "client title should not duplicate server suffix: {}",
+            game.doc.title
+        );
 
         // Switch single-window target between Player2, Server, and Player1.
         game.show_worker_target(Side::Client, 1, &mut ());
@@ -2261,7 +2276,7 @@ impl Game {
             game.input_flip = input_flip;
             game.controller_on = controller_on;
             if parallel_clients {
-                game.start_play_multi(0, worker_host, false, live_ids);
+                game.start_play_multi_hosted(peer_links.len(), worker_host, false, live_ids);
                 for peer_link in peer_links {
                     if let Some(slot) = game.add_play_slot(worker_host, true) {
                         if let Some(id) = game.play.as_ref().and_then(|s| s.client_ids.get(slot).copied()) {

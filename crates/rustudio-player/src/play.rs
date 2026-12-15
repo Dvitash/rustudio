@@ -2353,7 +2353,7 @@ impl Game {
 
     pub fn start_play(&mut self, mode: RunMode, host: &mut dyn GameHost, clear_output: bool, live_ids: Option<(u64, u64)>) {
         let count = if mode == RunMode::Play { 1 } else { 0 };
-        self.start_play_with_clients(mode, count, false, None, host, clear_output, live_ids);
+        self.start_play_with_clients(mode, count, false, None, None, host, clear_output, live_ids);
     }
 
     /// Starts a Local Server + `client_count` Players test session (Studio's
@@ -2366,7 +2366,29 @@ impl Game {
         live_ids: Option<(u64, u64)>,
     ) {
         let count = client_count.min(8);
-        self.start_play_with_clients(RunMode::Play, count, true, None, host, clear_output, live_ids);
+        self.start_play_with_clients(RunMode::Play, count, true, None, None, host, clear_output, live_ids);
+    }
+
+    /// Starts a Local Server with `0` in-process client VMs for parallel
+    /// `LocalClientWorker` threads, reporting the true `announced_clients`
+    /// count in the startup banner.
+    pub(crate) fn start_play_multi_hosted(
+        &mut self,
+        announced_clients: usize,
+        host: &mut dyn GameHost,
+        clear_output: bool,
+        live_ids: Option<(u64, u64)>,
+    ) {
+        self.start_play_with_clients(
+            RunMode::Play,
+            0,
+            true,
+            Some(announced_clients),
+            None,
+            host,
+            clear_output,
+            live_ids,
+        );
     }
 
     /// Starts a Local Server + multi-client session with explicit `UserId`s
@@ -2379,14 +2401,16 @@ impl Game {
         live_ids: Option<(u64, u64)>,
     ) {
         let count = user_ids.len().min(8);
-        self.start_play_with_clients(RunMode::Play, count, true, Some(&user_ids[..count]), host, clear_output, live_ids);
+        self.start_play_with_clients(RunMode::Play, count, true, None, Some(&user_ids[..count]), host, clear_output, live_ids);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_play_with_clients(
         &mut self,
         mode: RunMode,
         client_count: usize,
         multi_client: bool,
+        announced_clients: Option<usize>,
         custom_user_ids: Option<&[i64]>,
         host: &mut dyn GameHost,
         clear_output: bool,
@@ -2903,9 +2927,10 @@ impl Game {
             host.document_changed(&self.doc);
         }
         let msg = if multi_client {
+            let shown_clients = announced_clients.unwrap_or(client_count);
             format!(
-                "▶ Server & Clients: 1 server and {client_count} {} running; switch views in the top bar, Shift+F5 to stop",
-                if client_count == 1 { "client" } else { "clients" }
+                "▶ Server & Clients: 1 server and {shown_clients} {} running; switch views in the top bar, Shift+F5 to stop",
+                if shown_clients == 1 { "client" } else { "clients" }
             )
         } else {
             match mode {
@@ -3236,9 +3261,14 @@ impl Game {
         }
         // Filter out all existing players' private containers (PlayerGui,
         // Backpack, StarterGear, PlayerScripts) from the late-join snapshot.
+        let base_title = self
+            .doc
+            .title
+            .strip_suffix(" (Play: Server)")
+            .unwrap_or(&self.doc.title);
         let (mut cdoc, mut map) = replicate::initial_client_for(
             &self.doc,
-            format!("{} (Play: {name})", self.doc.title),
+            format!("{base_title} (Play: {name})"),
             Some(Ref::none()),
         );
         if s2c_lag > 0.0 || c2s_lag > 0.0 {
@@ -7878,9 +7908,16 @@ impl Game {
             frame(FrameKind::Heartbeat);
             if let Some(s) = self.play.as_ref() {
                 let server = s.server.as_ref().map_or(0, |x| x.runtime.lua.used_memory());
-                let client = s.client.as_ref().map_or(0, |x| x.runtime.lua.used_memory());
                 counter_unit("Luau heap (server)", Cat::Script, Unit::Bytes, server as f64);
-                counter_unit("Luau heap (client)", Cat::Script, Unit::Bytes, client as f64);
+                let is_proxy_peer = s
+                    .client
+                    .as_ref()
+                    .and_then(|x| x.world.as_ref())
+                    .is_some_and(|w| w.play_peer.is_some());
+                if !is_proxy_peer {
+                    let client = s.client.as_ref().map_or(0, |x| x.runtime.lua.used_memory());
+                    counter_unit("Luau heap (client)", Cat::Script, Unit::Bytes, client as f64);
+                }
             }
         }
         self.server_front();
