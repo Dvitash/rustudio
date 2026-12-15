@@ -119,6 +119,48 @@ pub(super) struct CharacterControl {
     pub impulse: CharacterImpulse,
 }
 
+/// Guest world/UI interaction events forwarded to the host server.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(in crate::play) enum GuestAction {
+    ClickDetector {
+        det: Ref,
+        event: String,
+    },
+    DragStart {
+        part: Ref,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        hit: [f32; 3],
+        normal: [f32; 3],
+        view: Xform,
+        mode: bool,
+    },
+    DragContinue {
+        origin: [f32; 3],
+        dir: [f32; 3],
+        view: Xform,
+        mode: bool,
+    },
+    DragEnd,
+    EquipTool {
+        tool: Option<Ref>,
+        by_parent: bool,
+    },
+    DropTool,
+    ToolActivate {
+        tool: Ref,
+        activated: bool,
+    },
+    Chat(String),
+    Idled(f64),
+    ResetCharacter,
+    GuiButton {
+        button: Ref,
+        click: bool,
+        args: Vec<f64>,
+    },
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) enum ToHost {
     Simulated(Vec<super::bodies::State>),
@@ -129,6 +171,7 @@ pub(super) enum ToHost {
     Movement([f32; 3], bool),
     CharacterControl(Box<CharacterControl>),
     ClientLinkSync(Box<rustudio_physics::physics::ClientLinkSync>),
+    Action(Vec<GuestAction>),
     Stream(u64, [f32; 3]),
     CancelStream(u64),
     Tracks(Ref, Vec<rustudio_engine::anim_replicate::ClientTrackSnap>),

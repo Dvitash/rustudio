@@ -835,7 +835,8 @@ use crate::{
 
 /// Information needed by the Play chrome and the game viewport. The
 /// presentation copy contains no Runtime, simulated bodies, or Lua values.
-pub(super) struct PlayView {
+#[derive(Clone)]
+pub struct PlayView {
     pub(crate) has_character: bool,
     pub(crate) skip: rustc_hash::FxHashSet<Ref>,
     pub(crate) chat_on: bool,
@@ -2226,11 +2227,18 @@ impl Game {
         let mut peer_links = Vec::new();
         let mut local_clients = Vec::new();
         if parallel_clients {
-            let n = multi_clients.unwrap_or(0);
+            let is_solo = multi_clients.is_none();
+            let n = multi_clients.unwrap_or(1);
+            let solo_avatar = is_solo.then(|| account.avatar().cloned()).flatten();
             for i in 0..n {
                 let (peer_link, guest_link) = crate::play::network::local_pair();
                 let client_id = (i + 1) as u64;
-                let name = format!("Player{}", i + 1);
+                let name = if is_solo {
+                    "Client".to_string()
+                } else {
+                    format!("Player{}", i + 1)
+                };
+                let is_focused = i == 0 && (multi_window || local_showing == Side::Client);
                 let cfg = ClientInitCfg {
                     viewport_rect,
                     native_safe_insets,
@@ -2241,7 +2249,9 @@ impl Game {
                     multi_window,
                     default_full_quality: default_hq,
                     needs_snapshot: multi_window || (local_showing == Side::Client && i == 0),
-                    is_focused: i == 0 && (multi_window || local_showing == Side::Client),
+                    is_focused,
+                    audible: is_solo || is_focused,
+                    avatar: if is_solo { solo_avatar.clone() } else { None },
                 };
                 let cw = LocalClientWorker::spawn(
                     client_id,
@@ -2276,7 +2286,11 @@ impl Game {
             game.input_flip = input_flip;
             game.controller_on = controller_on;
             if parallel_clients {
-                game.start_play_multi_hosted(peer_links.len(), worker_host, false, live_ids);
+                if multi_clients.is_none() {
+                    game.start_play_solo_hosted(mode, worker_host, false, live_ids);
+                } else {
+                    game.start_play_multi_hosted(peer_links.len(), worker_host, false, live_ids);
+                }
                 for peer_link in peer_links {
                     if let Some(slot) = game.add_play_slot(worker_host, true) {
                         if let Some(id) = game.play.as_ref().and_then(|s| s.client_ids.get(slot).copied()) {
@@ -2290,7 +2304,7 @@ impl Game {
                 if let Some(s) = game.play.as_mut() {
                     s.multi_window = multi_window;
                     s.showing = Side::Server;
-                    s.focused_client = (!worker_host.local_peers.is_empty()).then_some(0);
+                    s.focused_client = (!worker_host.local_peers.is_empty() && (multi_clients.is_some() || show_client)).then_some(0);
                 }
                 game.sync_audio_mutes();
                 game.shown_front();
@@ -2776,11 +2790,35 @@ impl ThreadedPlay {
         }
         taken_edits.side = Side::Server;
 
+        let is_solo = main.play.as_ref().is_some_and(|s| !s.multi_client);
         if multi_window {
             let focused = main.play.as_ref().and_then(|s| s.focused_client);
+            let menu_target = focused.or_else(|| is_solo.then_some(0));
+            let (menu_open, menu_events, settings, reset, leave, touch_input) = main
+                .play
+                .as_mut()
+                .filter(|_| menu_target.is_some())
+                .map(|s| {
+                    let p = &mut s.game;
+                    (
+                        p.menu_open,
+                        std::mem::take(&mut p.menu_events),
+                        std::mem::take(&mut p.menu.lua),
+                        std::mem::take(&mut p.reset_request),
+                        std::mem::take(&mut p.leave_request),
+                        std::mem::take(&mut p.touch_input),
+                    )
+                })
+                .unwrap_or_default();
+            let mut menu_bundle = Some((menu_open, menu_events, settings, reset, leave, touch_input));
             for (idx, lc) in self.local_clients.iter().enumerate() {
                 let is_focused = focused == Some(idx);
+                let audible = is_solo || is_focused;
                 let edits = client_edits_by_id.remove(&lc.client_id).unwrap_or_default();
+                let target_menu = (menu_target == Some(idx)).then(|| menu_bundle.take()).flatten();
+                let has_menu_work = target_menu.as_ref().is_some_and(|(_, ev, st, rst, lv, ti)| {
+                    !ev.is_empty() || !st.is_empty() || *rst || *lv || !ti.is_empty()
+                });
                 let input = if let Some(win) = main
                     .play
                     .as_mut()
@@ -2796,6 +2834,7 @@ impl ThreadedPlay {
                         .then(|| std::mem::take(&mut win.pending_gui_layout));
                     if is_focused {
                         let kb = win.pending_keyboard.take().unwrap_or_else(PlayKeyboard::unfocused);
+                        let (mo, me, st, rst, lv, ti) = target_menu.unwrap_or_default();
                         Some(ClientInputFrame {
                             keyboard: kb,
                             phys: win.phys.clone(),
@@ -2813,20 +2852,21 @@ impl ThreadedPlay {
                             mouse_moved: std::mem::take(&mut win.pending_mouse_moved),
                             mouse_move_processed: std::mem::take(&mut win.pending_mouse_move_processed),
                             mouse_buttons: std::mem::take(&mut win.pending_uis_mouse),
-                            touch_input: Vec::new(),
+                            touch_input: ti,
                             wheel: std::mem::take(&mut win.pending_wheel),
                             wheel_processed: std::mem::take(&mut win.pending_wheel_processed),
-                            menu_open: false,
-                            menu_events: Vec::new(),
-                            settings: Vec::new(),
-                            reset: false,
-                            leave: false,
+                            menu_open: mo,
+                            menu_events: me,
+                            settings: st,
+                            reset: rst,
+                            leave: lv,
                             key_taps: std::mem::take(&mut win.pending_key_taps),
                             active: std::mem::take(&mut win.pending_active),
                             edits,
                             is_focused: true,
                             needs_snapshot: true,
                             full_quality,
+                            audible,
                         })
                     } else {
                         win.pending_keyboard = None;
@@ -2840,7 +2880,8 @@ impl ThreadedPlay {
                         win.pending_wheel_processed = false;
                         win.pending_key_taps.clear();
                         win.pending_active = false;
-                        if gui_layout.is_some() || !edits.is_empty() {
+                        if gui_layout.is_some() || !edits.is_empty() || has_menu_work {
+                            let (mo, me, st, rst, lv, ti) = target_menu.unwrap_or_default();
                             Some(ClientInputFrame {
                                 keyboard: PlayKeyboard::unfocused(),
                                 phys: PhysicalKeys::default(),
@@ -2858,26 +2899,28 @@ impl ThreadedPlay {
                                 mouse_moved: false,
                                 mouse_move_processed: false,
                                 mouse_buttons: Vec::new(),
-                                touch_input: Vec::new(),
+                                touch_input: ti,
                                 wheel: Vec::new(),
                                 wheel_processed: false,
-                                menu_open: false,
-                                menu_events: Vec::new(),
-                                settings: Vec::new(),
-                                reset: false,
-                                leave: false,
+                                menu_open: mo,
+                                menu_events: me,
+                                settings: st,
+                                reset: rst,
+                                leave: lv,
                                 key_taps: Vec::new(),
                                 active: false,
                                 edits,
                                 is_focused: false,
                                 needs_snapshot: true,
                                 full_quality,
+                                audible,
                             })
                         } else {
                             lc.send(ClientCmd::SetMode {
                                 needs_snapshot: true,
                                 is_focused: false,
                                 full_quality,
+                                audible,
                                 profile_lua,
                             });
                             None
@@ -2898,6 +2941,7 @@ impl ThreadedPlay {
             let showing_client = self.local_showing == Side::Client;
             for (idx, lc) in self.local_clients.iter().enumerate() {
                 let edits = client_edits_by_id.remove(&lc.client_id).unwrap_or_default();
+                let audible = is_solo || (showing_client && idx == viewed);
                 if showing_client && idx == viewed {
                     let kb = std::mem::replace(keyboard, PlayKeyboard::unfocused());
                     let s = main.play.as_mut().expect("Play presentation session");
@@ -2935,6 +2979,7 @@ impl ThreadedPlay {
                         is_focused: true,
                         needs_snapshot: true,
                         full_quality: true,
+                        audible,
                     };
                     lc.send(ClientCmd::Input(Box::new(frame)));
                 } else {
@@ -2945,6 +2990,7 @@ impl ThreadedPlay {
                         needs_snapshot: false,
                         is_focused: false,
                         full_quality: false,
+                        audible,
                         profile_lua,
                     });
                 }
@@ -3011,6 +3057,15 @@ impl ThreadedPlay {
                         win.topbar_inset = frame.topbar_inset;
                         win.flashes = frame.flashes;
                         win.has_character = frame.has_character;
+                        win.view = Some(frame.view.clone());
+                        if s.focused_client == Some(idx) || (!s.multi_client && idx == 0) {
+                            let mut mirrored = frame.view;
+                            if let Some(prev) = s.presentation.as_ref() {
+                                mirrored.skip = prev.skip.clone();
+                                mirrored.status = prev.status.clone();
+                            }
+                            s.presentation = Some(mirrored);
+                        }
                     }
                 } else if showing_client && idx == viewed {
                     main_frames.push(frame);
@@ -3020,7 +3075,7 @@ impl ThreadedPlay {
         for frame in main_frames {
             self.apply_main_client_frame(main, frame);
         }
-        if any_leave && !multi_window {
+        if any_leave {
             main.play = None;
         }
     }
@@ -3208,6 +3263,8 @@ impl Game {
                 default_full_quality: default_hq,
                 needs_snapshot: multi_window,
                 is_focused: multi_window,
+                audible: multi_window,
+                avatar: None,
             };
             match LocalClientWorker::spawn(client_id, name.clone(), guest_link, host.play_worker_host(), cfg) {
                 Ok(cw) => {
@@ -3420,11 +3477,27 @@ impl Game {
 
 impl Game {
     /// Begins the close (Stop) on the gameplay worker, where the runtimes are.
+    /// Shuts down any parallel `LocalClientWorker` threads first so the client
+    /// disconnects before Server `BindToClose` runs.
     pub(crate) fn begin_close_worker(&mut self) {
+        let mut client_logs = Vec::new();
+        {
+            let Some(t) = self.play_thread.as_mut() else { return };
+            for lc in &mut t.local_clients {
+                lc.signal_shutdown();
+            }
+            for lc in t.local_clients.drain(..) {
+                client_logs.extend(lc.join());
+            }
+        }
+        if !client_logs.is_empty() {
+            self.append_play_output(client_logs);
+        }
         let Some(t) = self.play_thread.as_mut() else { return };
         if let Ok(Ok(logs)) = t
             .worker
             .submit(|game, worker_host| {
+                worker_host.local_peers.clear();
                 game.begin_close(worker_host);
                 std::mem::take(&mut game.log)
             })

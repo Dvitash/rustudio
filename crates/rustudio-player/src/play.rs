@@ -838,6 +838,8 @@ pub(super) struct ClientSlot {
 
 /// UI-thread state for one Client tab/window in multi-window "Server & Clients"
 /// mode (`PlaySession.multi_window`).
+pub use crate::play_worker::PlayView;
+
 pub struct ClientWindowState {
     /// Stable monotonic client identity (`1`, `2`, `3`, …) surviving other
     /// clients disconnecting so GPU targets, egui tab/window IDs, and snapshot
@@ -885,6 +887,9 @@ pub struct ClientWindowState {
     pub topbar_inset: Option<rustudio_engine::ltypes::LRect>,
     pub flashes: Vec<game::Flash>,
     pub has_character: bool,
+    /// Latest `PlayView` published by this Client (Escape menu Settings,
+    /// hotbar, topbar, Backpack/Emotes toggles).
+    pub view: Option<PlayView>,
     pub viewport_rect: egui::Rect,
     pub game_grab: Option<crate::game_view::LookGrab>,
     pub cursor_hidden: bool,
@@ -941,6 +946,7 @@ impl ClientWindowState {
             topbar_inset: None,
             flashes: Vec::new(),
             has_character: false,
+            view: None,
             viewport_rect: egui::Rect::NOTHING,
             game_grab: None,
             cursor_hidden: false,
@@ -1221,6 +1227,12 @@ pub struct PlaySession {
     /// True once the local player has moved their character (avoids mid-gameplay
     /// respawn disruption if an avatar refresh completes late).
     player_moved: bool,
+    /// Explicit local-audio audible flag on a `LocalClientWorker` guest (`None`
+    /// for in-process / host sessions).
+    pub(crate) guest_audible_override: Option<bool>,
+    /// Legacy server `GuiButton` clicks captured on a Guest during
+    /// `finish_one_client` to forward via `ToHost::Action`.
+    pub(crate) pending_guest_gui_buttons: Vec<(Ref, bool, Vec<f64>)>,
 }
 
 /// `VehicleSeat.Throttle` / `Steer` for a ThrottleFloat / SteerFloat: the
@@ -1347,6 +1359,8 @@ impl PlaySession {
             bg_server_accum_s: 0.0,
             avatar_revision: 0,
             player_moved: false,
+            guest_audible_override: None,
+            pending_guest_gui_buttons: Vec::new(),
         }
     }
 
@@ -2375,6 +2389,28 @@ impl Game {
         self.start_play_with_clients(RunMode::Play, count, true, None, None, host, clear_output, live_ids);
     }
 
+    /// Starts Play Solo (`multi_client = false`, preserving signed-in account,
+    /// avatar + 3 s refresh respawn, and `play_here`) with `0` in-process client
+    /// VMs, ready for a single parallel `LocalClientWorker` slot.
+    pub(crate) fn start_play_solo_hosted(
+        &mut self,
+        mode: RunMode,
+        host: &mut dyn GameHost,
+        clear_output: bool,
+        live_ids: Option<(u64, u64)>,
+    ) {
+        self.start_play_with_clients(
+            mode,
+            0,
+            false,
+            Some(1),
+            None,
+            host,
+            clear_output,
+            live_ids,
+        );
+    }
+
     /// Starts a Local Server with `0` in-process client VMs for parallel
     /// `LocalClientWorker` threads, reporting the true `announced_clients`
     /// count in the startup banner.
@@ -2478,7 +2514,7 @@ impl Game {
                 self.push_log(level, text);
             }
         }
-        let two = mode == RunMode::Play && (client_count > 0 || multi_client);
+        let two = mode == RunMode::Play && (client_count > 0 || multi_client || announced_clients.is_some());
         // From before any script runs until the session ends: no local files
         // as place content (assets::place_content_allowed).
         let scripts_running = rustudio_core::assets::ScriptsRunning::new();
@@ -3235,7 +3271,7 @@ impl Game {
         }) else {
             return None;
         };
-        if !multi_client || client_count >= 8 {
+        if (!multi_client && !(remote && client_count == 0)) || client_count >= 8 {
             return None;
         }
         self.server_front();
@@ -3253,18 +3289,23 @@ impl Game {
                 return None;
             }
         };
-        let (player_num, client_id, name, user_id) = {
+        let (player_num, client_id, name, user_id, tag) = if multi_client {
             let s = self.play.as_mut().expect("playing");
             let num = s.next_client_number.max(1);
             s.next_client_number = num + 1;
-            (num, num as u64, format!("Player{num}"), -(num as i64))
+            let name = format!("Player{num}");
+            (num, num as u64, name.clone(), -(num as i64), name)
+        } else {
+            let s = self.play.as_mut().expect("playing");
+            s.next_client_number = 2;
+            (1, 1u64, self.player_name(), self.player_user_id(), "Client".to_string())
         };
         rustudio_engine::lua_bridge::seed_vm(&side.runtime.lua, 2 + client_id);
         let (s2c_lag, c2s_lag) = configured_network_lag();
         let simulated_rtt = s2c_lag + c2s_lag;
         if let Some(w) = side.world.as_mut() {
             w.groups = groups;
-            w.avatar = None;
+            w.avatar = if multi_client { None } else { self.account.avatar().cloned() };
             w.authority = authority;
             w.sim.fixed = authority.fixed_simulation;
             w.network_ping = simulated_rtt;
@@ -3280,7 +3321,7 @@ impl Game {
         let shared_index = self.play.as_ref().and_then(|s| s.streaming_index.clone());
         let (mut cdoc, mut map) = replicate::initial_client_for_with_index(
             &self.doc,
-            format!("{base_title} (Play: {name})"),
+            format!("{base_title} (Play: {tag})"),
             Some(Ref::none()),
             shared_index,
         );
@@ -3409,7 +3450,9 @@ impl Game {
                 }
             }
         });
-        self.with_side(Side::Client, |rt, _, _| host.load_plugins(rt));
+        if !remote {
+            self.with_side(Side::Client, |rt, _, _| host.load_plugins(rt));
+        }
         if self.keep_game_settings {
             let saved = rustudio_core::game_settings::load();
             if let Some(s) = self.play.as_mut() {
@@ -5187,10 +5230,49 @@ impl Game {
         });
     }
 
+    /// Returns the `PlayView` of the currently focused Client (from
+    /// `ClientWindowState.view` in `multi_window` mode, falling back to
+    /// `s.presentation`).
+    pub fn active_client_view(&self) -> Option<&PlayView> {
+        let s = self.play.as_ref()?;
+        if s.multi_window {
+            if let Some(idx) = s.focused_client {
+                if let Some(v) = s.client_windows.get(idx).and_then(|w| w.view.as_ref()) {
+                    return Some(v);
+                }
+            }
+            if !s.multi_client {
+                if let Some(v) = s.client_windows.first().and_then(|w| w.view.as_ref()) {
+                    return Some(v);
+                }
+            }
+        }
+        s.presentation.as_ref()
+    }
+
     /// Legacy button input can reach server Scripts in the player's
     /// replicated PlayerGui during local Play.
-    fn fire_server_gui_buttons(&mut self, buttons: Vec<GuiEvent>) {
+    pub(super) fn fire_server_gui_buttons(&mut self, buttons: Vec<GuiEvent>) {
         if buttons.is_empty() {
+            return;
+        }
+        if self.play.as_ref().is_some_and(|s| s.server.is_none()) {
+            if let Some(s) = self.play.as_mut() {
+                for event in buttons {
+                    let GuiEvent::Fire(client, name @ ("MouseButton1Down" | "MouseButton1Click"), args) = event else {
+                        continue;
+                    };
+                    let Some(&wire_btn) = s.map.c2s.get(&client) else { continue };
+                    let nums: Vec<f64> = args
+                        .into_iter()
+                        .filter_map(|a| match a {
+                            GuiArg::Num(n) => Some(n),
+                            _ => None,
+                        })
+                        .collect();
+                    s.pending_guest_gui_buttons.push((wire_btn, name == "MouseButton1Click", nums));
+                }
+            }
             return;
         }
         let Some(gui) = self.play.as_ref()

@@ -22,7 +22,7 @@ mod streams;
 #[path = "play_network_simulation.rs"]
 mod simulation;
 #[path = "play_wire.rs"]
-mod wire;
+pub(super) mod wire;
 use wire::{decode, decode_within, encode, Call, CallKind, Motion, ToHost, Update};
 
 /// Largest frame a guest may send, compressed or not; a compressed one may
@@ -50,11 +50,50 @@ pub(super) enum HostMsg {
     Update(Box<Update>),
 }
 
+/// Coalesced lock-free wake trigger shared between `PeerLink::Local` and
+/// `GuestLink::Local` so the server wakes a sleeping `LocalClientWorker`
+/// thread immediately when `send_update` or `send_welcome_doc` enqueues work.
+pub(crate) struct LocalWake {
+    pending: AtomicBool,
+    callback: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl LocalWake {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pending: AtomicBool::new(false),
+            callback: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn bind(&self, cb: impl Fn() + Send + Sync + 'static) {
+        let _ = self.callback.set(Box::new(cb));
+        if self.pending.load(Ordering::Acquire) {
+            if let Some(f) = self.callback.get() {
+                f();
+            }
+        }
+    }
+
+    fn notify(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            if let Some(f) = self.callback.get() {
+                f();
+            }
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) enum PeerLink {
     Quic(Link),
     Local {
         tx: std::sync::mpsc::Sender<HostMsg>,
         rx: std::sync::mpsc::Receiver<ToHost>,
+        wake: Arc<LocalWake>,
     },
 }
 
@@ -63,6 +102,7 @@ pub(crate) enum GuestLink {
     Local {
         tx: std::sync::mpsc::Sender<ToHost>,
         rx: std::sync::mpsc::Receiver<HostMsg>,
+        wake: Arc<LocalWake>,
     },
 }
 
@@ -71,9 +111,10 @@ pub(crate) enum GuestLink {
 pub(crate) fn local_pair() -> (PeerLink, GuestLink) {
     let (h2g_tx, h2g_rx) = std::sync::mpsc::channel();
     let (g2h_tx, g2h_rx) = std::sync::mpsc::channel();
+    let wake = LocalWake::new();
     (
-        PeerLink::Local { tx: h2g_tx, rx: g2h_rx },
-        GuestLink::Local { tx: g2h_tx, rx: h2g_rx },
+        PeerLink::Local { tx: h2g_tx, rx: g2h_rx, wake: Arc::clone(&wake) },
+        GuestLink::Local { tx: g2h_tx, rx: h2g_rx, wake },
     )
 }
 
@@ -91,13 +132,16 @@ impl PeerLink {
 
     fn send_welcome_doc(&self, doc: Document, player: Ref, update: Update) -> Result<(), String> {
         match self {
-            Self::Local { tx, .. } => tx
-                .send(HostMsg::WelcomeDoc {
+            Self::Local { tx, wake, .. } => {
+                tx.send(HostMsg::WelcomeDoc {
                     doc,
                     player,
                     update: Box::new(update),
                 })
-                .map_err(|_| "Play client disconnected".to_string()),
+                .map_err(|_| "Play client disconnected".to_string())?;
+                wake.notify();
+                Ok(())
+            }
             Self::Quic(_) => Err("WelcomeDoc is only supported on local transport".into()),
         }
     }
@@ -113,12 +157,14 @@ impl PeerLink {
     fn send_update(&self, update: Update) -> Result<(), String> {
         match self {
             Self::Quic(link) => send_update(link, update),
-            Self::Local { tx, .. } => {
+            Self::Local { tx, wake, .. } => {
                 if update_is_empty(&update) {
                     return Ok(());
                 }
                 tx.send(HostMsg::Update(Box::new(update)))
-                    .map_err(|_| "Play client disconnected".to_string())
+                    .map_err(|_| "Play client disconnected".to_string())?;
+                wake.notify();
+                Ok(())
             }
         }
     }
@@ -158,6 +204,17 @@ impl PeerLink {
 }
 
 impl GuestLink {
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
+    pub(crate) fn wake_handle(&self) -> Option<Arc<LocalWake>> {
+        match self {
+            Self::Local { wake, .. } => Some(Arc::clone(wake)),
+            Self::Quic(_) => None,
+        }
+    }
+
     pub(super) fn send(&self, msg: ToHost, unreliable: bool) -> Result<(), String> {
         match self {
             Self::Quic(link) => link.send(encode(&msg)?, unreliable),
@@ -327,11 +384,22 @@ pub(crate) struct Guest {
     link_nocollide: rustc_hash::FxHashSet<Ref>,
     /// Whether `Reader::ClientPhysics` marks have been initialized on the client doc.
     link_scanned: bool,
+    /// Last replicated `Tool` observed parented under `LocalPlayer.Character`
+    /// on this guest (drives client `Equipped` / `Unequipped` signals).
+    guest_equipped_tool: Option<Ref>,
+    /// Signed-in avatar forwarded for local Play Solo client threads.
+    local_avatar: Option<rustudio_engine::avatar::AvatarLook>,
 }
 
 impl Guest {
-    pub(crate) fn new_local(link: GuestLink, client_tag: String) -> Self {
-        Self::new(link, Some(client_tag))
+    pub(crate) fn new_local(
+        link: GuestLink,
+        client_tag: String,
+        avatar: Option<rustudio_engine::avatar::AvatarLook>,
+    ) -> Self {
+        let mut g = Self::new(link, Some(client_tag));
+        g.local_avatar = avatar;
+        g
     }
 
     fn new(link: GuestLink, client_tag: Option<String>) -> Self {
@@ -354,6 +422,8 @@ impl Guest {
             link_hidden: Default::default(),
             link_nocollide: Default::default(),
             link_scanned: false,
+            guest_equipped_tool: None,
+            local_avatar: None,
         }
     }
 
@@ -451,8 +521,15 @@ impl Network {
                             let ack = peer.targets.capture(game);
                             peer.publish(game.play.as_mut().unwrap(), schemas, ack)
                         } else {
-                            let server_doc = &game.doc;
-                            peer.receive(game.play.as_mut().unwrap(), server_doc)
+                            let mut actions = Vec::new();
+                            let r = {
+                                let server_doc = &game.doc;
+                                peer.receive(game.play.as_mut().unwrap(), server_doc, &mut actions)
+                            };
+                            if r.is_ok() && !actions.is_empty() {
+                                game.apply_peer_actions(actions);
+                            }
+                            r
                         };
                         game.shown_front();
                         if let Err(e) = result {
@@ -528,10 +605,14 @@ pub(crate) fn receive_local_peers(game: &mut Game, peers: &mut Vec<Peer>, host: 
         };
         game.server_front();
         game.swap_client(slot);
+        let mut actions = Vec::new();
         let result = {
             let server_doc = &game.doc;
-            peer.receive(game.play.as_mut().unwrap(), server_doc)
+            peer.receive(game.play.as_mut().unwrap(), server_doc, &mut actions)
         };
+        if result.is_ok() && !actions.is_empty() {
+            game.apply_peer_actions(actions);
+        }
         game.shown_front();
         if let Err(e) = result {
             game.info(format!("Play peer {} left ({e})", peer.id));
@@ -739,7 +820,12 @@ impl Peer {
         }
     }
 
-    fn receive(&mut self, s: &mut PlaySession, server_doc: &Document) -> Result<(), String> {
+    fn receive(
+        &mut self,
+        s: &mut PlaySession,
+        server_doc: &Document,
+        out_actions: &mut Vec<wire::GuestAction>,
+    ) -> Result<(), String> {
         let mut bytes = 0;
         let limit = if self.link.is_local() { 64 } else { 32 };
         for _ in 0..limit {
@@ -945,6 +1031,9 @@ impl Peer {
                     peer.client_link = Some(*sync);
                     peer.client_link_dirty = true;
                 }
+                ToHost::Action(actions) => {
+                    out_actions.extend(actions.into_iter().take(64));
+                }
                 ToHost::CancelStream(id) => {
                     // IDs are scoped to this peer. A late cancellation can
                     // race a completion already travelling in the other direction.
@@ -1058,7 +1147,13 @@ impl Guest {
         Ok(())
     }
 
-    fn join(game: &mut Game, mut mirror: Document, player: Ref) -> Result<(), String> {
+    fn join(
+        game: &mut Game,
+        mut mirror: Document,
+        player: Ref,
+        host: Option<&mut dyn GameHost>,
+        local_avatar: Option<rustudio_engine::avatar::AvatarLook>,
+    ) -> Result<(), String> {
         if !mirror.class_of(player).is_some_and(|c| c == "Player") {
             return Err("Missing joining player".into());
         }
@@ -1085,6 +1180,7 @@ impl Guest {
         let w = side.world.as_mut().unwrap();
         w.realtime = game.fixed_dt.is_none();
         w.groups = rustudio_core::collision_groups::shared_from_place(&mirror);
+        w.avatar = local_avatar;
         w.authority = authority;
         w.guest_touch_interest = Some(Vec::new());
         if !authority.server {
@@ -1112,6 +1208,15 @@ impl Guest {
             Ok::<_, String>(())
         })
         .ok_or("missing Play client")??;
+        if let Some(host) = host {
+            game.with_side(Side::Client, |rt, _, _| host.load_plugins(rt));
+            if game.keep_game_settings {
+                let saved = rustudio_core::game_settings::load();
+                if let Some(s) = game.play.as_mut() {
+                    s.game.menu.lua.extend(saved.client_lua());
+                }
+            }
+        }
         game.sync_view_size();
         if let Some(core) = core {
             match core {
@@ -1129,7 +1234,7 @@ impl Guest {
         Ok(())
     }
 
-    fn deliver_msg(&mut self, game: &mut Game, msg: HostMsg) -> Result<(), String> {
+    fn deliver_msg(&mut self, game: &mut Game, host: &mut dyn GameHost, msg: HostMsg) -> Result<(), String> {
         match msg {
             HostMsg::WelcomeDoc {
                 mut doc,
@@ -1143,7 +1248,9 @@ impl Guest {
                     self.streams.finish(*id);
                 }
                 wire::materialize_local_terrain(&mut doc, &mut self.terrain);
-                Self::join(game, doc, player)?;
+                let local_host = self.link.is_local().then_some(host);
+                let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
+                Self::join(game, doc, player, local_host, avatar)?;
                 if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
                     s.client_tag.clone_from(tag);
                 }
@@ -1158,12 +1265,12 @@ impl Guest {
                 for id in &frame.streamed {
                     self.streams.finish(*id);
                 }
-                self.deliver(game, *frame)
+                self.deliver(game, host, *frame)
             }
         }
     }
 
-    fn deliver(&mut self, game: &mut Game, mut frame: Update) -> Result<(), String> {
+    fn deliver(&mut self, game: &mut Game, host: &mut dyn GameHost, mut frame: Update) -> Result<(), String> {
         if let Some((player, acc)) = self.bootstrap.as_mut() {
             // The rest of a chunked join snapshot: nothing else travels
             // with it, and the guest joins on its last frame.
@@ -1177,7 +1284,9 @@ impl Guest {
             let player = *player;
             let (_, acc) = self.bootstrap.take().expect("chunked join");
             let mirror = acc.finish()?;
-            Self::join(game, mirror, player)?;
+            let local_host = self.link.is_local().then_some(host);
+            let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
+            Self::join(game, mirror, player, local_host, avatar)?;
             if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
                 s.client_tag.clone_from(tag);
             }
@@ -1201,7 +1310,9 @@ impl Guest {
                 return Ok(());
             }
             let mirror = wire::bootstrap(title, std::mem::take(&mut frame.changes))?;
-            Self::join(game, mirror, player)?;
+            let local_host = self.link.is_local().then_some(host);
+            let avatar = self.link.is_local().then(|| self.local_avatar.clone()).flatten();
+            Self::join(game, mirror, player, local_host, avatar)?;
             if let (Some(tag), Some(s)) = (self.client_tag.as_ref(), game.play.as_mut()) {
                 s.client_tag.clone_from(tag);
             }
@@ -1367,8 +1478,14 @@ impl Guest {
         let recv_limit = if matches!(self.link, GuestLink::Local { .. }) { 64 } else { 32 };
         for _ in 0..recv_limit {
             let Some(msg) = self.link.recv()? else { break };
-            self.deliver_msg(game, msg)?;
+            self.deliver_msg(game, host, msg)?;
         }
+        if game.play.is_none() {
+            return Ok(false);
+        }
+        let mut guest_actions: Vec<wire::GuestAction> = Vec::new();
+        game.sync_guest_equipped_events(&mut self.guest_equipped_tool);
+        game.guest_game_inputs(&mut guest_actions);
         let Some(s) = game.play.as_mut() else { return Ok(false) };
         let menu_lua = std::mem::take(&mut s.game.menu.lua);
         for code in menu_lua {
@@ -1454,6 +1571,17 @@ impl Guest {
             &phase.state_names,
         );
         self.simulation.recycle(phase);
+        if let Some(s) = game.play.as_mut() {
+            for (_, tool, by_parent) in std::mem::take(&mut s.server_equips) {
+                guest_actions.push(wire::GuestAction::EquipTool { tool, by_parent });
+            }
+            for (button, click, args) in std::mem::take(&mut s.pending_guest_gui_buttons) {
+                guest_actions.push(wire::GuestAction::GuiButton { button, click, args });
+            }
+        }
+        if !guest_actions.is_empty() {
+            self.link.send(ToHost::Action(guest_actions), false)?;
+        }
         if sim_frames.is_none() {
             self.send_tracks(game)?;
         }
@@ -1854,10 +1982,10 @@ mod join_tests {
             .collect();
         let mut game = Game::new(None);
         game.fixed_dt = Some(1.0 / 60.0);
-        Guest::join(&mut game, mirror, player).unwrap();
+        Guest::join(&mut game, mirror, player, None, None).unwrap();
         game.shown_front();
         let (_peer, link) = local_pair();
-        let mut guest = Guest::new_local(link, "Player1".into());
+        let mut guest = Guest::new_local(link, "Player1".into(), None);
 
         game.server_front();
         guest.ensure_physics(&mut game);

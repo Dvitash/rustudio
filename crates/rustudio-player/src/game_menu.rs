@@ -974,7 +974,7 @@ hub:ToggleVisibility()"#,
         let live = self
             .play_side_lua(Side::Client)
             .and_then(user_game_settings)
-            .or_else(|| self.play.as_ref()?.presentation.as_ref()?.settings)
+            .or_else(|| self.active_client_view()?.settings)
             .unwrap_or(MenuSettings {
                 sensitivity: 0.52,
                 volume: rustudio_engine::audio::master_volume() as f64,

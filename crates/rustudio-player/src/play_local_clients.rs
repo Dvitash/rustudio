@@ -38,6 +38,9 @@ use super::{apply_doc_edits, EditorEdit, PlayView, WorkerHost};
 
 /// Target step interval for focused / viewed / full-quality client threads (~120 Hz).
 const ACTIVE_CLIENT_STEP: Duration = Duration::from_millis(8);
+/// Minimum spacing between event-driven wake steps so back-to-back host publishes
+/// never busy-spin the client thread while still keeping wake latency < 1 ms.
+const MIN_WAKE_STEP: Duration = Duration::from_millis(1);
 /// Target step interval for unfocused background multi-window client threads (~30 Hz).
 const BG_CLIENT_STEP: Duration = Duration::from_millis(33);
 /// Poll interval while waiting for the server's initial `WelcomeDoc`.
@@ -54,6 +57,8 @@ pub(super) struct ClientInitCfg {
     pub default_full_quality: bool,
     pub needs_snapshot: bool,
     pub is_focused: bool,
+    pub audible: bool,
+    pub avatar: Option<rustudio_engine::avatar::AvatarLook>,
 }
 
 pub(super) struct ClientInputFrame {
@@ -87,6 +92,7 @@ pub(super) struct ClientInputFrame {
     pub is_focused: bool,
     pub needs_snapshot: bool,
     pub full_quality: bool,
+    pub audible: bool,
 }
 
 pub(super) enum ClientCmd {
@@ -95,8 +101,11 @@ pub(super) enum ClientCmd {
         needs_snapshot: bool,
         is_focused: bool,
         full_quality: bool,
+        audible: bool,
         profile_lua: bool,
     },
+    /// Coalesced event-driven wake from `PeerLink::Local` when a new `HostMsg` arrives.
+    Wake,
     Edits(Vec<EditorEdit>),
     EvalLuau {
         code: String,
@@ -165,6 +174,7 @@ struct PendingClientInput {
     is_focused: bool,
     needs_snapshot: bool,
     full_quality: bool,
+    audible: bool,
     multi_window: bool,
     queued_edits: Vec<EditorEdit>,
 }
@@ -177,8 +187,18 @@ impl PendingClientInput {
             is_focused: cfg.is_focused,
             needs_snapshot: cfg.needs_snapshot,
             full_quality: cfg.default_full_quality,
+            audible: cfg.audible,
             multi_window: cfg.multi_window,
             queued_edits: Vec::new(),
+        }
+    }
+
+    fn sync_audio(&self, game: &mut Game) {
+        if let Some(s) = game.play.as_mut() {
+            if s.guest_audible_override != Some(self.audible) {
+                s.guest_audible_override = Some(self.audible);
+                game.sync_audio_mutes();
+            }
         }
     }
 
@@ -187,6 +207,8 @@ impl PendingClientInput {
         self.is_focused = frame.is_focused;
         self.needs_snapshot = frame.needs_snapshot;
         self.full_quality = frame.full_quality;
+        self.audible = frame.audible;
+        self.sync_audio(game);
         let taps = frame.keyboard.taps();
         self.carried_taps.0 |= taps.0;
         self.carried_taps.1 |= taps.1;
@@ -304,7 +326,11 @@ fn capture_client_frame(
     let kicked = s.game.kicked.clone();
     let core_scripts_active = s.game.core_scripts_active;
     let flashes = s.game.flashes.clone();
-    let leave_requested = s.game.leave_request;
+    let leave_requested = s.game.leave_request
+        || s.client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .is_some_and(|w| w.shutdown_requested);
     let snapshot = if capture_snapshot {
         Some(source.capture(&mut game.doc, &game.cam))
     } else {
@@ -339,6 +365,13 @@ impl LocalClientWorker {
         cfg: ClientInitCfg,
     ) -> io::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>();
+        let wake = guest_link.wake_handle();
+        if let Some(w) = wake.as_ref() {
+            let wake_tx = cmd_tx.clone();
+            w.bind(move || {
+                let _ = wake_tx.send(ClientCmd::Wake);
+            });
+        }
         let mailbox = Arc::new(Mutex::new(ClientMailbox::default()));
         let mb = Arc::clone(&mailbox);
         let thread_name = format!("rustudio-client-{client_id}");
@@ -347,7 +380,7 @@ impl LocalClientWorker {
             .name(thread_name)
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                run_client_thread(client_id, cname, guest_link, hooks, cfg, cmd_rx, mb);
+                run_client_thread(client_id, cname, guest_link, wake, hooks, cfg, cmd_rx, mb);
             })?;
         Ok(Self {
             client_id,
@@ -430,6 +463,7 @@ fn run_client_thread(
     client_id: u64,
     name: String,
     guest_link: GuestLink,
+    wake: Option<Arc<crate::play::network::LocalWake>>,
     hooks: Box<dyn GameHost + Send>,
     cfg: ClientInitCfg,
     cmd_rx: Receiver<ClientCmd>,
@@ -449,7 +483,7 @@ fn run_client_thread(
         end_test: None,
         local_peers: Vec::new(),
     };
-    let mut guest = Guest::new_local(guest_link, name.clone());
+    let mut guest = Guest::new_local(guest_link, name.clone(), cfg.avatar.clone());
     let mut source = SnapshotSource::default();
     let mut pending = PendingClientInput::new(&cfg);
     let mut joined = false;
@@ -457,25 +491,46 @@ fn run_client_thread(
     let mut next_step_at = last_step;
 
     'outer: loop {
-        // Wait until next step deadline or an urgent UI command.
-        let now = Instant::now();
-        let wait = if !joined {
-            JOIN_POLL
-        } else {
-            next_step_at.saturating_duration_since(now)
-        };
-        if !wait.is_zero() {
+        // Wait until next step deadline, an urgent UI command, or an event-driven
+        // `LocalWake` from `PeerLink::Local::send_update` / `send_welcome_doc`.
+        let active_client =
+            pending.is_focused || pending.full_quality || (!pending.multi_window && pending.needs_snapshot);
+        loop {
+            let now = Instant::now();
+            let wait = if !joined {
+                JOIN_POLL
+            } else {
+                next_step_at.saturating_duration_since(now)
+            };
+            if wait.is_zero() {
+                break;
+            }
             match cmd_rx.recv_timeout(wait) {
+                Ok(ClientCmd::Wake) => {
+                    if let Some(w) = wake.as_ref() {
+                        w.clear();
+                    }
+                    if !joined || (active_client && last_step.elapsed() >= MIN_WAKE_STEP) {
+                        break;
+                    }
+                }
                 Ok(cmd) => {
+                    let urgent = matches!(cmd, ClientCmd::Input(_));
                     if handle_cmd(cmd, &mut game, &mut source, &mut pending, &mailbox, client_id, &name) {
                         break 'outer;
                     }
+                    if urgent && (!joined || last_step.elapsed() >= MIN_WAKE_STEP) {
+                        break;
+                    }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break 'outer,
             }
         }
         // Drain any remaining queued commands before stepping.
+        if let Some(w) = wake.as_ref() {
+            w.clear();
+        }
         while let Ok(cmd) = cmd_rx.try_recv() {
             if handle_cmd(cmd, &mut game, &mut source, &mut pending, &mailbox, client_id, &name) {
                 break 'outer;
@@ -504,6 +559,7 @@ fn run_client_thread(
             Ok(is_joined) => {
                 if is_joined && !joined {
                     joined = true;
+                    pending.sync_audio(&mut game);
                     game.sync_view_size();
                 }
                 if joined {
@@ -585,13 +641,17 @@ fn handle_cmd(
             needs_snapshot,
             is_focused,
             full_quality,
+            audible,
             profile_lua,
         } => {
             rustudio_core::bench::set_lua_profiling(profile_lua);
             pending.needs_snapshot = needs_snapshot;
             pending.is_focused = is_focused;
             pending.full_quality = full_quality;
+            pending.audible = audible;
+            pending.sync_audio(game);
         }
+        ClientCmd::Wake => {}
         ClientCmd::Edits(edits) => {
             if game.play.is_some() {
                 game.with_play_side(Side::Client, |rt, _, _| apply_doc_edits(rt, edits));

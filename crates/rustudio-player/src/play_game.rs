@@ -1139,18 +1139,491 @@ fn click_detector_in(d: &Document, part: Ref) -> Option<Ref> {
 }
 
 impl Game {
-    /// The live character's HumanoidRootPart (server DataModel), else its body.
+    /// The live character's HumanoidRootPart (server DataModel), else its body,
+    /// or on a Guest the client's `LocalPlayer.Character.HumanoidRootPart`.
     fn character_pos(&self) -> Option<Vec3> {
-        let c = self.play.as_ref()?.character.as_ref().filter(|c| !c.dead)?;
-        let root = self
-            .doc
-            .find_named(c.model, "HumanoidRootPart")
-            .and_then(|r| rustudio_render::scene::xform_of(&self.doc, r));
-        Some(root.map_or(c.body.pos, |xf| xf.pos))
+        let s = self.play.as_ref()?;
+        if let Some(c) = s.character.as_ref().filter(|c| !c.dead) {
+            let root = self
+                .doc
+                .find_named(c.model, "HumanoidRootPart")
+                .and_then(|r| rustudio_render::scene::xform_of(&self.doc, r));
+            return Some(root.map_or(c.body.pos, |xf| xf.pos));
+        }
+        if s.server.is_none() {
+            let cd = s.other_doc.as_ref()?;
+            let local = *s.map.s2c.get(&s.player)?;
+            let Variant::Ref(model) = cd.prop(local, "Character")? else { return None };
+            let root = cd
+                .find_named(model, "HumanoidRootPart")
+                .or_else(|| match cd.prop(model, "PrimaryPart") {
+                    Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                    _ => None,
+                })?;
+            return rustudio_render::scene::xform_of(cd, root).map(|xf| xf.pos);
+        }
+        None
     }
 
     fn in_reach(&self, detector: Ref, hit: Vec3) -> bool {
         reach_in(&self.doc, detector, hit, self.character_pos())
+    }
+
+    /// Keeps `s.game.slots` on a Guest synchronized with the replicated
+    /// `LocalPlayer.Backpack` and `LocalPlayer.Character` tools, preserving
+    /// any local drag-reordering (`slot_moves`).
+    pub(super) fn sync_guest_hotbar_slots(&mut self) {
+        let Some(s) = self.play.as_mut().filter(|s| s.server.is_none()) else {
+            return;
+        };
+        let Some(cd) = s.other_doc.as_ref() else { return };
+        let Some(&local) = s.map.s2c.get(&s.player) else { return };
+        let backpack = cd.find_child(local, "Backpack");
+        let character = match cd.prop(local, "Character") {
+            Some(Variant::Ref(m)) if m.is_some() && cd.exists(m) => Some(m),
+            _ => None,
+        };
+        let mut live: Vec<Ref> = Vec::new();
+        for container in [character, backpack].into_iter().flatten() {
+            if let Some(inst) = cd.dom.get_by_ref(container) {
+                for &child in inst.children() {
+                    if cd.class_of(child).is_some_and(|c| doc::is_a(&c, "BackpackItem")) {
+                        live.push(child);
+                    }
+                }
+            }
+        }
+        s.game.slots.retain(|r| live.contains(r));
+        for r in live {
+            if !s.game.slots.contains(&r) {
+                s.game.slots.push(r);
+            }
+        }
+    }
+
+    /// Fires client-side `Tool.Equipped(mouse)` / `Unequipped` on a Guest when
+    /// a replicated tool enters or leaves `LocalPlayer.Character`.
+    pub(super) fn sync_guest_equipped_events(&mut self, last_equipped: &mut Option<Ref>) {
+        let current = self.play.as_ref().and_then(|s| {
+            let cd = s.other_doc.as_ref()?;
+            let local = *s.map.s2c.get(&s.player)?;
+            let Variant::Ref(model) = cd.prop(local, "Character")? else { return None };
+            let inst = cd.dom.get_by_ref(model)?;
+            inst.children()
+                .iter()
+                .copied()
+                .find(|&r| s.map.c2s.contains_key(&r) && cd.class_of(r).is_some_and(|c| doc::is_a(&c, "BackpackItem")))
+        });
+        if current == *last_equipped {
+            return;
+        }
+        let prev = *last_equipped;
+        *last_equipped = current;
+        if let Some(old) = prev {
+            self.with_side(Side::Client, |rt, _, _| {
+                if rt.world_mut().is_some_and(|w| w.d().exists(old)) {
+                    rt.fire(old, "Unequipped", vec![]);
+                }
+                rt.end_tool_mouse();
+                rt.dispatch();
+            });
+        }
+        if let Some(new_tool) = current {
+            self.with_side(Side::Client, |rt, _, _| {
+                if !rt.take_equipped_fired(new_tool) {
+                    let m = rt.begin_tool_mouse();
+                    rt.fire(new_tool, "Equipped", vec![m]);
+                    rt.dispatch();
+                }
+            });
+        }
+    }
+
+    /// Guest equivalent of `game_inputs()`: updates client `Mouse.Target`/`Hit`,
+    /// fires local `PlayerMouse` / `ClickDetector` / `DragDetector` / `Tool` /
+    /// `Chat` / `Idled` events, and collects server-side `GuestAction`s to send
+    /// over `ToHost::Action`.
+    pub(super) fn guest_game_inputs(&mut self, out_actions: &mut Vec<super::network::wire::GuestAction>) {
+        use super::network::wire::GuestAction;
+        self.sync_guest_hotbar_slots();
+        let Some(s) = self.play.as_mut() else { return };
+        let input = std::mem::take(&mut s.game.input);
+        if input.pointer.is_some() {
+            s.game.last_pointer = input.pointer;
+        }
+        let now = s.time;
+        let local_player = s.map.s2c.get(&s.player).copied();
+        self.sync_client_pointer();
+
+        // Chat
+        for msg in input.chat {
+            let tcs = self
+                .with_side(Side::Client, |rt, _, _| {
+                    rustudio_engine::runtime::domains::players_chat::chat_input(&rt.lua, &msg)
+                })
+                .unwrap_or(false);
+            if tcs {
+                continue;
+            }
+            if let Some(cp) = local_player {
+                let m = msg.clone();
+                self.with_side(Side::Client, |rt, _, _| {
+                    if let Ok(text) = rt.lua.create_string(&m) {
+                        rt.fire(cp, "Chatted", vec![Value::String(text), Value::Nil]);
+                    }
+                });
+            }
+            out_actions.push(GuestAction::Chat(msg));
+        }
+
+        self.pump_text_chat();
+
+        // Player.Idled
+        if let Some((last, at)) = self.play.as_ref().map(|s| (s.game.last_activity, s.game.idled_at)) {
+            let idle = now - last;
+            let due = if at <= last { idle >= 120.0 } else { now - at >= 30.0 };
+            if due {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.idled_at = now;
+                }
+                if let Some(cp) = local_player {
+                    self.with_side(Side::Client, |rt, _, _| {
+                        rt.fire(cp, "Idled", vec![Value::Number(idle)]);
+                    });
+                }
+                out_actions.push(GuestAction::Idled(idle));
+            }
+        }
+
+        // ClickDetector hover
+        let pointer = self.play.as_ref().and_then(|s| s.game.last_pointer);
+        let hovered = pointer.and_then(|p| p.click.and_then(|(r, at)| self.detector_under(p.side, r, at)));
+        let before = self.play.as_ref().and_then(|s| s.game.hover_detector);
+        if hovered != before {
+            if let Some((old, client_only)) = before {
+                if client_only {
+                    self.fire_client_with_player(old, "MouseHoverLeave");
+                } else {
+                    if let Some(cdet) = self.client_of(old) {
+                        self.fire_client_with_player(cdet, "MouseHoverLeave");
+                    }
+                    out_actions.push(GuestAction::ClickDetector {
+                        det: old,
+                        event: "MouseHoverLeave".to_string(),
+                    });
+                }
+            }
+            if let Some((new_det, client_only)) = hovered {
+                if client_only {
+                    self.fire_client_with_player(new_det, "MouseHoverEnter");
+                } else {
+                    if let Some(cdet) = self.client_of(new_det) {
+                        self.fire_client_with_player(cdet, "MouseHoverEnter");
+                    }
+                    out_actions.push(GuestAction::ClickDetector {
+                        det: new_det,
+                        event: "MouseHoverEnter".to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(s) = self.play.as_mut() {
+            s.game.hover_detector = hovered;
+            s.game.clickable = hovered.is_some();
+        }
+
+        // ClickDetector clicks
+        let side = pointer.map(|p| p.side).unwrap_or(Side::Client);
+        for (r, at, button) in input.clicks {
+            let ev = if button == 1 { "MouseClick" } else { "RightMouseClick" };
+            match self.detector_under(side, r, at) {
+                Some((det, true)) => self.fire_client_with_player(det, ev),
+                Some((det, false)) => {
+                    if let Some(cdet) = self.client_of(det) {
+                        self.fire_client_with_player(cdet, ev);
+                    }
+                    out_actions.push(GuestAction::ClickDetector {
+                        det,
+                        event: ev.to_string(),
+                    });
+                }
+                None => {}
+            }
+        }
+
+        // DragDetectors
+        self.guest_drag_detectors(&input.buttons, out_actions);
+
+        // Hotbar reorder
+        for (from, to) in input.slot_moves {
+            if let Some(s) = self.play.as_mut() {
+                if from < s.game.slots.len() && to < s.game.slots.len() && from != to {
+                    let moved = s.game.slots.remove(from);
+                    s.game.slots.insert(to, moved);
+                }
+            }
+        }
+
+        // Hotbar equip / unequip
+        let cmodel = self.play.as_ref().and_then(|s| {
+            let cd = s.other_doc.as_ref()?;
+            let lp = *s.map.s2c.get(&s.player)?;
+            match cd.prop(lp, "Character") {
+                Some(Variant::Ref(m)) if m.is_some() && cd.exists(m) => Some(m),
+                _ => None,
+            }
+        });
+        for slot in input.slots {
+            let tool = self.play.as_ref().and_then(|s| s.game.slots.get(slot).copied());
+            let Some(ctool) = tool else { continue };
+            let is_equipped = cmodel.is_some()
+                && self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.other_doc.as_ref())
+                    .and_then(|cd| cd.dom.get_by_ref(ctool))
+                    .map(|i| i.parent())
+                    == cmodel;
+            let wire = self.server_of(ctool);
+            if is_equipped {
+                if wire.is_none() {
+                    self.unequip_client_tool(true);
+                } else {
+                    out_actions.push(GuestAction::EquipTool {
+                        tool: None,
+                        by_parent: false,
+                    });
+                }
+            } else if let Some(wt) = wire {
+                out_actions.push(GuestAction::EquipTool {
+                    tool: Some(wt),
+                    by_parent: false,
+                });
+            } else {
+                self.equip_client_tool(ctool);
+            }
+        }
+        if input.drop_tool {
+            out_actions.push(GuestAction::DropTool);
+        }
+
+        // Mouse buttons & Tool.Activated / Deactivated
+        let (mouse, tool_mouse) = self
+            .play
+            .as_ref()
+            .and_then(|s| s.client.as_ref())
+            .and_then(|c| c.world.as_ref())
+            .map(|w| (w.input.mouse, w.input.tool_mouse))
+            .unwrap_or((None, None));
+        for (button, down) in input.buttons {
+            if button == 1 {
+                if down {
+                    if let Some(cm) = cmodel {
+                        let tools: Vec<(Ref, Option<Ref>)> = self
+                            .play
+                            .as_ref()
+                            .and_then(|s| s.other_doc.as_ref().map(|cd| (s, cd)))
+                            .and_then(|(s, cd)| {
+                                let inst = cd.dom.get_by_ref(cm)?;
+                                Some(
+                                    inst.children()
+                                        .iter()
+                                        .copied()
+                                        .filter(|&t| {
+                                            cd.class_of(t).is_some_and(|c| doc::is_a(&c, "BackpackItem"))
+                                                && Self::pointer_tool_allowed(cd, t, cm)
+                                        })
+                                        .map(|t| (t, s.map.c2s.get(&t).copied()))
+                                        .collect(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        for (ct, wt) in tools {
+                            if let Some(wt) = wt {
+                                if self.play.as_ref().is_some_and(|s| s.game.active_server_tool.is_none()) {
+                                    if let Some(s) = self.play.as_mut() {
+                                        s.game.active_server_tool = Some(ct);
+                                    }
+                                    self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Activated", vec![]));
+                                    out_actions.push(GuestAction::ToolActivate {
+                                        tool: wt,
+                                        activated: true,
+                                    });
+                                }
+                            } else if self.play.as_ref().is_some_and(|s| s.game.active_client_tool.is_none()) {
+                                if let Some(s) = self.play.as_mut() {
+                                    s.game.active_client_tool = Some(ct);
+                                }
+                                self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Activated", vec![]));
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(ct) = self.play.as_mut().and_then(|s| s.game.active_server_tool.take()) {
+                        let wt = self.server_of(ct);
+                        if self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|d| d.exists(ct)) {
+                            self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Deactivated", vec![]));
+                        }
+                        if let Some(wt) = wt {
+                            out_actions.push(GuestAction::ToolActivate {
+                                tool: wt,
+                                activated: false,
+                            });
+                        }
+                    }
+                    self.release_client_tool();
+                }
+            }
+            let ev = format!("Button{button}{}", if down { "Down" } else { "Up" });
+            if let Some(m) = mouse {
+                self.with_side(Side::Client, |rt, _, _| rt.fire(m, &ev, vec![]));
+            }
+            if let Some(tm) = tool_mouse.filter(|tm| Some(*tm) != mouse) {
+                self.with_side(Side::Client, |rt, _, _| rt.fire(tm, &ev, vec![]));
+            }
+        }
+
+        // Escape menu Reset Character
+        if self.play.as_mut().is_some_and(|s| std::mem::take(&mut s.game.reset_request)) {
+            out_actions.push(GuestAction::ResetCharacter);
+        }
+    }
+
+    /// Host-side execution of validated `GuestAction`s sent by a connected peer
+    /// (called with `server_front()` and `swap_client(slot)` already active).
+    pub(super) fn apply_peer_actions(&mut self, actions: Vec<super::network::wire::GuestAction>) {
+        use super::network::wire::GuestAction;
+        for action in actions {
+            match action {
+                GuestAction::ClickDetector { det, event } => {
+                    if !matches!(
+                        event.as_str(),
+                        "MouseHoverEnter" | "MouseHoverLeave" | "MouseClick" | "RightMouseClick"
+                    ) {
+                        continue;
+                    }
+                    let Some(sdet) = self.server_of(det) else { continue };
+                    if self.doc.class_of(sdet).as_deref() != Some("ClickDetector") {
+                        continue;
+                    }
+                    let Some(player) = self.play.as_ref().map(|s| s.player) else { continue };
+                    self.with_side(Side::Server, |rt, _, _| {
+                        rt.fire(sdet, &event, vec![rt.inst(player)]);
+                        rt.dispatch();
+                    });
+                }
+                GuestAction::DragStart {
+                    part,
+                    origin,
+                    dir,
+                    hit,
+                    normal,
+                    view,
+                    mode,
+                } => {
+                    self.apply_peer_drag_start(
+                        part,
+                        Vec3::from_array(origin),
+                        Vec3::from_array(dir),
+                        Vec3::from_array(hit),
+                        Vec3::from_array(normal),
+                        view,
+                        mode,
+                    );
+                }
+                GuestAction::DragContinue { origin, dir, view, mode } => {
+                    self.apply_peer_drag_continue(
+                        Vec3::from_array(origin),
+                        Vec3::from_array(dir),
+                        view,
+                        mode,
+                    );
+                }
+                GuestAction::DragEnd => self.apply_peer_drag_end(),
+                GuestAction::EquipTool { tool, by_parent } => {
+                    let server_tool = tool.and_then(|wt| self.server_of(wt));
+                    if tool.is_some() && server_tool.is_none() {
+                        continue;
+                    }
+                    self.server_equip(server_tool, by_parent);
+                }
+                GuestAction::DropTool => self.drop_held_tool(),
+                GuestAction::ToolActivate { tool, activated } => {
+                    let Some(stool) = self.server_of(tool) else { continue };
+                    let Some(model) = self.character_model() else { continue };
+                    if !self.doc.class_of(stool).is_some_and(|c| doc::is_a(&c, "BackpackItem")) {
+                        continue;
+                    }
+                    if activated {
+                        if !Self::pointer_tool_allowed(&self.doc, stool, model) {
+                            continue;
+                        }
+                        if let Some(s) = self.play.as_mut() {
+                            s.game.active_server_tool = Some(stool);
+                        }
+                        self.with_side(Side::Server, |rt, _, _| {
+                            rt.fire(stool, "Activated", vec![]);
+                            rt.dispatch();
+                        });
+                    } else {
+                        if let Some(s) = self.play.as_mut() {
+                            if s.game.active_server_tool == Some(stool) {
+                                s.game.active_server_tool = None;
+                            }
+                        }
+                        self.with_side(Side::Server, |rt, _, _| {
+                            rt.fire(stool, "Deactivated", vec![]);
+                            rt.dispatch();
+                        });
+                    }
+                }
+                GuestAction::Chat(msg) => {
+                    if msg.len() > 2048 {
+                        continue;
+                    }
+                    let Some((player, now)) = self.play.as_ref().map(|s| (s.player, s.time)) else { continue };
+                    let me = self.player_name();
+                    let line = format!("{me}: {msg}");
+                    self.info(format!("[Chat] {line}"));
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.chat_log.push((line, now));
+                    }
+                    self.with_side(Side::Server, |rt, _, _| {
+                        if let Ok(text) = rt.lua.create_string(&msg) {
+                            rt.fire(player, "Chatted", vec![Value::String(text), Value::Nil]);
+                            rt.dispatch();
+                        }
+                    });
+                }
+                GuestAction::Idled(secs) => {
+                    if !secs.is_finite() || secs < 0.0 {
+                        continue;
+                    }
+                    let Some(player) = self.play.as_ref().map(|s| s.player) else { continue };
+                    self.with_side(Side::Server, |rt, _, _| {
+                        rt.fire(player, "Idled", vec![Value::Number(secs)]);
+                        rt.dispatch();
+                    });
+                }
+                GuestAction::ResetCharacter => {
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.reset_request = true;
+                    }
+                }
+                GuestAction::GuiButton { button, click, args } => {
+                    let ev_name = if click { "MouseButton1Click" } else { "MouseButton1Down" };
+                    let gui_args = args
+                        .into_iter()
+                        .take(4)
+                        .filter(|n| n.is_finite())
+                        .map(rustudio_engine::gui::GuiArg::Num)
+                        .collect();
+                    self.fire_server_gui_buttons(vec![rustudio_engine::gui::GuiEvent::Fire(
+                        button, ev_name, gui_args,
+                    )]);
+                }
+            }
+        }
     }
 
     /// The input the viewport queued, before the server's scripts run.
@@ -2904,6 +3377,18 @@ impl Game {
     /// layer N copies of the game's audio simultaneously.
     pub(super) fn active_client_audible(&self) -> bool {
         let Some(s) = self.play.as_ref() else { return true };
+        if let Some(a) = s.guest_audible_override {
+            return a;
+        }
+        // A host-side proxy for a remote / LocalClientWorker peer never plays
+        // audio on the server thread: the client's own process/thread does.
+        if s.client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .is_some_and(|w| w.play_peer.is_some())
+        {
+            return false;
+        }
         if s.client_count <= 1 {
             true
         } else if s.multi_window {
@@ -2917,14 +3402,22 @@ impl Game {
     /// / viewed client outputs audio (and Server view in multi-client is silent).
     pub(crate) fn sync_audio_mutes(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
+        if let Some(a) = s.guest_audible_override {
+            if let Some(aud) = s.game.audio.as_mut() {
+                aud.set_local_muted(!a);
+            }
+            return;
+        }
         let multi = s.multi_client || s.client_count > 1;
         let multi_window = s.multi_window;
         let focused = s.focused_client;
         let showing_client = s.showing == Side::Client;
         let active_idx = s.active_client;
         let viewed_idx = s.viewed_client;
-        let is_audible = |idx: usize| -> bool {
-            if !multi {
+        let is_audible = |idx: usize, is_peer: bool| -> bool {
+            if is_peer {
+                false
+            } else if !multi {
                 true
             } else if multi_window {
                 focused == Some(idx)
@@ -2932,13 +3425,23 @@ impl Game {
                 showing_client && idx == viewed_idx
             }
         };
+        let active_is_peer = s
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .is_some_and(|w| w.play_peer.is_some());
         if let Some(a) = s.game.audio.as_mut() {
-            a.set_local_muted(!is_audible(active_idx));
+            a.set_local_muted(!is_audible(active_idx, active_is_peer));
         }
         for (idx, slot) in s.client_slots.iter_mut().enumerate() {
             if let Some(slot) = slot.as_mut() {
+                let slot_is_peer = slot
+                    .side
+                    .as_ref()
+                    .and_then(|c| c.world.as_ref())
+                    .is_some_and(|w| w.play_peer.is_some());
                 if let Some(a) = slot.game.audio.as_mut() {
-                    a.set_local_muted(!is_audible(idx));
+                    a.set_local_muted(!is_audible(idx, slot_is_peer));
                 }
             }
         }
@@ -4649,8 +5152,31 @@ impl Game {
 
     pub(crate) fn play_hotbar(&self) -> Vec<(String, String, bool)> {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
-        if let Some(view) = s.presentation.as_ref() {
+        if let Some(view) = self.active_client_view() {
             return view.hotbar.clone();
+        }
+        if s.server.is_none() {
+            // Guest: slots hold client refs; the client DataModel is `self.doc`
+            // when shown in front, else `other_doc`.
+            let in_front = s.game.slots.first().is_none_or(|t| self.doc.exists(*t));
+            let cd = if in_front { &self.doc } else { s.other_doc.as_ref().unwrap_or(&self.doc) };
+            let cmodel = s.map.s2c.get(&s.player).and_then(|&lp| match cd.prop(lp, "Character") {
+                Some(Variant::Ref(m)) if m.is_some() && cd.exists(m) => Some(m),
+                _ => None,
+            });
+            return s
+                .game
+                .slots
+                .iter()
+                .filter_map(|&tool| {
+                    let inst = cd.dom.get_by_ref(tool)?;
+                    let name = inst.name.clone();
+                    let texture = rustudio_render::scene::content_string(cd.prop(tool, "TextureId"))
+                        .unwrap_or_default();
+                    let is_eq = cmodel.is_some() && Some(inst.parent()) == cmodel;
+                    Some((name, texture, is_eq))
+                })
+                .collect();
         }
         let equipped = s.game.equipped.as_ref().map(|e| e.tool);
         s.game.slots.iter().map(|&tool| {
