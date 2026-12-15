@@ -7906,10 +7906,19 @@ impl Game {
             s.physics.set_terrain_focus(Some(cam_pos));
             s.physics.sync(&mut self.doc);
             if s.client_count <= 1 {
-                s.physics.set_streaming_visibility(
-                    s.map.streaming_collider_revision(),
-                    s.map.unstreamed_parts(),
-                );
+                let rev = s.map.streaming_collider_revision();
+                if s.physics.streaming_visibility_revision() != rev {
+                    if s.physics.streaming_visibility_revision().is_none() || rev.is_none() {
+                        s.map.clear_unstreamed_deltas();
+                        s.physics.set_streaming_visibility(rev, s.map.unstreamed_parts());
+                    } else if let Some((rev, reset, deltas)) = s.map.take_streaming_visibility_updates() {
+                        if reset {
+                            s.physics.set_streaming_visibility(Some(rev), s.map.unstreamed_parts());
+                        } else {
+                            s.physics.apply_streaming_visibility_deltas(rev, deltas);
+                        }
+                    }
+                }
             } else {
                 s.physics.set_streaming_visibility(None, std::iter::empty());
             }

@@ -68,6 +68,8 @@ pub struct Streaming {
     pub await_character: bool,
     pub departures: Vec<Ref>,
     pub collider_revision: u64,
+    unstreamed_dirty: FxHashSet<Ref>,
+    unstreamed_reset: bool,
     visible: Vec<bool>,
     whole: Vec<bool>,
     pub parked: FxHashMap<Ref, Ref>,
@@ -336,6 +338,8 @@ impl Streaming {
             await_character: false,
             departures: Vec::new(),
             collider_revision: 0,
+            unstreamed_dirty: FxHashSet::default(),
+            unstreamed_reset: true,
             visible: Vec::new(),
             whole: Vec::new(),
             parked: FxHashMap::default(),
@@ -454,6 +458,8 @@ impl Streaming {
             .filter_map(|(node, visible)| (visible && node.id.is_some()).then_some(node.id))
             .collect();
         self.collider_revision += 1;
+        self.unstreamed_reset = true;
+        self.unstreamed_dirty.clear();
         self.nodes.clear();
         self.whole.clear();
         self.priority.clear();
@@ -584,6 +590,9 @@ impl Streaming {
                 self.remove_part_cells(id, bounds.cells());
                 self.selected.remove(&id);
                 self.outside_until.remove(&id);
+                if !self.unstreamed_reset {
+                    self.unstreamed_dirty.insert(id);
+                }
             }
             self.dead_nodes += 1;
         }
@@ -802,6 +811,9 @@ impl Streaming {
         let Some(next) = bounds(d, r) else { return };
         let range = next.cells();
         self.parts.insert(r, next);
+        if !self.unstreamed_reset {
+            self.unstreamed_dirty.insert(r);
+        }
         let (lo, hi) = range;
         if cell_count(lo, hi) > 64 {
             self.large.insert(r);
@@ -864,7 +876,32 @@ impl Streaming {
     pub fn part_mapping_changed(&mut self, r: Ref) {
         if self.parts.contains_key(&r) {
             self.collider_revision += 1;
+            if !self.unstreamed_reset {
+                self.unstreamed_dirty.insert(r);
+            }
         }
+    }
+
+    pub fn clear_unstreamed_deltas(&mut self) {
+        self.unstreamed_reset = false;
+        self.unstreamed_dirty.clear();
+    }
+
+    pub fn take_unstreamed_updates(
+        &mut self,
+        mapped: &rustudio_core::RefMap,
+    ) -> (u64, bool, Vec<(Ref, bool)>) {
+        if self.unstreamed_reset {
+            self.unstreamed_reset = false;
+            self.unstreamed_dirty.clear();
+            return (self.collider_revision, true, Vec::new());
+        }
+        let deltas = self
+            .unstreamed_dirty
+            .drain()
+            .map(|r| (r, self.parts.contains_key(&r) && !mapped.contains_key(&r)))
+            .collect();
+        (self.collider_revision, false, deltas)
     }
 
     /// When a container arrives on the client, any visible direct children

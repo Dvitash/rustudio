@@ -500,6 +500,17 @@ impl RepMap {
             .filter(|r| !self.s2c.contains_key(r))
     }
 
+    pub fn clear_unstreamed_deltas(&mut self) {
+        if let Some(state) = &mut self.streaming {
+            state.clear_unstreamed_deltas();
+        }
+    }
+
+    pub fn take_streaming_visibility_updates(&mut self) -> Option<(u64, bool, Vec<(Ref, bool)>)> {
+        let state = self.streaming.as_mut()?;
+        Some(state.take_unstreamed_updates(&self.s2c))
+    }
+
     pub fn gameplay_paused(&self) -> bool {
         self.streaming.as_ref().is_some_and(|s| s.paused)
     }

@@ -200,6 +200,10 @@ impl Link {
 }
 
 impl Physics {
+    pub fn streaming_visibility_revision(&self) -> Option<u64> {
+        self.link.streaming_revision
+    }
+
     pub fn set_streaming_visibility(
         &mut self,
         revision: Option<u64>,
@@ -212,6 +216,21 @@ impl Physics {
         self.link.unstreamed.clear();
         if revision.is_some() {
             self.link.unstreamed.extend(missing);
+        }
+    }
+
+    pub fn apply_streaming_visibility_deltas(
+        &mut self,
+        revision: u64,
+        deltas: impl IntoIterator<Item = (Ref, bool)>,
+    ) {
+        self.link.streaming_revision = Some(revision);
+        for (r, unstreamed) in deltas {
+            if unstreamed {
+                self.link.unstreamed.insert(r);
+            } else {
+                self.link.unstreamed.remove(&r);
+            }
         }
     }
 
