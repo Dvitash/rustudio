@@ -702,7 +702,7 @@ impl Editor {
                 })
             {
                 use rustudio_engine::runtime::Side;
-                if multi_window || multi_client || client_count > 1 {
+                if multi_client || client_count > 1 {
                     let active_label = if multi_window {
                         match focused_client {
                             Some(idx) => client_names
@@ -912,13 +912,7 @@ impl Editor {
                         }
                     } else if let Some(idx) = focus_client {
                         if multi_window {
-                            if let Some(p) = self.game.play.as_mut() {
-                                if let Some(w) = p.client_windows.get_mut(idx) {
-                                    w.open = true;
-                                    w.focus_requested = true;
-                                }
-                                p.focused_client = Some(idx);
-                            }
+                            self.activate_play_client_tab(ui.ctx(), idx);
                         } else {
                             self.show_play_client(idx);
                         }
@@ -954,7 +948,9 @@ impl Editor {
                     }
                     if add_client {
                         if let Some(new_idx) = self.add_play_client() {
-                            if let Some(w) = self
+                            if multi_window {
+                                self.activate_play_client_tab(ui.ctx(), new_idx);
+                            } else if let Some(w) = self
                                 .game
                                 .play
                                 .as_mut()
@@ -966,7 +962,11 @@ impl Editor {
                         }
                     }
                 } else {
-                    let is_server = showing == Side::Server;
+                    let is_server = if multi_window {
+                        focused_client.is_none()
+                    } else {
+                        showing == Side::Server
+                    };
                     let label = if is_server { "Server" } else { "Client" };
                     let fill = if is_server {
                         Color32::from_rgb(38, 128, 72)
@@ -986,8 +986,18 @@ impl Editor {
                     let resp = ui.add_sized([92.0, 22.0], btn).on_hover_text(tip);
                     self.ui_rects.insert("test.client_server", resp.rect);
                     if resp.clicked() {
-                        let next = if is_server { Side::Client } else { Side::Server };
-                        self.show_play_side(next);
+                        if multi_window {
+                            if is_server {
+                                if client_count > 0 {
+                                    self.activate_play_client_tab(ui.ctx(), 0);
+                                }
+                            } else {
+                                self.activate_play_server_viewport(ui.ctx());
+                            }
+                        } else {
+                            let next = if is_server { Side::Client } else { Side::Server };
+                            self.show_play_side(next);
+                        }
                     }
                 }
             }

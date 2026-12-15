@@ -1514,6 +1514,7 @@ impl Editor {
         crate::project_config::set_active(None);
         self.document_tabs_reset = true;
         self.switch_to_viewport = true;
+        self.ui.play_inspect_pinned = false;
         self.ui.insert_popup = None;
         self.props.number_seq_editor = None;
         self.props.color_seq_editor = None;
@@ -4348,12 +4349,18 @@ impl TabViewer for Viewer<'_> {
                 }
             }
             Tab::PlayClient(cid) => {
-                if let Some((name, is_focused, hq)) = self.ed.game.play.as_ref().and_then(|s| {
+                if let Some((tag, is_focused, hq)) = self.ed.game.play.as_ref().and_then(|s| {
                     let idx = s.client_windows.iter().position(|w| w.client_id == *cid)?;
                     let w = &s.client_windows[idx];
-                    Some((w.name.clone(), s.focused_client == Some(idx), w.full_quality))
+                    let tag = if s.client_count == 1 {
+                        "Client".to_string()
+                    } else {
+                        w.name.clone()
+                    };
+                    Some((tag, s.focused_client == Some(idx), w.full_quality))
                 }) {
-                    let label = if hq { format!("{name} [HQ]") } else { name };
+                    let base = format!("{} ({tag})", play_place_title(&self.ed.game.doc.title));
+                    let label = if hq { format!("{base} [HQ]") } else { base };
                     if is_focused {
                         RichText::new(label).color(theme::accent()).into()
                     } else {
@@ -4366,12 +4373,11 @@ impl TabViewer for Viewer<'_> {
             // Studio's document tab: the place's name.
             Tab::Viewport => {
                 let status = self.ed.game.play_status();
-                let server = if status.is_some() && self.ed.game.is_multi_window() {
-                    " (Server)"
+                let title = if status.is_some() && self.ed.game.is_multi_window() {
+                    format!("{} (Server)", play_place_title(&self.ed.game.doc.title))
                 } else {
-                    ""
+                    self.ed.game.doc.title.clone()
                 };
-                let title = format!("{}{server}", self.ed.game.doc.title);
                 match status {
                     Some(s) => RichText::new(format!("{title} — {s}")).color(theme::accent()).into(),
                     None => title.into(),
@@ -4439,8 +4445,12 @@ impl TabViewer for Viewer<'_> {
                     if let Some(pos) = pressed {
                         if rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()) {
                             self.ed.ui.play_server_clicked = true;
+                            let pinned = self.ed.ui.play_inspect_pinned;
                             if let Some(s) = self.ed.game.play.as_mut() {
                                 s.focused_client = None;
+                                if !pinned {
+                                    s.inspected_client = None;
+                                }
                             }
                         }
                     }
@@ -4470,6 +4480,12 @@ impl TabViewer for Viewer<'_> {
                     rect.contains(pos)
                         && vctx.layer_id_at(pos).is_none_or(|l| l == ui.layer_id())
                 });
+                if clicked_here {
+                    self.ed.ui.play_inspect_pinned = false;
+                    if let Some(s) = self.ed.game.play.as_mut() {
+                        s.inspected_client = Some(idx);
+                    }
+                }
                 let embedded = self.ed.ui.popped_class == Some(egui::ViewportClass::EmbeddedWindow);
                 let in_popped_os = self.window.is_some() && !embedded;
                 let in_app = !in_popped_os || !self.single_leaf;
@@ -4586,6 +4602,45 @@ impl TabViewer for Viewer<'_> {
         }
     }
 
+    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        if !response.clicked() || !self.ed.game.is_multi_window() {
+            return;
+        }
+        match *tab {
+            Tab::Viewport => {
+                self.ed.ui.play_server_clicked = true;
+                let pinned = self.ed.ui.play_inspect_pinned;
+                if let Some(s) = self.ed.game.play.as_mut() {
+                    s.focused_client = None;
+                    if !pinned {
+                        s.inspected_client = None;
+                    }
+                }
+            }
+            Tab::PlayClient(cid) => {
+                let idx = self
+                    .ed
+                    .game
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.client_windows.iter().position(|w| w.client_id == cid));
+                if let Some(idx) = idx {
+                    self.ed.ui.play_inspect_pinned = false;
+                    if self.window.is_none() {
+                        self.ed.ui.play_client_main_clicked = Some(idx);
+                    } else {
+                        self.ed.ui.play_client_popped_focused = Some(idx);
+                    }
+                    if let Some(s) = self.ed.game.play.as_mut() {
+                        s.focused_client = Some(idx);
+                        s.inspected_client = Some(idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn show_pop_out_button(&self, tab: &Tab) -> bool {
         *tab != Tab::Viewport
     }
@@ -4675,6 +4730,7 @@ impl TabViewer for Viewer<'_> {
                     if let Some(s) = self.ed.game.play.as_mut() {
                         s.inspected_client = if is_inspected { None } else { Some(idx) };
                     }
+                    self.ed.ui.play_inspect_pinned = !is_inspected;
                     ui.close();
                 }
                 if ui
@@ -4769,15 +4825,21 @@ impl TabViewer for Viewer<'_> {
             self.ed.live_script_closed(r);
         }
         if let Tab::PlayClient(cid) = *tab {
+            let mut closed_focused = false;
             if let Some(s) = self.ed.game.play.as_mut() {
                 if let Some(idx) = s.client_windows.iter().position(|w| w.client_id == cid) {
                     s.client_windows[idx].close_window();
                     if s.focused_client == Some(idx) {
                         s.focused_client = None;
+                        closed_focused = true;
+                    }
+                    if s.inspected_client == Some(idx) {
+                        s.inspected_client = None;
+                        self.ed.ui.play_inspect_pinned = false;
                     }
                 }
             }
-            if self.ed.game.is_multi_window() {
+            if closed_focused && self.ed.game.is_multi_window() {
                 self.ed.switch_to_viewport = true;
             }
         }
@@ -6867,6 +6929,7 @@ impl RustudioApp {
     /// - Disconnected or hidden clients are removed cleanly from main and popped docks.
     fn sync_play_client_tabs(&mut self, ctx: &egui::Context) {
         if !self.ed.game.is_multi_window() {
+            self.ed.ui.play_inspect_pinned = false;
             let stale: Vec<Tab> = self
                 .dock
                 .iter_all_tabs()
@@ -6878,12 +6941,18 @@ impl RustudioApp {
             }
             return;
         }
-        let raw_title = self.ed.game.doc.title.clone();
-        let place_title = raw_title
-            .split(" (Play:")
-            .next()
-            .unwrap_or(&raw_title)
-            .to_string();
+        if self.ed.ui.play_inspect_pinned
+            && self
+                .ed
+                .game
+                .play
+                .as_ref()
+                .and_then(|s| s.inspected_client)
+                .is_none()
+        {
+            self.ed.ui.play_inspect_pinned = false;
+        }
+        let place_title = play_place_title(&self.ed.game.doc.title).to_string();
         let live: Vec<(usize, u64, bool, bool, String)> = self
             .ed
             .game
@@ -8657,6 +8726,12 @@ fn lift_for_keyboard(ctx: &egui::Context) {
     }
 }
 
+/// The place's name during Play: the session document's title without its
+/// ` (Play: …)` side suffix, so the Server and Client tabs read the same.
+fn play_place_title(title: &str) -> &str {
+    title.split(" (Play:").next().unwrap_or(title)
+}
+
 #[cfg(test)]
 mod dock_tabs_tests {
     use super::*;
@@ -8732,6 +8807,193 @@ mod dock_tabs_tests {
             total_w < 500.0,
             "two compact document tabs should not span a 1200px screen (got {total_w})"
         );
+    }
+
+    #[test]
+    fn document_play_tabs_titles_and_switch_helpers() {
+        use rustudio_player::play::ClientWindowState;
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.game.doc.title = "MyPlace".to_string();
+        app.ed.start_play_multi(1);
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.client_count = 1;
+            let mut w0 = ClientWindowState::new(1, "Player1".to_string());
+            w0.doc.title = "DifferentClientTitle".to_string();
+            s.client_windows = vec![w0];
+            s.focused_client = Some(0);
+            s.inspected_client = Some(0);
+        }
+        let windows = Vec::new();
+        {
+            let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+            let vp_title = viewer.title(&mut Tab::Viewport).text().to_string();
+            assert!(
+                vp_title.starts_with("MyPlace (Server) — "),
+                "expected Server suffix on Viewport tab, got {vp_title:?}"
+            );
+            let c_title = viewer.title(&mut Tab::PlayClient(1)).text().to_string();
+            assert_eq!(c_title, "MyPlace (Client)");
+        }
+        // Two clients + HQ badge on second client.
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.client_count = 2;
+            let mut w1 = ClientWindowState::new(2, "Player2".to_string());
+            w1.full_quality = true;
+            s.client_windows.push(w1);
+        }
+        {
+            let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+            assert_eq!(
+                viewer.title(&mut Tab::PlayClient(1)).text(),
+                "MyPlace (Player1)"
+            );
+            assert_eq!(
+                viewer.title(&mut Tab::PlayClient(2)).text(),
+                "MyPlace (Player2) [HQ]"
+            );
+        }
+        // Pinned inspect cleared by activate_play_client_tab and activate_play_server_viewport.
+        app.ed.ui.play_inspect_pinned = true;
+        app.ed.activate_play_client_tab(&ctx, 1);
+        assert!(!app.ed.ui.play_inspect_pinned);
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, Some(1));
+            assert_eq!(s.inspected_client, Some(1));
+            assert!(s.client_windows[1].open);
+            assert!(s.client_windows[1].focus_requested);
+        }
+        app.ed.ui.play_inspect_pinned = true;
+        app.ed.switch_to_viewport = false;
+        app.ed.activate_play_server_viewport(&ctx);
+        assert!(!app.ed.ui.play_inspect_pinned);
+        assert!(app.ed.switch_to_viewport);
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, None);
+            assert_eq!(s.inspected_client, None);
+        }
+        app.ed.stop_play();
+    }
+
+    #[test]
+    fn document_play_tabs_close_and_stop_cleanup() {
+        use rustudio_player::play::ClientWindowState;
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.game.doc.title = "MyPlace".to_string();
+        app.ed.ui.play_client_open_mode = crate::studio_ui::PlayClientOpenMode::Docked;
+        app.ed.start_play_multi(2);
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.client_count = 2;
+            s.client_windows = vec![
+                ClientWindowState::new(1, "Player1".to_string()),
+                ClientWindowState::new(2, "Player2".to_string()),
+            ];
+            s.focused_client = Some(0);
+            s.inspected_client = Some(1);
+        }
+        app.ed.ui.play_inspect_pinned = true;
+        app.ed.switch_to_viewport = false;
+        let windows = Vec::new();
+        // Closing background client 2 (inspected, not focused) must not steal focus,
+        // and must clear inspection + pin.
+        {
+            let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+            let _ = viewer.on_close(&mut Tab::PlayClient(2));
+        }
+        assert!(!app.ed.switch_to_viewport);
+        assert!(!app.ed.ui.play_inspect_pinned);
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, Some(0));
+            assert_eq!(s.inspected_client, None);
+            assert!(!s.client_windows[1].open);
+        }
+        // Closing focused client 1 must request switch_to_viewport and clear focus.
+        {
+            let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+            let _ = viewer.on_close(&mut Tab::PlayClient(1));
+        }
+        assert!(app.ed.switch_to_viewport);
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, None);
+            assert!(!s.client_windows[0].open);
+        }
+        // Re-open client tab via sync_play_client_tabs, pin inspect, then Stop:
+        // cleanup removes client tabs, resets pin, and restores plain Viewport title.
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.client_windows[0].open = true;
+        }
+        app.sync_play_client_tabs(&ctx);
+        assert!(app.dock.find_tab(&Tab::PlayClient(1)).is_some());
+        app.ed.ui.play_inspect_pinned = true;
+        app.ed.stop_play();
+        app.sync_play_client_tabs(&ctx);
+        assert!(!app.ed.ui.play_inspect_pinned);
+        assert!(app.dock.find_tab(&Tab::PlayClient(1)).is_none());
+        assert!(app.dock.find_tab(&Tab::Viewport).is_some());
+        let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+        assert_eq!(viewer.title(&mut Tab::Viewport).text(), "MyPlace");
+    }
+
+    #[test]
+    fn document_play_tabs_toggle_and_click_pin_semantics() {
+        use rustudio_player::play::ClientWindowState;
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.game.doc.title = "MyPlace".to_string();
+        app.ed.start_play_multi(2);
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.client_count = 2;
+            s.client_windows = vec![
+                ClientWindowState::new(1, "Player1".to_string()),
+                ClientWindowState::new(2, "Player2".to_string()),
+            ];
+            s.focused_client = None;
+            s.inspected_client = None;
+        }
+        // toggle_client_server cycles Server -> client 0 -> client 1 -> Server.
+        app.ed.ui_action(&ctx, "toggle_client_server");
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, Some(0));
+            assert_eq!(s.inspected_client, Some(0));
+        }
+        app.ed.ui_action(&ctx, "toggle_client_server");
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, Some(1));
+            assert_eq!(s.inspected_client, Some(1));
+        }
+        // Pinning inspection, then cycling back to Server clears pin and inspection.
+        app.ed.ui.play_inspect_pinned = true;
+        app.ed.switch_to_viewport = false;
+        app.ed.ui_action(&ctx, "toggle_client_server");
+        assert!(!app.ed.ui.play_inspect_pinned);
+        assert!(app.ed.switch_to_viewport);
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, None);
+            assert_eq!(s.inspected_client, None);
+        }
+        app.ed.stop_play();
     }
 }
 
