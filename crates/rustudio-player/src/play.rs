@@ -1025,6 +1025,8 @@ pub struct PlaySession {
     /// Server revision and sum of all client touch revisions. The sum
     /// grows independently of slot swaps. Removing a slot invalidates it.
     touch_seen: Option<(u64, u64)>,
+    /// Incremental index of SpawnLocations and Tools for `sync_touch_interest`.
+    touch_index: rustudio_core::doc::ClassIndex,
     pub character: Option<Character>,
     /// The Player instance (server ref).
     pub player: Ref,
@@ -1249,6 +1251,7 @@ impl PlaySession {
             close_done: false,
             server_phase: None,
             touch_seen: None,
+            touch_index: rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::TouchInterest),
             character: None,
             player: Ref::none(),
             initial_spawn_frames: None,
@@ -10135,15 +10138,24 @@ impl Game {
         }
         // Workspace loose Tool handles and team-changing SpawnLocations:
         // Roblox handles both on character touch even when no Lua script
-        // connected `Touched`.
+        // connected `Touched`. Maintained via a filtered ClassIndex instead of
+        // walking all Workspace descendants.
+        s.touch_index
+            .update(&mut self.doc, |c| c == "SpawnLocation" || doc::is_a(c, "Tool"));
         if let Some(ws) = self.doc.workspace() {
-            for inst in self.doc.dom.descendants_of(ws) {
+            for &r in s.touch_index.list() {
+                if !self.doc.is_ancestor(ws, r) {
+                    continue;
+                }
+                let Some(inst) = self.doc.dom.get_by_ref(r) else {
+                    continue;
+                };
                 if inst.class == "SpawnLocation"
-                    && !matches!(self.doc.prop(inst.referent(), "Enabled"), Some(Variant::Bool(false)))
-                    && matches!(self.doc.prop(inst.referent(), "AllowTeamChangeOnTouch"), Some(Variant::Bool(true)))
-                    && matches!(self.doc.prop(inst.referent(), "Neutral"), Some(Variant::Bool(false)))
+                    && !matches!(self.doc.prop(r, "Enabled"), Some(Variant::Bool(false)))
+                    && matches!(self.doc.prop(r, "AllowTeamChangeOnTouch"), Some(Variant::Bool(true)))
+                    && matches!(self.doc.prop(r, "Neutral"), Some(Variant::Bool(false)))
                 {
-                    parts.insert(inst.referent());
+                    parts.insert(r);
                     continue;
                 }
                 if !doc::is_a(&inst.class, "Tool") {

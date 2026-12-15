@@ -146,11 +146,13 @@ pub enum Reader {
     PlayersChat = 31,
     /// A connected Play client receives only changes to its filtered replica.
     PlayNetwork = 32,
+    /// Loose Workspace Tools and team SpawnLocations for physics touch interest (play.rs).
+    TouchInterest = 33,
 }
 
-const JOURNAL_READERS: usize = Reader::PlayNetwork as usize + 1;
+const JOURNAL_READERS: usize = Reader::TouchInterest as usize + 1;
 
-const FILTERED_READERS: usize = 10;
+const FILTERED_READERS: usize = 11;
 
 /// Readers that keep only the marks they use in lists of their own
 /// (`Journal::filtered`): their slot there.
@@ -166,6 +168,7 @@ fn filtered_slot(reader: Reader) -> Option<usize> {
         Reader::AnimatorBindings => Some(7),
         Reader::ClientSim => Some(8),
         Reader::PlayersChat => Some(9),
+        Reader::TouchInterest => Some(10),
         _ => None,
     }
 }

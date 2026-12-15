@@ -140,7 +140,7 @@ pub enum OwnRole {
 pub struct Ghost {
     body: rp::RigidBodyHandle,
     /// (the original's collider, the copy).
-    colliders: Vec<(rp::ColliderHandle, rp::ColliderHandle)>,
+    pub(super) colliders: Vec<(rp::ColliderHandle, rp::ColliderHandle)>,
     role: OwnRole,
 }
 

@@ -159,6 +159,10 @@ impl Link {
         self.part_body.get(&r).copied()
     }
 
+    pub(super) fn static_mirror(&self, r: &Ref) -> Option<rp::ColliderHandle> {
+        self.statics.get(r).map(|sc| sc.mirror)
+    }
+
     pub(super) fn friction_of(&self, r: Ref) -> Option<(f32, f32)> {
         self.friction.get(&r).copied()
     }
