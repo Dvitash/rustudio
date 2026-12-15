@@ -952,6 +952,8 @@ pub struct Gui {
     pub touch_id: Option<u32>,
     /// Per-finger pressed GUI target `(ref, is_button)` for real multi-touch input (`Gui::input_touches`).
     pub(crate) touch_pressed: HashMap<u32, (Ref, bool)>,
+    /// Per-finger hovered GUI targets for real multi-touch input (`Gui::input_touches`).
+    pub(crate) touch_hovered: HashMap<u32, HashSet<Ref>>,
     /// Per-finger active touch-scroll state on a `ScrollingFrame` (`Gui::input_touches`).
     pub(crate) touch_scroll: HashMap<u32, TouchScroll>,
     /// Per-finger active touch-drag state `(object_ref, start_pos, moved_past_slop)`
@@ -1049,7 +1051,10 @@ pub struct Gui {
     screen_seq: HashMap<Ref, u64>,
     next_screen_seq: u64,
     layout_changed: bool,
+    /// Combined active hover set (`pointer_hovered ∪ touch_hovered`), mirrored to `share().hovered`.
     hovered: HashSet<Ref>,
+    /// Hover set driven by desktop / Virtual Mouse pointer input (`Gui::input_pointer`).
+    pointer_hovered: HashSet<Ref>,
     pressed: Option<(Ref, u8)>,
     /// Whether the pointer was over a sinking GuiObject on the last `input` call.
     last_over_sink: bool,

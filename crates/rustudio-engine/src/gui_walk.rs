@@ -2799,10 +2799,15 @@ impl<M: AutoText> Sizer<'_, M> {
             // A row that isn't growing on X fills its width as `place_children`
             // lays it out: the items that flex wider are as tall as they are
             // at their new width.
-            if !vertical && !main_auto && !wraps {
+            // An automatic row measures against its available width in
+            // list_item_in_room. Only shrink overflowing items in that pass.
+            if !vertical && !wraps {
                 let used = sizes.iter().map(|s| s.x).sum::<f32>() + gap * kids.len().saturating_sub(1) as f32;
-                let fill = enum_u32(eff_prop(d, lay, "HorizontalFlex")) == Some(1);
-                self.flex_heights(&kids, &mut sizes, inner, room - used, fill, scale, depth + 1);
+                let width = if main_auto { kid_room.x } else { room };
+                if !main_auto || (width > 0.0 && used > width) {
+                    let fill = enum_u32(eff_prop(d, lay, "HorizontalFlex")) == Some(1);
+                    self.flex_heights(&kids, &mut sizes, inner, width - used, fill, scale, depth + 1);
+                }
             }
             let lines = list_lines(&sizes, vertical, wraps, room, gap);
             let along = lines.iter().map(|l| l.along).fold(0.0f32, f32::max);
@@ -8009,6 +8014,225 @@ mod layout_tests {
             assert!((gb.size[1] - 607.74).abs() < 0.2, "grid content={:?}", gb.size);
             assert!((c1.size[0] - 67.44).abs() < 0.1 && (c1.size[1] - 67.53).abs() < 0.1, "cell must be square, got {:?}", c1.size);
             assert!((c7.pos[1] - 67.53).abs() < 0.1, "row 2 y={:?}", c7.pos);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// ChromeWindow / Songbird Music popup: an AutomaticSize XY wrapper with
+    /// UISizeConstraint.MaxSize=(300, inf) holding a `size-full-0 auto-y`
+    /// WindowFrame (`Size=(1,0,0,0)`). Matching Roblox's LayoutNode engine,
+    /// WindowFrame resolves its Scale.X against the wrapper's maxAutomaticSize
+    /// (300 px) and its children (CollapsibleTitleBar, Divider, Content) expand
+    /// to 300 px rather than shrink-wrapping to ~185 px; TitleBar's `Shrink`
+    /// flex item keeps ScrollingFrame at 300 px instead of overflowing to 340 px.
+    #[test]
+    fn music_window_auto_xy_expands_to_max_size_and_shrinks_title_bar() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let wrapper = doc.dom.insert(
+            root,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 400), UDim::new(0.0, 80))),
+        );
+        let integration = doc.dom.insert(
+            wrapper,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(3)),
+        );
+        let chrome_outer = doc.dom.insert(
+            integration,
+            InstanceBuilder::new("ImageButton")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(3)),
+        );
+        doc.dom.insert(
+            chrome_outer,
+            InstanceBuilder::new("UISizeConstraint")
+                .with_property("MinSize", Vector2::new(0.0, 0.0))
+                .with_property("MaxSize", Vector2::new(300.0, f32::INFINITY)),
+        );
+        let win_frame = doc.dom.insert(
+            chrome_outer,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(
+            win_frame,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(1))
+                .with_property("Padding", UDim::new(0.0, 2))
+                .with_property("SortOrder", Enum::from_u32(2)),
+        );
+        // 1. CollapsibleTitleBar -> ScrollingFrame -> Container -> TitleBar
+        let title_clip = doc.dom.insert(
+            win_frame,
+            InstanceBuilder::new("Frame")
+                .with_property("LayoutOrder", 1i32)
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+        );
+        doc.dom.insert(
+            title_clip,
+            InstanceBuilder::new("UISizeConstraint")
+                .with_property("MinSize", Vector2::new(0.0, 0.0))
+                .with_property("MaxSize", Vector2::new(f32::INFINITY, 40.0)),
+        );
+        let sf = doc.dom.insert(
+            title_clip,
+            InstanceBuilder::new("ScrollingFrame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(3))
+                .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticCanvasSize", Enum::from_u32(3))
+                .with_property("HorizontalScrollBarInset", Enum::from_u32(0)),
+        );
+        let container = doc.dom.insert(
+            sf,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        let title_bar = doc.dom.insert(
+            container,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(
+            title_bar,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(0))
+                .with_property("HorizontalFlex", Enum::from_u32(3))
+                .with_property("VerticalFlex", Enum::from_u32(3))
+                .with_property("SortOrder", Enum::from_u32(2)),
+        );
+        let actions = doc.dom.insert(
+            title_bar,
+            InstanceBuilder::new("Frame")
+                .with_property("LayoutOrder", 1i32)
+                .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(3)),
+        );
+        doc.dom.insert(
+            actions,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 40), UDim::new(0.0, 40))),
+        );
+        let center_title = doc.dom.insert(
+            title_bar,
+            InstanceBuilder::new("Frame")
+                .with_property("LayoutOrder", 2i32)
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(
+            center_title,
+            InstanceBuilder::new("UIFlexItem").with_property("FlexMode", Enum::from_u32(2)),
+        );
+        let title_lbl = doc.dom.insert(
+            center_title,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("Position", UDim2::new(UDim::new(0.0, -20), UDim::new(0.0, 0)))
+                .with_property("Text", "Music"),
+        );
+        // 2. Divider
+        let divider = doc.dom.insert(
+            win_frame,
+            InstanceBuilder::new("Frame")
+                .with_property("LayoutOrder", 2i32)
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 1))),
+        );
+        // 3. Content
+        let content = doc.dom.insert(
+            win_frame,
+            InstanceBuilder::new("Frame")
+                .with_property("LayoutOrder", 3i32)
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(
+            content,
+            InstanceBuilder::new("UIPadding")
+                .with_property("PaddingLeft", UDim::new(0.0, 8))
+                .with_property("PaddingTop", UDim::new(0.0, 8))
+                .with_property("PaddingBottom", UDim::new(0.0, 8)),
+        );
+        doc.dom.insert(
+            content,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(0))
+                .with_property("HorizontalFlex", Enum::from_u32(3))
+                .with_property("SortOrder", Enum::from_u32(2)),
+        );
+        let body_outer = doc.dom.insert(
+            content,
+            InstanceBuilder::new("Frame")
+                .with_property("LayoutOrder", 1i32)
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(
+            body_outer,
+            InstanceBuilder::new("UIFlexItem").with_property("FlexMode", Enum::from_u32(2)),
+        );
+        let body_inner = doc.dom.insert(
+            body_outer,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 44)))
+                .with_property("AutomaticSize", Enum::from_u32(1)),
+        );
+        doc.dom.insert(
+            body_inner,
+            InstanceBuilder::new("UIListLayout").with_property("FillDirection", Enum::from_u32(1)),
+        );
+        let row = doc.dom.insert(
+            body_inner,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(1.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(1)),
+        );
+        doc.dom.insert(
+            row,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(0))
+                .with_property("Padding", UDim::new(0.0, 12)),
+        );
+        doc.dom.insert(
+            row,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 36), UDim::new(0.0, 36))),
+        );
+        doc.dom.insert(
+            row,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(3))
+                .with_property("Text", "No audio is playing")
+                .with_property("TextSize", 16.0f32),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 80.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(wrapper, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
+            assert!((b(integration).size[0] - 300.0).abs() < 0.5, "integration={:?}", b(integration).size);
+            assert!((b(chrome_outer).size[0] - 300.0).abs() < 0.5, "chrome_outer={:?}", b(chrome_outer).size);
+            assert!((b(win_frame).size[0] - 300.0).abs() < 0.5, "win_frame={:?}", b(win_frame).size);
+            assert!((b(divider).size[0] - 300.0).abs() < 0.5, "divider={:?}", b(divider).size);
+            assert!((b(content).size[0] - 300.0).abs() < 0.5, "content={:?}", b(content).size);
+            assert!((b(sf).size[0] - 300.0).abs() < 0.5, "sf={:?}", b(sf).size);
+            assert!((b(center_title).size[0] - 260.0).abs() < 0.5, "center_title={:?}", b(center_title).size);
+            // Title is centered at x=150 inside the 300 px popup: pos.x = 40 - 20 = 20, width = 260 -> center = 150.
+            let tl = b(title_lbl);
+            assert!((tl.pos[0] + tl.size[0] * 0.5 - 150.0).abs() < 0.5, "title_lbl={:?}", tl);
         });
         out.textures_delta.clear();
     }

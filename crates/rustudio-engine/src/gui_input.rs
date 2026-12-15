@@ -320,9 +320,18 @@ impl Gui {
         self.tb_sel = -1;
         self.tb_selecting = None;
         self.tb_held_key = None;
+        self.hovered.clear();
+        self.pointer_hovered.clear();
+        self.touch_hovered.clear();
+        self.touch_pressed.clear();
+        self.touch_scroll.clear();
+        self.touch_dragging.clear();
         self.clear_ime_focus();
         let mut sh = super::share();
         sh.focus = None;
+        sh.hovered.clear();
+        sh.pressed = None;
+        sh.touch_dragging = false;
         sh.focus_req.clear();
         sh.focus_events.clear();
     }
@@ -3132,6 +3141,31 @@ impl Gui {
             match phase {
                 0 => {
                     // Began
+                    let mut now_hover: HashSet<Ref> = HashSet::with_capacity(under.len());
+                    for h in &under {
+                        if now_hover.insert(h.r) && !self.hovered.contains(&h.r) {
+                            self.events.push(GuiEvent::Fire(
+                                h.r,
+                                "MouseEnter",
+                                vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                            ));
+                            self.events.push(GuiEvent::GuiStateChanged(h.r));
+                        }
+                    }
+                    let prev_finger = self.touch_hovered.insert(id, now_hover);
+                    self.sync_hovered_union();
+                    if let Some(prev) = prev_finger {
+                        for r in prev {
+                            if !self.hovered.contains(&r) {
+                                self.events.push(GuiEvent::Fire(
+                                    r,
+                                    "MouseLeave",
+                                    vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                                ));
+                                self.events.push(GuiEvent::GuiStateChanged(r));
+                            }
+                        }
+                    }
                     let top_i = under.iter().rposition(|h| h.sink);
                     let drag_target = under
                         .iter()
@@ -3265,6 +3299,41 @@ impl Gui {
                 }
                 1 => {
                     // Moved
+                    let prev_finger = self.touch_hovered.remove(&id).unwrap_or_default();
+                    let mut now_hover: HashSet<Ref> = HashSet::with_capacity(under.len());
+                    for h in &under {
+                        if !now_hover.insert(h.r) {
+                            continue;
+                        }
+                        if !prev_finger.contains(&h.r) {
+                            if !self.hovered.contains(&h.r) {
+                                self.events.push(GuiEvent::Fire(
+                                    h.r,
+                                    "MouseEnter",
+                                    vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                                ));
+                                self.events.push(GuiEvent::GuiStateChanged(h.r));
+                            }
+                        } else {
+                            self.events.push(GuiEvent::Fire(
+                                h.r,
+                                "MouseMoved",
+                                vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                            ));
+                        }
+                    }
+                    self.touch_hovered.insert(id, now_hover);
+                    self.sync_hovered_union();
+                    for r in prev_finger {
+                        if !self.hovered.contains(&r) {
+                            self.events.push(GuiEvent::Fire(
+                                r,
+                                "MouseLeave",
+                                vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                            ));
+                            self.events.push(GuiEvent::GuiStateChanged(r));
+                        }
+                    }
                     let mut dragging_now = false;
                     if let Some(&mut (d, start, ref mut moved)) = self.touch_dragging.get_mut(&id) {
                         dragging_now = true;
@@ -3427,16 +3496,46 @@ impl Gui {
                             }
                         }
                     }
+                    if let Some(prev_finger) = self.touch_hovered.remove(&id) {
+                        self.sync_hovered_union();
+                        for r in prev_finger {
+                            if !self.hovered.contains(&r) {
+                                self.events.push(GuiEvent::Fire(
+                                    r,
+                                    "MouseLeave",
+                                    vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                                ));
+                                self.events.push(GuiEvent::GuiStateChanged(r));
+                            }
+                        }
+                    }
                     results.push((id, hit_sink));
                 }
             }
         }
         if touches.is_empty() && !ctx.input(|i| i.any_touches()) {
             // Reconcile orphaned touch maps after dropped browser touchend/touchcancel
-            // so `last_over_sink` never latches `true` permanently.
+            // so `last_over_sink` and touch hover never latch permanently.
             if !self.touch_pressed.is_empty() {
                 self.touch_pressed.clear();
                 super::share().pressed = None;
+            }
+            if !self.touch_hovered.is_empty() {
+                let mut orphaned = HashSet::new();
+                for (_, set) in self.touch_hovered.drain() {
+                    orphaned.extend(set);
+                }
+                self.sync_hovered_union();
+                for r in orphaned {
+                    if !self.hovered.contains(&r) {
+                        self.events.push(GuiEvent::Fire(
+                            r,
+                            "MouseLeave",
+                            vec![GuiArg::Num(0.0), GuiArg::Num(0.0)],
+                        ));
+                        self.events.push(GuiEvent::GuiStateChanged(r));
+                    }
+                }
             }
             self.touch_scroll.clear();
             self.touch_dragging.clear();
@@ -3448,12 +3547,61 @@ impl Gui {
         results
     }
 
-    /// Clears all lingering mouse hover state (firing `MouseLeave`, `InputEnded`,
-    /// and `GuiStateChanged` for each previously hovered object). Called when the
-    /// virtual mouse is minimized/disabled or the game menu opens so touch-only
-    /// frames don't leave leaderboard rows or buttons stuck in a hovered state.
+    /// Recomputes `self.hovered` as `pointer_hovered ∪ touch_hovered` and mirrors
+    /// it to `share().hovered`.
+    fn sync_hovered_union(&mut self) {
+        self.hovered.clear();
+        self.hovered.extend(self.pointer_hovered.iter().copied());
+        for set in self.touch_hovered.values() {
+            self.hovered.extend(set.iter().copied());
+        }
+        super::share().hovered = self.hovered.clone();
+    }
+
+    /// Clears only lingering desktop / Virtual Mouse pointer hover state without
+    /// disturbing active finger touches tracked in `touch_hovered`. Called on
+    /// touch-only frames when Virtual Mouse is minimized or disabled so pointer
+    /// hover never leaks onto leaderboard rows or HUD buttons.
+    pub fn clear_pointer_hover(&mut self) {
+        if self.pointer_hovered.is_empty() {
+            return;
+        }
+        let prev: Vec<Ref> = self.pointer_hovered.drain().collect();
+        self.sync_hovered_union();
+        for r in prev {
+            let still_hovered = self.hovered.contains(&r);
+            if !still_hovered {
+                self.events.push(GuiEvent::Fire(
+                    r,
+                    "MouseLeave",
+                    vec![GuiArg::Num(0.0), GuiArg::Num(0.0)],
+                ));
+            }
+            self.events.push(GuiEvent::Fire(
+                r,
+                "InputEnded",
+                vec![GuiArg::Input { button: 0, began: false, x: 0.0, y: 0.0 }],
+            ));
+            if !still_hovered {
+                self.events.push(GuiEvent::GuiStateChanged(r));
+            }
+        }
+        if self.touch_pressed.is_empty()
+            && self.touch_scroll.is_empty()
+            && self.touch_dragging.is_empty()
+        {
+            self.last_over_sink = false;
+        }
+    }
+
+    /// Clears all lingering hover state — both pointer and touch (firing
+    /// `MouseLeave`, `InputEnded`, and `GuiStateChanged` for each previously
+    /// hovered object). Called when the game menu opens or Play resets.
     pub fn clear_hover(&mut self) {
         self.last_over_sink = false;
+        let had_pointer: HashSet<Ref> = self.pointer_hovered.drain().collect();
+        let had_touch = !self.touch_hovered.is_empty();
+        self.touch_hovered.clear();
         if self.hovered.is_empty() {
             return;
         }
@@ -3464,11 +3612,13 @@ impl Gui {
                 "MouseLeave",
                 vec![GuiArg::Num(0.0), GuiArg::Num(0.0)],
             ));
-            self.events.push(GuiEvent::Fire(
-                r,
-                "InputEnded",
-                vec![GuiArg::Input { button: 0, began: false, x: 0.0, y: 0.0 }],
-            ));
+            if had_pointer.contains(&r) || !had_touch {
+                self.events.push(GuiEvent::Fire(
+                    r,
+                    "InputEnded",
+                    vec![GuiArg::Input { button: 0, began: false, x: 0.0, y: 0.0 }],
+                ));
+            }
             self.events.push(GuiEvent::GuiStateChanged(r));
         }
         super::share().hovered.clear();
@@ -3598,19 +3748,28 @@ impl Gui {
         let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
         if let Some(p) = pointer {
             let (x, y) = gui_xy(p);
+            let mut seen = HashSet::with_capacity(under.len());
             for h in &under {
-                if !self.hovered.contains(&h.r) {
-                    self.events.push(GuiEvent::Fire(
-                        h.r,
-                        "MouseEnter",
-                        vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
-                    ));
+                if !seen.insert(h.r) {
+                    continue;
+                }
+                if !self.pointer_hovered.contains(&h.r) {
+                    let newly_hovered = !self.hovered.contains(&h.r);
+                    if newly_hovered {
+                        self.events.push(GuiEvent::Fire(
+                            h.r,
+                            "MouseEnter",
+                            vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                        ));
+                    }
                     self.events.push(GuiEvent::Fire(
                         h.r,
                         "InputBegan",
                         vec![GuiArg::Input { button: 0, began: true, x, y }],
                     ));
-                    self.events.push(GuiEvent::GuiStateChanged(h.r));
+                    if newly_hovered {
+                        self.events.push(GuiEvent::GuiStateChanged(h.r));
+                    }
                 } else if moved {
                     self.events.push(GuiEvent::Fire(
                         h.r,
@@ -3680,20 +3839,30 @@ impl Gui {
                 }
             }
         }
-        for r in self.hovered.difference(&now) {
-            self.events.push(GuiEvent::Fire(
-                *r,
-                "MouseLeave",
-                vec![GuiArg::Num(lx as f64), GuiArg::Num(ly as f64)],
-            ));
+        for r in self.pointer_hovered.difference(&now) {
+            let still_touch = self.touch_hovered.values().any(|s| s.contains(r));
+            if !still_touch {
+                self.events.push(GuiEvent::Fire(
+                    *r,
+                    "MouseLeave",
+                    vec![GuiArg::Num(lx as f64), GuiArg::Num(ly as f64)],
+                ));
+            }
             self.events.push(GuiEvent::Fire(
                 *r,
                 "InputEnded",
                 vec![GuiArg::Input { button: 0, began: false, x: lx, y: ly }],
             ));
-            self.events.push(GuiEvent::GuiStateChanged(*r));
+            if !still_touch {
+                self.events.push(GuiEvent::GuiStateChanged(*r));
+            }
         }
-        self.hovered = now;
+        self.pointer_hovered = now;
+        self.hovered.clear();
+        self.hovered.extend(self.pointer_hovered.iter().copied());
+        for set in self.touch_hovered.values() {
+            self.hovered.extend(set.iter().copied());
+        }
         {
             let mut sh = super::share();
             sh.hovered = self.hovered.clone();
@@ -4574,6 +4743,121 @@ impl Gui {
         }
 
         let mut lost_focus: Option<bool> = None;
+        let tb_widget_id = egui::Id::new(("rustudio_roblox_textbox", f));
+
+        // Apply incoming native platform text-selection / replacement commands (e.g. iOS
+        // UIKit `UITextInteraction` grabber drags, double-tap word select, loupe moves,
+        // and `replace(_:withText:)`).
+        {
+            let my_raw_id = tb_widget_id.value();
+            let cmds: Vec<egui::widgets::text_edit::RustudioNativeTextCommand> =
+                ctx.data_mut(|d| {
+                    let key = egui::Id::new(egui::widgets::text_edit::RUSTUDIO_NATIVE_TEXT_CMDS_KEY);
+                    let Some(mut all) = d
+                        .get_temp::<Vec<egui::widgets::text_edit::RustudioNativeTextCommand>>(key)
+                    else {
+                        return Vec::new();
+                    };
+                    let mut mine = Vec::new();
+                    let mut rest = Vec::new();
+                    for cmd in all.drain(..) {
+                        let target = match &cmd {
+                            egui::widgets::text_edit::RustudioNativeTextCommand::SetSelection {
+                                widget_id_raw,
+                                ..
+                            }
+                            | egui::widgets::text_edit::RustudioNativeTextCommand::ReplaceRange {
+                                widget_id_raw,
+                                ..
+                            } => *widget_id_raw,
+                        };
+                        if target == my_raw_id {
+                            mine.push(cmd);
+                        } else {
+                            rest.push(cmd);
+                        }
+                    }
+                    if rest.is_empty() {
+                        d.remove_temp::<Vec<egui::widgets::text_edit::RustudioNativeTextCommand>>(
+                            key,
+                        );
+                    } else {
+                        d.insert_temp(key, rest);
+                    }
+                    mine
+                });
+            for cmd in cmds {
+                let mut changed_text = false;
+                let mut changed_cursor = false;
+                let mut changed_selection = false;
+                match cmd {
+                    egui::widgets::text_edit::RustudioNativeTextCommand::SetSelection {
+                        start_char,
+                        end_char,
+                        ..
+                    } => {
+                        let lo_b = char_idx_to_byte_offset(&state.text, start_char.min(end_char))
+                            as i32
+                            + 1;
+                        let hi_b = char_idx_to_byte_offset(&state.text, start_char.max(end_char))
+                            as i32
+                            + 1;
+                        let (next_cur, next_sel) = if lo_b == hi_b {
+                            (lo_b, -1)
+                        } else {
+                            (hi_b, lo_b)
+                        };
+                        if next_cur != state.cursor {
+                            state.cursor = next_cur;
+                            changed_cursor = true;
+                        }
+                        if next_sel != state.selection_start {
+                            state.selection_start = next_sel;
+                            changed_selection = true;
+                        }
+                    }
+                    egui::widgets::text_edit::RustudioNativeTextCommand::ReplaceRange {
+                        start_char,
+                        end_char,
+                        text: replacement,
+                        ..
+                    } => {
+                        if state.editable {
+                            let lo = char_idx_to_byte_offset(&state.text, start_char.min(end_char));
+                            let hi = char_idx_to_byte_offset(&state.text, start_char.max(end_char));
+                            let ins = if multi_line {
+                                replacement
+                            } else {
+                                replacement.replace(['\r', '\n'], " ")
+                            };
+                            state.text.replace_range(lo..hi, &ins);
+                            state.cursor = (lo + ins.len()) as i32 + 1;
+                            state.selection_start = -1;
+                            changed_text = true;
+                            changed_cursor = true;
+                            changed_selection = true;
+                        }
+                    }
+                }
+                if changed_cursor || changed_selection || changed_text {
+                    self.tb_cursor = state.cursor;
+                    self.tb_sel = state.selection_start;
+                    self.tb_blink = now_s;
+                    {
+                        let mut sh = super::share();
+                        sh.tb_cursor.insert(f, state.cursor);
+                        sh.tb_sel.insert(f, state.selection_start);
+                    }
+                    self.events.push(GuiEvent::TextBoxUpdate {
+                        r: f,
+                        text: changed_text.then(|| state.text.clone()),
+                        cursor: changed_cursor.then_some(state.cursor),
+                        selection: changed_selection.then_some(state.selection_start),
+                    });
+                }
+            }
+        }
+
         for act in actions {
             let out = state.apply(act);
             if let Some(copied) = out.copied {
@@ -4635,12 +4919,147 @@ impl Gui {
                 self.clear_ime_focus();
             } else {
                 self.emit_ime_output(ctx, f);
+                self.publish_textbox_native_snapshot(
+                    ctx,
+                    f,
+                    tb_widget_id,
+                    &state.text,
+                    state.cursor,
+                    state.selection_start,
+                    true,
+                    multi_line,
+                );
             }
         } else {
             self.clear_ime_focus();
+            if self.textbox_is_visible_on_screen(doc, ctx, f) {
+                self.publish_textbox_native_snapshot(
+                    ctx,
+                    f,
+                    tb_widget_id,
+                    &state.text,
+                    state.cursor,
+                    state.selection_start,
+                    false,
+                    multi_line,
+                );
+            }
         }
         true
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_textbox_native_snapshot(
+        &self,
+        ctx: &egui::Context,
+        tb: Ref,
+        widget_id: egui::Id,
+        text: &str,
+        cursor_pos: i32,
+        sel_start: i32,
+        editable: bool,
+        multiline: bool,
+    ) {
+        let Some(layout) = self.tb_layouts.get(&tb) else {
+            return;
+        };
+        let Some(origin) = layout.screen_origin else {
+            return;
+        };
+        if !layout.aff.is_id() {
+            return;
+        }
+        let vis_clip = self.ime_rect_for(ctx, tb);
+        let galley_pos = Pos2::new(
+            origin.x + layout.text_origin.x,
+            origin.y + layout.text_origin.y,
+        );
+        let cur_char = roblox_pos_to_char_idx(text, cursor_pos);
+        let (sel_lo, sel_hi) = if sel_start >= 1 {
+            let s_char = roblox_pos_to_char_idx(text, sel_start);
+            (cur_char.min(s_char), cur_char.max(s_char))
+        } else {
+            (cur_char, cur_char)
+        };
+        let row_h = layout
+            .galley
+            .rows
+            .first()
+            .map_or(16.0, |r| r.row.size.y.max(12.0));
+        let mut snap = if layout.is_placeholder || text.is_empty() {
+            egui::widgets::text_edit::RustudioFocusedTextSnapshot {
+                frame: ctx.cumulative_frame_nr(),
+                widget_id,
+                layer_id: egui::LayerId::background(),
+                editable,
+                multiline,
+                password: false,
+                field_rect: vis_clip,
+                window_base_char: 0,
+                total_chars: 0,
+                text: String::new(),
+                sel_start_utf16: 0,
+                sel_end_utf16: 0,
+                sel_start_char: 0,
+                sel_end_char: 0,
+                rows: vec![egui::widgets::text_edit::RustudioFocusedTextRow {
+                    rect: Rect::from_min_size(galley_pos, egui::vec2(0.0, row_h)),
+                    start_utf16: 0,
+                    end_utf16: 0,
+                    ends_with_newline: false,
+                    x_offsets: vec![galley_pos.x],
+                }],
+                keep_selection_responder: !editable,
+                requires_egui_focus: false,
+            }
+        } else {
+            let mut s = egui::widgets::text_edit::build_rustudio_text_snapshot_from_galley(
+                ctx.cumulative_frame_nr(),
+                widget_id,
+                egui::LayerId::background(),
+                editable,
+                multiline,
+                false,
+                vis_clip,
+                egui::emath::TSTransform::IDENTITY,
+                &layout.galley,
+                galley_pos,
+                row_h,
+                sel_lo,
+                sel_hi,
+            );
+            s.keep_selection_responder = !editable;
+            s.requires_egui_focus = false;
+            s
+        };
+        snap.requires_egui_focus = false;
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(egui::widgets::text_edit::RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY),
+                snap,
+            );
+        });
+    }
+}
+
+fn char_idx_to_byte_offset(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(b, _)| b)
+}
+
+fn roblox_pos_to_char_idx(text: &str, pos: i32) -> usize {
+    if pos <= 1 {
+        return 0;
+    }
+    let mut byte_off = ((pos - 1) as usize).min(text.len());
+    while byte_off > 0 && !text.is_char_boundary(byte_off) {
+        byte_off -= 1;
+    }
+    text[..byte_off].chars().count()
+}
+
+impl Gui {
 
     /// Keyboard navigation of GuiService.SelectedCoreObject / SelectedObject:
     /// `\` toggles UI navigation mode (when `UiNavigationKeyBindEnabled` is on),
@@ -8611,6 +9030,7 @@ mod image_waiter_tests {
 
     #[test]
     fn input_touches_does_not_let_active_frame_above_button_steal_touch() {
+        let _guard = HOVER_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut gui = Gui::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let quad = [
@@ -8673,8 +9093,11 @@ mod image_waiter_tests {
         );
     }
 
+    static HOVER_SHARE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn clear_hover_fires_mouse_leave_and_input_ended() {
+        let _guard = HOVER_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut gui = Gui::default();
         let row = Ref::new();
         gui.hovered.insert(row);
@@ -8689,6 +9112,138 @@ mod image_waiter_tests {
         assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == row)));
         assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "InputEnded", _) if *r == row)));
         assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::GuiStateChanged(r) if *r == row)));
+    }
+
+    fn make_button_hit(r: Ref, min: Pos2, max: Pos2) -> Hit {
+        Hit {
+            r,
+            quad: [
+                Pos2::new(min.x, min.y),
+                Pos2::new(max.x, min.y),
+                Pos2::new(max.x, max.y),
+                Pos2::new(min.x, max.y),
+            ],
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            button: true,
+            textbox: false,
+            sink: true,
+            scrolling: false,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            page_layout: None,
+            drag: false,
+            painted: true,
+        }
+    }
+
+    #[test]
+    fn input_touches_fires_mouse_enter_moved_leave_and_click_order() {
+        let _guard = HOVER_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gui = Gui::default();
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 400.0));
+        let btn_a = Ref::new();
+        let btn_b = Ref::new();
+        gui.hits.push(make_button_hit(btn_a, Pos2::new(20.0, 20.0), Pos2::new(120.0, 120.0)));
+        gui.hits.push(make_button_hit(btn_b, Pos2::new(160.0, 20.0), Pos2::new(260.0, 120.0)));
+        let ctx = egui::Context::default();
+
+        // 1. Touch down on btn_a -> MouseEnter before MouseButton1Down, hovered contains btn_a.
+        let _ = gui.input_touches(&ctx, rect, &[(1, 0, Pos2::new(50.0, 50.0))]);
+        assert!(gui.hovered.contains(&btn_a));
+        assert!(super::share().hovered.contains(&btn_a));
+        let evs: Vec<(Ref, &str)> = gui
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                GuiEvent::Fire(r, name, _) => Some((*r, *name)),
+                _ => None,
+            })
+            .collect();
+        let enter_idx = evs.iter().position(|e| *e == (btn_a, "MouseEnter")).expect("MouseEnter on touch began");
+        let down_idx = evs.iter().position(|e| *e == (btn_a, "MouseButton1Down")).expect("MouseButton1Down on touch began");
+        assert!(enter_idx < down_idx, "MouseEnter must precede MouseButton1Down: {evs:?}");
+
+        // 2. Move within btn_a -> MouseMoved fires, no duplicate MouseEnter.
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[(1, 1, Pos2::new(70.0, 60.0))]);
+        assert!(gui.hovered.contains(&btn_a));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseMoved", _) if *r == btn_a)));
+        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseEnter", _) if *r == btn_a)));
+
+        // 3. Slide from btn_a onto btn_b -> MouseLeave(btn_a) and MouseEnter(btn_b).
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[(1, 1, Pos2::new(200.0, 60.0))]);
+        assert!(!gui.hovered.contains(&btn_a));
+        assert!(gui.hovered.contains(&btn_b));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == btn_a)));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseEnter", _) if *r == btn_b)));
+
+        // 4. Release on btn_b -> MouseLeave(btn_b), hovered cleared.
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[(1, 2, Pos2::new(200.0, 60.0))]);
+        assert!(!gui.hovered.contains(&btn_b));
+        assert!(!super::share().hovered.contains(&btn_b));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == btn_b)));
+
+        // 5. Quick tap on btn_a -> MouseButton1Click precedes MouseLeave.
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[(2, 0, Pos2::new(50.0, 50.0)), (2, 2, Pos2::new(50.0, 50.0))]);
+        let evs: Vec<(Ref, &str)> = gui
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                GuiEvent::Fire(r, name, _) => Some((*r, *name)),
+                _ => None,
+            })
+            .collect();
+        let enter_idx = evs.iter().position(|e| *e == (btn_a, "MouseEnter")).expect("MouseEnter on tap");
+        let click_idx = evs.iter().position(|e| *e == (btn_a, "MouseButton1Click")).expect("MouseButton1Click on tap");
+        let leave_idx = evs.iter().position(|e| *e == (btn_a, "MouseLeave")).expect("MouseLeave on tap");
+        assert!(enter_idx < click_idx && click_idx < leave_idx, "expected Enter < Click < Leave: {evs:?}");
+        assert!(!gui.hovered.contains(&btn_a));
+    }
+
+    #[test]
+    fn input_touches_multitouch_and_clear_pointer_hover_isolation() {
+        let _guard = HOVER_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gui = Gui::default();
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 400.0));
+        let btn = Ref::new();
+        let vm_row = Ref::new();
+        gui.hits.push(make_button_hit(btn, Pos2::new(20.0, 20.0), Pos2::new(120.0, 120.0)));
+        let ctx = egui::Context::default();
+
+        // Simulate lingering Virtual Mouse pointer hover on vm_row while touch holds btn.
+        gui.pointer_hovered.insert(vm_row);
+        gui.sync_hovered_union();
+
+        let _ = gui.input_touches(&ctx, rect, &[(10, 0, Pos2::new(60.0, 60.0))]);
+        gui.events.clear();
+
+        // clear_pointer_hover() (called on touch-only frames when Virtual Mouse is minimized)
+        // must clear vm_row without disturbing active touch hover on btn.
+        gui.clear_pointer_hover();
+        assert!(!gui.hovered.contains(&vm_row));
+        assert!(gui.hovered.contains(&btn), "active touch hover must survive clear_pointer_hover");
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == vm_row)));
+        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == btn)));
+
+        // Second finger touches btn -> no duplicate MouseEnter; lifting first finger keeps hover.
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[(11, 0, Pos2::new(70.0, 70.0))]);
+        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseEnter", _) if *r == btn)));
+        let _ = gui.input_touches(&ctx, rect, &[(10, 2, Pos2::new(60.0, 60.0))]);
+        assert!(gui.hovered.contains(&btn));
+        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == btn)));
+
+        // Orphaned touch reconciliation (dropped touchend + no active egui touches) clears btn hover.
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[]);
+        assert!(!gui.hovered.contains(&btn));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == btn)));
     }
 
     #[test]
@@ -8769,5 +9324,136 @@ mod image_waiter_tests {
             gui.core_hit_at(rect.center()).is_some(),
             "Active=true CoreGui BillboardGui should capture input hits"
         );
+    }
+
+    #[test]
+    fn play_textbox_native_selection_snapshot_and_commands_roundtrip() {
+        use egui::widgets::text_edit::{
+            RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY, RUSTUDIO_NATIVE_TEXT_CMDS_KEY,
+            RustudioFocusedTextSnapshot, RustudioNativeTextCommand,
+        };
+        use rbx_dom_weak::types::{UDim, UDim2};
+
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let plr = d.insert(players, InstanceBuilder::new("Player").with_name("LocalPlayer"));
+        d.dom
+            .get_by_ref_mut(players)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("LocalPlayer"), Variant::Ref(plr));
+        let pg = d.insert(plr, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let sg = d.insert(pg, InstanceBuilder::new("ScreenGui").with_name("G"));
+        let tb = d.insert(
+            sg,
+            InstanceBuilder::new("TextBox")
+                .with_name("Cmd")
+                .with_property("Text", Variant::String("hi 😀 world".into()))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 240), UDim::new(0.0, 40))))
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20)))),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut d);
+        let mut store = AssetStore::default();
+        let cam = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 300.0));
+        let tb_widget_id = egui::Id::new(("rustudio_roblox_textbox", tb));
+
+        // Focus the TextBox and draw one frame to populate `tb_layouts`.
+        gui.focus = Some(tb);
+        gui.tb_cursor = 1;
+        gui.tb_sel = -1;
+
+        let mut run_frame = |d: &mut Document, gui: &mut Gui| {
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                gui.draw(
+                    &ctx,
+                    ui.painter(),
+                    DrawIn {
+                        render_state: None,
+                        doc: d,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: false,
+                        roots: Roots::View,
+                    },
+                );
+                let _ = gui.keyboard(&ctx, d);
+            });
+            out.textures_delta.clear();
+            for ev in gui.events.drain(..) {
+                if let GuiEvent::TextBoxUpdate { r, text: Some(t), .. } = ev {
+                    if let Some(inst) = d.dom.get_by_ref_mut(r) {
+                        inst.properties.insert(rbx_dom_weak::ustr("Text"), Variant::String(t));
+                        d.revision += 1;
+                    }
+                }
+            }
+        };
+
+        run_frame(&mut d, &mut gui);
+        let snap0 = ctx
+            .data(|dt| {
+                dt.get_temp::<RustudioFocusedTextSnapshot>(egui::Id::new(
+                    RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY,
+                ))
+            })
+            .expect("focused Play-mode TextBox must publish native snapshot");
+        assert_eq!(snap0.widget_id, tb_widget_id);
+        assert!(snap0.editable);
+        assert!(!snap0.requires_egui_focus);
+        assert_eq!(snap0.text, "hi 😀 world");
+
+        // Select "😀 world" (chars 3..10) via native UIKit command.
+        ctx.data_mut(|dt| {
+            dt.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::SetSelection {
+                    widget_id_raw: tb_widget_id.value(),
+                    start_char: 3,
+                    end_char: 10,
+                }],
+            );
+        });
+        run_frame(&mut d, &mut gui);
+        // Roblox 1-based byte positions: "hi " = 3 bytes -> start=4, end=14.
+        assert_eq!(gui.tb_sel, 4);
+        assert_eq!(gui.tb_cursor, 14);
+
+        let snap1 = ctx
+            .data(|dt| {
+                dt.get_temp::<RustudioFocusedTextSnapshot>(egui::Id::new(
+                    RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY,
+                ))
+            })
+            .expect("snapshot updated after selection");
+        assert_eq!(snap1.sel_start_utf16, 3);
+        assert_eq!(snap1.sel_end_utf16, 11);
+
+        // Replace "😀 world" with "luau" via native UIKit command.
+        ctx.data_mut(|dt| {
+            dt.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::ReplaceRange {
+                    widget_id_raw: tb_widget_id.value(),
+                    start_char: 3,
+                    end_char: 10,
+                    text: "luau".into(),
+                }],
+            );
+        });
+        run_frame(&mut d, &mut gui);
+        assert_eq!(text_prop(&d, tb, "Text"), "hi luau");
+        assert_eq!(gui.tb_cursor, 8);
+        assert_eq!(gui.tb_sel, -1);
     }
 }
