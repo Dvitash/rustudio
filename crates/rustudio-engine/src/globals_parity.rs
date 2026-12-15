@@ -505,11 +505,28 @@ unsafe extern "C-unwind" fn loadstring(l: *mut ffi::lua_State) -> c_int {
             ffi::lua_pushvalue(l, ffi::LUA_GLOBALSINDEX);
         }
         let env_idx = ffi::lua_gettop(l);
-        let res = lua
+        let res = match lua
             .load(src_bytes)
             .set_mode(mlua::chunk::ChunkMode::Text)
-            .set_name(chunk_name)
-            .into_function();
+            .set_name(chunk_name.clone())
+            .into_function()
+        {
+            Ok(func) => Ok(func),
+            Err(err) if crate::bytecode_cache::is_out_of_local_registers_error(&err) => {
+                match std::str::from_utf8(src_bytes)
+                    .ok()
+                    .and_then(crate::bytecode_cache::compile_o2_fallback)
+                {
+                    Some(b) => lua
+                        .load(&b[..])
+                        .set_mode(mlua::chunk::ChunkMode::Binary)
+                        .set_name(chunk_name)
+                        .into_function(),
+                    None => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
         match res {
             Ok(func) => {
                 lua.exec_raw_lua(|raw| {

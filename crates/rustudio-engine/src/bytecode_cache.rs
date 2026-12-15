@@ -35,11 +35,10 @@ fn memory_cap() -> usize {
 /// builds use `-O2` for higher script throughput on ARM CPUs.
 const OPT_LEVEL: u8 = if cfg!(any(target_os = "android", target_os = "ios")) { 2 } else { 1 };
 
-/// The compiler every script runs through: Studio's options (runtime.rs
-/// Runtime::new explains each).
-pub fn compiler() -> mlua::chunk::Compiler {
+/// Builds a Luau compiler with Studio's options at the given optimization level.
+pub fn compiler_with_opt(opt_level: u8) -> mlua::chunk::Compiler {
     mlua::chunk::Compiler::new()
-        .set_optimization_level(OPT_LEVEL)
+        .set_optimization_level(opt_level)
         .set_debug_level(1)
         .set_vector_ctor("Vector3.new")
         .set_vector_type("Vector3")
@@ -48,6 +47,102 @@ pub fn compiler() -> mlua::chunk::Compiler {
         // scripts change, must stay run-time lookups: `_G.Config` set by
         // another script after this one loaded.)
         .set_mutable_globals(["Game", "Workspace", "_G", "game", "plugin", "script", "shared", "workspace"])
+}
+
+/// The compiler every script runs through: Studio's options (runtime.rs
+/// Runtime::new explains each).
+pub fn compiler() -> mlua::chunk::Compiler {
+    compiler_with_opt(OPT_LEVEL)
+}
+
+/// True when a compile error is Luau's per-function 200-local register limit.
+pub fn is_out_of_local_registers_error(err: &mlua::Error) -> bool {
+    matches!(err, mlua::Error::SyntaxError { message, .. } if message.contains("Out of local registers"))
+}
+
+/// True when the script's leading hot-comment header explicitly sets
+/// `--!optimize 0` or `--!optimize 1` (matching Luau's header hot-comment scan).
+pub fn has_explicit_optimize_below_2(source: &str) -> bool {
+    let mut rest = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let mut explicit: Option<i32> = None;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        let Some(after_dashes) = rest.strip_prefix("--") else {
+            break;
+        };
+        // Skip block comments `--[=[ ... ]=]` in the header if present.
+        if let Some(after_bracket) = after_dashes.strip_prefix('[') {
+            let eqs = after_bracket.bytes().take_while(|&b| b == b'=').count();
+            if after_bracket.as_bytes().get(eqs) == Some(&b'[') {
+                let body = &after_bracket[eqs + 1..];
+                let mut close = String::with_capacity(eqs + 2);
+                close.push(']');
+                for _ in 0..eqs {
+                    close.push('=');
+                }
+                close.push(']');
+                match body.find(&close) {
+                    Some(pos) => {
+                        rest = &body[pos + close.len()..];
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+        }
+        let line_end = after_dashes.find('\n').unwrap_or(after_dashes.len());
+        let line = after_dashes[..line_end].trim_end_matches('\r');
+        if let Some(hc) = line.strip_prefix('!') {
+            let hc = hc.trim_end_matches([' ', '\t']);
+            if let Some(arg) = hc.strip_prefix("optimize ") {
+                let s = arg.trim_start_matches([' ', '\t']);
+                let (neg, digits) = if let Some(d) = s.strip_prefix('-') {
+                    (true, d)
+                } else if let Some(d) = s.strip_prefix('+') {
+                    (false, d)
+                } else {
+                    (false, s)
+                };
+                let n: i32 = digits
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .fold(0i32, |acc, b| acc.saturating_mul(10).saturating_add(i32::from(b - b'0')));
+                let val = if neg { -n } else { n };
+                explicit = Some(val.clamp(0, 2));
+            }
+        }
+        rest = &after_dashes[line_end..];
+    }
+    explicit.is_some_and(|v| v < 2)
+}
+
+/// Compiles `source` at the default optimization level (`-O1` on desktop),
+/// retrying at `-O2` if compilation hits the 200-local register limit and
+/// the script did not explicitly request `--!optimize 0` / `--!optimize 1`.
+pub fn compile_source(source: &str) -> mlua::Result<Vec<u8>> {
+    match compiler().compile(source) {
+        Ok(b) => Ok(b),
+        Err(err)
+            if OPT_LEVEL < 2
+                && is_out_of_local_registers_error(&err)
+                && !has_explicit_optimize_below_2(source) =>
+        {
+            compiler_with_opt(2).compile(source)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Retries compiling `source` at `-O2` after an `-O1` `"Out of local registers"`
+/// error when no explicit `--!optimize 0/1` header directive is present.
+pub fn compile_o2_fallback(source: &str) -> Option<Vec<u8>> {
+    if OPT_LEVEL >= 2 || has_explicit_optimize_below_2(source) {
+        return None;
+    }
+    compiler_with_opt(2)
+        .compile(source)
+        .ok()
+        .filter(|b| b.first().is_some_and(|&v| v != 0))
 }
 
 fn enabled() -> bool {
@@ -120,7 +215,7 @@ pub fn get(source: &str) -> Option<Arc<Vec<u8>>> {
         None => {
             // A failed compile (or Luau's error bytecode, first byte 0) goes
             // the usual way, for the usual message.
-            let b = compiler().compile(source).ok().filter(|b| b.first().is_some_and(|v| *v != 0))?;
+            let b = compile_source(source).ok().filter(|b| b.first().is_some_and(|v| *v != 0))?;
             if let Some(file) = file {
                 let _ = std::fs::create_dir_all(dir());
                 #[cfg(not(target_arch = "wasm32"))]
@@ -207,4 +302,76 @@ mod tests {
         let b3 = get(&src).expect("should recompile after clear_memory");
         assert_eq!(&*b1, &*b3);
     }
+
+    #[test]
+    fn o2_fallback_on_out_of_local_registers_and_respects_explicit_directive() {
+        crate::runtime::luau_flags();
+        // 1 foldable builtin local (`Vector3.new`) + 200 live locals = 201 at -O1, 200 at -O2.
+        // (`script` is in mutable_globals so `#script.Name` stays a runtime read at -O2.)
+        let mut body = String::from("local v = Vector3.new(0, 3, 0)\n");
+        for i in 1..=200 {
+            body.push_str(&format!("local a{i} = #script.Name\n"));
+        }
+        body.push_str("_G.out = v.Y\n");
+        for i in 1..=200 {
+            body.push_str(&format!("_G.out += a{i}\n"));
+        }
+        body.push_str("return _G.out\n");
+
+        // Confirm -O1 alone hits the 200-local limit.
+        let o1_err = compiler_with_opt(1)
+            .compile(&body)
+            .expect_err("201 locals must overflow at -O1");
+        assert!(
+            is_out_of_local_registers_error(&o1_err),
+            "expected Out of local registers at -O1, got: {o1_err}"
+        );
+
+        // Without an explicit --!optimize directive, compile_source & cache succeed via -O2 fallback.
+        assert!(!has_explicit_optimize_below_2(&body));
+        let compiled = compile_source(&body).expect("should retry at -O2 and compile");
+        assert_ne!(compiled.first(), Some(&0));
+        let cached = get(&body).expect("cache should store -O2 fallback bytecode");
+        assert_eq!(&*cached, &compiled);
+
+        // Execute through Runtime::compile_script (both cached and uncached paths).
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let root = doc.dom.root_ref();
+        let rs = doc.find_child(root, "ReplicatedStorage").unwrap();
+        let m_auto = doc.dom.insert(
+            rs,
+            rbx_dom_weak::InstanceBuilder::new("ModuleScript")
+                .with_name("AutoFallback")
+                .with_property("Source", body.clone()),
+        );
+        let explicit_o1 = format!("--!optimize 1\n{body}");
+        assert!(has_explicit_optimize_below_2(&explicit_o1));
+        assert!(compile_source(&explicit_o1).is_err(), "explicit --!optimize 1 must not be overridden");
+        let m_o1 = doc.dom.insert(
+            rs,
+            rbx_dom_weak::InstanceBuilder::new("ModuleScript")
+                .with_name("ExplicitO1")
+                .with_property("Source", explicit_o1),
+        );
+        let rt = crate::runtime::Runtime::new().unwrap();
+        let mut w = crate::runtime::World::new(doc, crate::runtime::RunMode::Play);
+        w.side = crate::runtime::Side::Server;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let _ = (m_auto, m_o1);
+        rt.lua
+            .load(
+                r#"
+                    local rs = game:GetService("ReplicatedStorage")
+                    local val = require(rs.AutoFallback)
+                    assert(val == 2403, "expected 2403, got " .. tostring(val))
+                    local ok = pcall(require, rs.ExplicitO1)
+                    assert(not ok, "explicit --!optimize 1 module must still fail to compile")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let _ = rt.leave();
+    }
 }
+

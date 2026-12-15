@@ -18731,10 +18731,25 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
             .set_name(chunk_label)
             .set_environment(env)
             .into_function(),
-        None => lua.load(&source)
-            .set_name(chunk_label)
-            .set_environment(env)
-            .into_function(),
+        None => match lua.load(&source)
+            .set_name(chunk_label.clone())
+            .set_environment(env.clone())
+            .into_function()
+        {
+            Ok(func) => Ok(func),
+            Err(err) if crate::bytecode_cache::is_out_of_local_registers_error(&err) => {
+                match crate::bytecode_cache::compile_o2_fallback(&source) {
+                    Some(b) => lua
+                        .load(&b[..])
+                        .set_mode(mlua::chunk::ChunkMode::Binary)
+                        .set_name(chunk_label)
+                        .set_environment(env)
+                        .into_function(),
+                    None => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        },
     };
     if let (Ok(func), None, Some(t)) = (&f, &shared_chunk_name, &chunk_protos) {
         let _ = t.raw_set(source.as_str(), func.clone());
@@ -18788,12 +18803,29 @@ pub(crate) fn load_module_for_debug(lua: &Lua, args: Variadic<Value>) -> mlua::R
     }
     let env = crate::globals_parity::new_env_in(lua, Some(inst_value(lua, r)?), None)?;
     domains::script_env(lua, r, &env)?;
-    match lua
-        .load(source)
-        .set_name(place_chunk_name(&name))
-        .set_environment(env)
+    let chunk_label = place_chunk_name(&name);
+    let loaded = match lua
+        .load(&source)
+        .set_name(chunk_label.clone())
+        .set_environment(env.clone())
         .into_function()
     {
+        Ok(f) => Ok(f),
+        Err(err) if crate::bytecode_cache::is_out_of_local_registers_error(&err) => {
+            match crate::bytecode_cache::compile_o2_fallback(&source) {
+                Some(b) => lua
+                    .load(&b[..])
+                    .set_mode(mlua::chunk::ChunkMode::Binary)
+                    .set_name(chunk_label)
+                    .set_environment(env)
+                    .into_function(),
+                None => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    };
+    match loaded {
+
         Ok(f) => {
             let cleanup = lua.create_function(|_, ()| Ok(()))?;
             Ok(MultiValue::from_iter([
