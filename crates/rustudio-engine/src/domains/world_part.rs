@@ -743,6 +743,10 @@ impl Graph {
         // `dj_order` their lists gave, which come back reversed.
         let moved_parts: HashSet<Ref> = std::mem::take(&mut self.left);
         let mut reversed: Vec<(usize, usize)> = Vec::new();
+        // Everything the Tree marks walked: `touch` notes a part once, so a
+        // subtree marked again (or inside an earlier marked one) has nothing
+        // new to give.
+        let mut walked: rustc_hash::FxHashSet<Ref> = rustc_hash::FxHashSet::default();
         let touching = rustudio_core::bench::scope("jg_touch");
         for m in marks {
             match *m {
@@ -763,25 +767,15 @@ impl Graph {
                     }
                 }
                 doc::Mark::Tree(r) => {
-                    let masses = self.masses.get_mut();
-                    if !masses.is_empty() {
-                        masses.remove(&r);
-                        for x in d.subtree(r) {
-                            masses.remove(&x);
-                        }
+                    if walked.contains(&r) {
+                        continue;
                     }
-                    if d.class_of(r).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
-                        && !self.part_stamp.contains_key(&r)
-                    {
-                        self.next_stamp += 1;
-                        self.part_stamp.insert(r, self.next_stamp);
-                    }
-                    let at = dj_order.len();
-                    self.touch(d, r, &mut dj, &mut dj_order, &mut dp);
-                    if moved_parts.contains(&r) {
-                        reversed.push((at, dj_order.len()));
-                    }
+                    // `r` first, then its descendants.
                     for x in d.subtree(r) {
+                        if !walked.insert(x) {
+                            continue;
+                        }
+                        self.masses.get_mut().remove(&x);
                         if d.class_of(x).is_some_and(|c| doc::is_a(c.as_str(), "BasePart"))
                             && !self.part_stamp.contains_key(&x)
                         {
