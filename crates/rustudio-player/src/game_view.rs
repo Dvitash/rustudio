@@ -5840,6 +5840,16 @@ impl Game {
         let focused = window_focused && ctx.input(|i| i.focused);
         let pointer_delta = ctx.input(|i| i.pointer.delta());
         let wheel = wheel_events(&ctx);
+        // The in-game menu belongs to the focused Client (Play Solo: its only
+        // one), the Client `dispatch_and_drain_local_clients` hands it to.
+        let menu_here = self.play.as_ref().is_some_and(|s| {
+            s.focused_client.or_else(|| (!s.multi_client).then_some(0)) == Some(idx)
+        });
+        let menu_shown = menu_here
+            && self.show_core_gui
+            && self.play.as_ref().is_some_and(|s| s.game.menu_open);
+        // This frame's key presses (not the ones still queued for the client).
+        let mut taps: Vec<egui::Key> = Vec::new();
 
         // 1. Capture window keyboard, mouse lock, and scroll wheel for this Client.
         let (slot, client_cam, lock_center_held, now, core_scripts, flashes, kicked, full_quality) = {
@@ -5863,6 +5873,7 @@ impl Game {
                             if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = e {
                                 if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
                                     win.pending_key_taps.push((*key, modifiers.shift));
+                                    taps.push(*key);
                                 }
                             }
                         }
@@ -5888,6 +5899,10 @@ impl Game {
                 && !ctx.input(|i| i.pointer.secondary_down())
                 && rustudio_engine::gui_modal::modal_shown(&win.doc, &win.gui.layout)
             {
+                behavior = 0;
+            }
+            // The open in-game menu frees the mouse, as in a single window.
+            if menu_shown {
                 behavior = 0;
             }
             let inside = ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| rect.contains(p)));
@@ -6380,13 +6395,135 @@ impl Game {
             }
         }
 
-        // 5. Kick banner & InspectMenu over this Client's viewport (3D Explosion visuals render in effects.rs).
+        // 5. Native fallback chrome while CoreScripts are missing, as
+        //    `game_viewport` draws it in a single window: Escape and "." open
+        //    the focused Client's in-game menu and emote wheel, then this
+        //    Client's own hotbar and the kick banner. (3D Explosion visuals
+        //    render in effects.rs.)
         let _ = (flashes, now);
+        let native = !core_scripts && self.show_core_gui;
+        // Without CoreScripts no script hears Escape: it is the menu's key.
+        if focused && !core_scripts && taps.contains(&egui::Key::Escape) {
+            if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                win.pending_key_taps.retain(|&(k, _)| k != egui::Key::Escape);
+            }
+            if self.show_core_gui && menu_here {
+                if crate::emote_wheel::is_open() {
+                    crate::emote_wheel::close();
+                } else {
+                    self.toggle_game_menu();
+                }
+            }
+        }
+        if focused && menu_here && self.show_core_gui && taps.contains(&egui::Key::Period) {
+            crate::emote_wheel::toggle();
+        }
+        if menu_here {
+            // The fallback TopBar's Pause Menu / Emotes buttons (players_chat_ui.luau).
+            let (want_pause_menu, want_emotes) = {
+                let mut sh = rustudio_engine::gui::share();
+                (
+                    std::mem::take(&mut sh.toggle_pause_menu_req),
+                    std::mem::take(&mut sh.toggle_emotes_req),
+                )
+            };
+            if want_pause_menu {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.chat_open = false;
+                    if let Some(win) = s.client_windows.get_mut(idx) {
+                        if win.gui.focus.take().is_some() {
+                            rustudio_engine::gui::share().focus = None;
+                        }
+                    }
+                }
+                if !core_scripts {
+                    self.toggle_game_menu();
+                }
+            }
+            if want_emotes && self.show_core_gui {
+                crate::emote_wheel::toggle();
+            }
+        }
+        let menu = menu_here
+            && self.show_core_gui
+            && self.play.as_ref().is_some_and(|s| s.game.menu_open);
+        // The open menu takes the keys (R, L): the game hears none.
+        if focused && menu_here && !core_scripts && self.game_menu_keys(&taps) {
+            if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                win.pending_key_taps.clear();
+            }
+        }
+        let backpack_on = self
+            .play
+            .as_ref()
+            .and_then(|s| s.client_windows.get(idx))
+            .and_then(|w| w.view.as_ref())
+            .is_none_or(|v| v.backpack_on);
+        let mut slots: Vec<usize> = Vec::new();
+        let mut slot_moves: Vec<(usize, usize)> = Vec::new();
+        let mut drop_tool = false;
+        let mut hotbar_drawn = false;
+        if native && backpack_on && !menu {
+            let Game { play, assets, hotbar_mouse_drag, .. } = self;
+            if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                let info = win.view.as_ref().map_or(&[][..], |v| &v.hotbar[..]);
+                if !info.is_empty() {
+                    hotbar_drawn = true;
+                    let rects = win.gui.draw_hotbar(&ctx, &painter, assets, doc_dir.as_deref(), rect, info);
+                    if focused {
+                        let drag = hotbar_mouse_drag
+                            .and_then(|from| ctx.input(|i| i.pointer.interact_pos()).map(|pos| (from, pos)));
+                        if let Some((from, cur_pos)) = drag {
+                            if let Some(&src_r) = rects.get(from) {
+                                painter.rect_stroke(
+                                    src_r,
+                                    2.0,
+                                    egui::Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if let Some(target) = rects.iter().position(|r| r.contains(cur_pos)) {
+                                if target != from {
+                                    painter.rect_stroke(
+                                        rects[target],
+                                        2.0,
+                                        egui::Stroke::new(2.5, Color32::from_rgb(90, 180, 255)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            }
+                        }
+                        for (n, &r) in rects.iter().enumerate() {
+                            let interact =
+                                ui.interact(r, ui.id().with(("client_slot", idx, n)), egui::Sense::click_and_drag());
+                            if interact.drag_started() {
+                                *hotbar_mouse_drag = Some(n);
+                            }
+                            if interact.clicked() && hotbar_mouse_drag.is_none() {
+                                slots.push(n);
+                            }
+                        }
+                        if let Some(from) = *hotbar_mouse_drag {
+                            if ctx.input(|i| !i.pointer.primary_down()) {
+                                *hotbar_mouse_drag = None;
+                                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                                    if let Some(to) = rects.iter().position(|r| r.contains(pos)) {
+                                        if to != from {
+                                            slot_moves.push((from, to));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if focused && !hotbar_drawn {
+            self.hotbar_mouse_drag = None;
+        }
         if let Some(msg) = kicked {
             crate::play::game::draw_kicked(&painter, rect, &msg);
-        }
-        if inspect_open {
-            self.inspect_menu(ui, rect);
         }
 
         // 6. Pointer ray, ClickDetector clicks, world mouse buttons, and hotbar keys for this Client.
@@ -6403,7 +6540,8 @@ impl Game {
             }
         });
         if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-            let over_gui = gui_took || win.gui.pointer_over_sink();
+            // The open menu has the mouse (its Modal shield).
+            let over_gui = gui_took || win.gui.pointer_over_sink() || menu;
             if focused {
                 win.pending_input.pointer = pointer;
                 if let Some(p) = pointer.filter(|_| !over_gui) {
@@ -6441,14 +6579,27 @@ impl Game {
                         }
                     }
                 });
-                if !core_scripts && !ctx.egui_wants_keyboard_input() && win.gui.focus.is_none() {
+                if menu {
+                    for b in [1u8, 2u8] {
+                        if win.world_mouse.event(b, false, false) {
+                            win.pending_input.buttons.push((b, false));
+                            win.pending_uis_mouse.push((b, false, true));
+                        }
+                    }
+                }
+                if !core_scripts
+                    && backpack_on
+                    && !menu
+                    && !ctx.egui_wants_keyboard_input()
+                    && win.gui.focus.is_none()
+                {
                     use egui::Key::*;
                     let keys = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9];
-                    for &(k, _) in &win.pending_key_taps {
-                        if let Some(slot_idx) = keys.iter().position(|&cand| cand == k) {
-                            win.pending_input.slots.push(slot_idx);
-                        } else if k == Backspace {
-                            win.pending_input.drop_tool = true;
+                    for k in &taps {
+                        if let Some(slot_idx) = keys.iter().position(|cand| cand == k) {
+                            slots.push(slot_idx);
+                        } else if *k == Backspace {
+                            drop_tool = true;
                         }
                     }
                 }
@@ -6462,6 +6613,32 @@ impl Game {
                         win.pending_uis_mouse.push((b, false, true));
                     }
                 }
+            }
+        }
+
+        // 7. The focused Client's in-game menu (with the InspectMenu) and
+        //    emote wheel; the open wheel picks with 1–8 (taking them from the
+        //    hotbar) and its "/e" chat goes to this Client.
+        if native && menu_here {
+            self.game_menu(ui, rect);
+            if !menu {
+                let from = self.play.as_ref().map_or(0, |s| s.game.input.chat.len());
+                self.emote_wheel(ui, rect, &mut slots);
+                if let Some(s) = self.play.as_mut() {
+                    if let Some(win) = s.client_windows.get_mut(idx) {
+                        let from = from.min(s.game.input.chat.len());
+                        win.pending_input.chat.extend(s.game.input.chat.drain(from..));
+                    }
+                }
+            }
+        } else if inspect_open {
+            self.inspect_menu(ui, rect);
+        }
+        if focused && (!slots.is_empty() || !slot_moves.is_empty() || drop_tool) {
+            if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                win.pending_input.slots.append(&mut slots);
+                win.pending_input.slot_moves.append(&mut slot_moves);
+                win.pending_input.drop_tool |= drop_tool;
             }
         }
 
