@@ -606,6 +606,9 @@ pub mod play_worker {
         pub fn is_parallel_play(&self) -> bool {
             false
         }
+        pub fn play_client_joining(&self, _client_idx: usize) -> bool {
+            false
+        }
         pub fn is_play_starting(&self) -> bool {
             false
         }
