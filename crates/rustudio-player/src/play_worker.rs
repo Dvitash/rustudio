@@ -3453,7 +3453,9 @@ impl Game {
                     }
                 }
             }
-            let lc = worker.local_clients.get(client_idx)?;
+            let Some(lc) = worker.local_clients.get(client_idx) else {
+                return Some(crate::play::missing_client(client_idx, worker.local_clients.len()));
+            };
             return lc.eval_luau(code.to_owned(), identity);
         }
         worker.queue_edits(edits);
@@ -4324,6 +4326,18 @@ impl Game {
         self.play_thread
             .as_ref()
             .is_some_and(|t| t.parallel_clients)
+    }
+
+    /// Whether client `client_idx` (0-based) of a parallel Play is still
+    /// joining: its thread runs but has not received its world from the
+    /// server yet, so Luau for it has to wait. False once it joined or left,
+    /// and in other Play, whose clients are in the world from the start.
+    pub fn play_client_joining(&self, client_idx: usize) -> bool {
+        self.play_thread
+            .as_ref()
+            .filter(|t| t.parallel_clients)
+            .and_then(|t| t.local_clients.get(client_idx))
+            .is_some_and(|lc| lc.mailbox.lock().is_ok_and(|mb| !mb.joined && mb.disconnected.is_none()))
     }
 
     #[cfg(test)]
