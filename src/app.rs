@@ -2,6 +2,7 @@
 //! the docked layout.
 
 mod new_instances;
+mod dock_strips;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -810,6 +811,14 @@ impl RustudioApp {
         harness: Harness,
         demo: bool,
     ) -> Self {
+        // Exercise either touch layout with the native screenshot harness.
+        if harness.run.screenshot.is_some() {
+            let mobile = std::env::var_os("RUSTUDIO_TOUCH_MOBILE").is_some();
+            if mobile || std::env::var_os("RUSTUDIO_TOUCH_DESKTOP").is_some() {
+                rustudio_core::rustudio_settings::set_touch_device(true);
+                rustudio_core::rustudio_settings::set_mobile_ui_session(mobile);
+            }
+        }
         crate::studio_hooks::install();
         crate::addons::apply_fonts(egui_ctx);
         theme::apply(egui_ctx);
@@ -1590,7 +1599,7 @@ impl Editor {
 
     // Treat Files / Open With like a desktop drop. A model belongs in
     // the open place and must not go through the discard-and-replace path.
-    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos", test))]
     fn open_mobile_file(&mut self, path: PathBuf) {
         if !self.start.visible && matches!(Document::kind_for(&path), Some((DocKind::Model, _))) {
             if !self.refuse_during_play("insert a model") {
@@ -1598,6 +1607,49 @@ impl Editor {
             }
         } else {
             self.request(PendingAction::Open(Some(path)));
+        }
+    }
+
+    /// Opens a standalone Roblox model (`.rbxm` / `.rbxmx`) inside a fresh
+    /// Baseplate place's `Workspace` so its instances live in Workspace like
+    /// normal models instead of directly under `DataModel` alongside services.
+    fn open_model_dom_in_new_place(&mut self, display_name: &str, mut model_dom: rbx_dom_weak::WeakDom) {
+        let roots = model_dom.root().children().to_vec();
+        crate::toolbox::insert::pose_rigs(&mut model_dom, &roots);
+        let mut doc = crate::start_page::templates::baseplate();
+        let stem = std::path::Path::new(display_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(stem) = stem {
+            doc.title = stem.to_string();
+        }
+        let ws = doc.workspace().unwrap_or_else(|| doc.dom.root_ref());
+        let refs = doc.try_paste_dom(model_dom, ws, "Insert from file");
+        doc.clear_history();
+        let rev = doc.place_revision;
+        doc.mark_saved_at(rev);
+        rustudio_core::load_trace::mark("document built");
+        self.set_document(doc);
+        if refs.is_empty() {
+            self.warn(format!("{display_name}: file contained no objects"));
+        } else {
+            if let Some(ws) = self.game.doc.workspace() {
+                self.explorer.expanded.insert(ws);
+            }
+            self.select(refs.clone());
+            self.game.scene.sync(&mut self.game.doc);
+            if let Some((mn, mx)) = self.selection_bounds() {
+                self.game.cam.frame((mn + mx) * 0.5, (mx - mn).length() * 0.5);
+                self.game.cam.mode = rustudio_render::camera::CameraMode::Orbit;
+            }
+            let n = self.game.doc.dom.descendants().count();
+            rustudio_core::load_trace::mark(&format!("opened ({n} instances)"));
+            self.info(format!(
+                "Opened model {display_name} into Workspace ({} object(s))",
+                refs.len()
+            ));
         }
     }
 
@@ -1645,6 +1697,46 @@ impl Editor {
         } else {
             false
         };
+        if matches!(Document::kind_for(&path), Some((DocKind::Model, _))) {
+            let decoded = std::fs::read(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))
+                .and_then(|bytes| {
+                    #[allow(unused_mut)]
+                    let mut dom = Document::decode(&bytes)?;
+                    drop(bytes);
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    {
+                        dom.share_properties();
+                        rustudio_core::heap::trim();
+                    }
+                    Ok(dom)
+                });
+            match decoded {
+                Ok(model_dom) => {
+                    let label = path.display().to_string();
+                    self.open_model_dom_in_new_place(&label, model_dom);
+                }
+                Err(e) => {
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    if dropped_prev_for_ram {
+                        self.set_document(Document::new_place());
+                    }
+                    let msg = format!("Could not open {}: {e}", path.display());
+                    self.start.open_error = Some(msg.clone());
+                    self.error(msg);
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.show_mobile_toast(
+                        "alert-triangle",
+                        format!("Could not open {name}: {e}"),
+                        crate::mobile_ui::ActionToastTone::Warning,
+                    );
+                }
+            }
+            return;
+        }
         match Document::open(&path) {
             Ok(d) => {
                 let n = d.dom.descendants().count();
@@ -1983,7 +2075,15 @@ impl Editor {
             return;
         };
         match purpose {
-            Purpose::OpenPlace => self.open_path(path),
+            Purpose::OpenPlace => {
+                if !self.start.visible && matches!(Document::kind_for(&path), Some((DocKind::Model, _))) {
+                    if !self.refuse_during_play("insert a model") {
+                        self.insert_model_file(path);
+                    }
+                } else {
+                    self.open_path(path);
+                }
+            }
             Purpose::OpenFolder => self.open_folder(path, true),
             Purpose::SaveAs => {
                 let mut target = path;
@@ -2176,6 +2276,16 @@ impl Editor {
             return;
         }
         if lower.ends_with(".rbxm") || lower.ends_with(".rbxmx") {
+            if self.start.visible {
+                if self.refuse_during_play("open a model") {
+                    return;
+                }
+                match Document::decode(bytes) {
+                    Ok(model_dom) => self.open_model_dom_in_new_place(name, model_dom),
+                    Err(e) => self.error(format!("Could not open {name}: {e}")),
+                }
+                return;
+            }
             let parent = self.paste_target(false);
             let refs = self.game.doc.paste(bytes, parent, "Insert from file");
             self.info(format!("Inserted {} object(s) from {name}", refs.len()));
@@ -4005,18 +4115,6 @@ impl Editor {
 impl Editor {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         self.hud.status_drawn = true;
-        let compact = rustudio_core::rustudio_settings::touch_device();
-        if compact {
-            let style = ui.style_mut();
-            style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(9.5));
-            style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(9.5));
-            style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(9.0));
-            style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(9.5));
-            style.spacing.interact_size.y = 12.0;
-            style.spacing.button_padding = egui::vec2(4.0, 0.0);
-            style.spacing.item_spacing = egui::vec2(4.0, 0.0);
-            ui.set_height(13.0);
-        }
         ui.horizontal_centered(|ui| {
             self.live_status_ui(ui);
             let sel = self.game.doc.selection.len();
@@ -4059,7 +4157,7 @@ impl Editor {
                         ("check", theme::success())
                     };
                     ui.label(RichText::new(badge).color(col));
-                    let icon_sz = if compact { 10.0 } else { 12.0 };
+                    let icon_sz = 12.0;
                     let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_sz, icon_sz), egui::Sense::hover());
                     rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
                 }
@@ -6071,7 +6169,7 @@ impl RustudioApp {
         // Files opened from Finder (double-click, Open With, the Dock icon).
         #[cfg(target_os = "macos")]
         for p in crate::macos::take_opened() {
-            ed.request(PendingAction::Open(Some(p)));
+            ed.open_mobile_file(p);
         }
         // Files opened from Android intents / Open With + low-memory trimming.
         #[cfg(target_os = "android")]
@@ -6561,7 +6659,6 @@ impl RustudioApp {
             let side_l = if touch_dev { insets[0] } else { 0.0 };
             let side_r = if touch_dev { insets[2] } else { 0.0 };
             let bot_pad = if touch_dev { insets[3] } else { 0.0 };
-            let bot_corner = if touch_dev && portrait { 10.0 } else { 0.0 };
 
             egui::Panel::top("menu")
                 .frame(
@@ -6597,7 +6694,7 @@ impl RustudioApp {
                     ed.studio_top_row(ui);
                 });
             if !ed.ui.space.collapsed() {
-                let pad = if ed.ui.space.icons_only() { 2 } else { 4 };
+                let pad = if compact || ed.ui.space.icons_only() { 2 } else { 4 };
                 egui::Panel::top("toolbar")
                     .frame(
                         egui::Frame::new()
@@ -6618,40 +6715,14 @@ impl RustudioApp {
                 ed.hud.ribbon_rect = None;
                 ed.hud.ribbon_layer = None;
             }
-            if ed.ui.show_status_bar {
-                let status_margin = if touch_dev {
-                    // Keep the bottom status strip razor-thin on mobile instead of
-                    // adding the full home-indicator inset (21-34dp) as dead space.
-                    egui::Margin {
-                        left: to_i8(6.0 + side_l.max(bot_corner)),
-                        right: to_i8(6.0 + side_r.max(bot_corner)),
-                        top: 1,
-                        bottom: if portrait { 3 } else { 1 },
-                    }
-                } else {
-                    egui::Margin {
-                        left: to_i8(8.0 + side_l.max(bot_corner)),
-                        right: to_i8(8.0 + side_r.max(bot_corner)),
-                        top: 3,
-                        bottom: to_i8(3.0 + bot_pad),
-                    }
-                };
-                let mut bar = egui::Panel::bottom("status").frame(
-                    egui::Frame::new()
-                        .fill(theme::panel_dark())
-                        .inner_margin(status_margin),
-                );
-                if touch_dev {
-                    bar = bar.min_size(0.0);
-                }
-                bar.show(ui, |ui| ed.status_bar(ui));
+            let status = ed.ui.show_status_bar && !touch_dev;
+            if status {
+                egui::Panel::bottom("status")
+                    .frame(egui::Frame::new().fill(theme::panel_dark()).inner_margin(egui::Margin::symmetric(8, 3)))
+                    .show(ui, |ui| ed.status_bar(ui));
             }
             ed.native_plugins_bottom_bars(ui);
-            (
-                side_l,
-                side_r,
-                if !ed.ui.show_status_bar { bot_pad } else { 0.0 },
-            )
+            (side_l, side_r, if status { 0.0 } else { bot_pad })
         };
 
         // Editor::start_run requests this when a playtest begins.
@@ -6684,19 +6755,32 @@ impl RustudioApp {
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(ui, |ui| {
-                dock_rect = ui.max_rect();
                 self.ed.ui.floating_tabs = self
                     .dock
                     .iter_surfaces_indexed()
                     .filter(|(i, _)| !i.is_main())
                     .flat_map(|(_, s)| s.iter_all_tabs().map(|(_, t)| *t).collect::<Vec<_>>())
                     .collect();
+                let style = theme::dock_style(ui.style());
+                let mut inner;
+                let dock_ui = if rustudio_core::rustudio_settings::touch_device() && !self.ed.viewport_fullscreen.active() {
+                    dock_rect = self.reserve_dock_strips(ui.max_rect());
+                    inner = ui.new_child(egui::UiBuilder::new().max_rect(dock_rect));
+                    inner.set_clip_rect(dock_rect);
+                    &mut inner
+                } else {
+                    dock_rect = ui.max_rect();
+                    &mut *ui
+                };
                 DockArea::new(&mut self.dock)
-                    .style(theme::dock_style(ui.style()))
+                    .style(style.clone())
                     .show_add_buttons(false)
                     .show_leaf_collapse_buttons(false)
                     .show_leaf_close_all_buttons(false)
-                    .show_inside(ui, &mut Viewer { ed: &mut self.ed, window: None, single_leaf: false, windows: &windows });
+                    .show_inside(dock_ui, &mut Viewer { ed: &mut self.ed, window: None, single_leaf: false, windows: &windows });
+                if dock_rect != ui.max_rect() {
+                    self.paint_dock_strips(ui, dock_rect, &style);
+                }
             });
         drop(_dock_scope);
         self.reset_document_tabs();
@@ -6745,12 +6829,16 @@ impl RustudioApp {
             }
             let found = self.panels.locate(&self.dock, &tab);
             let open = want.unwrap_or(found.is_none());
+            let touch_desktop = rustudio_core::rustudio_settings::touch_device()
+                && !rustudio_core::rustudio_settings::mobile_ui();
             match (found, open) {
                 (Some(_), false) => {
                     self.panels.take(&mut self.dock, &tab);
                 }
                 (Some(Location::Main(at)), true) => {
-                    let _ = self.dock.set_active_tab(at);
+                    if !(touch_desktop && self.switch_touch_side_panel(tab)) {
+                        let _ = self.dock.set_active_tab(at);
+                    }
                 }
                 (Some(Location::Popped(i, at)), true) => {
                     let w = &mut self.panels.popped[i];
@@ -6797,7 +6885,7 @@ impl RustudioApp {
                         } else {
                             self.panels.pop_out(tab, [420.0, 520.0], None);
                         }
-                    } else {
+                    } else if !(touch_desktop && self.switch_touch_side_panel(tab)) {
                         crate::panels::place(&mut self.dock, tab, &self.panels.homes);
                     }
                 }
@@ -7989,6 +8077,127 @@ mod insert_gui_tests {
         assert_eq!(ed.game.doc.id, id);
         assert!(ed.game.doc.exists(keep));
         assert!(ed.game.doc.find_named(ed.game.doc.dom.root_ref(), "FromFiles").is_some());
+    }
+
+    #[test]
+    fn open_path_model_places_it_in_workspace_not_datamodel_root() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx, None, None, None, super::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        ed.start.visible = true;
+        let orig_doc_id = ed.game.doc.id;
+
+        // Build a real binary .rbxm containing a Model named "Map" with a child Part.
+        let mut model_doc = Document::from_weak_dom(rbx_dom_weak::WeakDom::new(
+            InstanceBuilder::new("DataModel"),
+        ));
+        let map_ref = model_doc.insert(
+            model_doc.dom.root_ref(),
+            InstanceBuilder::new("Model")
+                .with_name("Map")
+                .with_child(InstanceBuilder::new("Part").with_name("Floor")),
+        );
+        let rbxm_bytes = model_doc.encode(&[map_ref], false).expect("encode .rbxm");
+        let path = std::env::temp_dir().join(format!("Map-{}.rbxm", std::process::id()));
+        std::fs::write(&path, &rbxm_bytes).unwrap();
+
+        ed.open_path(path.clone());
+        let _ = std::fs::remove_file(&path);
+
+        assert_ne!(ed.game.doc.id, orig_doc_id);
+        assert_eq!(ed.game.doc.kind, rustudio_core::doc::DocKind::Place);
+        assert!(ed.game.doc.path.is_none(), "opening a model must not bind doc.path to the .rbxm file");
+        assert!(!ed.game.doc.dirty(), "freshly opened model place should start clean");
+        let root = ed.game.doc.dom.root_ref();
+        let ws = ed.game.doc.workspace().expect("Workspace exists");
+        assert!(
+            ed.game.doc.find_child(ws, "Terrain").is_some(),
+            "Workspace should have standard place Terrain"
+        );
+        assert!(
+            ed.game.doc.find_child(root, "StarterPlayer").is_some(),
+            "DataModel should have standard place services"
+        );
+        let root_has_map = ed
+            .game
+            .doc
+            .dom
+            .root()
+            .children()
+            .iter()
+            .filter_map(|&r| ed.game.doc.dom.get_by_ref(r))
+            .any(|i| i.name == "Map");
+        assert!(!root_has_map, "imported .rbxm Model must NOT be a direct child of DataModel");
+        let map_in_ws = ed
+            .game
+            .doc
+            .dom
+            .get_by_ref(ws)
+            .unwrap()
+            .children()
+            .iter()
+            .copied()
+            .find(|&r| ed.game.doc.dom.get_by_ref(r).is_some_and(|i| i.name == "Map"))
+            .expect("Map must be inserted directly into Workspace");
+        assert_eq!(ed.game.doc.selection, vec![map_in_ws]);
+        assert!(ed.explorer.expanded.contains(&ws));
+    }
+
+    #[test]
+    fn open_place_dialog_model_inserts_into_open_place_workspace() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx, None, None, None, super::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        ed.start.visible = false;
+        let orig_doc_id = ed.game.doc.id;
+        let ws = ed.game.doc.workspace().expect("Workspace exists");
+        let keep = ed.game.doc.insert(ws, InstanceBuilder::new("Folder").with_name("Existing"));
+
+        let path = std::env::temp_dir().join(format!("dialog-map-{}.rbxmx", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"<roblox version="4"><Item class="Model" referent="RBX1"><Properties><string name="Name">Map</string></Properties></Item></roblox>"#,
+        )
+        .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Some(path.clone())).unwrap();
+        ed.dialogs.inject_pending_for_test(crate::file_dialog::Purpose::OpenPlace, rx);
+        ed.poll_file_dialogs();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ed.pending_model_imports > 0 && std::time::Instant::now() < deadline {
+            ed.poll_model_imports();
+            std::thread::yield_now();
+        }
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(ed.game.doc.id, orig_doc_id, "open place must not be replaced");
+        assert!(ed.game.doc.exists(keep), "existing workspace objects must be preserved");
+        let root_has_map = ed
+            .game
+            .doc
+            .dom
+            .root()
+            .children()
+            .iter()
+            .filter_map(|&r| ed.game.doc.dom.get_by_ref(r))
+            .any(|i| i.name == "Map");
+        assert!(!root_has_map, "Map must NOT be a direct child of DataModel");
+        let ws_has_map = ed
+            .game
+            .doc
+            .dom
+            .get_by_ref(ws)
+            .unwrap()
+            .children()
+            .iter()
+            .filter_map(|&r| ed.game.doc.dom.get_by_ref(r))
+            .any(|i| i.name == "Map");
+        assert!(ws_has_map, "Map must be inserted into Workspace");
     }
 
     #[test]

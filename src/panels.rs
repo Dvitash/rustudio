@@ -111,7 +111,7 @@ pub const PLACEMENTS: &[Placement] = &[
     row("path_editor", "Path2D Editor", Right, &[], 0.24),
     row("event_emulator", "Event Emulator", Right, &[], 0.24),
     // Left.
-    row("toolbox", "Toolbox", Left, &[], 0.2),
+    row("toolbox", "Toolbox", Left, &[TabWith("terrain_editor")], 0.2),
     row("terrain_editor", "Terrain Editor", Left, &[TabWith("toolbox")], 0.29),
     row("find_in_place", "Find in Place", Left, &[], 0.2),
     row("align", "Align", Left, &[], 0.18),
@@ -300,16 +300,36 @@ pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>)
             }
         }
         Some(Home::Split { next_to, vertical, first, fraction }) => {
-            if let Some(n) = next_to.iter().find_map(|k| node_of(tree, k)) {
-                let f = fraction_ok(*fraction);
-                let new = match (vertical, first) {
-                    (true, true) => tree.split_above(n, f, vec![tab]),
-                    (true, false) => tree.split_below(n, f, vec![tab]),
-                    (false, true) => tree.split_left(n, f, vec![tab]),
-                    (false, false) => tree.split_right(n, f, vec![tab]),
-                };
-                tree.set_focused_node(new[1]);
-                return;
+            // Avoid splitting a second parallel side column when a same-side
+            // non-pair panel (e.g., Toolbox alongside Terrain Editor) already
+            // occupies this spot.
+            let same_side_occupied = !vertical
+                && p.spot != Spot::BottomFull
+                && p.spot != Spot::Top
+                && !matches!(tab, Tab::Plugin(_))
+                && tree.iter().any(|n| {
+                    n.get_leaf().is_some_and(|l| {
+                        let tabs = l.tabs();
+                        let pair = |k: &str| k == "explorer" || k == "properties";
+                        !tabs.iter().any(|t| placement(t.key()).spot == Spot::Center)
+                            && tabs.iter().any(|t| {
+                                let q = placement(t.key());
+                                q.spot == p.spot && !q.floats && !(pair(key) && pair(t.key()))
+                            })
+                    })
+                });
+            if !same_side_occupied {
+                if let Some(n) = next_to.iter().find_map(|k| node_of(tree, k)) {
+                    let f = fraction_ok(*fraction);
+                    let new = match (vertical, first) {
+                        (true, true) => tree.split_above(n, f, vec![tab]),
+                        (true, false) => tree.split_below(n, f, vec![tab]),
+                        (false, true) => tree.split_left(n, f, vec![tab]),
+                        (false, false) => tree.split_right(n, f, vec![tab]),
+                    };
+                    tree.set_focused_node(new[1]);
+                    return;
+                }
             }
         }
         _ => {}
@@ -1270,5 +1290,308 @@ fn detached_floating_panel_drags_only_from_top_bar_not_blank_body() {
     assert!(
         (delta.x - 80.0).abs() < 4.0 && (delta.y - 50.0).abs() < 4.0,
         "dragging top bar must move floating window by ~(80, 50): delta={delta:?} before={before:?} after={after_bar:?}"
+    );
+}
+
+#[test]
+fn dragging_toolbox_divider_does_not_resize_right_sidebar_and_publishes_notch_hits() {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2};
+    use egui_dock::{DockArea, TabViewer};
+
+    struct InspectViewer {
+        vp_rect: Option<Rect>,
+        notch_hit_in_leaf: bool,
+        center_hit_in_leaf: bool,
+        dragging_seen_in_leaf: bool,
+    }
+    impl TabViewer for InspectViewer {
+        type Tab = Tab;
+        fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+            egui::Id::new(format!("{tab:?}"))
+        }
+        fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+            format!("{tab:?}").into()
+        }
+        fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+            if *tab == Tab::Viewport {
+                let r = ui.max_rect();
+                self.vp_rect = Some(r);
+                // The full-height Toolbox|Center separator is centered vertically at y = 360.0
+                // (inside Viewport); its 32×52dp touch grab notch overhangs +16dp from the
+                // separator center into Viewport.
+                self.notch_hit_in_leaf =
+                    egui_dock::point_hits_separator(ui.ctx(), pos2(r.min.x + 6.0, 360.0));
+                self.center_hit_in_leaf = egui_dock::point_hits_separator(ui.ctx(), r.center());
+                self.dragging_seen_in_leaf |= egui_dock::is_dragging_separator(ui.ctx());
+            }
+            ui.allocate_space(ui.available_size());
+        }
+    }
+
+    let mut dock = crate::app::default_dock();
+    let ctx = egui::Context::default();
+    let mut viewer = InspectViewer {
+        vp_rect: None,
+        notch_hit_in_leaf: false,
+        center_hit_in_leaf: false,
+        dragging_seen_in_leaf: false,
+    };
+
+    let run = |dock: &mut DockState<Tab>, viewer: &mut InspectViewer, events: Vec<Event>| {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let mut style = egui_dock::Style::from_egui(ui.style().as_ref());
+                style.separator.width = 4.0;
+                style.separator.extra_interact_width = 5.0;
+                DockArea::new(dock).style(style).show_inside(ui, viewer);
+            });
+        });
+        out.textures_delta.clear();
+    };
+
+    run(&mut dock, &mut viewer, vec![]);
+    run(&mut dock, &mut viewer, vec![]);
+
+    let tab_rect = |dock: &DockState<Tab>, tab: Tab| -> Rect {
+        let loc = dock.find_tab(&tab).expect("tab present");
+        dock[loc.node_path()].rect().expect("tab leaf has rect")
+    };
+    let tb_before = tab_rect(&dock, Tab::Toolbox);
+    let vp_before = tab_rect(&dock, Tab::Viewport);
+    let exp_before = tab_rect(&dock, Tab::Explorer);
+
+    assert!(
+        viewer.notch_hit_in_leaf,
+        "separator notch overhanging into Viewport must be detectable during Viewport leaf render"
+    );
+    assert!(
+        !viewer.center_hit_in_leaf,
+        "Viewport center must not hit a dock separator"
+    );
+
+    // Grab the left separator via its overhanging notch (+6dp inside Viewport) and drag +120px right.
+    let grab = pos2(vp_before.min.x + 6.0, tb_before.center().y);
+    let mid = pos2(grab.x + 60.0, grab.y);
+    let end = pos2(grab.x + 120.0, grab.y);
+    run(
+        &mut dock,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(grab),
+            Event::PointerButton {
+                pos: grab,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run(&mut dock, &mut viewer, vec![Event::PointerMoved(mid)]);
+    run(&mut dock, &mut viewer, vec![Event::PointerMoved(end)]);
+    run(
+        &mut dock,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(end),
+            Event::PointerButton {
+                pos: end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run(&mut dock, &mut viewer, vec![]);
+
+    let tb_after = tab_rect(&dock, Tab::Toolbox);
+    let vp_after = tab_rect(&dock, Tab::Viewport);
+    let exp_after = tab_rect(&dock, Tab::Explorer);
+
+    assert!(
+        viewer.dragging_seen_in_leaf,
+        "dragging a dock separator must report is_dragging_separator(ctx) to leaf views"
+    );
+    assert!(
+        (tb_after.width() - (tb_before.width() + 120.0)).abs() <= 4.0,
+        "Toolbox should grow by ~120px: before={} after={}",
+        tb_before.width(),
+        tb_after.width()
+    );
+    assert!(
+        (vp_after.width() - (vp_before.width() - 120.0)).abs() <= 4.0,
+        "Viewport should shrink by ~120px: before={} after={}",
+        vp_before.width(),
+        vp_after.width()
+    );
+    assert!(
+        (exp_after.width() - exp_before.width()).abs() <= 2.0,
+        "Explorer/Properties right sidebar must stay fixed when resizing Toolbox: before={} after={}",
+        exp_before.width(),
+        exp_after.width()
+    );
+
+    // Drag Toolbox back left by -100px: Explorer must STILL stay fixed.
+    let grab2 = pos2(vp_after.min.x + 6.0, tb_after.center().y);
+    let end2 = pos2(grab2.x - 100.0, grab2.y);
+    run(
+        &mut dock,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(grab2),
+            Event::PointerButton {
+                pos: grab2,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run(&mut dock, &mut viewer, vec![Event::PointerMoved(end2)]);
+    run(
+        &mut dock,
+        &mut viewer,
+        vec![
+            Event::PointerMoved(end2),
+            Event::PointerButton {
+                pos: end2,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run(&mut dock, &mut viewer, vec![]);
+
+    let exp_after_back = tab_rect(&dock, Tab::Explorer);
+    assert!(
+        (exp_after_back.width() - exp_before.width()).abs() <= 2.0,
+        "Explorer/Properties right sidebar must stay fixed on reverse drag: before={} after={}",
+        exp_before.width(),
+        exp_after_back.width()
+    );
+}
+
+#[test]
+fn nested_left_and_vertical_splits_preserve_non_adjacent_panes() {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2};
+    use egui_dock::{DockArea, NodeIndex, TabViewer};
+
+    struct SimpleViewer;
+    impl TabViewer for SimpleViewer {
+        type Tab = Tab;
+        fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+            egui::Id::new(format!("{tab:?}"))
+        }
+        fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+            format!("{tab:?}").into()
+        }
+        fn ui(&mut self, ui: &mut egui::Ui, _tab: &mut Self::Tab) {
+            ui.allocate_space(ui.available_size());
+        }
+    }
+
+    let drag_divider = |dock: &mut DockState<Tab>, start: Pos2, end: Pos2| {
+        let ctx = egui::Context::default();
+        let run = |dock: &mut DockState<Tab>, events: Vec<Event>| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let mut style = egui_dock::Style::from_egui(ui.style().as_ref());
+                    style.separator.width = 4.0;
+                    style.separator.extra_interact_width = 5.0;
+                    DockArea::new(dock).style(style).show_inside(ui, &mut SimpleViewer);
+                });
+            });
+            out.textures_delta.clear();
+        };
+        run(dock, vec![]);
+        run(dock, vec![]);
+        run(
+            dock,
+            vec![
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        run(dock, vec![Event::PointerMoved(end)]);
+        run(
+            dock,
+            vec![
+                Event::PointerMoved(end),
+                Event::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        run(dock, vec![]);
+    };
+    let tab_rect = |dock: &DockState<Tab>, tab: Tab| -> Rect {
+        let loc = dock.find_tab(&tab).expect("tab present");
+        dock[loc.node_path()].rect().expect("tab leaf has rect")
+    };
+
+    // 1. Horizontal(Horizontal(Toolbox, Viewport), Explorer): dragging Viewport|Explorer keeps Toolbox fixed.
+    let mut h_dock = DockState::new(vec![Tab::Viewport]);
+    let _ = h_dock.main_surface_mut().split_left(NodeIndex::root(), 0.35, vec![Tab::Toolbox]);
+    let _ = h_dock.main_surface_mut().split_right(NodeIndex::root(), 0.72, vec![Tab::Explorer]);
+    drag_divider(&mut h_dock, pos2(0.0, 0.0), pos2(0.0, 0.0)); // layout once
+    let tb_before = tab_rect(&h_dock, Tab::Toolbox);
+    let exp_before = tab_rect(&h_dock, Tab::Explorer);
+    let h_grab = pos2(exp_before.min.x - 2.0, exp_before.center().y);
+    drag_divider(&mut h_dock, h_grab, pos2(h_grab.x - 100.0, h_grab.y));
+    let tb_after = tab_rect(&h_dock, Tab::Toolbox);
+    let exp_after = tab_rect(&h_dock, Tab::Explorer);
+    assert!(
+        (exp_after.width() - (exp_before.width() + 100.0)).abs() <= 4.0,
+        "Explorer should grow by ~100px: before={} after={}",
+        exp_before.width(),
+        exp_after.width()
+    );
+    assert!(
+        (tb_after.width() - tb_before.width()).abs() <= 2.0,
+        "Toolbox must stay fixed when dragging right divider: before={} after={}",
+        tb_before.width(),
+        tb_after.width()
+    );
+
+    // 2. Vertical(Toolbox, Vertical(Viewport, Output)): dragging Toolbox|Viewport keeps Output fixed.
+    let mut v_dock = DockState::new(vec![Tab::Viewport]);
+    let _ = v_dock.main_surface_mut().split_below(NodeIndex::root(), 0.65, vec![Tab::Output]);
+    let _ = v_dock.main_surface_mut().split_above(NodeIndex::root(), 0.30, vec![Tab::Toolbox]);
+    drag_divider(&mut v_dock, pos2(0.0, 0.0), pos2(0.0, 0.0));
+    let tb_v_before = tab_rect(&v_dock, Tab::Toolbox);
+    let out_before = tab_rect(&v_dock, Tab::Output);
+    let v_grab = pos2(tb_v_before.center().x, tb_v_before.max.y + 2.0);
+    drag_divider(&mut v_dock, v_grab, pos2(v_grab.x, v_grab.y + 80.0));
+    let tb_v_after = tab_rect(&v_dock, Tab::Toolbox);
+    let out_after = tab_rect(&v_dock, Tab::Output);
+    assert!(
+        (tb_v_after.height() - (tb_v_before.height() + 80.0)).abs() <= 4.0,
+        "Top pane should grow by ~80px: before={} after={}",
+        tb_v_before.height(),
+        tb_v_after.height()
+    );
+    assert!(
+        (out_after.height() - out_before.height()).abs() <= 2.0,
+        "Bottom Output pane must stay fixed when dragging top divider: before={} after={}",
+        out_before.height(),
+        out_after.height()
     );
 }

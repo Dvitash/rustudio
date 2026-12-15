@@ -103,6 +103,15 @@ impl Dialogs {
         self.pending.as_ref().is_some_and(|(p, _)| p == purpose)
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_pending_for_test(
+        &mut self,
+        purpose: Purpose,
+        rx: Receiver<Option<PathBuf>>,
+    ) {
+        self.pending = Some((purpose, rx));
+    }
+
     /// Opens `dialog`; false (and nothing happens) while another is open.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn start(&mut self, purpose: Purpose, dialog: rfd::AsyncFileDialog, kind: Kind) -> bool {

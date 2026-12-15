@@ -48,9 +48,69 @@ fn icons_only(ui: &egui::Ui) -> bool {
     ui.max_rect().height() <= ICON_STRIP + 0.1
 }
 
+const LABELED_STRIP: f32 = 38.0;
+
+fn short_strip(ui: &egui::Ui) -> bool {
+    ui.max_rect().height() <= LABELED_STRIP + 0.1
+}
+
+// Built-in, plugin and addon tools share the same icon and caption geometry.
+fn tool_cell(ui: &mut egui::Ui, label: &str, dropdown: bool, enabled: bool)
+    -> (egui::Response, Rect, Option<egui::FontId>)
+{
+    let short = short_strip(ui);
+    let captions = !icons_only(ui);
+    let font = captions.then(|| egui::FontId::proportional(if short { 10.0 } else { 11.5 }));
+    let text_w = font.as_ref().map_or(0.0, |font| {
+        ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), theme::text()).size().x)
+    });
+    let min_w = match (short, dropdown) {
+        (true, true) => 44.0,
+        (true, false) => 36.0,
+        (false, true) => 54.0,
+        (false, false) => 48.0,
+    };
+    let w = (text_w + if short { 6.0 } else { 10.0 }).max(min_w);
+    let h = if !captions { ICON_STRIP } else if short { LABELED_STRIP } else { 50.0 };
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+    let x = if dropdown { RIBBON_DROPDOWN_ICON_SHIFT_X } else { 0.0 };
+    let size = if !captions { 21.0 } else if short { 19.0 } else { 24.0 };
+    let center = r.center() - Vec2::new(x, icon_offset(h));
+    (resp, Rect::from_center_size(center, Vec2::splat(size)), font)
+}
+
+// In the short ribbon the caption sits immediately below the icon.
+// Highlight the whole cell so the fill never crosses the text baseline.
+fn paint_tool_background(
+    ui: &egui::Ui, response: &egui::Response, icon: Rect,
+    active: bool, enabled: bool, dropdown: bool,
+) {
+    let p = ui.painter();
+    if active && response.rect.height() == LABELED_STRIP {
+        let fill = theme::panel().lerp_to_gamma(theme::accent(), 0.22);
+        let edge = fill.lerp_to_gamma(theme::accent(), 0.35);
+        p.rect_filled(response.rect, 5.0, fill);
+        p.rect_stroke(response.rect, 5.0, (1.0, edge), egui::StrokeKind::Inside);
+    } else if active {
+        let fill = if theme::is_dark() {
+            theme::active_tab().gamma_multiply(1.5)
+        } else {
+            theme::select_bg()
+        };
+        p.rect_filled(icon.expand(if dropdown { 4.5 } else { 5.0 }), 4.0, fill);
+    } else if enabled && response.hovered() {
+        p.rect_filled(response.rect, 4.0, theme::hover_bg());
+    }
+}
+
+fn icon_offset(height: f32) -> f32 {
+    if height <= ICON_STRIP { 0.0 } else if height <= LABELED_STRIP { 6.0 } else { 8.0 }
+}
+
 fn divider(ui: &mut egui::Ui) {
     ui.add_space(4.0);
-    let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, if icons_only(ui) { 24.0 } else { 46.0 }), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, if short_strip(ui) { 24.0 } else { 46.0 }), Sense::hover());
     ui.painter().rect_filled(r, 0.0, theme::divider());
     ui.add_space(4.0);
 }
@@ -62,7 +122,7 @@ const RIBBON_DROPDOWN_ICON_SHIFT_X: f32 = 8.0;
 /// Dropdown chevron rect positioned beside the left-shifted 24px ribbon icon.
 fn ribbon_dropdown_arrow_rect(button_rect: Rect) -> Rect {
     let icon_center_x = button_rect.center().x - RIBBON_DROPDOWN_ICON_SHIFT_X;
-    let icon_center_y = button_rect.center().y - if button_rect.height() <= ICON_STRIP { 0.0 } else { 8.0 };
+    let icon_center_y = button_rect.center().y - icon_offset(button_rect.height());
     Rect::from_center_size(egui::pos2(icon_center_x + 21.5, icon_center_y), Vec2::splat(11.0))
 }
 
@@ -119,27 +179,10 @@ fn ribbon_button_impl(
     enabled: bool,
     has_dropdown: bool,
 ) -> egui::Response {
-    let font = egui::FontId::proportional(11.5);
-    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), theme::text()).size().x);
-    let min_w = if has_dropdown { 54.0 } else { 48.0 };
-    let compact = icons_only(ui);
-    let w = if compact { if has_dropdown { 44.0 } else { 36.0 } } else { (tw + 10.0).max(min_w) };
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, if compact { ICON_STRIP } else { 50.0 }), sense);
+    let (resp, icon_r, font) = tool_cell(ui, label, has_dropdown, enabled);
+    let r = resp.rect;
     let p = ui.painter();
-    let shift_x = if has_dropdown { RIBBON_DROPDOWN_ICON_SHIFT_X } else { 0.0 };
-    let icon_r = Rect::from_center_size(r.center() - Vec2::new(shift_x, if compact { 0.0 } else { 8.0 }), Vec2::splat(if compact { 21.0 } else { 24.0 }));
-    if active {
-        let active_bg = if theme::is_dark() {
-            theme::active_tab().gamma_multiply(1.5)
-        } else {
-            theme::select_bg()
-        };
-        let expand = if has_dropdown { 4.5 } else { 5.0 };
-        p.rect_filled(icon_r.expand(expand), 4.0, active_bg);
-    } else if enabled && resp.hovered() {
-        p.rect_filled(r, 4.0, theme::hover_bg());
-    }
+    paint_tool_background(ui, &resp, icon_r, active, enabled, has_dropdown);
     let col = if !enabled {
         theme::text_dim().gamma_multiply(0.8)
     } else if active {
@@ -158,10 +201,10 @@ fn ribbon_button_impl(
         let icon_color = if enabled { icon_color } else { icon_color.gamma_multiply(0.55) };
         rustudio_engine::ti::paint(p, icon_r, icon, icon_color);
     }
-    if compact {
+    let Some(font) = font else {
         if resp.long_touched() { egui::Tooltip::for_widget(&resp).show(|ui| { ui.label(label); }); }
         return resp.on_hover_text(label);
-    }
+    };
     p.text(egui::pos2(r.center().x, r.max.y - 7.0), egui::Align2::CENTER_CENTER, label, font, col);
     resp
 }
@@ -1001,7 +1044,19 @@ impl Editor {
                     }
                 }
             }
-            if self.ui.space.compact && ui.available_width() < 350.0 {
+            if rustudio_core::rustudio_settings::touch_device() {
+                for (key, action, icon, label) in [
+                    ("test.undo", "undo", "arrow-back-up", "Undo"),
+                    ("test.redo", "redo", "arrow-forward-up", "Redo"),
+                ] {
+                    let enabled = self.action_state(action).0;
+                    let resp = top_icon(ui, icon, theme::text(), enabled).on_hover_text(label);
+                    self.ui_rects.insert(key, resp.rect);
+                    if resp.clicked() {
+                        self.ui_action(ui.ctx(), action);
+                    }
+                }
+            } else if self.ui.space.compact && ui.available_width() < 350.0 {
                 let button = top_icon(ui, "adjustments-horizontal", theme::text(), true).on_hover_text("Device controls");
                 egui::Popup::menu(&button).show(|ui| {
                     ui.horizontal(|ui| self.device_controls(ui));
@@ -1110,17 +1165,7 @@ impl Editor {
         )
         .on_hover_text("Movement Gizmos");
         self.ui_rects.insert("test.fly_pad", fly_resp.rect);
-        if rustudio_core::rustudio_settings::touch_device() {
-            egui::Popup::menu(&fly_resp).show(|ui| {
-                ui.spacing_mut().interact_size.y = 30.0;
-                if ui.selectable_label(fly_on, "Show Movement Gizmos").clicked() {
-                    self.ui_action(ui.ctx(), "fly_pad");
-                }
-                if ui.button("Customize Movement Gizmos…").clicked() {
-                    self.ui_action(ui.ctx(), "customize_fly_pad");
-                }
-            });
-        } else if fly_resp.clicked() {
+        if fly_resp.clicked() {
             self.ui_action(ui.ctx(), "fly_pad");
         } else if fly_resp.secondary_clicked() {
             self.ui_action(ui.ctx(), "customize_fly_pad");
@@ -1240,7 +1285,7 @@ impl Editor {
         self.rb(ui, "transform", "Transform", "transform", self.tool == Tool::Transform, act);
         divider(ui);
         self.movement_mode_button(ui);
-        if icons_only(ui) {
+        if short_strip(ui) {
             let snap = ribbon_button(ui, "grid-3x3", "Snapping", self.game.snap_move || self.game.snap_rotate, true);
             egui::Popup::menu(&snap)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -1269,7 +1314,13 @@ impl Editor {
             };
         }
 
-        let strip_h = if self.ui.space.icons_only() { ICON_STRIP } else { 50.0 };
+        let strip_h = if self.ui.space.icons_only() {
+            ICON_STRIP
+        } else if self.ui.space.compact {
+            LABELED_STRIP
+        } else {
+            50.0
+        };
         let strip_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), strip_h));
         self.hud.ribbon_rect = Some(strip_rect);
         self.hud.ribbon_layer = Some(ui.layer_id());
@@ -1765,28 +1816,11 @@ impl Editor {
         enabled: bool,
         has_dropdown: bool,
     ) -> egui::Response {
-        let font = egui::FontId::proportional(11.5);
-        let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), theme::text()).size().x);
-        let min_w = if has_dropdown { 54.0 } else { 48.0 };
-        let compact = icons_only(ui);
-        let w = if compact { if has_dropdown { 44.0 } else { 36.0 } } else { (tw + 10.0).max(min_w) };
-        let sense = if enabled { Sense::click() } else { Sense::hover() };
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, if compact { ICON_STRIP } else { 50.0 }), sense);
+        let (resp, icon_r, font) = tool_cell(ui, label, has_dropdown, enabled);
+        let r = resp.rect;
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
-        let shift_x = if has_dropdown { RIBBON_DROPDOWN_ICON_SHIFT_X } else { 0.0 };
-        let icon_r = Rect::from_center_size(r.center() - Vec2::new(shift_x, if compact { 0.0 } else { 8.0 }), Vec2::splat(if compact { 21.0 } else { 24.0 }));
-        if active {
-            let active_bg = if theme::is_dark() {
-                theme::active_tab().gamma_multiply(1.5)
-            } else {
-                theme::select_bg()
-            };
-            let expand = if has_dropdown { 4.5 } else { 5.0 };
-            p.rect_filled(icon_r.expand(expand), 4.0, active_bg);
-        } else if enabled && resp.hovered() {
-            p.rect_filled(r, 4.0, theme::hover_bg());
-        }
+        paint_tool_background(ui, &resp, icon_r, active, enabled, has_dropdown);
         let col = if !enabled {
             theme::text_dim().gamma_multiply(0.8)
         } else if active {
@@ -1812,10 +1846,10 @@ impl Editor {
             };
             rustudio_engine::ti::paint(&p, icon_r, fallback_icon, icon_color);
         }
-        if compact {
+        let Some(font) = font else {
             if resp.long_touched() { egui::Tooltip::for_widget(&resp).show(|ui| { ui.label(label); }); }
             return resp.on_hover_text(label);
-        }
+        };
         p.text(egui::pos2(r.center().x, r.max.y - 7.0), egui::Align2::CENTER_CENTER, label, font, col);
         resp
     }

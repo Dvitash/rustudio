@@ -1647,6 +1647,7 @@ impl Editor {
                 M::S => {
                     ui.separator();
                 }
+                M::I(_, _, "show_status_bar") if rustudio_core::rustudio_settings::touch_device() => continue,
                 M::I(label, sc, a) => {
                     let label = if *a == "group" && self.game.doc.should_group_as_frame(&self.game.doc.selection) {
                         "Group as Frame"

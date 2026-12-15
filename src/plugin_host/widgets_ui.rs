@@ -1275,7 +1275,15 @@ impl Editor {
     pub fn plugin_ui_note_open(&mut self, is_open: impl Fn(&Tab) -> bool) {
         let mut native_updates: Vec<(&'static str, bool, bool)> = Vec::new();
         for (i, s) in self.plugin_ui.slots.iter_mut().enumerate() {
-            let open = is_open(&Tab::Plugin(i as u32));
+            // A collapsed dock widget is still enabled. An explicit plugin
+            // close or a restored tab ends the temporary hidden state.
+            let id = i as u32;
+            let visible = is_open(&Tab::Plugin(id));
+            let collapsed = &mut self.ui.space.collapsed_widgets;
+            if visible || !s.want {
+                collapsed.retain(|n| *n != id);
+            }
+            let open = visible || collapsed.contains(&id);
             let was_open = s.open;
             if open != s.open || s.asked == Some(open) {
                 s.asked = None;

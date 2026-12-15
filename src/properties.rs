@@ -13,9 +13,10 @@ use std::collections::{HashMap, HashSet};
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{
-    BrickColor, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, CustomPhysicalProperties, Enum,
-    Font as RbxFont, FontStyle, FontWeight, NumberRange, NumberSequence, NumberSequenceKeypoint, PhysicalProperties,
-    Rect as RbxRect, Ref, Tags, UDim, UDim2, Variant, Vector2, Vector2int16, Vector3, Vector3int16,
+    Axes, BrickColor, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, CustomPhysicalProperties, Enum,
+    Faces, Font as RbxFont, FontStyle, FontWeight, NumberRange, NumberSequence, NumberSequenceKeypoint,
+    PhysicalProperties, Ray, Rect as RbxRect, Ref, Tags, UDim, UDim2, Variant, Vector2, Vector2int16, Vector3,
+    Vector3int16,
 };
 use rbx_dom_weak::ustr;
 
@@ -812,12 +813,116 @@ fn value_text(doc: &doc::Document, v: &Variant) -> String {
         Variant::ContentId(c) => c.as_str().to_string(),
         Variant::Content(c) => c.as_uri().unwrap_or_default().to_string(),
         Variant::Font(f) => font_display_name(&f.family),
-        Variant::Faces(f) => format!("{f:?}"),
-        Variant::Axes(a) => format!("{a:?}"),
+        Variant::Faces(f) => fmt_faces(*f),
+        Variant::Axes(a) => fmt_axes(*a),
+        Variant::Ray(ray) => format!(
+            "{{{}}}, {{{}}}",
+            fmt_v3(rustudio_core::math::v3(ray.origin)),
+            fmt_v3(rustudio_core::math::v3(ray.direction)),
+        ),
         Variant::UniqueId(u) => u.to_string(),
         Variant::PhysicalProperties(_) => String::new(),
-        Variant::CFrame(cf) => fmt_v3(rustudio_core::math::v3(cf.position)),
+        // Studio collapsed CFrame display:
+        // "{%1, %2, %3}, {%4, %5, %6}" (Position, Orientation deg) when collapsed.
+        Variant::CFrame(cf) => {
+            let xf = Xform::from_cframe(cf);
+            format!("{{{}}}, {{{}}}", fmt_v3(xf.pos), fmt_v3(xf.orientation_deg()))
+        }
         other => format!("{:?}", other.ty()),
+    }
+}
+
+/// Bit order used when formatting `Faces` summary text in Studio.
+const FACE_SUMMARY_ITEMS: &[(&str, Faces)] = &[
+    ("Right", Faces::RIGHT),
+    ("Top", Faces::TOP),
+    ("Back", Faces::BACK),
+    ("Left", Faces::LEFT),
+    ("Bottom", Faces::BOTTOM),
+    ("Front", Faces::FRONT),
+];
+
+/// Child checkbox order for `Faces` in Studio's Properties panel: Top, Bottom, Back, Front, Right, Left.
+const FACE_CHILD_ITEMS: &[(&str, Faces)] = &[
+    ("Top", Faces::TOP),
+    ("Bottom", Faces::BOTTOM),
+    ("Back", Faces::BACK),
+    ("Front", Faces::FRONT),
+    ("Right", Faces::RIGHT),
+    ("Left", Faces::LEFT),
+];
+
+const AXIS_ITEMS: &[(&str, Axes)] = &[
+    ("X", Axes::X),
+    ("Y", Axes::Y),
+    ("Z", Axes::Z),
+];
+
+fn fmt_faces(f: Faces) -> String {
+    let mut out = String::new();
+    for &(label, bit) in FACE_SUMMARY_ITEMS {
+        if f.contains(bit) {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(label);
+        }
+    }
+    out
+}
+
+fn parse_faces(t: &str) -> Option<Faces> {
+    let mut bits = 0u8;
+    for tok in t.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+        let bit = FACE_SUMMARY_ITEMS
+            .iter()
+            .find(|(label, _)| label.eq_ignore_ascii_case(tok))?
+            .1;
+        bits |= bit.bits();
+    }
+    Faces::from_bits(bits)
+}
+
+fn parse_axes(t: &str) -> Option<Axes> {
+    let mut bits = 0u8;
+    for tok in t.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+        let bit = AXIS_ITEMS
+            .iter()
+            .find(|(label, _)| label.eq_ignore_ascii_case(tok))?
+            .1;
+        bits |= bit.bits();
+    }
+    Axes::from_bits(bits)
+}
+
+fn fmt_axes(a: Axes) -> String {
+    let mut out = String::new();
+    for &(label, bit) in AXIS_ITEMS {
+        if a.contains(bit) {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(label);
+        }
+    }
+    out
+}
+
+fn paint_checkbox(painter: &egui::Painter, v: Rect, checked: bool, mixed: bool, ro: bool) {
+    let br = Rect::from_min_size(Pos2::new(v.min.x + 2.0, v.center().y - 7.0), Vec2::splat(14.0));
+    if mixed {
+        // Studio tri-state indeterminate checkbox when multi-selected values differ.
+        painter.rect_filled(br, 2.0, if ro { read_only() } else { rustudio_engine::theme::text_dim() });
+        let dash = Rect::from_center_size(br.center(), Vec2::new(8.0, 2.0));
+        painter.rect_filled(dash, 0.5, rustudio_engine::theme::panel());
+    } else if checked {
+        painter.rect_filled(br, 2.0, if ro { read_only() } else { rustudio_engine::theme::text() });
+        rustudio_engine::ti::paint(painter, br.shrink(1.0), "check", rustudio_engine::theme::panel());
+    } else {
+        painter.rect_filled(br, 2.0, box_off());
+        if !is_dark_theme() {
+            painter.rect_stroke(br, 2.0, Stroke::new(1.0, rustudio_engine::theme::divider()), egui::StrokeKind::Inside);
+        }
     }
 }
 
@@ -903,6 +1008,12 @@ enum SubEdit {
     CFramePosAxis(usize, f32),
     CFrameOri(Vec3),
     CFrameOriAxis(usize, f32),
+    FaceBit(Faces, bool),
+    AxisBit(Axes, bool),
+    RayOrigin(Vec3),
+    RayOriginAxis(usize, f32),
+    RayDir(Vec3),
+    RayDirAxis(usize, f32),
 }
 
 impl SubEdit {
@@ -977,6 +1088,30 @@ impl SubEdit {
                 let mut xf = Xform::from_orientation_deg(cur.pos, deg);
                 xf.rot = Xform::round_rotation_if_exact(xf.rot);
                 Variant::CFrame(xf.to_cframe())
+            }
+            (SubEdit::FaceBit(bit, on), Variant::Faces(f)) => {
+                let bits = if *on { f.bits() | bit.bits() } else { f.bits() & !bit.bits() };
+                Variant::Faces(Faces::from_bits(bits).unwrap_or(*f))
+            }
+            (SubEdit::AxisBit(bit, on), Variant::Axes(a)) => {
+                let bits = if *on { a.bits() | bit.bits() } else { a.bits() & !bit.bits() };
+                Variant::Axes(Axes::from_bits(bits).unwrap_or(*a))
+            }
+            (SubEdit::RayOrigin(v), Variant::Ray(r)) => {
+                Variant::Ray(Ray::new(rustudio_core::math::rv3(*v), r.direction))
+            }
+            (SubEdit::RayOriginAxis(i, x), Variant::Ray(r)) => {
+                let mut a = [r.origin.x, r.origin.y, r.origin.z];
+                a[*i] = *x;
+                Variant::Ray(Ray::new(Vector3::new(a[0], a[1], a[2]), r.direction))
+            }
+            (SubEdit::RayDir(v), Variant::Ray(r)) => {
+                Variant::Ray(Ray::new(r.origin, rustudio_core::math::rv3(*v)))
+            }
+            (SubEdit::RayDirAxis(i, x), Variant::Ray(r)) => {
+                let mut a = [r.direction.x, r.direction.y, r.direction.z];
+                a[*i] = *x;
+                Variant::Ray(Ray::new(r.origin, Vector3::new(a[0], a[1], a[2])))
             }
             _ => return None,
         })
@@ -1908,6 +2043,8 @@ impl Editor {
     fn prop_row(&mut self, p: &mut Painter, sel: &[Ref], first: Ref, class: &str, name: &str, ro_api: bool, edits: &mut Vec<Edit>) {
         let audio_content_row = name == "AudioContent" && matches!(class, "Sound" | "AudioPlayer");
         let audio_folded = self.props.open_rows.contains("fold:AudioContent");
+        let cframe_fold_key = format!("fold:{name}");
+        let cframe_folded = self.props.open_rows.contains(&cframe_fold_key);
         let open = self.props.open_rows.contains(name);
         let (r, v, resp) = Self::cells(p, name);
         self.props.row_rects.insert(name.to_string(), r);
@@ -1921,6 +2058,7 @@ impl Editor {
             && !open
             && !is_active
             && !audio_content_row
+            && !matches!(self.game.doc.prop(first, name).or_else(|| typed_empty(class, name)), Some(Variant::CFrame(_)))
             && !resp.clicked()
             && self.props.editing.as_ref().is_none_or(|(k, _)| k != name)
             && self.props.slider_drag.as_ref().is_none_or(|s| s.prop != name)
@@ -1930,6 +2068,8 @@ impl Editor {
         }
         let parent_is_root = self.game.doc.dom.get_by_ref(first).is_some_and(|i| i.parent() == self.game.doc.dom.root_ref());
         let value = self.prop_value(first, class, name);
+        let is_cframe = matches!(value, Some(Variant::CFrame(_)));
+        let row_open = if is_cframe { !cframe_folded } else { open };
         let mixed = self.is_prop_mixed(sel, value.as_ref(), name);
         let ro = ro_api
             || matches!(name, "ClassName" | "UniqueId" | "IsInSandbox")
@@ -1948,6 +2088,9 @@ impl Editor {
                 | Some(Variant::NumberRange(_))
                 | Some(Variant::Font(_))
                 | Some(Variant::CFrame(_))
+                | Some(Variant::Faces(_))
+                | Some(Variant::Axes(_))
+                | Some(Variant::Ray(_))
         );
         if is_active {
             // Studio's selected row: the name cell in the selection blue.
@@ -1961,9 +2104,7 @@ impl Editor {
         } else if phys_expandable {
             Some(open)
         } else {
-            vec_like
-                .then_some(open)
-                .or((matches!(value, Some(Variant::Faces(_))) || name == "ResizeableFaces").then_some(false))
+            vec_like.then_some(row_open)
         };
         let name_color = if is_active { row_sel_fg(color) } else { color };
         Self::name_text_styled(p, r, 0.0, name, name_color, arrow, bold);
@@ -1972,6 +2113,10 @@ impl Editor {
             if audio_content_row {
                 if !self.props.open_rows.remove("fold:AudioContent") {
                     self.props.open_rows.insert("fold:AudioContent".to_string());
+                }
+            } else if is_cframe {
+                if !self.props.open_rows.remove(&cframe_fold_key) {
+                    self.props.open_rows.insert(cframe_fold_key);
                 }
             } else if vec_like || phys_expandable {
                 if !self.props.open_rows.remove(name) {
@@ -1985,22 +2130,7 @@ impl Editor {
         };
         match &value {
             Variant::Bool(b) => {
-                let br = Rect::from_min_size(Pos2::new(v.min.x + 2.0, v.center().y - 7.0), Vec2::splat(14.0));
-                let painter = p.ui.painter();
-                if mixed {
-                    // Studio tri-state indeterminate checkbox when multi-selected values differ.
-                    painter.rect_filled(br, 2.0, if ro { read_only() } else { rustudio_engine::theme::text_dim() });
-                    let dash = Rect::from_center_size(br.center(), Vec2::new(8.0, 2.0));
-                    painter.rect_filled(dash, 0.5, rustudio_engine::theme::panel());
-                } else if *b {
-                    painter.rect_filled(br, 2.0, if ro { read_only() } else { rustudio_engine::theme::text() });
-                    rustudio_engine::ti::paint(painter, br.shrink(1.0), "check", rustudio_engine::theme::panel());
-                } else {
-                    painter.rect_filled(br, 2.0, box_off());
-                    if !is_dark_theme() {
-                        painter.rect_stroke(br, 2.0, Stroke::new(1.0, rustudio_engine::theme::divider()), egui::StrokeKind::Inside);
-                    }
-                }
+                paint_checkbox(p.ui.painter(), v, *b, mixed, ro);
                 if clicked_value && !ro {
                     let next = if mixed { true } else { !*b };
                     if name == "CustomPhysicalProperties" && next {
@@ -2335,14 +2465,16 @@ impl Editor {
                 }
             }
             Variant::CFrame(cf) => {
+                // Studio CFrame row:
+                // expanded by default with blank parent value cell; collapsed shows "{pos}, {ori}".
                 let xf = Xform::from_cframe(cf);
-                let shown = if mixed { String::new() } else { value_text(&self.game.doc, &value) };
-                if let Some(t) = self.text_cell(p, name, v, &shown, ro, clicked_value && !ro) {
+                let shown = if mixed || row_open { String::new() } else { value_text(&self.game.doc, &value) };
+                if let Some(t) = self.text_cell(p, name, v, &shown, ro, clicked_value && !ro && !row_open) {
                     if let Some(nv) = parse_like(&value, &t) {
                         edits.push(Edit::Prop(name.to_string(), nv));
                     }
                 }
-                if open {
+                if row_open {
                     let other_xfs: Vec<Xform> = sel
                         .iter()
                         .skip(1)
@@ -2393,6 +2525,138 @@ impl Editor {
                                                 SubEdit::CFramePosAxis(i, x)
                                             } else {
                                                 SubEdit::CFrameOriAxis(i, x)
+                                            };
+                                            edits.push(Edit::SubProp(name.to_string(), se));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Variant::Faces(f) => {
+                // Studio Faces row:
+                // summary in bit order, parent cell text-editable, children Top/Bottom/Back/Front/Right/Left.
+                let shown = if mixed { String::new() } else { fmt_faces(*f) };
+                if let Some(t) = self.text_cell(p, name, v, &shown, ro, clicked_value && !ro) {
+                    if let Some(nv) = parse_like(&value, &t) {
+                        edits.push(Edit::Prop(name.to_string(), nv));
+                    }
+                }
+                if open {
+                    for &(label, bit) in FACE_CHILD_ITEMS {
+                        let key = format!("{name}.{label}");
+                        let (sr, sv, sresp) = Self::cells(p, &key);
+                        self.props.row_rects.insert(key, sr);
+                        Self::name_text(p, sr, 1.0, label, color, None);
+                        let has = f.contains(bit);
+                        let sub_mixed = self.any_sel_other(sel, name, |o| match o {
+                            Some(Variant::Faces(of)) => of.contains(bit) != has,
+                            _ => true,
+                        });
+                        paint_checkbox(p.ui.painter(), sv, has, sub_mixed, ro);
+                        let on_sub_val = sresp.interact_pointer_pos().is_some_and(|q| q.x >= sv.min.x);
+                        if sresp.clicked() && on_sub_val && !ro {
+                            let next = if sub_mixed { true } else { !has };
+                            edits.push(Edit::SubProp(name.to_string(), SubEdit::FaceBit(bit, next)));
+                        }
+                    }
+                }
+            }
+            Variant::Axes(a) => {
+                let shown = if mixed { String::new() } else { fmt_axes(*a) };
+                if let Some(t) = self.text_cell(p, name, v, &shown, ro, clicked_value && !ro) {
+                    if let Some(nv) = parse_like(&value, &t) {
+                        edits.push(Edit::Prop(name.to_string(), nv));
+                    }
+                }
+                if open {
+                    for &(label, bit) in AXIS_ITEMS {
+                        let key = format!("{name}.{label}");
+                        let (sr, sv, sresp) = Self::cells(p, &key);
+                        self.props.row_rects.insert(key, sr);
+                        Self::name_text(p, sr, 1.0, label, color, None);
+                        let has = a.contains(bit);
+                        let sub_mixed = self.any_sel_other(sel, name, |o| match o {
+                            Some(Variant::Axes(oa)) => oa.contains(bit) != has,
+                            _ => true,
+                        });
+                        paint_checkbox(p.ui.painter(), sv, has, sub_mixed, ro);
+                        let on_sub_val = sresp.interact_pointer_pos().is_some_and(|q| q.x >= sv.min.x);
+                        if sresp.clicked() && on_sub_val && !ro {
+                            let next = if sub_mixed { true } else { !has };
+                            edits.push(Edit::SubProp(name.to_string(), SubEdit::AxisBit(bit, next)));
+                        }
+                    }
+                }
+            }
+            Variant::Ray(ray) => {
+                let origin = rustudio_core::math::v3(ray.origin);
+                let dir = rustudio_core::math::v3(ray.direction);
+                let shown = if mixed { String::new() } else { value_text(&self.game.doc, &value) };
+                if let Some(t) = self.text_cell(p, name, v, &shown, ro, clicked_value && !ro) {
+                    if let Some(nv) = parse_like(&value, &t) {
+                        edits.push(Edit::Prop(name.to_string(), nv));
+                    }
+                }
+                if open {
+                    let other_rays: Vec<(Vec3, Vec3)> = sel
+                        .iter()
+                        .skip(1)
+                        .filter_map(|&r| {
+                            let c = self.game.doc.class_of(r)?;
+                            match self.prop_value(r, &c, name)? {
+                                Variant::Ray(oray) => Some((
+                                    rustudio_core::math::v3(oray.origin),
+                                    rustudio_core::math::v3(oray.direction),
+                                )),
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    for (is_origin, part, comp_val) in [(true, "Origin", origin), (false, "Direction", dir)] {
+                        let key = format!("{name}.{part}");
+                        let (sr, sv, sresp) = Self::cells(p, &key);
+                        self.props.row_rects.insert(key.clone(), sr);
+                        let sub_open = self.props.open_rows.contains(&key);
+                        Self::name_text(p, sr, 1.0, part, color, Some(sub_open));
+                        let on_value = sresp.interact_pointer_pos().is_some_and(|q| q.x >= sv.min.x);
+                        if sresp.clicked() && !on_value {
+                            if !self.props.open_rows.remove(&key) {
+                                self.props.open_rows.insert(key.clone());
+                            }
+                        }
+                        let sub_mixed = other_rays.iter().any(|(oo, od)| {
+                            let ov = if is_origin { *oo } else { *od };
+                            (ov - comp_val).abs().max_element() > 1e-4
+                        });
+                        let sub_shown = if sub_mixed { String::new() } else { fmt_v3(comp_val) };
+                        if let Some(t) = self.text_cell(p, &key, sv, &sub_shown, ro, sresp.clicked() && on_value && !ro) {
+                            if let Some(n) = parse_v3(&t) {
+                                let se = if is_origin { SubEdit::RayOrigin(n) } else { SubEdit::RayDir(n) };
+                                edits.push(Edit::SubProp(name.to_string(), se));
+                            }
+                        }
+                        if sub_open {
+                            for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                                let akey = format!("{key}.{axis}");
+                                let (ar, av, aresp) = Self::cells(p, &akey);
+                                self.props.row_rects.insert(akey.clone(), ar);
+                                Self::name_text(p, ar, 2.0, axis, color, None);
+                                let comp_mixed = other_rays.iter().any(|(oo, od)| {
+                                    let ov = if is_origin { *oo } else { *od };
+                                    (ov[i] - comp_val[i]).abs() > 1e-4
+                                });
+                                let comp_shown = if comp_mixed { String::new() } else { fmt_num(comp_val[i] as f64) };
+                                let on_sub_val = aresp.interact_pointer_pos().is_some_and(|q| q.x >= av.min.x);
+                                if let Some(t) = self.text_cell(p, &akey, av, &comp_shown, ro, aresp.clicked() && on_sub_val && !ro) {
+                                    if let Ok(x) = t.trim().parse::<f32>() {
+                                        if x.is_finite() {
+                                            let se = if is_origin {
+                                                SubEdit::RayOriginAxis(i, x)
+                                            } else {
+                                                SubEdit::RayDirAxis(i, x)
                                             };
                                             edits.push(Edit::SubProp(name.to_string(), se));
                                         }
@@ -3670,25 +3934,39 @@ impl Editor {
     /// A CFrame row with Position and Orientation under it (Studio's Transform / Pivot rows).
     fn frame_rows(&mut self, p: &mut Painter, sel: &[Ref], first: Ref, label: &str, f: Frame, edits: &mut Vec<Edit>) {
         let xf = self.frame_value(first, f).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
-        let (r, _, resp) = Self::cells(p, label);
+        let (r, v, resp) = Self::cells(p, label);
         self.props.row_rects.insert(label.to_string(), r);
         let folded = self.props.open_rows.contains(&format!("fold:{label}"));
         Self::name_text(p, r, 0.0, label, text(), Some(!folded));
         self.props.drawn.push(label.to_string());
-        if resp.clicked() {
+        let other_xfs: Vec<Xform> = sel
+            .iter()
+            .skip(1)
+            .filter_map(|&r| self.frame_value(r, f))
+            .collect();
+        let on_value = resp.interact_pointer_pos().is_some_and(|q| q.x >= v.min.x);
+        if resp.clicked() && (!folded || !on_value) {
             let k = format!("fold:{label}");
             if !self.props.open_rows.remove(&k) {
                 self.props.open_rows.insert(k);
             }
         }
         if folded {
+            // Collapsed CFrame row shows "{px, py, pz}, {rx, ry, rz}" and accepts Studio's CFrame text formats.
+            let mixed = other_xfs.iter().any(|ox| {
+                (ox.pos - xf.pos).abs().max_element() > 1e-4
+                    || (ox.orientation_deg() - xf.orientation_deg()).abs().max_element() > 1e-3
+            });
+            let cf_val = Variant::CFrame(xf.to_cframe());
+            let shown = if mixed { String::new() } else { value_text(&self.game.doc, &cf_val) };
+            if let Some(t) = self.text_cell(p, label, v, &shown, false, resp.clicked() && on_value) {
+                if let Some(Variant::CFrame(parsed)) = parse_like(&cf_val, &t) {
+                    let nxf = Xform::from_cframe(&parsed);
+                    edits.push(Edit::Frame(f, Some(nxf.pos), Some(nxf.orientation_deg())));
+                }
+            }
             return;
         }
-        let other_xfs: Vec<Xform> = sel
-            .iter()
-            .skip(1)
-            .filter_map(|&r| self.frame_value(r, f))
-            .collect();
         for (is_pos, part, value) in [(true, "Position", xf.pos), (false, "Orientation", xf.orientation_deg())] {
             let key = format!("{label}.{part}");
             let (r, v, resp) = Self::cells(p, &key);
@@ -4143,6 +4421,9 @@ impl Editor {
                                 (Variant::Float32(f), Some(c)) => rustudio_core::mech::setter_clamp(&c, &name, *f)
                                     .map(Variant::Float32)
                                     .unwrap_or_else(|| v.clone()),
+                                (Variant::Int32(i), Some(c)) => rustudio_core::mech::setter_clamp_i32(&c, &name, *i)
+                                    .map(Variant::Int32)
+                                    .unwrap_or_else(|| v.clone()),
                                 _ => v.clone(),
                             };
                             (*r, ustr(&name), val)
@@ -4209,9 +4490,26 @@ impl Editor {
     fn set_props_with_joint_pose(
         &mut self,
         label: &str,
-        changes: Vec<(Ref, rbx_dom_weak::Ustr, Variant)>,
+        mut changes: Vec<(Ref, rbx_dom_weak::Ustr, Variant)>,
         merge_key: Option<String>,
     ) {
+        // Editing Tool.Grip while the tool is equipped keeps the character's
+        // live RightGrip weld's C1 in sync (matching Luau Tool.Grip writes).
+        let grip_welds: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = changes
+            .iter()
+            .filter_map(|(r, name, val)| {
+                if name.as_str() != "Grip" {
+                    return None;
+                }
+                let Variant::CFrame(cf) = val else { return None };
+                if !self.game.doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "Tool")) {
+                    return None;
+                }
+                let weld = rustudio_engine::tool_grip::right_grip_of(&self.game.doc, *r)?;
+                Some((weld, ustr("C1"), Variant::CFrame(*cf)))
+            })
+            .collect();
+        changes.extend(grip_welds);
         let joint_edits: Vec<(Ref, String, Option<Variant>)> = if self.game.play.is_none() {
             changes
                 .iter()
@@ -4679,6 +4977,22 @@ fn variant_eq(a: &Variant, b: &Variant) -> bool {
         (Variant::ContentId(x), Variant::ContentId(y)) => x.as_str() == y.as_str(),
         (Variant::Content(x), Variant::Content(y)) => x.as_uri() == y.as_uri(),
         (Variant::Font(x), Variant::Font(y)) => x.family == y.family && x.weight == y.weight && x.style == y.style,
+        (Variant::CFrame(x), Variant::CFrame(y)) => {
+            let a = Xform::from_cframe(x);
+            let b = Xform::from_cframe(y);
+            (a.pos - b.pos).abs().max_element() < EPS
+                && (a.rot.x_axis - b.rot.x_axis).abs().max_element() < EPS
+                && (a.rot.y_axis - b.rot.y_axis).abs().max_element() < EPS
+                && (a.rot.z_axis - b.rot.z_axis).abs().max_element() < EPS
+        }
+        (Variant::Ray(x), Variant::Ray(y)) => {
+            (x.origin.x - y.origin.x).abs() < EPS
+                && (x.origin.y - y.origin.y).abs() < EPS
+                && (x.origin.z - y.origin.z).abs() < EPS
+                && (x.direction.x - y.direction.x).abs() < EPS
+                && (x.direction.y - y.direction.y).abs() < EPS
+                && (x.direction.z - y.direction.z).abs() < EPS
+        }
         (Variant::Ref(x), Variant::Ref(y)) => x == y,
         _ => a == b,
     }
@@ -4731,6 +5045,11 @@ fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
                         ],
                     }),
                     T::Color3 => Variant::Color3(Color3::new(1.0, 1.0, 1.0)),
+                    T::BrickColor => Variant::BrickColor(BrickColor::MediumStoneGrey),
+                    T::CFrame => Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
+                    T::Faces => Variant::Faces(Faces::all()),
+                    T::Axes => Variant::Axes(Axes::all()),
+                    T::Ray => Variant::Ray(Ray::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 0.0))),
                     T::Font => Variant::Font(RbxFont::regular("rbxasset://fonts/families/SourceSansPro.json")),
                     T::Ref => Variant::Ref(Ref::none()),
                     T::Content => Variant::Content(rbx_dom_weak::types::Content::from(String::new())),
@@ -4758,6 +5077,11 @@ fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
                 ("Primitive", "int64") => Some(Variant::Int64(0)),
                 ("Primitive", "string") => Some(Variant::String(String::new())),
                 ("DataType", "Color3") => Some(Variant::Color3(Color3::new(1.0, 1.0, 1.0))),
+                ("DataType", "BrickColor") => Some(Variant::BrickColor(BrickColor::MediumStoneGrey)),
+                ("DataType", "CFrame") => Some(Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe())),
+                ("DataType", "Faces") => Some(Variant::Faces(Faces::all())),
+                ("DataType", "Axes") => Some(Variant::Axes(Axes::all())),
+                ("DataType", "Ray") => Some(Variant::Ray(Ray::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 0.0)))),
                 ("DataType", "Vector2") => Some(Variant::Vector2(Vector2::new(0.0, 0.0))),
                 ("DataType", "Vector3") => Some(Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0))),
                 ("DataType", "UDim") => Some(Variant::UDim(UDim::new(0.0, 0))),
@@ -4953,10 +5277,45 @@ fn parse_like(old: &Variant, raw: &str) -> Option<Variant> {
         }
         Variant::ContentId(_) => Variant::ContentId(normalize_asset_uri(t).into()),
         Variant::Content(_) => Variant::Content(rbx_dom_weak::types::Content::from(normalize_asset_uri(t))),
-        // CFrame: "x, y, z" updates Position while preserving orientation;
-        // 12 comma-separated numbers parse a full CFrame matrix (x, y, z, R00..R22).
+        // Studio CFrame text input formats:
+        // - "{x, y, z}, {rx, ry, rz}" -> Position + Orientation (deg)
+        // - "{x, y, z}" -> Position only (preserves rotation)
+        // - 12 numbers -> Position + orthonormalized 3×3 matrix
+        // - 6 numbers -> Position + Orientation (deg)
+        // - 3 numbers -> Position only (preserves rotation)
+        // - "0" -> identity CFrame
         Variant::CFrame(old_cf) => {
-            if let Some(n) = parse_nums(t, 12) {
+            let trimmed = t.trim();
+            if trimmed == "0" {
+                Variant::CFrame(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }.to_cframe())
+            } else if trimmed.contains('{') {
+                let mut groups: Vec<&str> = Vec::new();
+                let mut rest = trimmed;
+                while let Some(a) = rest.find('{') {
+                    let after = &rest[a + 1..];
+                    let Some(b) = after.find('}') else { return None };
+                    groups.push(&after[..b]);
+                    rest = &after[b + 1..];
+                }
+                let cur = Xform::from_cframe(old_cf);
+                match groups.as_slice() {
+                    [g0, g1] => {
+                        let pos = parse_v3(g0).unwrap_or(cur.pos);
+                        let mut xf = if let Some(ori) = parse_v3(g1) {
+                            Xform::from_orientation_deg(pos, ori)
+                        } else {
+                            Xform { pos, rot: cur.rot }
+                        };
+                        xf.rot = Xform::round_rotation_if_exact(xf.rot);
+                        Variant::CFrame(xf.to_cframe())
+                    }
+                    [g0] => {
+                        let pos = parse_v3(g0)?;
+                        Variant::CFrame(Xform { pos, rot: cur.rot }.to_cframe())
+                    }
+                    _ => return None,
+                }
+            } else if let Some(n) = parse_nums(trimmed, 12) {
                 let mut rot = glam::Mat3::from_cols(
                     Vec3::new(n[3], n[6], n[9]),
                     Vec3::new(n[4], n[7], n[10]),
@@ -4971,11 +5330,26 @@ fn parse_like(old: &Variant, raw: &str) -> Option<Variant> {
                     rot = Xform::from_cframe(old_cf).rot;
                 }
                 Variant::CFrame(Xform { pos: Vec3::new(n[0], n[1], n[2]), rot }.to_cframe())
+            } else if let Some(n) = parse_nums(trimmed, 6) {
+                let mut xf = Xform::from_orientation_deg(Vec3::new(n[0], n[1], n[2]), Vec3::new(n[3], n[4], n[5]));
+                xf.rot = Xform::round_rotation_if_exact(xf.rot);
+                Variant::CFrame(xf.to_cframe())
             } else {
-                let pos = parse_v3(t)?;
+                let pos = parse_v3(trimmed)?;
                 let cur = Xform::from_cframe(old_cf);
                 Variant::CFrame(Xform { pos, rot: cur.rot }.to_cframe())
             }
+        }
+        Variant::Faces(_) => Variant::Faces(parse_faces(t)?),
+        Variant::Axes(_) => Variant::Axes(parse_axes(t)?),
+        // Ray: 6 numbers "{ox, oy, oz}, {dx, dy, dz}" (or space/comma separated).
+        Variant::Ray(_) => {
+            let cleaned: String = t
+                .chars()
+                .map(|c| if matches!(c, '{' | '}' | '(' | ')' | '[' | ']') { ' ' } else { c })
+                .collect();
+            let n = parse_nums(&cleaned, 6)?;
+            Variant::Ray(Ray::new(Vector3::new(n[0], n[1], n[2]), Vector3::new(n[3], n[4], n[5])))
         }
         _ => return None,
     })
@@ -6141,5 +6515,146 @@ mod tests {
             "Undo should restore Part1 to (10, 7, 0), got {:?}",
             p1_undone.pos
         );
+    }
+
+    #[test]
+    fn typed_empty_and_faces_axes_ray_editors() {
+        use glam::{Mat3, Vec3};
+        use rbx_dom_weak::types::{Axes, Faces, Ray, Variant, Vector3};
+        use rustudio_core::math::Xform;
+
+        // Newer API-dump CFrame / Faces / Axes / Ray / BrickColor properties resolve cleanly.
+        assert!(matches!(super::typed_empty("Tool", "Grip"), Some(Variant::CFrame(_))));
+        assert!(matches!(super::typed_empty("IKControl", "Offset"), Some(Variant::CFrame(_))));
+        assert!(matches!(super::typed_empty("DragDetector", "DragFrame"), Some(Variant::CFrame(_))));
+        assert!(matches!(super::typed_empty("Handles", "Faces"), Some(Variant::Faces(_))));
+        assert!(matches!(super::typed_empty("ArcHandles", "Axes"), Some(Variant::Axes(_))));
+        assert!(matches!(super::typed_empty("RayValue", "Value"), Some(Variant::Ray(_))));
+        assert!(matches!(super::typed_empty("BodyColors", "HeadColor"), Some(Variant::BrickColor(_))));
+
+        // Faces formatting, child order, parse_like & SubEdit.
+        let f = Variant::Faces(Faces::all());
+        let doc = rustudio_core::doc::Document::new_place();
+        assert_eq!(super::value_text(&doc, &f), "Right, Top, Back, Left, Bottom, Front");
+        assert_eq!(
+            super::FACE_CHILD_ITEMS.iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            vec!["Top", "Bottom", "Back", "Front", "Right", "Left"]
+        );
+        assert_eq!(
+            super::parse_like(&f, "Top, Front"),
+            Some(Variant::Faces(Faces::from_bits(Faces::TOP.bits() | Faces::FRONT.bits()).unwrap()))
+        );
+        assert_eq!(super::parse_like(&f, ""), Some(Variant::Faces(Faces::empty())));
+        let f2 = super::SubEdit::FaceBit(Faces::TOP, false).apply(&f).unwrap();
+        assert_eq!(super::value_text(&doc, &f2), "Right, Back, Left, Bottom, Front");
+        let f3 = super::SubEdit::FaceBit(Faces::TOP, true).apply(&f2).unwrap();
+        assert_eq!(f3, f);
+
+        // Axes formatting, parse_like & SubEdit.
+        let a = Variant::Axes(Axes::all());
+        assert_eq!(super::value_text(&doc, &a), "X, Y, Z");
+        assert_eq!(
+            super::parse_like(&a, "X, Z"),
+            Some(Variant::Axes(Axes::from_bits(Axes::X.bits() | Axes::Z.bits()).unwrap()))
+        );
+        let a2 = super::SubEdit::AxisBit(Axes::Y, false).apply(&a).unwrap();
+        assert_eq!(super::value_text(&doc, &a2), "X, Z");
+
+        // CFrame formatting & text parsing formats.
+        let id_cf = Variant::CFrame(Xform { pos: Vec3::new(1.0, 2.0, 3.0), rot: Mat3::IDENTITY }.to_cframe());
+        assert_eq!(super::value_text(&doc, &id_cf), "{1, 2, 3}, {0, 0, 0}");
+        let Variant::CFrame(parsed_braced) = super::parse_like(&id_cf, "{4, 5, 6}, {0, 90, 0}").unwrap() else {
+            panic!("expected CFrame");
+        };
+        let pxf = Xform::from_cframe(&parsed_braced);
+        assert_eq!(pxf.pos, Vec3::new(4.0, 5.0, 6.0));
+        assert!((pxf.orientation_deg() - Vec3::new(0.0, 90.0, 0.0)).length() < 1e-3);
+        let Variant::CFrame(parsed_zero) = super::parse_like(&Variant::CFrame(parsed_braced), "0").unwrap() else {
+            panic!("expected CFrame");
+        };
+        let zxf = Xform::from_cframe(&parsed_zero);
+        assert_eq!(zxf.pos, Vec3::ZERO);
+        assert_eq!(zxf.rot, Mat3::IDENTITY);
+
+        // Ray formatting, parse_like, and Origin/Direction SubEdits.
+        let r0 = Variant::Ray(Ray::new(Vector3::new(1.0, 2.0, 3.0), Vector3::new(0.0, 1.0, 0.0)));
+        assert_eq!(super::value_text(&doc, &r0), "{1, 2, 3}, {0, 1, 0}");
+        let parsed = super::parse_like(&r0, "{4, 5, 6}, {0, 0, -1}").unwrap();
+        assert_eq!(parsed, Variant::Ray(Ray::new(Vector3::new(4.0, 5.0, 6.0), Vector3::new(0.0, 0.0, -1.0))));
+        let r1 = super::SubEdit::RayOriginAxis(0, 9.0).apply(&parsed).unwrap();
+        let r2 = super::SubEdit::RayDir(Vec3::new(1.0, 0.0, 0.0)).apply(&r1).unwrap();
+        assert_eq!(r2, Variant::Ray(Ray::new(Vector3::new(9.0, 5.0, 6.0), Vector3::new(1.0, 0.0, 0.0))));
+    }
+
+    #[test]
+    fn editing_tool_grip_syncs_live_right_grip_weld_and_poses_handle() {
+        use glam::{Mat3, Vec3};
+        use rbx_dom_weak::types::{Enum, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::math::{rv3, Xform};
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let hand_xf = Xform { pos: Vec3::new(4.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let char_model = ed.game.doc.insert(ws, InstanceBuilder::new("Model").with_name("Rig"));
+        ed.game.doc.insert(
+            char_model,
+            InstanceBuilder::new("Humanoid")
+                .with_name("Humanoid")
+                .with_property("RigType", Variant::Enum(Enum::from_u32(1))),
+        );
+        let hand = ed.game.doc.insert(
+            char_model,
+            InstanceBuilder::new("Part")
+                .with_name("RightHand")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", Variant::Vector3(rv3(Vec3::ONE)))
+                .with_property("CFrame", Variant::CFrame(hand_xf.to_cframe())),
+        );
+        let tool = ed.game.doc.insert(char_model, InstanceBuilder::new("Tool").with_name("Sword"));
+        let handle = ed.game.doc.insert(
+            tool,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("Anchored", Variant::Bool(false))
+                .with_property("Size", Variant::Vector3(rv3(Vec3::ONE)))
+                .with_property("CFrame", Variant::CFrame(hand_xf.to_cframe())),
+        );
+        let weld = ed.game.doc.insert(
+            hand,
+            InstanceBuilder::new("Weld")
+                .with_name("RightGrip")
+                .with_property("Part0", Variant::Ref(hand))
+                .with_property("Part1", Variant::Ref(handle))
+                .with_property("C0", Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()))
+                .with_property("C1", Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe())),
+        );
+
+        // Editing Tool.Grip.Position via SubEdit updates Tool.Grip, RightGrip.C1, and Handle's CFrame.
+        ed.apply_prop_edits(
+            &[tool],
+            tool,
+            vec![super::Edit::SubProp("Grip".into(), super::SubEdit::CFramePos(Vec3::new(0.0, 0.0, -2.0)))],
+        );
+        let grip = super::cf_of(ed.game.doc.prop(tool, "Grip")).unwrap();
+        let c1 = super::cf_of(ed.game.doc.prop(weld, "C1")).unwrap();
+        let h_xf = super::cf_of(ed.game.doc.prop(handle, "CFrame")).unwrap();
+        assert!((grip.pos - Vec3::new(0.0, 0.0, -2.0)).length() < 1e-4);
+        assert!((c1.pos - Vec3::new(0.0, 0.0, -2.0)).length() < 1e-4);
+        // Handle = Hand * C0 * C1^-1 = (4, 5, 0) * (0, 0, +2) = (4, 5, 2)
+        assert!((h_xf.pos - Vec3::new(4.0, 5.0, 2.0)).length() < 1e-3, "got {:?}", h_xf.pos);
+
+        // One Undo reverts Tool.Grip, RightGrip.C1, and Handle together.
+        assert!(ed.game.doc.undo().is_some());
+        let c1_undone = super::cf_of(ed.game.doc.prop(weld, "C1")).unwrap();
+        let h_undone = super::cf_of(ed.game.doc.prop(handle, "CFrame")).unwrap();
+        assert!(c1_undone.pos.length() < 1e-4);
+        assert!((h_undone.pos - hand_xf.pos).length() < 1e-3);
     }
 }
