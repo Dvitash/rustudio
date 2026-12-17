@@ -8793,6 +8793,21 @@ mod device_screen_tests {
 
     #[test]
     fn fullscreen_extension_extends_scrim_beyond_safe_area() {
+        let bounds = draw_phone_scrim(2, 1.0, -58, 58);
+        assert!(
+            bounds.min.x <= 0.5 && bounds.max.x >= 842.5,
+            "scrim should extend to full screen (0..843), got {bounds:?}"
+        );
+    }
+
+    #[test]
+    fn fullscreen_extension_preserves_ancestor_strip_clip() {
+        // ScreenInsets.None: a full-screen backdrop inside a 49-point top strip.
+        let bounds = draw_phone_scrim(0, 0.0, 0, 49);
+        assert!((bounds.max.y - 49.0).abs() < 0.5, "expected a 49-point strip, got {bounds:?}");
+    }
+
+    fn draw_phone_scrim(insets: u32, height_scale: f32, y: i32, height_offset: i32) -> Rect {
         let mut d = Document::new_place();
         let root = d.dom.root_ref();
         let cg = d
@@ -8802,7 +8817,7 @@ mod device_screen_tests {
             cg,
             InstanceBuilder::new("ScreenGui")
                 .with_name("RobloxGui")
-                .with_property("ScreenInsets", Variant::Enum(Enum::from_u32(2)))
+                .with_property("ScreenInsets", Variant::Enum(Enum::from_u32(insets)))
                 .with_property("ClipToDeviceSafeArea", Variant::Bool(true))
                 .with_property("SafeAreaCompatibility", Variant::Enum(Enum::from_u32(1))),
         );
@@ -8812,8 +8827,8 @@ mod device_screen_tests {
                 .with_name("SettingsClippingShield")
                 .with_property("ClipsDescendants", Variant::Bool(true))
                 .with_property("BackgroundTransparency", Variant::Float32(1.0))
-                .with_property("Position", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, -58)))
-                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 58))),
+                .with_property("Position", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, y)))
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(height_scale, height_offset))),
         );
         let _bg = d.insert(
             shield,
@@ -8821,7 +8836,7 @@ mod device_screen_tests {
                 .with_name("DarkenBackground")
                 .with_property("BackgroundTransparency", Variant::Float32(0.5))
                 .with_property("BackgroundColor3", Variant::Color3(Color3::new(0.0, 0.0, 0.0)))
-                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 389))),
         );
 
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(843.0, 389.0));
@@ -8831,9 +8846,7 @@ mod device_screen_tests {
         gui.device = Some(crate::gui::DeviceFrame { screen, scale: 1.0 });
         let cam = Camera::default();
         let mut store = AssetStore::default();
-        let mut min_x = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut clip_rect_drawn = Rect::NOTHING;
+        let mut bounds = Rect::NOTHING;
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let mut painter = ui.painter().clone();
             painter.set_clip_rect(screen);
@@ -8856,21 +8869,10 @@ mod device_screen_tests {
         out.textures_delta.clear();
         for cs in &out.shapes {
             if let egui::Shape::Mesh(m) = &cs.shape {
-                for v in &m.vertices {
-                    min_x = min_x.min(v.pos.x);
-                    max_x = max_x.max(v.pos.x);
-                }
-                clip_rect_drawn = cs.clip_rect;
+                bounds = bounds.union(m.calc_bounds().intersect(cs.clip_rect));
             }
         }
-        assert!(
-            min_x <= 0.5 && max_x >= 842.5,
-            "scrim should extend to full screen (0..843), got {min_x}..{max_x} clip={clip_rect_drawn:?}"
-        );
-        assert!(
-            clip_rect_drawn.min.x <= 0.5 && clip_rect_drawn.max.x >= 842.5,
-            "clip rect should cover full screen, got {clip_rect_drawn:?}"
-        );
+        bounds
     }
 
     #[test]
