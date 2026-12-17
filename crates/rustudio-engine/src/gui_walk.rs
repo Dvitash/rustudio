@@ -5285,7 +5285,11 @@ impl Walk<'_, '_> {
                         && rect.max.y >= safe_c.max.y - 1.0
                     {
                         fill_rect = fill_rect.union(screen_c);
-                        bg_me.clip = draw_me.clip.union(screen_c);
+                        // Only lift the device clip. A full-size background can
+                        // sit inside a smaller mask or scrolling window.
+                        if draw_me.clip == safe_c {
+                            bg_me.clip = screen_c;
+                        }
                         self.note_exact_origin();
                     }
                 }
