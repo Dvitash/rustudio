@@ -10700,27 +10700,32 @@ fn find_child(
     })
 }
 
-/// FindFirstChild(name, true): depth first, in tree order (REE instances
-/// "recursive find -> Folder.b.deep.target" over a shallower Folder.c.target;
-/// FindFirstChildWhichIsA's recursive find stays `find_child`'s, REE
-/// part_rules "default-pivot folder-first").
-fn find_named_descendant(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<Ref>> {
+/// Check each parent's children before descending into their subtrees in
+/// sibling order. A deep match under b still wins over a shallow one under c.
+pub(crate) fn find_named_descendant(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Option<Ref>> {
     let w = world(lua)?;
     let d = w.d();
     let hide_core = d.dom.root_ref() == r && security::hides_core_services(lua);
-    let Some(top) = d.dom.get_by_ref(r) else { return Ok(None) };
-    let mut stack: Vec<Ref> = top.children().iter().rev().copied().collect();
-    while let Some(x) = stack.pop() {
-        let Some(i) = d.dom.get_by_ref(x) else { continue };
-        if hide_core && i.parent() == r && security::is_hidden_service_class(&i.class) {
-            continue;
+    let Some(mut parent) = d.dom.get_by_ref(r) else { return Ok(None) };
+    let mut pending = Vec::new();
+    loop {
+        let start = pending.len();
+        for &child in parent.children() {
+            let Some(i) = d.dom.get_by_ref(child) else { continue };
+            if hide_core && parent.referent() == r && security::is_hidden_service_class(&i.class) {
+                continue;
+            }
+            if i.name == name {
+                return Ok(Some(child));
+            }
+            if !i.children().is_empty() {
+                pending.push(i);
+            }
         }
-        if i.name == name {
-            return Ok(Some(x));
-        }
-        stack.extend(i.children().iter().rev().copied());
+        pending[start..].reverse();
+        let Some(next) = pending.pop() else { return Ok(None) };
+        parent = next;
     }
-    Ok(None)
 }
 
 /// Children by name for parents with many children (Place B's Workspace:
@@ -25698,6 +25703,30 @@ mod weld_offset_tests {
         let got = th.resume::<(bool, bool)>(());
         THROTTLE_FRAMERATE.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(got.unwrap(), (true, false));
+    }
+
+    #[test]
+    fn recursive_find_first_child_checks_siblings_before_descending() {
+        let out = run(|_| {}, r#"
+            local rig = Instance.new("Model")
+            Instance.new("Part", rig).Name = "Root"
+            local base = Instance.new("Part", rig)
+            base.Name = "Base"
+            local joint = Instance.new("Motor6D", base)
+            joint.Name = "Handle"
+            local part = Instance.new("Part", rig)
+            part.Name = "Handle"
+            assert(rig:FindFirstChild("Handle", true) == part)
+            assert(rig.FindFirstChild(rig, "Handle", true) == part)
+            local wrapper = Instance.new("Folder")
+            rig.Parent = wrapper
+            assert(wrapper:FindFirstChild("Handle", true) == part)
+            part.Parent = Instance.new("Folder", wrapper)
+            assert(wrapper:FindFirstChild("Handle", true) == joint)
+            assert(rig:FindFirstChild("Handle") == nil)
+            print("LOOKUP", "ok")
+        "#);
+        assert_eq!(line(&out, "LOOKUP"), "ok", "{out:?}");
     }
 
     #[test]
