@@ -1163,52 +1163,20 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             let raw = crate::runtime::ext::cast_string_param(lua, &arg(args, 1), 1, true)?;
             let target = raw.split('\0').next().unwrap_or(&raw);
             let rec = matches!(arg(args, 2), Value::Boolean(true));
-            let found: Option<Ref> = {
+            let found = if rec {
+                crate::runtime::find_named_descendant(lua, this, target)?
+            } else {
                 let w = world(lua)?;
                 let d = w.d();
                 let hide_core = crate::runtime::security::hides_core_services(lua);
-                if rec {
-                    let mut stack: Vec<Ref> = d
-                        .dom
-                        .get_by_ref(this)
-                        .map(|i| {
-                            i.children()
-                                .iter()
-                                .rev()
-                                .copied()
-                                .filter(|&c| {
-                                    !(hide_core
-                                        && d.dom.get_by_ref(c).is_some_and(|ci| {
-                                            crate::runtime::security::is_hidden_service_class(&ci.class)
-                                        }))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut hit = None;
-                    while let Some(r) = stack.pop() {
-                        if let Some(i) = d.dom.get_by_ref(r) {
-                            if i.name == target {
-                                hit = Some(r);
-                                break;
-                            }
-                            for &c in i.children().iter().rev() {
-                                stack.push(c);
-                            }
-                        }
-                    }
-                    hit
-                } else {
-                    d.dom.get_by_ref(this).and_then(|i| {
-                        i.children().iter().copied().find(|&c| {
-                            d.dom.get_by_ref(c).is_some_and(|ci| {
-                                ci.name == target
-                                    && !(hide_core
-                                        && crate::runtime::security::is_hidden_service_class(&ci.class))
-                            })
+                d.dom.get_by_ref(this).and_then(|i| {
+                    i.children().iter().copied().find(|&c| {
+                        d.dom.get_by_ref(c).is_some_and(|ci| {
+                            ci.name == target
+                                && !(hide_core && crate::runtime::security::is_hidden_service_class(&ci.class))
                         })
                     })
-                }
+                })
             };
             ok(match found {
                 Some(r) => inst_value(lua, r)?,
