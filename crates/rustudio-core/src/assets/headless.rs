@@ -171,7 +171,7 @@ fn fetch(a: AssetRef) -> Result<Vec<u8>, String> {
 fn valid(bytes: &[u8]) -> bool {
     bytes.starts_with(b"version ")
         || super::image_magic(bytes)
-        || (super::is_texture_wrapper(bytes) && super::decal_xml_image(bytes).is_ok())
+        || (super::is_texture_wrapper(bytes) && super::wrapper_xml_image(bytes, true).is_ok())
 }
 
 // Separate from the public cache, even with a permissive umask. Shard the
