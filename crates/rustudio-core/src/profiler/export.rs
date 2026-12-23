@@ -11,7 +11,7 @@
 //! (a low-end laptop) reads on the desktop.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -39,65 +39,97 @@ impl Format {
 }
 
 pub fn save(cap: &Capture, path: &Path) -> std::io::Result<()> {
-    let bytes = match Format::from_path(path) {
-        Format::Native => to_native(cap)?,
-        Format::ChromeTrace => {
-            let v = to_chrome(cap);
-            let raw = serde_json::to_vec(&v).map_err(std::io::Error::other)?;
-            if path.extension().is_some_and(|e| e == "gz") {
-                gzip(&raw)?
-            } else {
-                raw
-            }
-        }
-    };
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
         }
     }
     let tmp = path.with_extension("tmp-write");
-    std::fs::write(&tmp, bytes)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let file = std::fs::File::create(&tmp)?;
+        let buf = BufWriter::with_capacity(256 * 1024, file);
+        match Format::from_path(path) {
+            Format::Native => {
+                let mut enc = flate2::write::GzEncoder::new(buf, flate2::Compression::new(6));
+                serde_json::to_writer(&mut enc, cap).map_err(std::io::Error::other)?;
+                enc.finish()?.flush()?;
+            }
+            Format::ChromeTrace => {
+                let v = to_chrome(cap);
+                if path.extension().is_some_and(|e| e == "gz") {
+                    let mut enc = flate2::write::GzEncoder::new(buf, flate2::Compression::new(6));
+                    serde_json::to_writer(&mut enc, &v).map_err(std::io::Error::other)?;
+                    enc.finish()?.flush()?;
+                } else {
+                    let mut buf = buf;
+                    serde_json::to_writer(&mut buf, &v).map_err(std::io::Error::other)?;
+                    buf.flush()?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     std::fs::rename(&tmp, path)
 }
 
 pub fn open(path: &Path) -> Result<Capture, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
-    let mut cap = from_bytes(&bytes)?;
+    let mut cap = open_streaming(|| std::fs::File::open(path).map_err(|e| format!("can't read {}: {e}", path.display())))?;
     cap.meta.source = Some(path.display().to_string());
     Ok(cap)
 }
 
-fn gzip(raw: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
-    e.write_all(raw)?;
-    e.finish()
-}
-
 pub fn to_native(cap: &Capture) -> std::io::Result<Vec<u8>> {
-    let raw = serde_json::to_vec(cap).map_err(std::io::Error::other)?;
-    gzip(&raw)
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+    serde_json::to_writer(&mut enc, cap).map_err(std::io::Error::other)?;
+    enc.finish()
 }
 
 /// Reads a native capture or a Chrome trace, compressed or not.
 pub fn from_bytes(bytes: &[u8]) -> Result<Capture, String> {
-    let raw: Vec<u8> = if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut out = Vec::new();
-        flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).map_err(|e| format!("not a valid gzip file: {e}"))?;
-        out
-    } else {
-        bytes.to_vec()
+    open_streaming(|| Ok(Cursor::new(bytes)))
+}
+
+fn peek_is_probably_chrome(buf: &[u8]) -> bool {
+    let trimmed = match buf.iter().position(|b| !b.is_ascii_whitespace()) {
+        Some(i) => &buf[i..],
+        None => return false,
     };
-    let v: Value = serde_json::from_slice(&raw).map_err(|e| format!("not JSON: {e}"))?;
+    if trimmed.starts_with(b"[") {
+        return true;
+    }
+    if !trimmed.starts_with(b"{") {
+        return false;
+    }
+    let after_brace = match trimmed[1..].iter().position(|b| !b.is_ascii_whitespace()) {
+        Some(i) => &trimmed[1 + i..],
+        None => return false,
+    };
+    after_brace.starts_with(b"\"traceEvents\"")
+        || after_brace.starts_with(b"\"displayTimeUnit\"")
+        || after_brace.starts_with(b"\"otherData\"")
+}
+
+fn finalize_native(mut cap: Capture) -> Result<Capture, String> {
+    if cap.version > CAPTURE_VERSION {
+        return Err(format!("capture version {} is newer than this rustudio reads ({CAPTURE_VERSION})", cap.version));
+    }
+    for t in &mut cap.tracks {
+        t.max_dur = t.spans.iter().map(|s| s.dur()).max().unwrap_or(0);
+    }
+    Ok(cap)
+}
+
+fn decode_value(v: Value, native_err: Option<serde_json::Error>) -> Result<Capture, String> {
     if v.get("tracks").is_some() && v.get("names").is_some() {
-        let mut cap: Capture = serde_json::from_value(v).map_err(|e| format!("not a rustudio capture: {e}"))?;
-        if cap.version > CAPTURE_VERSION {
-            return Err(format!("capture version {} is newer than this rustudio reads ({CAPTURE_VERSION})", cap.version));
+        if let Some(err) = native_err {
+            return Err(format!("not a rustudio capture: {err}"));
         }
-        for t in &mut cap.tracks {
-            t.max_dur = t.spans.iter().map(|s| s.dur()).max().unwrap_or(0);
-        }
-        return Ok(cap);
+        let cap: Capture = serde_json::from_value(v).map_err(|e| format!("not a rustudio capture: {e}"))?;
+        return finalize_native(cap);
     }
     let events = match &v {
         Value::Array(a) => a.as_slice(),
@@ -105,6 +137,60 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Capture, String> {
         _ => return Err("not a trace".into()),
     };
     from_chrome(events, v.get("otherData"))
+}
+
+/// Streams native `.rsprof` directly into `Capture` without buffering the
+/// decompressed JSON or materialising a `serde_json::Value` DOM tree.
+fn open_streaming<'a, F, R>(mut make_reader: F) -> Result<Capture, String>
+where
+    F: FnMut() -> Result<R, String>,
+    R: Read + 'a,
+{
+    let mut raw = BufReader::with_capacity(256 * 1024, make_reader()?);
+    let head = raw.fill_buf().map_err(|e| format!("can't read capture: {e}"))?;
+    let is_gz = head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b;
+    let mut json_reader: Box<dyn BufRead + 'a> = if is_gz {
+        Box::new(BufReader::with_capacity(256 * 1024, flate2::read::GzDecoder::new(raw)))
+    } else {
+        Box::new(raw)
+    };
+    let peek = json_reader.fill_buf().map_err(|e| {
+        if is_gz {
+            format!("not a valid gzip file: {e}")
+        } else {
+            format!("can't read capture: {e}")
+        }
+    })?;
+    if peek_is_probably_chrome(peek) {
+        let v: Value = serde_json::from_reader(json_reader).map_err(|e| {
+            if is_gz && e.is_io() {
+                format!("not a valid gzip file: {e}")
+            } else {
+                format!("not JSON: {e}")
+            }
+        })?;
+        return decode_value(v, None);
+    }
+    match serde_json::from_reader::<_, Capture>(&mut json_reader) {
+        Ok(cap) => finalize_native(cap),
+        Err(e) if is_gz && e.is_io() => Err(format!("not a valid gzip file: {e}")),
+        Err(e) if e.is_syntax() || e.is_eof() => Err(format!("not JSON: {e}")),
+        Err(native_err) => {
+            // Valid JSON that didn't match Capture directly (e.g. Chrome trace object
+            // with non-standard key order, or a malformed native capture): re-read as Value.
+            drop(json_reader);
+            let mut raw2 = BufReader::with_capacity(256 * 1024, make_reader()?);
+            let head2 = raw2.fill_buf().map_err(|e| format!("can't read capture: {e}"))?;
+            let is_gz2 = head2.len() >= 2 && head2[0] == 0x1f && head2[1] == 0x8b;
+            let json_reader2: Box<dyn BufRead + 'a> = if is_gz2 {
+                Box::new(BufReader::with_capacity(256 * 1024, flate2::read::GzDecoder::new(raw2)))
+            } else {
+                Box::new(raw2)
+            };
+            let v: Value = serde_json::from_reader(json_reader2).map_err(|e| format!("not JSON: {e}"))?;
+            decode_value(v, Some(native_err))
+        }
+    }
 }
 
 // ------------------------------------------------------------ Chrome trace
