@@ -7932,6 +7932,23 @@ mod parallel_solo_parity_tests {
     }
 
     #[test]
+    fn host_clock_observe_does_not_panic_near_stale_gap_step() {
+        let origin = Instant::now();
+        for is_local in [true, false] {
+            let mut clock = HostClockSync::new_at(origin, is_local);
+            let step = PoseInterpEntry::STALE_GAP_S;
+            let mut t = 0.0_f64;
+            for _ in 0..20 {
+                t += step;
+                let now = origin + Duration::from_secs_f64(t);
+                clock.observe(t, step, now);
+                assert!(clock.interp_delay_s <= HostClockSync::SLOW_HOST_MAX_DELAY_S + 1e-12);
+                assert!(clock.render_time(now).is_some());
+            }
+        }
+    }
+
+    #[test]
     fn pose_interp_burst_arrival_has_no_velocity_surge_and_teleports_snap() {
         let origin = Instant::now();
         let host_dt = 1.0_f64 / 60.0;
