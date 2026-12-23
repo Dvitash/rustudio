@@ -6900,6 +6900,8 @@ fn dress_clothing_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Re
             continue;
         }
         let Some(url) = extract_content_url(id as u64, class, field)? else {
+            // Said as for an accessory: the body is otherwise bare without a word.
+            world(lua)?.output.push((Level::Warn, format!("Asset {id} could not be loaded for {class}")));
             continue;
         };
         let mut w = world(lua)?;
@@ -17818,6 +17820,7 @@ print("READY")
     fn dress_clothing_uses_prefetched_cache_without_blocking_on_missing_asset() {
         const SHIRT_ID: u64 = 999_001_001;
         const FACE_ID: u64 = 999_001_002;
+        const PANTS_ID: u64 = 999_001_003;
         const SHIRT_XML: &[u8] = br#"<roblox version="4">
   <Item class="Shirt" referent="RBX0">
     <Properties>
@@ -17836,6 +17839,7 @@ print("READY")
 </roblox>"#;
         crate::runtime::domains::avatar::web::seed_asset_for_test(SHIRT_ID, SHIRT_XML.to_vec());
         crate::runtime::domains::avatar::web::seed_asset_for_test(FACE_ID, FACE_XML.to_vec());
+        crate::runtime::domains::avatar::web::seed_asset_for_test(PANTS_ID, b"unreadable".to_vec());
 
         let mut d = Document::new_place();
         let root = d.dom.root_ref();
@@ -17844,6 +17848,7 @@ print("READY")
             InstanceBuilder::new("HumanoidDescription")
                 .with_name("Desc")
                 .with_property("Shirt", Variant::Int64(SHIRT_ID as i64))
+                .with_property("Pants", Variant::Int64(PANTS_ID as i64))
                 .with_property("Face", Variant::Int64(FACE_ID as i64)),
         );
         let model = d.dom.insert(root, InstanceBuilder::new("Model").with_name("Char"));
@@ -17856,6 +17861,9 @@ print("READY")
         let w = world(&rt.lua).unwrap();
         let doc = w.d();
         let shirt = doc.find_named(model, "Shirt").expect("Shirt must be inserted from seeded cache");
+        assert!(doc.find_named(model, "Pants").is_none());
+        let lost = format!("Asset {PANTS_ID} could not be loaded for Pants");
+        assert!(w.output.iter().any(|(l, s)| *l == Level::Warn && *s == lost));
         assert_eq!(
             doc.prop(shirt, "ShirtTemplate"),
             Some(Variant::ContentId(rbx_types::ContentId::from("rbxassetid://123456")))
