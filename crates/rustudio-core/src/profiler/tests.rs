@@ -505,3 +505,47 @@ fn diff_tells_change_from_noise() {
     assert!(d["scopes"].as_array().unwrap().iter().any(|s| s["name"] == "fresh" && s["verdict"] == "new"));
     assert!(d["scopes"].as_array().unwrap().iter().any(|s| s["name"] == "idle" && s["verdict"] == "gone"));
 }
+
+#[test]
+fn streaming_export_open_save_variants_and_errors() {
+    let dir = std::env::temp_dir().join(format!("rustudio-prof-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let c = sample();
+
+    // Native gzipped .rsprof round trip via save/open
+    let rsprof = dir.join("cap.rsprof");
+    export::save(&c, &rsprof).unwrap();
+    let back = export::open(&rsprof).unwrap();
+    assert_eq!(back.tracks[0].spans, c.tracks[0].spans);
+    assert_eq!(back.tracks[0].max_dur, 10_000);
+    assert_eq!(back.meta.source.as_deref(), Some(rsprof.to_string_lossy().as_ref()));
+
+    // Uncompressed native JSON
+    let plain = serde_json::to_vec(&c).unwrap();
+    let back_plain = export::from_bytes(&plain).unwrap();
+    assert_eq!(back_plain.tracks[0].spans, c.tracks[0].spans);
+
+    // Gzipped Chrome trace via save/open
+    let chrome_gz = dir.join("trace.json.gz");
+    export::save(&c, &chrome_gz).unwrap();
+    let back_chrome = export::open(&chrome_gz).unwrap();
+    assert_eq!(back_chrome.render_frames().len(), 1);
+    assert_eq!(back_chrome.track_by_name("main").unwrap().spans.len(), 2);
+
+    // Chrome trace object with non-standard first key (exercises Capture -> Value fallback)
+    let fallback_chrome = br#"{"customMeta":1,"traceEvents":[{"ph":"X","name":"a","pid":1,"tid":2,"ts":100.0,"dur":50.0}]}"#;
+    let back_fb = export::from_bytes(fallback_chrome).unwrap();
+    assert_eq!(back_fb.tracks[0].spans.len(), 1);
+
+    // Future capture version rejected
+    let mut future = c.clone();
+    future.version = CAPTURE_VERSION + 1;
+    let err = export::from_bytes(&export::to_native(&future).unwrap()).unwrap_err();
+    assert!(err.contains("newer than this rustudio reads"), "{err}");
+
+    // Corrupt gzip rejected
+    let err = export::from_bytes(&[0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff]).unwrap_err();
+    assert!(err.contains("gzip"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
