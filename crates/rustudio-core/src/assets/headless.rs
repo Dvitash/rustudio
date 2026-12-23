@@ -67,6 +67,13 @@ struct Descriptor {
     location: String,
 }
 
+/// Roblox AssetType ids: Image, TShirt, Mesh, Shirt, Pants and Decal. Classic
+/// clothing is a one-instance wrapper around an image, as a Decal is, and
+/// `valid` holds it to that. Never import a private model, place or script.
+fn visual_type(id: u32) -> bool {
+    matches!(id, 1 | 2 | 4 | 11 | 12 | 13)
+}
+
 fn fetch(a: AssetRef) -> Result<Vec<u8>, String> {
     static KEY: LazyLock<Option<HeaderValue>> =
         LazyLock::new(|| key(&crate::paths::config().join("roblox/credentials.env")));
@@ -127,8 +134,7 @@ fn fetch(a: AssetRef) -> Result<Vec<u8>, String> {
         .map_err(|_| "asset descriptor read failed")?;
     let desc: Descriptor =
         serde_json::from_slice(&descriptor).map_err(|_| "invalid asset descriptor")?;
-    // Roblox Image, Mesh and Decal. Never import a private model, place or script.
-    if !matches!(desc.asset_type_id, 1 | 4 | 13) {
+    if !visual_type(desc.asset_type_id) {
         let why = format!("not a visual asset (type {})", desc.asset_type_id);
         if a.version.is_none() {
             super::note_refused(a.id, &why);
@@ -323,6 +329,33 @@ mod tests {
         }
         assert!(!valid(b"{\"errors\":[]}"));
         assert!(!valid(b"<html>Access denied</html>"));
+    }
+
+    #[test]
+    fn classic_clothing_wrappers_are_visual_assets() {
+        for id in [1, 2, 4, 11, 12, 13] {
+            assert!(visual_type(id));
+        }
+        // Audio, Lua, Place, Model, Animation, MeshPart.
+        for id in [3, 5, 9, 10, 24, 40] {
+            assert!(!visual_type(id));
+        }
+        let item = |class: &str, field: &str| {
+            format!(
+                r#"<Item class="{class}"><Properties><Content name="{field}"><url>http://www.roblox.com/asset/?id=1</url></Content></Properties></Item>"#
+            )
+        };
+        let file = |items: &str| format!(r#"<roblox version="4">{items}</roblox>"#);
+        for (class, field) in [
+            ("Shirt", "ShirtTemplate"),
+            ("Pants", "PantsTemplate"),
+            ("ShirtGraphic", "Graphic"),
+        ] {
+            let one = item(class, field);
+            assert!(valid(file(&one).as_bytes()), "{class}");
+            assert!(!valid(file(&one.repeat(2)).as_bytes()), "two {class}");
+        }
+        assert!(!valid(file(r#"<Item class="Script"></Item>"#).as_bytes()));
     }
 
     #[test]
