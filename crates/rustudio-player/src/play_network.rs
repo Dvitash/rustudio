@@ -545,10 +545,11 @@ impl HostClockSync {
             let s_gain = if clamped_step > self.host_step_s { 0.35 } else { 0.02 };
             self.host_step_s += (clamped_step - self.host_step_s) * s_gain;
         }
-        let step_floor = self.min_delay_s.max(self.host_step_s * 1.15);
         let max_delay = self
             .max_delay_s
-            .max((self.host_step_s * 1.35).min(Self::SLOW_HOST_MAX_DELAY_S));
+            .max((self.host_step_s * 1.35).min(Self::SLOW_HOST_MAX_DELAY_S))
+            .max(self.min_delay_s);
+        let step_floor = self.min_delay_s.max(self.host_step_s * 1.15).min(max_delay);
 
         // Upper-envelope tracking: fresher (lower-latency) arrivals have a
         // larger `host_time - local_s`, so follow upward promptly and drift
@@ -6624,6 +6625,23 @@ mod parallel_solo_parity_tests {
                 rt - host_t < HostClockSync::RESYNC_ERR_S * 0.75,
                 "render_t drifted too far ahead of clamped host: rt={rt:.3} host_t={host_t:.3}"
             );
+        }
+    }
+
+    #[test]
+    fn host_clock_observe_does_not_panic_near_stale_gap_step() {
+        let origin = Instant::now();
+        for is_local in [true, false] {
+            let mut clock = HostClockSync::new_at(origin, is_local);
+            let step = PoseInterpEntry::STALE_GAP_S;
+            let mut t = 0.0_f64;
+            for _ in 0..20 {
+                t += step;
+                let now = origin + Duration::from_secs_f64(t);
+                clock.observe(t, now);
+                assert!(clock.interp_delay_s <= HostClockSync::SLOW_HOST_MAX_DELAY_S + 1e-12);
+                assert!(clock.render_time(now).is_some());
+            }
         }
     }
 
