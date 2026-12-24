@@ -640,6 +640,14 @@ pub mod play_worker {
         ) -> Option<R> {
             None
         }
+        pub(crate) fn on_eval_side<R: Send + 'static>(
+            &mut self,
+            _side: rustudio_engine::runtime::Side,
+            _id: u64,
+            _f: impl FnOnce(&mut Game) -> R + Send + 'static,
+        ) -> Option<R> {
+            None
+        }
         pub(crate) fn begin_close_worker(&mut self) {}
         pub(crate) fn stop_play_worker(&mut self) {}
         pub(crate) fn show_worker_target(

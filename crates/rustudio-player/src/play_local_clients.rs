@@ -236,6 +236,8 @@ pub(super) enum ClientCmd {
         identity: u8,
         reply: SyncSender<Option<String>>,
     },
+    /// Runs on the client's own game between its steps.
+    Call(Box<dyn FnOnce(&mut Game) + Send>),
     ResetSnapshot {
         reply: SyncSender<Option<ClientPublishedFrame>>,
     },
@@ -801,6 +803,17 @@ impl LocalClientWorker {
         rx.recv().unwrap_or_else(|_| left())
     }
 
+    /// Runs `f` on the client's game and waits for its answer. None when the
+    /// client has left Play.
+    pub(super) fn call<R: Send + 'static>(&self, f: impl FnOnce(&mut Game) -> R + Send + 'static) -> Option<R> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let run = Box::new(move |game: &mut Game| {
+            let _ = reply.send(f(game));
+        });
+        self.cmd_tx.as_ref()?.send(ClientCmd::Call(run)).ok()?;
+        rx.recv().ok()
+    }
+
     pub(super) fn reset_and_capture(&self) -> Option<ClientPublishedFrame> {
         let tx = self.cmd_tx.as_ref()?;
         let (reply, rx) = mpsc::sync_channel(1);
@@ -1289,6 +1302,7 @@ fn handle_cmd(
             };
             let _ = reply.send(res);
         }
+        ClientCmd::Call(f) => f(game),
         ClientCmd::ResetSnapshot { reply } => {
             if let Ok(mut mb) = mailbox.lock() {
                 mb.frames.clear();

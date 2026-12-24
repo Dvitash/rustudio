@@ -1665,6 +1665,9 @@ pub(crate) struct ThreadedPlay {
     /// (made earlier in the same UI pass), waiting for the next dispatch:
     /// `(client_id, edits)`.
     early_client_edits: Vec<(u64, Vec<EditorEdit>)>,
+    /// The client (`client_id`) each `luau_eval` run started on, so its polls
+    /// reach that client after the view moves to another one.
+    eval_clients: rustc_hash::FxHashMap<u64, u64>,
     /// Opt-in `RUSTUDIO_STALL_TRACE` timestamps for Main client-frame staleness.
     stall_last_main_at: Option<rustudio_core::time::Instant>,
     stall_last_client_apply_at: Option<rustudio_core::time::Instant>,
@@ -3505,6 +3508,7 @@ impl Game {
             leave_requested: false,
             failed_clients: Vec::new(),
             early_client_edits: Vec::new(),
+            eval_clients: Default::default(),
             stall_last_main_at: None,
             stall_last_client_apply_at: None,
             stall_last_emit_at: None,
@@ -3861,6 +3865,28 @@ impl Game {
             f(game)
         })
             .and_then(|reply| reply.recv()).ok()
+    }
+
+    /// Runs `f` on the game that owns `side`'s VM for the `luau_eval` run
+    /// `id`: a parallel Play's client lives on its own thread (the worker
+    /// only has a stand-in for it, where no LocalScript runs and nothing
+    /// resumes), every other side on the Play worker.
+    pub(crate) fn on_eval_side<R: Send + 'static>(
+        &mut self,
+        side: Side,
+        id: u64,
+        f: impl FnOnce(&mut Game) -> R + Send + 'static,
+    ) -> Option<R> {
+        if side == Side::Server || !self.is_parallel_play() {
+            return self.on_play_worker(f);
+        }
+        let edits = EditorEdits::take(self);
+        let multi_window = self.is_multi_window();
+        let worker = self.play_thread.as_mut()?;
+        worker.flush_edits(multi_window, edits);
+        let viewed = worker.local_clients.get(worker.local_viewed)?.client_id;
+        let client_id = *worker.eval_clients.entry(id).or_insert(viewed);
+        worker.local_clients.iter().find(|c| c.client_id == client_id)?.call(f)
     }
 
     pub(crate) fn threaded_status(&self) -> Option<String> {
@@ -5462,6 +5488,27 @@ mod server_mailbox_tests {
         }
         assert_eq!(game.threaded_luau_client(0, "_G.respawn = true", identity), None);
         agree(&mut game, 120);
+        game.stop_play(&mut ());
+    }
+
+    /// An MCP / Command Bar chunk for the client runs in the client's own VM:
+    /// it sees what LocalScripts left there, and it resumes after a yield.
+    #[test]
+    fn a_client_eval_runs_in_the_parallel_client() {
+        let mut game = parallel_solo_play_with("", "_G.from_local_script = 7", "");
+        play_until(&mut game, "the client joins", |g| g.parallel_client_joined());
+        let code = "while not _G.from_local_script do task.wait() end task.wait(0.2)
+            return _G.from_local_script, workspace.DistributedGameTime > 0";
+        game.mcp_eval_start(Side::Client, code, 1).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let outcome = loop {
+            if let Some(outcome) = game.mcp_eval_poll(Side::Client, 1) {
+                break outcome;
+            }
+            assert!(std::time::Instant::now() < deadline, "the chunk never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(outcome, serde_json::json!({ "ok": true, "values": [7, true] }));
         game.stop_play(&mut ());
     }
 

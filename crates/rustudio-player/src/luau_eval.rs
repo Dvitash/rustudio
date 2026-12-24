@@ -177,11 +177,11 @@ pub fn to_json(lua: &Lua, v: &Value, depth: usize, seen: &mut Vec<*const std::ff
 }
 
 impl crate::game::Game {
-    /// [`start`] on a Play side (the worker's game when Play is threaded).
+    /// [`start`] on a Play side (on the thread that has it when Play is threaded).
     pub fn mcp_eval_start(&mut self, side: Side, code: &str, id: u64) -> Result<(), String> {
         if self.play_thread.is_some() {
             let code = code.to_owned();
-            return self.on_play_worker(move |game| game.mcp_eval_start(side, &code, id)).unwrap_or_else(|| Err("Play stopped".into()));
+            return self.on_eval_side(side, id, move |game| game.mcp_eval_start(side, &code, id)).unwrap_or_else(|| Err("Play stopped".into()));
         }
         let identity = rustudio_engine::runtime::security::COMMAND;
         self.with_play_side(side, |rt, _, _| {
@@ -189,14 +189,14 @@ impl crate::game::Game {
             rt.dispatch();
             r
         })
-        .unwrap_or_else(|| Err(format!("Play has no {side:?} side")))
+        .unwrap_or_else(|| Err(format!("Play has no {side:?} side, or it is still joining")))
     }
 
     /// [`poll`] on a Play side: Some(outcome) once done, or an error outcome
     /// when the side is gone.
     pub fn mcp_eval_poll(&mut self, side: Side, id: u64) -> Option<J> {
         if self.play_thread.is_some() {
-            return self.on_play_worker(move |game| game.mcp_eval_poll(side, id)).unwrap_or_else(|| Some(json!({ "ok": false, "error": "Play stopped" })));
+            return self.on_eval_side(side, id, move |game| game.mcp_eval_poll(side, id)).unwrap_or_else(|| Some(json!({ "ok": false, "error": "Play stopped" })));
         }
         if !self.is_playing() {
             return Some(json!({ "ok": false, "error": "Play stopped before the chunk finished" }));
@@ -207,7 +207,7 @@ impl crate::game::Game {
     /// Drops a run's outcome slot (the caller timed out).
     pub fn mcp_eval_forget(&mut self, side: Side, id: u64) {
         if self.play_thread.is_some() {
-            let _ = self.on_play_worker(move |game| game.mcp_eval_forget(side, id));
+            let _ = self.on_eval_side(side, id, move |game| game.mcp_eval_forget(side, id));
             return;
         }
         let _ = self.with_play_side(side, |rt, _, _| forget(&rt.lua, id));
