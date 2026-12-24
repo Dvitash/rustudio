@@ -15198,14 +15198,9 @@ impl Runtime {
                     w.output.push((Level::Error, msg));
                     if edit {
                         let mark = STACK_MARK;
+                        let frames: Vec<_> = src.unwrap_or_default().lines().filter_map(parse_frame).collect();
                         w.output.push((Level::Info, format!("{mark}Stack Begin")));
-                        for (path, ln, func) in src.unwrap_or_default().lines().filter_map(parse_frame) {
-                            let text = match func {
-                                Some(f) => format!("Script '{path}', Line {ln} - function {f}"),
-                                None => format!("Script '{path}', Line {ln}"),
-                            };
-                            w.output.push((Level::Info, format!("{mark}{text}  —  {path}:{ln}")));
-                        }
+                        stack_rows(&frames, |text, at| w.output.push((Level::Info, linked_stack_row(text, at))));
                         w.output.push((Level::Info, format!("{mark}Stack End")));
                     }
                     return Ok(());
@@ -15223,13 +15218,7 @@ impl Runtime {
                     if !frames.is_empty() {
                         let mark = STACK_MARK;
                         w.output.push((Level::Info, format!("{mark}Stack Begin")));
-                        for (path, ln, func) in &frames {
-                            let text = match func {
-                                Some(f) => format!("Script '{path}', Line {ln} - function {f}"),
-                                None => format!("Script '{path}', Line {ln}"),
-                            };
-                            w.output.push((Level::Info, format!("{mark}{text}  —  {path}:{ln}")));
-                        }
+                        stack_rows(&frames, |text, at| w.output.push((Level::Info, linked_stack_row(text, at))));
                         w.output.push((Level::Info, format!("{mark}Stack End")));
                     }
                     return Ok(());
@@ -18857,6 +18846,35 @@ fn parse_frame(l: &str) -> Option<(String, u32, Option<String>)> {
     (!path.starts_with('[') && !path.starts_with("rustudio.")).then(|| (path.to_string(), line, func))
 }
 
+/// The Output rows of a stack, innermost first: each frame's text with its
+/// path and line. A deep one is abridged to its first and last rows around
+/// "... (+N frames)" (mech::STACK_LOG_FIRST), which has no frame. Only the
+/// text: ScriptContext.Error's trace and debug.traceback stay whole.
+fn stack_rows(frames: &[(String, u32, Option<String>)], mut row: impl FnMut(String, Option<(&str, u32)>)) {
+    let cut = frames.len().saturating_sub(mech::STACK_LOG_FIRST + mech::STACK_LOG_LAST);
+    for (i, (path, line, func)) in frames.iter().enumerate() {
+        if cut > 0 && i == mech::STACK_LOG_FIRST {
+            row(format!("... (+{cut} frames)"), None);
+        }
+        if (mech::STACK_LOG_FIRST..mech::STACK_LOG_FIRST + cut).contains(&i) {
+            continue;
+        }
+        let text = match func {
+            Some(f) => format!("Script '{path}', Line {line} - function {f}"),
+            None => format!("Script '{path}', Line {line}"),
+        };
+        row(text, Some((path.as_str(), *line)));
+    }
+}
+
+/// A `stack_rows` row as an Output line of its own, with the place it opens.
+fn linked_stack_row(text: String, at: Option<(&str, u32)>) -> String {
+    match at {
+        Some((path, line)) => format!("{STACK_MARK}{text}  —  {path}:{line}"),
+        None => format!("{STACK_MARK}{text}"),
+    }
+}
+
 fn report(lua: &Lua, e: &mlua::Error) {
     // (no thread's frames: no thread's script either)
     if let Ok(Some(mut w)) = lua.try_app_data_mut::<World>() {
@@ -18926,26 +18944,14 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
                 }
             } else {
                 w.output.push((Level::Info, format!("{mark}Stack Begin")));
-                for (path, line, func) in &frames {
-                    let text = match func {
-                        Some(f) => format!("Script '{path}', Line {line} - function {f}"),
-                        None => format!("Script '{path}', Line {line}"),
-                    };
-                    w.output.push((Level::Info, format!("{mark}{text}")));
-                }
+                stack_rows(&frames, |text, _| w.output.push((Level::Info, format!("{mark}{text}"))));
                 w.output.push((Level::Info, format!("{mark}Stack End")));
             }
         } else if w.mode == RunMode::Edit {
             w.output.push((Level::Error, msg.clone()));
             let mark = STACK_MARK;
             w.output.push((Level::Info, format!("{mark}Stack Begin")));
-            for (path, line, func) in &frames {
-                let text = match func {
-                    Some(f) => format!("Script '{path}', Line {line} - function {f}"),
-                    None => format!("Script '{path}', Line {line}"),
-                };
-                w.output.push((Level::Info, format!("{mark}{text}  —  {path}:{line}")));
-            }
+            stack_rows(&frames, |text, at| w.output.push((Level::Info, linked_stack_row(text, at))));
             w.output.push((Level::Info, format!("{mark}Stack End")));
         } else if frames.is_empty() && msg.starts_with("attempt to call a ") {
             // No script frame (a legacy spawn of a value that is no
@@ -18959,12 +18965,10 @@ fn report_frames(lua: &Lua, e: &mlua::Error, mut frames: Vec<(String, u32, Optio
             w.output.push((Level::Error, format!("{msg}\n    Stack Begin\n    Stack End")));
         } else {
             let mut combined = format!("{msg}\n    Stack Begin");
-            for (path, line, func) in &frames {
-                match func {
-                    Some(f) => combined.push_str(&format!("\n    Script '{path}', Line {line} - function {f}")),
-                    None => combined.push_str(&format!("\n    Script '{path}', Line {line}")),
-                }
-            }
+            stack_rows(&frames, |text, _| {
+                combined.push_str("\n    ");
+                combined.push_str(&text);
+            });
             combined.push_str("\n    Stack End");
             w.output.push((Level::Error, combined));
         }
@@ -23063,6 +23067,101 @@ mod tests {
             ],
             "{lines:?}"
         );
+    }
+
+    /// A script's output in a session of `mode`.
+    fn run_mode(mode: RunMode, src: &str) -> Vec<(Level, String)> {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property("Source", src.to_string()),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, mode));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..5 {
+            rt.step(1.0 / 60.0);
+        }
+        rt.leave().output
+    }
+
+    /// A stack overflow logs its first and last rows and how many it left
+    /// out; ScriptContext.Error still gets every frame.
+    #[test]
+    fn error_stack_overflow_is_abridged() {
+        let out = run_mode(
+            RunMode::Run,
+            "game:GetService('ScriptContext').Error:Connect(function(_, trace)\n\
+             \tprint('trace rows', select(2, string.gsub(trace, '\\n', '')))\n\
+             end)\n\
+             local b\n\
+             local function a() b() end\n\
+             function b() a() end\n\
+             a()\n",
+        );
+        let text = out
+            .iter()
+            .find_map(|(lvl, s)| (*lvl == Level::Error && s.contains("stack overflow")).then_some(s.as_str()))
+            .expect("stack overflow");
+        assert!(text.len() < 8 * 1024, "{} bytes", text.len());
+        let lines: Vec<&str> = text.lines().collect();
+        let begin = lines.iter().position(|l| *l == "    Stack Begin").expect("Stack Begin");
+        let rows = &lines[begin + 1..lines.len() - 1];
+        assert_eq!(lines[lines.len() - 1], "    Stack End");
+        assert_eq!(rows.len(), mech::STACK_LOG_FIRST + 1 + mech::STACK_LOG_LAST, "{rows:?}");
+        let (a, b) = (
+            "    Script 'ServerScriptService.T', Line 5 - function a",
+            "    Script 'ServerScriptService.T', Line 6 - function b",
+        );
+        assert!((rows[0] == a && rows[1] == b) || (rows[0] == b && rows[1] == a), "{rows:?}");
+        assert_eq!(rows[rows.len() - 1], "    Script 'ServerScriptService.T', Line 7");
+        assert_eq!(rows[rows.len() - 2], a);
+        let cut: usize = rows[mech::STACK_LOG_FIRST]
+            .strip_prefix("    ... (+")
+            .and_then(|s| s.strip_suffix(" frames)"))
+            .and_then(|n| n.parse().ok())
+            .expect("marker row");
+        let traced: usize = out
+            .iter()
+            .find_map(|(_, s)| s.strip_prefix("trace rows "))
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .expect("ScriptContext.Error trace");
+        assert!(traced > 10_000, "{traced}");
+        assert_eq!(cut + mech::STACK_LOG_FIRST + mech::STACK_LOG_LAST, traced);
+    }
+
+    /// A stack of exactly the limit is listed whole; one frame more is
+    /// abridged, in Play's one message and in Edit's line per row.
+    #[test]
+    fn error_stack_limit() {
+        let limit = mech::STACK_LOG_FIRST + mech::STACK_LOG_LAST;
+        // `frames` frames: the script's own and `frames - 1` of d.
+        let src = |frames: usize| {
+            format!("local function d(n)\n\tif n == 1 then error('deep') end\n\td(n - 1)\nend\nd({})\n", frames - 1)
+        };
+        let row = |line: u32, func: &str| format!("Script 'ServerScriptService.T', Line {line}{func}");
+        let mut whole = vec!["Stack Begin".to_string(), row(2, " - function d")];
+        whole.extend((0..limit - 2).map(|_| row(3, " - function d")));
+        whole.extend([row(5, ""), "Stack End".to_string()]);
+        // One more d(n - 1) frame, one row in its place.
+        let mut cut = whole.clone();
+        cut.insert(1 + mech::STACK_LOG_FIRST, "... (+1 frames)".to_string());
+        for (frames, want) in [(limit, whole), (limit + 1, cut)] {
+            let out = run_mode(RunMode::Run, &src(frames));
+            let text = out.iter().find_map(|(lvl, s)| (*lvl == Level::Error).then_some(s.as_str())).expect("error");
+            let got: Vec<&str> = text.lines().skip(1).map(|l| l.strip_prefix("    ").unwrap_or(l)).collect();
+            assert_eq!(got, want, "Play, {frames} frames");
+            let out = run_mode(RunMode::Edit, &src(frames));
+            let got: Vec<&str> = out
+                .iter()
+                .filter_map(|(_, s)| s.strip_prefix(STACK_MARK))
+                .map(|s| s.split("  —  ").next().unwrap())
+                .collect();
+            assert_eq!(got, want, "Edit, {frames} frames");
+        }
     }
 
     #[test]

@@ -365,6 +365,13 @@ pub const SCREENSHOT_FRAMES: u64 = 120;
 /// its GlobalSettings_13.xml holds 10. (Was an estimated 3 s.)
 pub const SCRIPT_TIMEOUT_S: f32 = 10.0;
 pub const MAX_DISPATCH_ROUNDS: usize = 128; // chained signal fires handled per frame (> MAX_REENTRANCY = 80)
+/// A reported stack deeper than these together shows its innermost
+/// STACK_LOG_FIRST rows, "... (+N frames)" and its outermost STACK_LOG_LAST.
+/// rustudio's own output limit, not Studio's behaviour (estimated; Studio's
+/// Output of a very deep stack is unmeasured, Luau's debug.traceback has no
+/// limit): a stack overflow is about 20,000 frames, 1.3 MB of text an error.
+pub const STACK_LOG_FIRST: usize = 32;
+pub const STACK_LOG_LAST: usize = 32;
 
 // Physics
 pub const GRAVITY: f32 = 196.2; // studs/s², Workspace.Gravity default
