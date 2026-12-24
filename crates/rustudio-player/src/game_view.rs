@@ -5259,8 +5259,11 @@ impl Game {
         let faces = rustudio_render::lighting::sky_faces(&self.doc);
         let orient = rustudio_render::lighting::sky_orientation(&self.doc);
         // Whether scripts run is part of the key: a local sky loaded in Edit
-        // isn't place content in Play (assets::place_content_allowed).
-        let key = format!("{}|{}", faces.join("|"), rustudio_core::assets::scripts_running());
+        // isn't place content in Play (assets::place_content_allowed). So is
+        // whether there is a renderer: without one the faces are fetched but
+        // not prepared (below), and one attached later prepares them.
+        let drawn = self.renderer.is_some();
+        let key = format!("{}|{}|{drawn}", faces.join("|"), rustudio_core::assets::scripts_running());
         if key == self.lighting.sky_key && !self.lighting.sky_failed {
             // The same faces turned: turn the prepared ones again.
             let st = &mut self.lighting;
@@ -5302,7 +5305,12 @@ impl Game {
         self.lighting.sky_failed = false;
         self.lighting.sky_base = None;
         self.lighting.sky_turned_at = Some(rustudio_core::sim_clock::now());
-        if bytes.len() != 6 {
+        // With no renderer (--no-render) the fetches above are all a place or
+        // a run can see of the sky (GetAssetFetchStatus, RequestQueueSize,
+        // AssetFetchFailed, --result's unresolved_assets): the prepared faces
+        // only go to the GPU (apply_sky), so they aren't prepared. No faces
+        // are kept to turn either (sky_base).
+        if bytes.len() != 6 || !drawn {
             self.lighting.sky_job = None;
             self.apply_sky(None);
             return;
@@ -6072,7 +6080,15 @@ impl Game {
             fl.postfx.bloom_allowed = false;
         }
         let skip_lightocc = voxel_lights || fl.globals.perf[0] < 1.5;
-        if sync_grids {
+        // Only drawing reads the light grid and the occlusion grid (shader
+        // globals, the effects' light, the pixel inspector): with no renderer
+        // (--no-render) building them changes nothing a script can observe.
+        // Each build was a full one there (nothing is ever shown to build on),
+        // and --fixed-dt waits for it: p50 41-66 ms a build, 14-17% of the
+        // mean frame (measured in one large place on a loaded machine). What
+        // changed stays marked, so a renderer attached later starts with a
+        // full build.
+        if sync_grids && self.renderer.is_some() {
             fl.globals.lightgrid = self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights);
             fl.globals.lightocc = if skip_lightocc { [0.0; 4] } else {
                 let _s = rustudio_core::bench::scope("lt_occ");
@@ -8628,6 +8644,71 @@ mod sky_turn_tests {
             }
         }
         assert!((18..=21).contains(&turns), "{turns} turns in 10 s");
+    }
+
+    /// A run with no renderer (--no-render) builds none of what only drawing
+    /// reads (light grid, occlusion grid, prepared sky), however the parts
+    /// change; the lights are still counted and the sky's faces still
+    /// fetched, and the grids stay due for a renderer attached later.
+    #[test]
+    fn without_a_renderer_no_grid_or_sky_job_starts() {
+        use rbx_dom_weak::{types::Vector3, InstanceBuilder};
+        let ids: Vec<String> = (0..6).map(|i| format!("rbxtemp://no-renderer-sky-{i}")).collect();
+        for (id, bytes) in ids.iter().zip(faces()) {
+            rustudio_core::assets::register_generated(id, bytes.to_vec());
+        }
+        let mut game = Game::new(None);
+        let root = game.doc.dom.root_ref();
+        let lighting = game.doc.find_child(root, "Lighting").expect("Lighting");
+        let mut sky = InstanceBuilder::new("Sky");
+        for (name, id) in ["SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp"].into_iter().zip(&ids) {
+            sky = sky.with_property(name, Variant::ContentId(id.clone().into()));
+        }
+        game.doc.insert(lighting, sky);
+        let ws = game.doc.workspace().expect("Workspace");
+        let part = game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(4.0, 4.0, 4.0)),
+        );
+        // (its reach holds the camera, so it is in view whichever way that looks)
+        game.doc.insert(
+            part,
+            InstanceBuilder::new("PointLight")
+                .with_property("Enabled", true)
+                .with_property("Brightness", 1.0f32)
+                .with_property("Range", 60.0f32)
+                .with_property("Shadows", true),
+        );
+        game.cam.pos = Vec3::new(0.0, 10.0, 20.0);
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(480.0, 270.0));
+        // (a level whose lights are blocked through the occlusion grid)
+        let quality = Some(rustudio_render::quality::Profile::at(21));
+        let mut lights = Vec::new();
+        for size in [4.0, 8.0] {
+            game.doc.set_prop_live(part, "Size".into(), Variant::Vector3(Vector3::new(size, size, size)));
+            game.scene.sync(&mut game.doc);
+            game.sync_draws();
+            let (globals, _, drawn, ..) = game.frame_lighting_opts(rect, true, quality);
+            lights = drawn;
+            let st = &game.lighting;
+            assert!(st.lightgrid_job.is_none(), "a light grid build started at size {size}");
+            assert!(st.lightocc_job.is_none(), "an occlusion grid build started at size {size}");
+            assert!(st.sky_job.is_none(), "a sky was prepared at size {size}");
+            assert_eq!((globals.lightgrid, globals.lightocc), ([0.0; 4], [0.0; 4]));
+            assert_eq!(st.drawn_lights, 1);
+            assert!(st.lightgrid_dirty && st.lightocc_dirty, "the change isn't marked for a later renderer");
+        }
+        for id in &ids {
+            assert_eq!(rustudio_core::assets::content_fetch_status(id), 2, "{id} was not fetched");
+        }
+
+        // What the first frame of a renderer attached now would do.
+        game.sync_lightgrid(&lights, Vec3::Y, true, false);
+        game.sync_lightocc(&lights);
+        assert!(game.lighting.lightgrid_job.is_some() && game.lighting.lightocc_job.is_some());
     }
 
     /// Flat water's mesh and the camera fog must cross the same level,

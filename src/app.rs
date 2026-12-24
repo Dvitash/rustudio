@@ -8067,7 +8067,13 @@ impl RustudioApp {
             || ed.game.account.busy()
         {
             ctx.request_repaint();
-        } else if let Some(delay) = ed.game.lighting.lightgrid_repaint_delay(ed.game.is_playing()) {
+        } else if let Some(delay) = ed
+            .game
+            .lighting
+            .lightgrid_repaint_delay(ed.game.is_playing())
+            // (no renderer, no grid: its changes stay marked and never ask for a frame)
+            .filter(|_| ed.game.renderer.is_some())
+        {
             if delay.is_zero() {
                 ctx.request_repaint();
             } else {
