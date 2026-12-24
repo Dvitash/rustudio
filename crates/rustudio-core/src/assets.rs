@@ -3495,6 +3495,121 @@ fn public_prefetch_inner(id: u64, wanted: AssetUse) -> Fetch {
     Fetch::Pending
 }
 
+/// --fixed-dt: fetches the sounds a frame is about to ask for side by side,
+/// and returns once each is settled. The frame loads them all either way (see
+/// `public_prefetch_inner`); one after another, a place's few hundred sounds
+/// held it for a round trip each. The bytes are left in the disk cache, for
+/// [`public_prefetch_for`] to find as in a run that had them already. Gives
+/// back the ids that failed, already noted as it would have.
+///
+/// The caller takes ids like the workers do, so it never waits for a free
+/// worker: at worst (all of them busy) this is the old loop. No state is
+/// Pending meanwhile, which another VM could see end on any frame.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn settle_sounds(ids: &[u64]) -> HashSet<u64> {
+    let mut failed = HashSet::new();
+    if offline() {
+        return failed;
+    }
+    let mut seen = HashSet::new();
+    let ids: Vec<u64> = ids.iter().copied().filter(|&id| seen.insert(id) && sound_missing(id)).collect();
+    if ids.len() < 2 {
+        return failed;
+    }
+    let helpers = ids.len().min(MAX_ASSET_DOWNLOADS) - 1;
+    let round = Arc::new(SoundRound {
+        ids,
+        next: std::sync::atomic::AtomicUsize::new(0),
+        settled: Mutex::new((0, Vec::new())),
+        changed: Condvar::new(),
+    });
+    for _ in 0..helpers {
+        let round = round.clone();
+        schedule(Priority::Needed, move || round.work());
+    }
+    round.work();
+    let mut errors = {
+        let mut settled = round.settled.lock().unwrap_or_else(|e| e.into_inner());
+        while settled.0 < round.ids.len() {
+            settled = round.changed.wait(settled).unwrap_or_else(|e| e.into_inner());
+        }
+        std::mem::take(&mut settled.1)
+    };
+    // In the order asked, not the order they came in.
+    errors.sort_unstable_by_key(|(i, _)| *i);
+    for (i, err) in errors {
+        let id = round.ids[i];
+        content_track(&format!("rbxassetid://{id}"), 3);
+        let mut g = PREFETCH_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = g.get_or_insert_with(HashMap::new);
+        let attempts = map.get(&id).map_or(0, |st| st.attempts(AssetUse::SoundOrAnimation));
+        map.insert(
+            id,
+            PrefetchState::Failed {
+                permanent: is_permanent(&err),
+                err,
+                attempts: attempts.saturating_add(1),
+                at: crate::time::Instant::now(),
+                asked: AssetUse::SoundOrAnimation,
+            },
+        );
+        failed.insert(id);
+    }
+    failed
+}
+
+/// Whether a sound's bytes would have to be asked of delivery now.
+#[cfg(not(target_arch = "wasm32"))]
+fn sound_missing(id: u64) -> bool {
+    let a = AssetRef { id, version: None };
+    let wanted = AssetUse::SoundOrAnimation;
+    let open = match PREFETCH_STATES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&id)) {
+        None => true,
+        Some(st @ PrefetchState::Failed { .. }) => st.standing(wanted).is_none(),
+        Some(_) => false,
+    };
+    open && refused_for(id, wanted).is_none()
+        && !cache_hit(a)
+        && explicit_override(a).is_none()
+        && ledger_path(id).is_none()
+}
+
+/// One [`settle_sounds`]: the ids, the next to take, and how many are done
+/// with the errors by index.
+#[cfg(not(target_arch = "wasm32"))]
+struct SoundRound {
+    ids: Vec<u64>,
+    next: std::sync::atomic::AtomicUsize,
+    settled: Mutex<(usize, Vec<(usize, String)>)>,
+    changed: Condvar,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SoundRound {
+    fn work(&self) {
+        // Counts on every exit, a panic in the fetch included: the frame
+        // waits for all of them.
+        struct Settle<'a>(&'a SoundRound, usize, Option<String>);
+        impl Drop for Settle<'_> {
+            fn drop(&mut self) {
+                let mut settled = self.0.settled.lock().unwrap_or_else(|e| e.into_inner());
+                settled.0 += 1;
+                if let Some(err) = self.2.take() {
+                    settled.1.push((self.1, err));
+                }
+                drop(settled);
+                self.0.changed.notify_all();
+            }
+        }
+        loop {
+            let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&id) = self.ids.get(i) else { return };
+            let mut one = Settle(self, i, Some("download did not finish".into()));
+            one.2 = fetch_cached(id, true, AssetUse::SoundOrAnimation).err();
+        }
+    }
+}
+
 /// A prefetch failure that asking again won't change.
 fn is_permanent(e: &str) -> bool {
     e.contains("HTTP 403")
@@ -7481,6 +7596,49 @@ mod tests {
         assert!(matches!(public_prefetch(id), Fetch::Ready(b) if b.as_slice() == b"image bytes"));
 
         test_delivery::HEADLESS.set(false);
+        std::env::remove_var("RUSTUDIO_CACHE_DIR");
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// --fixed-dt's sounds: asked once each, side by side, all settled on
+    /// return, and nothing left for the loop after it to ask or wait for.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn settled_sounds_are_asked_once_side_by_side() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use test_delivery::{answer, asked};
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        fn deliver(id: u64) -> DownloadResult {
+            PEAK.fetch_max(ACTIVE.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            ACTIVE.fetch_sub(1, SeqCst);
+            match id % 3 {
+                0 => Ok(vec![7; 8]),
+                1 => Err(AssetDownloadError::Refused(rustudio_account::Error::new("Authentication required"))),
+                _ => Err(transient(429, None)),
+            }
+        }
+        let _alone = alone();
+        let cache = std::env::temp_dir().join(format!("rustudio-settle-{}", std::process::id()));
+        std::env::set_var("RUSTUDIO_CACHE_DIR", &cache);
+        let ids: Vec<u64> = (7_000_000_400..7_000_000_460).collect();
+        for &id in &ids {
+            answer(id, deliver, |_| panic!("the keyed endpoint was asked for a sound"));
+        }
+        let twice: Vec<u64> = ids.iter().chain(&ids).copied().collect();
+        let failed = settle_sounds(&twice);
+        let peak = PEAK.load(SeqCst);
+        assert!(peak > 1 && peak <= MAX_ASSET_DOWNLOADS, "{peak} at once");
+        for &id in &ids {
+            assert_eq!(failed.contains(&id), id % 3 != 0, "{id}");
+            // What the loop then gets, at once and without another request.
+            let got = public_prefetch_for(id, AssetUse::SoundOrAnimation);
+            assert_eq!(matches!(got, Fetch::Ready(_)), id % 3 == 0, "{id}");
+            assert!(!matches!(got, Fetch::Pending), "{id}");
+            assert_eq!(asked(id), ["anonymous"], "{id}");
+        }
+        assert!(settle_sounds(&ids).is_empty(), "nothing is missing any more");
         std::env::remove_var("RUSTUDIO_CACHE_DIR");
         let _ = std::fs::remove_dir_all(&cache);
     }

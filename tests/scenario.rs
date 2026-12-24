@@ -561,6 +561,85 @@ fn fields_reach_into_keys_with_dots_and_arrays() {
     );
 }
 
+/// Sounds under --fixed-dt load on the same frame in every run, the ones that
+/// can't be had included. Nothing listens at the proxy, so no request leaves
+/// this machine. Needs a built rustudio, as the test below.
+#[test]
+#[ignore]
+fn missing_sounds_repeat_exactly() {
+    let dir = std::env::temp_dir().join(format!("rustudio-sounds-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let first = 7_000_000_500u64;
+    let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data".to_vec();
+    wav.extend(8000u32.to_le_bytes());
+    wav.resize(wav.len() + 8000, 0);
+    let riff = (wav.len() as u32 - 8).to_le_bytes();
+    wav[4..8].copy_from_slice(&riff);
+    let sounds: String = (0..40)
+        .map(|i| {
+            format!(
+                r#"<Item class="Sound" referent="S{i}"><Properties><string name="Name">s{i:02}</string><Content name="SoundId"><url>rbxassetid://{}</url></Content></Properties></Item>"#,
+                first + i
+            )
+        })
+        .collect();
+    let script = r#"
+local sounds = game:GetService("SoundService"):GetChildren()
+table.sort(sounds, function(a, b) return a.Name < b.Name end)
+local frame = 0
+game:GetService("RunService").Heartbeat:Connect(function()
+    frame += 1
+    if frame > 30 then return end
+    local row = {}
+    for i, s in sounds do row[i] = if s.IsLoaded then "1" else "0" end
+    print("[sounds]", frame, table.concat(row))
+end)"#;
+    let place = format!(
+        r#"<roblox version="4"><Item class="SoundService" referent="A"><Properties><string name="Name">SoundService</string></Properties>{sounds}</Item><Item class="ServerScriptService" referent="B"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Script" referent="C"><Properties><string name="Name">watch</string><ProtectedString name="Source"><![CDATA[{script}]]></ProtectedString></Properties></Item></Item></roblox>"#
+    );
+    let run = |n: usize| -> Vec<String> {
+        let dir = dir.join(n.to_string());
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(cache.join("assets")).unwrap();
+        // Every fourth sound is on disk.
+        for i in (0..40).step_by(4) {
+            std::fs::write(cache.join("assets").join(format!("{}_vlatest.bin", first + i)), &wav).unwrap();
+        }
+        std::fs::write(dir.join("place.rbxlx"), &place).unwrap();
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_rustudio"));
+        for k in ["ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "all_proxy", "https_proxy", "http_proxy"] {
+            c.env(k, "http://127.0.0.1:9");
+        }
+        let o = c
+            .env("RUSTUDIO_CACHE_DIR", &cache)
+            .env("RUSTUDIO_MCP", "0")
+            .env("RUSTUDIO_NO_UPDATE_CHECK", "1")
+            .env_remove("RUSTUDIO_OFFLINE")
+            .arg(dir.join("place.rbxlx"))
+            .args(["--no-ui", "--no-render", "--play", "--from-play", "--clients", "1"])
+            .args(["--fixed-dt", "1/60", "--seed", "1", "--seconds", "1", "--result"])
+            .arg(dir.join("result.json"))
+            .output()
+            .unwrap();
+        let text = std::fs::read_to_string(dir.join("result.json"))
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&o.stderr)));
+        let v: J = serde_json::from_str(&text).unwrap();
+        v["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l["text"].as_str())
+            .filter(|t| t.contains("[sounds]"))
+            .map(str::to_string)
+            .collect()
+    };
+    let (a, b) = (run(1), run(2));
+    assert!(a.len() >= 30, "{a:?}");
+    assert!(a.last().unwrap().contains(&"1000".repeat(10)), "{a:?}");
+    assert_eq!(a, b);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Runs the fixture for real, twice, and checks both runs match. Needs a
 /// built rustudio that can play headless: `cargo test --test scenario -- --ignored`.
 #[test]

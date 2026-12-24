@@ -3545,12 +3545,21 @@ fn sound_loads(lua: &Lua) -> mlua::Result<()> {
         };
         (items, loud_items)
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    let failed = settle_new_sounds(lua, &items)?;
+    #[cfg(target_arch = "wasm32")]
+    let failed: HashSet<u64> = HashSet::new();
     for (r, id, l) in items {
         if pstr(world(lua)?.d(), r, "SoundId") != id {
             continue;
         }
         let got = match l {
             Some(l) => poll_sound_len(&id, l),
+            None if !failed.is_empty()
+                && rustudio_core::assets::asset_ref(&id).is_some_and(|a| failed.contains(&a.id)) =>
+            {
+                GotLen::Failed
+            }
             None => start_sound_len(&id, false),
         };
         finish_sound_load(lua, r, id, got)?;
@@ -3565,6 +3574,29 @@ fn sound_loads(lua: &Lua) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+/// --fixed-dt: the downloads `sound_loads` is about to start, side by side
+/// (`assets::settle_sounds`). Gives back the assets that can't be had.
+#[cfg(not(target_arch = "wasm32"))]
+fn settle_new_sounds(lua: &Lua, items: &[(Ref, String, Option<SoundLoad>)]) -> mlua::Result<HashSet<u64>> {
+    if !rustudio_core::sim_clock::on() {
+        return Ok(HashSet::new());
+    }
+    let mut ids = Vec::new();
+    for (r, id, l) in items {
+        // (what start_sound_len has at hand needs no download)
+        if l.is_some()
+            || pstr(world(lua)?.d(), *r, "SoundId") != *id
+            || !audio_allowed(id)
+            || sound_len_cached(id).is_some()
+            || rustudio_core::studio_vfs::read_uri(id).is_some()
+        {
+            continue;
+        }
+        ids.extend(rustudio_core::assets::asset_ref(id).map(|a| a.id));
+    }
+    Ok(rustudio_core::assets::settle_sounds(&ids))
 }
 
 fn finish_sound_load(lua: &Lua, r: Ref, id: String, got: GotLen) -> mlua::Result<()> {
