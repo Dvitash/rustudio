@@ -75,6 +75,10 @@ fn visual_type(id: u32) -> bool {
 }
 
 fn fetch(a: AssetRef) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    if let Some(answer) = super::test_delivery::keyed(a.id) {
+        return answer;
+    }
     static KEY: LazyLock<Option<HeaderValue>> =
         LazyLock::new(|| key(&crate::paths::config().join("roblox/credentials.env")));
     let Some(key) = KEY.as_ref() else {
@@ -294,12 +298,42 @@ pub(super) fn public_single(id: u64) -> super::DownloadResult {
     result
 }
 
+const CACHE_WRITE_FAILED: &str = "public asset cache write failed";
+
+/// Anonymous delivery only. All a sound or an animation can have here (the
+/// keyed endpoint's answer for them is always refused, see `visual_type`),
+/// and the first half of `download`. Shared per asset apart from the whole
+/// download: a sound waits for these bytes, never for the keyed request (and
+/// its Retry-After) of someone who asked for the same id as an image.
+pub(super) fn anonymous(a: AssetRef) -> Result<super::Arc<Vec<u8>>, String> {
+    static INFLIGHT: super::InflightMap = LazyLock::new(Default::default);
+    if a.version.is_some() {
+        return Err("anonymous delivery serves no asset versions".into());
+    }
+    super::download_shared_in(&INFLIGHT, a, || {
+        let file = super::cache_path(a);
+        if let Some(bytes) = super::read_cache_file(&file) {
+            return Ok(bytes);
+        }
+        let bytes = super::download_public_batched(a.id).map_err(|error| {
+            let why = error.to_string();
+            // A 429, a cooldown or a broken link is not a refusal.
+            if matches!(error, super::AssetDownloadError::Refused(_)) {
+                super::note_refused_for(a.id, super::AssetUse::SoundOrAnimation, &why);
+            }
+            why
+        })?;
+        super::write_cache_file(&file, &bytes).map_err(|_| CACHE_WRITE_FAILED)?;
+        Ok(bytes)
+    })
+}
+
 pub(super) fn download(a: AssetRef) -> Result<Vec<u8>, String> {
     if a.version.is_none() {
-        if let Ok(bytes) = super::download_public_batched(a.id) {
-            super::write_cache_file(&super::cache_path(a), &bytes)
-                .map_err(|_| "public asset cache write failed")?;
-            return Ok(bytes);
+        match anonymous(a) {
+            Ok(bytes) => return Ok(super::Arc::unwrap_or_clone(bytes)),
+            Err(why) if why == CACHE_WRITE_FAILED => return Err(why),
+            Err(_) => {}
         }
     }
     let bytes = fetch(a)?;

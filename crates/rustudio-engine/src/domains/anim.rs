@@ -1762,7 +1762,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     Some(doc) => Some(doc),
                     None => {
                         if !DECODES.with(|j| j.borrow().running(&key)) {
-                            let rustudio_core::assets::Fetch::Ready(bytes) = rustudio_core::assets::public_prefetch(id) else {
+                            let rustudio_core::assets::Fetch::Ready(bytes) = rustudio_core::assets::public_prefetch_for(id, rustudio_core::assets::AssetUse::SoundOrAnimation) else {
                                 return Ok((Value::Nil, false));
                             };
                             DECODES.with(|j| j.borrow_mut().start(&key, move || rustudio_core::doc::Document::decode(&bytes).ok()));
@@ -1773,7 +1773,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             };
             let doc = match decoded {
                 Some(doc) => doc,
-                None => match rustudio_core::assets::public_prefetch(id) {
+                None => match rustudio_core::assets::public_prefetch_for(id, rustudio_core::assets::AssetUse::SoundOrAnimation) {
                     rustudio_core::assets::Fetch::Ready(bytes) => rustudio_core::doc::Document::decode(&bytes).ok(),
                     _ => None,
                 },

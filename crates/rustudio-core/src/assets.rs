@@ -39,7 +39,25 @@ pub fn start_headless() {
 }
 
 fn headless_run() -> bool {
+    #[cfg(test)]
+    if test_delivery::HEADLESS.get() {
+        return true;
+    }
     HEADLESS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// What an asset's bytes are wanted for. A headless run asks anonymous
+/// delivery first and the keyed endpoint after it, and the keyed one hands
+/// out visual assets only (assets/headless.rs `visual_type`): a sound or an
+/// animation got its descriptor there and was refused every time, after a
+/// round trip and at worst a 60 s Retry-After.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AssetUse {
+    /// An image, a mesh, or not known: every endpoint is tried.
+    Any,
+    /// Played as a sound or an animation: never the keyed endpoint. A
+    /// refusal is remembered for this use alone.
+    SoundOrAnimation,
 }
 
 /// Include requests from scripts and client-only objects, not just the server document.
@@ -58,7 +76,7 @@ pub fn unresolved_assets(store: &AssetStore, meshes: &MeshCache, textures: &Text
                 1 => Some("still downloading".into()),
                 3 => {
                     let asset = number.split('?').next()?.parse().ok()?;
-                    Some(refused(asset).unwrap_or_else(|| if offline() { offline_unavailable(asset) } else { "not fetched".into() }))
+                    Some(refused_for(asset, AssetUse::SoundOrAnimation).unwrap_or_else(|| if offline() { offline_unavailable(asset) } else { "not fetched".into() }))
                 }
                 _ => None,
             });
@@ -1062,8 +1080,9 @@ pub fn session_ready(client: Option<SharedClient>) {
 /// hundred; without this every PreloadAsync (the server's, then each
 /// client's) and every play of them asked again. A login session, account
 /// switch, or place-context change can change the answer, so it empties
-/// both this map and failed entries in [`PREFETCH_STATES`].
-static REFUSED: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+/// both this map and failed entries in [`PREFETCH_STATES`]. Kept per use: an
+/// id refused as a sound may still be had as an image (see [`AssetUse`]).
+static REFUSED: Mutex<Option<HashMap<(u64, AssetUse), String>>> = Mutex::new(None);
 
 enum PrefetchState {
     Pending,
@@ -1073,7 +1092,32 @@ enum PrefetchState {
         attempts: u8,
         at: crate::time::Instant,
         permanent: bool,
+        /// Who asked: a sound's failure says nothing about an image's.
+        asked: AssetUse,
     },
+}
+
+impl PrefetchState {
+    /// Failed attempts that count for this use.
+    fn attempts(&self, wanted: AssetUse) -> u8 {
+        match self {
+            Self::Failed { attempts, asked, .. } if *asked == AssetUse::Any || *asked == wanted => *attempts,
+            _ => 0,
+        }
+    }
+
+    /// The failure this use still gets without asking again.
+    fn standing(&self, wanted: AssetUse) -> Option<&String> {
+        match self {
+            Self::Failed { err, attempts, at, permanent, asked }
+                if (*asked == AssetUse::Any || *asked == wanted)
+                    && (*permanent || *attempts >= 3 || at.elapsed() < std::time::Duration::from_secs(2)) =>
+            {
+                Some(err)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Non-blocking prefetch status for [`public_prefetch`] (used by animations,
@@ -1114,14 +1158,25 @@ fn sync_place_context() -> u64 {
 }
 
 fn refused(id: u64) -> Option<String> {
+    refused_for(id, AssetUse::Any)
+}
+
+/// The refusal that stands for this use: one for any use, or its own.
+fn refused_for(id: u64, wanted: AssetUse) -> Option<String> {
     sync_place_context();
-    REFUSED.lock().ok()?.as_ref()?.get(&id).cloned()
+    let g = REFUSED.lock().ok()?;
+    let map = g.as_ref()?;
+    map.get(&(id, AssetUse::Any)).or_else(|| map.get(&(id, wanted))).cloned()
 }
 
 fn note_refused(id: u64, why: &str) {
+    note_refused_for(id, AssetUse::Any, why);
+}
+
+fn note_refused_for(id: u64, asked: AssetUse, why: &str) {
     LAST_PLACE_CONTEXT.store(current_place_context(), std::sync::atomic::Ordering::Release);
     if let Ok(mut g) = REFUSED.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id, why.to_string());
+        g.get_or_insert_with(HashMap::new).insert((id, asked), why.to_string());
     }
 }
 
@@ -1156,8 +1211,10 @@ pub fn forget_refusal_ids(ids: &[u64]) -> bool {
     if let Ok(mut g) = REFUSED.lock() {
         if let Some(map) = g.as_mut() {
             for id in ids {
-                if map.remove(id).is_some() {
-                    removed = true;
+                for asked in [AssetUse::Any, AssetUse::SoundOrAnimation] {
+                    if map.remove(&(*id, asked)).is_some() {
+                        removed = true;
+                    }
                 }
             }
         }
@@ -1195,8 +1252,8 @@ fn download_error(id: u64, error: AssetDownloadError) -> String {
 /// client's preloads of one list; a part's texture asked by the scene while
 /// a script preloads it) waits for the first's bytes instead of asking
 /// delivery again.
-static INFLIGHT: LazyLock<Mutex<HashMap<AssetRef, Arc<Inflight>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static INFLIGHT: InflightMap = LazyLock::new(|| Mutex::new(HashMap::new()));
+type InflightMap = LazyLock<Mutex<HashMap<AssetRef, Arc<Inflight>>>>;
 
 #[derive(Default)]
 struct Inflight {
@@ -1207,8 +1264,16 @@ struct Inflight {
 /// Runs `download` (which also writes the cache file) unless another
 /// thread is already downloading `a`, in which case its result is shared.
 fn download_shared(a: AssetRef, download: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Arc<Vec<u8>>, String> {
+    download_shared_in(&INFLIGHT, a, download)
+}
+
+fn download_shared_in(
+    inflight: &'static InflightMap,
+    a: AssetRef,
+    download: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Arc<Vec<u8>>, String> {
     let (slot, first) = {
-        let mut m = INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = inflight.lock().unwrap_or_else(|e| e.into_inner());
         match m.get(&a) {
             Some(slot) => (slot.clone(), false),
             None => {
@@ -1227,21 +1292,21 @@ fn download_shared(a: AssetRef, download: impl FnOnce() -> Result<Vec<u8>, Strin
     }
     // Publishes on every exit, a panic in `download` included: nobody
     // waits forever on a download that never finished.
-    struct Publish(AssetRef, Arc<Inflight>);
+    struct Publish(&'static InflightMap, AssetRef, Arc<Inflight>);
     impl Drop for Publish {
         fn drop(&mut self) {
-            let mut done = self.1.done.lock().unwrap_or_else(|e| e.into_inner());
+            let mut done = self.2.done.lock().unwrap_or_else(|e| e.into_inner());
             if done.is_none() {
                 *done = Some(Err("download did not finish".into()));
             }
             drop(done);
-            self.1.changed.notify_all();
-            if let Ok(mut m) = INFLIGHT.lock() {
-                m.remove(&self.0);
+            self.2.changed.notify_all();
+            if let Ok(mut m) = self.0.lock() {
+                m.remove(&self.1);
             }
         }
     }
-    let publish = Publish(a, slot.clone());
+    let publish = Publish(inflight, a, slot.clone());
     let result = download().map(Arc::new);
     *slot.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
     drop(publish);
@@ -1396,10 +1461,11 @@ impl DownloadHold {
 /// ContentProvider:PreloadAsync's fetch of one content id, after what the
 /// scene and the scripts need now; `done` gets true once the bytes are
 /// cached (false: can't be had). One queued download serves every asker
-/// of the same id (the server's preload, then the client's).
-pub fn preload_content(id: &str, done: Arc<Mutex<Option<bool>>>) {
-    static WAITERS: Mutex<Option<HashMap<String, Vec<Arc<Mutex<Option<bool>>>>>>> = Mutex::new(None);
-    let key = content_key(id);
+/// of the same id (the server's preload, then the client's) for the same use.
+pub fn preload_content(id: &str, wanted: AssetUse, done: Arc<Mutex<Option<bool>>>) {
+    type Key = (String, AssetUse);
+    static WAITERS: Mutex<Option<HashMap<Key, Vec<Arc<Mutex<Option<bool>>>>>>> = Mutex::new(None);
+    let key: Key = (content_key(id), wanted);
     {
         let mut g = WAITERS.lock().unwrap_or_else(|e| e.into_inner());
         let map = g.get_or_insert_with(HashMap::new);
@@ -1409,7 +1475,7 @@ pub fn preload_content(id: &str, done: Arc<Mutex<Option<bool>>>) {
         }
         map.insert(key.clone(), vec![done]);
     }
-    let finish = move |key: &str, ok: bool| {
+    let finish = move |key: &Key, ok: bool| {
         let waiters = WAITERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1459,7 +1525,7 @@ pub fn preload_content(id: &str, done: Arc<Mutex<Option<bool>>>) {
     {
         let id = id.to_string();
         schedule(Priority::Preload, move || {
-            let ok = script_content_blocking(&id).is_ok();
+            let ok = script_content_blocking_for(&id, wanted).is_ok();
             finish(&key, ok);
         });
     }
@@ -2103,9 +2169,13 @@ pub fn reachable(id: u64) -> bool {
 /// else public asset delivery (anonymous; docs/MATERIALS.md), saved to the cache.
 /// For background threads (material packs, animations, avatar parts).
 pub fn public_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
+    public_cached_for(id, AssetUse::Any)
+}
+
+fn public_cached_for(id: u64, wanted: AssetUse) -> Result<Arc<Vec<u8>>, String> {
     let key=format!("rbxassetid://{id}");
     content_track(&key,1);
-    let result=fetch_cached(id,true);
+    let result=fetch_cached(id,true,wanted);
     content_track(&key,if result.is_ok(){2}else{3});
     result
 }
@@ -2116,16 +2186,16 @@ pub fn public_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
 pub fn remote_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
     let key=format!("rbxassetid://{id}");
     content_track(&key,1);
-    let result=fetch_cached(id,false);
+    let result=fetch_cached(id,false,AssetUse::Any);
     content_track(&key,if result.is_ok(){2}else{3});
     result
 }
 
-fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
-    fetch_ref(AssetRef { id, version: None }, local)
+fn fetch_cached(id: u64, local: bool, wanted: AssetUse) -> Result<Arc<Vec<u8>>, String> {
+    fetch_ref(AssetRef { id, version: None }, local, wanted)
 }
 
-fn fetch_ref(a: AssetRef, local: bool) -> Result<Arc<Vec<u8>>, String> {
+fn fetch_ref(a: AssetRef, local: bool, wanted: AssetUse) -> Result<Arc<Vec<u8>>, String> {
     let id = a.id;
     let local = local && a.version.is_none();
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
@@ -2149,8 +2219,12 @@ fn fetch_ref(a: AssetRef, local: bool) -> Result<Arc<Vec<u8>>, String> {
             None => Err(offline_unavailable(id)),
         };
     }
-    let fetched = match a.version.is_none().then(|| refused(id)).flatten() {
+    let fetched = match a.version.is_none().then(|| refused_for(id, wanted)).flatten() {
         Some(why) => Err(why),
+        // (not `download_shared`: this must not wait on another asker's
+        // keyed request either)
+        #[cfg(target_os = "linux")]
+        None if headless_run() && wanted == AssetUse::SoundOrAnimation => headless::anonymous(a),
         None => download_shared(a, || {
             if let Some(b) = read_asset_cache(a) {
                 return Ok(b);
@@ -2793,6 +2867,10 @@ fn download_with_session_batched(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn download_public_batched(id: u64) -> DownloadResult {
+    #[cfg(test)]
+    if let Some(answer) = test_delivery::anonymous(id) {
+        return answer;
+    }
     let a = AssetRef { id, version: None };
     let key = LocationKey {
         asset: a,
@@ -3087,7 +3165,7 @@ fn download_asset_bytes(id: u64) -> Result<Vec<u8>, String> {
 /// Any content id's bytes, blocking (background threads): generated
 /// meshes, local files (rbxasset://, paths), else a public asset.
 pub fn content_blocking(id: &str) -> Result<Arc<Vec<u8>>, String> {
-    content_tracked(id, true)
+    content_tracked(id, true, AssetUse::Any)
 }
 
 // ------------------------------------------------- place content in Play
@@ -3194,6 +3272,10 @@ const LOCAL_IN_PLAY: &str = "local files aren't place content while scripts run 
 /// (`..` out of the folder and symlinks pointing out are refused by the
 /// canonical-prefix check in [`opted_in_file`]).
 pub fn script_content_blocking(id: &str) -> Result<Arc<Vec<u8>>, String> {
+    script_content_blocking_for(id, AssetUse::Any)
+}
+
+fn script_content_blocking_for(id: &str, wanted: AssetUse) -> Result<Arc<Vec<u8>>, String> {
     if is_local_path(id) {
         if let Some(p) = opted_in_file(id) {
             content_track(id, 1);
@@ -3202,16 +3284,16 @@ pub fn script_content_blocking(id: &str) -> Result<Arc<Vec<u8>>, String> {
             return r;
         }
     }
-    content_tracked(id, false)
+    content_tracked(id, false, wanted)
 }
 
-fn content_tracked(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String> {
+fn content_tracked(id: &str, paths: bool, wanted: AssetUse) -> Result<Arc<Vec<u8>>, String> {
     content_track(id,1);
-    let result=content_blocking_inner(id, paths);
+    let result=content_blocking_inner(id, paths, wanted);
     content_track(id,if result.is_ok(){2}else{3});
     result
 }
-fn content_blocking_inner(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String> {
+fn content_blocking_inner(id: &str, paths: bool, wanted: AssetUse) -> Result<Arc<Vec<u8>>, String> {
     if paths && !place_content_ok(id) {
         return Err(format!("{id}: {LOCAL_IN_PLAY}"));
     }
@@ -3223,9 +3305,9 @@ fn content_blocking_inner(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String>
     }
     if let Some(a) = asset_ref(id) {
         if headless_run() && a.version.is_some() {
-            return fetch_ref(a, true);
+            return fetch_ref(a, true, wanted);
         }
-        return public_cached(a.id);
+        return public_cached_for(a.id, wanted);
     }
     match resolve(id, None) {
         Some(p) if paths || id.trim().starts_with("rbxasset://") => std::fs::read(&p)
@@ -3240,6 +3322,11 @@ fn content_blocking_inner(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String>
 /// Scripts use it so an asset load never stalls a frame (Roblox loads
 /// animations the same way: a track's Length is 0 until its asset arrives).
 pub fn public_prefetch(id: u64) -> Fetch {
+    public_prefetch_for(id, AssetUse::Any)
+}
+
+/// [`public_prefetch`] by a caller that knows what the bytes are for.
+pub fn public_prefetch_for(id: u64, wanted: AssetUse) -> Fetch {
     sync_place_context();
     // Fast path: already Pending or permanently/recently Failed in PREFETCH_STATES.
     // Avoids formatting "rbxassetid://…", stat'ing disk, and ping-ponging CONTENT_STATUS
@@ -3249,28 +3336,28 @@ pub fn public_prefetch(id: u64) -> Fetch {
             if let Some(map) = g.as_ref() {
                 match map.get(&id) {
                     Some(PrefetchState::Pending) => return Fetch::Pending,
-                    Some(PrefetchState::Failed { err, attempts, at, permanent })
-                        if *permanent || *attempts >= 3 || at.elapsed() < std::time::Duration::from_secs(2) =>
-                    {
-                        return Fetch::Unavailable(err.clone());
+                    Some(st) => {
+                        if let Some(err) = st.standing(wanted) {
+                            return Fetch::Unavailable(err.clone());
+                        }
                     }
-                    _ => {}
+                    None => {}
                 }
             }
         }
     }
     let key=format!("rbxassetid://{id}");
     content_track(&key,1);
-    let result=public_prefetch_inner(id);
+    let result=public_prefetch_inner(id, wanted);
     // A fast worker may already have completed before Pending is returned.
     if !matches!(&result,Fetch::Pending){track_fetch(&key,&result);}
     result
 }
-fn public_prefetch_inner(id: u64) -> Fetch {
+fn public_prefetch_inner(id: u64, wanted: AssetUse) -> Fetch {
     sync_place_context();
     if offline() {
         // No background download is scheduled; cache and local store only.
-        return match fetch_cached(id, true) {
+        return match fetch_cached(id, true, wanted) {
             Ok(b) => Fetch::Ready(b),
             Err(e) => Fetch::Unavailable(e),
         };
@@ -3283,27 +3370,15 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     if let Some(bytes) = explicit_override(a) {
         return Fetch::Ready(Arc::new(bytes));
     }
-    let is_permanent = |e: &str| {
-        e.contains("HTTP 403")
-            || e.contains("HTTP 404")
-            || e.contains("HTTP 401")
-            || e.contains("HTTP 400")
-            || e.contains("code 403")
-            || e.contains("code 401")
-            || e.contains("not found")
-            || e.contains("private")
-            || e.contains("not authorized")
-            || e.contains("Authentication required")
-    };
     let mut g = PREFETCH_STATES.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
     let mut prev_attempts: u8 = 0;
     match map.get(&id) {
-        Some(PrefetchState::Failed { err, attempts, at, permanent }) => {
-            if *permanent || *attempts >= 3 || at.elapsed() < std::time::Duration::from_secs(2) {
+        Some(st @ PrefetchState::Failed { .. }) => {
+            if let Some(err) = st.standing(wanted) {
                 return Fetch::Unavailable(err.clone());
             }
-            prev_attempts = *attempts;
+            prev_attempts = st.attempts(wanted);
         }
         Some(PrefetchState::Ready) => {
             drop(g);
@@ -3311,7 +3386,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
                 return Fetch::Ready(b);
             }
-            return match public_cached(id) {
+            return match public_cached_for(id, wanted) {
                 Ok(b) => Fetch::Ready(b),
                 Err(e) => Fetch::Unavailable(e),
             };
@@ -3322,7 +3397,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     // (a local store file isn't "on disk" here: Roblox's copy comes first)
     if cache_hit(a) || ledger_path(id).is_some() {
         drop(g);
-        let res = public_cached(id);
+        let res = public_cached_for(id, wanted);
         if let Ok(mut g) = PREFETCH_STATES.lock() {
             let st = match &res {
                 Ok(_) => PrefetchState::Ready,
@@ -3331,6 +3406,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
                     err: e.clone(),
                     attempts: prev_attempts.saturating_add(1),
                     at: crate::time::Instant::now(),
+                    asked: wanted,
                 },
             };
             g.get_or_insert_with(HashMap::new).insert(id, st);
@@ -3359,6 +3435,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
                             err: e,
                             attempts: prev_attempts.saturating_add(1),
                             at: crate::time::Instant::now(),
+                            asked: wanted,
                         },
                     };
                     g.get_or_insert_with(HashMap::new).insert(id, st);
@@ -3372,7 +3449,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     // animation library's task.wait loop) waits the same frames every run.
     if crate::sim_clock::on() {
         drop(g);
-        let r = public_cached(id);
+        let r = public_cached_for(id, wanted);
         content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
         if let Ok(mut g) = PREFETCH_STATES.lock() {
             let st = match &r {
@@ -3382,6 +3459,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
                     err: e.clone(),
                     attempts: prev_attempts.saturating_add(1),
                     at: crate::time::Instant::now(),
+                    asked: wanted,
                 },
             };
             g.get_or_insert_with(HashMap::new).insert(id, st);
@@ -3397,7 +3475,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     // clip, a sound was told to play): a thread per id made a client
     // warming 1400 animations spawn 1400 threads.
     schedule(Priority::Needed, move || {
-        let r = public_cached(id).map(|_| ());
+        let r = public_cached_for(id, wanted).map(|_| ());
         content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
         if let Ok(mut g) = PREFETCH_STATES.lock() {
             let st = match r {
@@ -3407,6 +3485,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
                     err: e,
                     attempts: prev_attempts.saturating_add(1),
                     at: crate::time::Instant::now(),
+                    asked: wanted,
                 },
             };
             g.get_or_insert_with(HashMap::new).insert(id, st);
@@ -3414,6 +3493,20 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         }
     });
     Fetch::Pending
+}
+
+/// A prefetch failure that asking again won't change.
+fn is_permanent(e: &str) -> bool {
+    e.contains("HTTP 403")
+        || e.contains("HTTP 404")
+        || e.contains("HTTP 401")
+        || e.contains("HTTP 400")
+        || e.contains("code 403")
+        || e.contains("code 401")
+        || e.contains("not found")
+        || e.contains("private")
+        || e.contains("not authorized")
+        || e.contains("Authentication required")
 }
 
 /// Roblox's thumbnails batch endpoint: POST a JSON array of
@@ -6551,9 +6644,64 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
     composite_over_tinted(under, [255, 255, 255], over, [255, 255, 255])
 }
 
+/// Stands in for Roblox's delivery endpoints for the ids a test names, and
+/// keeps what was asked of them.
+#[cfg(test)]
+mod test_delivery {
+    use super::{DownloadResult, HashMap, Mutex};
+
+    thread_local! {
+        /// This thread counts as a headless run (the process-wide flag would
+        /// reach the tests running beside this one).
+        pub static HEADLESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    struct Answers {
+        anonymous: fn(u64) -> DownloadResult,
+        keyed: fn(u64) -> Result<Vec<u8>, String>,
+        asked: Vec<&'static str>,
+    }
+
+    static ANSWERS: Mutex<Option<HashMap<u64, Answers>>> = Mutex::new(None);
+
+    pub fn answer(id: u64, anonymous: fn(u64) -> DownloadResult, keyed: fn(u64) -> Result<Vec<u8>, String>) {
+        let mut g = ANSWERS.lock().unwrap();
+        g.get_or_insert_with(HashMap::new).insert(id, Answers { anonymous, keyed, asked: Vec::new() });
+    }
+
+    pub fn asked(id: u64) -> Vec<&'static str> {
+        ANSWERS.lock().unwrap().as_ref().unwrap()[&id].asked.clone()
+    }
+
+    fn note(id: u64, endpoint: &'static str) -> Option<(fn(u64) -> DownloadResult, fn(u64) -> Result<Vec<u8>, String>)> {
+        let mut g = ANSWERS.lock().unwrap();
+        let answers = g.as_mut()?.get_mut(&id)?;
+        answers.asked.push(endpoint);
+        Some((answers.anonymous, answers.keyed))
+    }
+
+    pub fn anonymous(id: u64) -> Option<DownloadResult> {
+        let (answer, _) = note(id, "anonymous")?;
+        Some(answer(id))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn keyed(id: u64) -> Option<Result<Vec<u8>, String>> {
+        let (_, answer) = note(id, "keyed")?;
+        Some(answer(id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Held by tests that set the RUSTUDIO_* variables, or need the
+    /// process-wide refusals to stay as they left them.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -7235,6 +7383,7 @@ mod tests {
 
     #[test]
     fn refusals_are_remembered_until_a_session_arrives() {
+        let _alone = alone();
         let id = 7_000_000_003;
         assert_eq!(refused(id), None);
         let refusal = AssetDownloadError::Refused(rustudio_account::Error::new(
@@ -7254,8 +7403,91 @@ mod tests {
         assert_eq!(refused(id), None);
     }
 
+    /// A headless sound or animation asks anonymous delivery only; an image
+    /// or mesh still goes on to the keyed endpoint, for the same id too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sounds_never_ask_the_keyed_endpoint_and_leave_images_alone() {
+        use test_delivery::{answer, asked};
+        let _alone = alone();
+        let cache = std::env::temp_dir().join(format!("rustudio-sound-use-{}", std::process::id()));
+        std::env::set_var("RUSTUDIO_CACHE_DIR", &cache);
+        test_delivery::HEADLESS.set(true);
+        let sound = AssetUse::SoundOrAnimation;
+        let refuse: fn(u64) -> DownloadResult = |_| {
+            Err(AssetDownloadError::Refused(rustudio_account::Error::new("Authentication required to access Asset.")))
+        };
+        let image: fn(u64) -> Result<Vec<u8>, String> = |_| Ok(texture_test_png().to_vec());
+
+        // Refused as a sound: remembered, and the key is never used.
+        let id = 7_000_000_301;
+        answer(id, refuse, image);
+        assert!(public_cached_for(id, sound).unwrap_err().contains("Authentication required"));
+        assert!(public_cached_for(id, sound).is_err());
+        assert_eq!(asked(id), ["anonymous"]);
+        // The same id as an image still gets there.
+        assert_eq!(refused(id), None);
+        assert_eq!(*public_cached(id).unwrap(), *texture_test_png());
+        assert_eq!(asked(id), ["anonymous", "anonymous", "keyed"]);
+
+        // A rate limit is not a refusal: asked again, still without the key.
+        let id = 7_000_000_302;
+        answer(id, |_| Err(transient(429, None)), image);
+        assert!(public_cached_for(id, sound).is_err());
+        assert_eq!(refused_for(id, sound), None);
+        assert!(public_cached_for(id, sound).is_err());
+        assert_eq!(asked(id), ["anonymous", "anonymous"]);
+
+        // A sound does not wait for an image's keyed request in flight.
+        static LET_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let id = 7_000_000_303;
+        answer(id, refuse, |_| {
+            let t0 = Instant::now();
+            while !LET_GO.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err("asset delivery HTTP 429".into())
+        });
+        std::thread::scope(|scope| {
+            let visual = scope.spawn(|| {
+                test_delivery::HEADLESS.set(true);
+                public_cached(id)
+            });
+            let t0 = Instant::now();
+            while asked(id).len() < 2 && t0.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(asked(id), ["anonymous", "keyed"]);
+            assert!(public_cached_for(id, sound).is_err());
+            assert!(!visual.is_finished(), "the sound waited for the keyed request");
+            LET_GO.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(visual.join().unwrap().is_err());
+        });
+
+        // Nor does a sound's failed prefetch answer for the image.
+        let id = 7_000_000_304;
+        write_cache(AssetRef { id, version: None }, b"image bytes");
+        PREFETCH_STATES.lock().unwrap().get_or_insert_with(HashMap::new).insert(
+            id,
+            PrefetchState::Failed {
+                err: "Authentication required".into(),
+                attempts: 3,
+                at: crate::time::Instant::now(),
+                permanent: true,
+                asked: sound,
+            },
+        );
+        assert!(matches!(public_prefetch_for(id, sound), Fetch::Unavailable(_)));
+        assert!(matches!(public_prefetch(id), Fetch::Ready(b) if b.as_slice() == b"image bytes"));
+
+        test_delivery::HEADLESS.set(false);
+        std::env::remove_var("RUSTUDIO_CACHE_DIR");
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
     #[test]
     fn prefetch_failures_clear_on_forget_refusals_and_ids() {
+        let _alone = alone();
         let failed_id = 7_000_000_101;
         let ready_id = 7_000_000_102;
         let id_specific = 7_000_000_103;
@@ -7269,6 +7501,7 @@ mod tests {
                     attempts: 1,
                     at: crate::time::Instant::now(),
                     permanent: true,
+                    asked: AssetUse::Any,
                 },
             );
             map.insert(
@@ -7278,6 +7511,7 @@ mod tests {
                     attempts: 1,
                     at: crate::time::Instant::now(),
                     permanent: true,
+                    asked: AssetUse::Any,
                 },
             );
             map.insert(ready_id, PrefetchState::Ready);
@@ -7301,6 +7535,7 @@ mod tests {
 
     #[test]
     fn account_switch_and_place_context_change_retry_failed_assets() {
+        let _alone = alone();
         let make_client = |user_id: u64| {
             let cookie = rustudio_account::Cookie::new("test-cookie").unwrap();
             let profile = rustudio_account::Profile {
@@ -7366,7 +7601,7 @@ mod tests {
         let id = "rbxtemp://rustudio/preload-slots-test";
         register_generated(id, vec![1]);
         let done = Arc::new(Mutex::new(None));
-        preload_content(id, done.clone());
+        preload_content(id, AssetUse::Any, done.clone());
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(*done.lock().unwrap(), None, "a preload ran on a busy slot: {:?}", SCHEDULER.queued());
         *gate.0.lock().unwrap() = true;
@@ -7385,8 +7620,8 @@ mod tests {
         register_generated(id, vec![9; 16]);
         let first = Arc::new(Mutex::new(None));
         let second = Arc::new(Mutex::new(None));
-        preload_content(id, first.clone());
-        preload_content(id, second.clone());
+        preload_content(id, AssetUse::Any, first.clone());
+        preload_content(id, AssetUse::Any, second.clone());
         let t0 = Instant::now();
         while (first.lock().unwrap().is_none() || second.lock().unwrap().is_none())
             && t0.elapsed() < Duration::from_secs(10)
@@ -7398,7 +7633,7 @@ mod tests {
         assert_eq!(content_fetch_status(id), 2);
         unregister_generated(id);
         let missing = Arc::new(Mutex::new(None));
-        preload_content("rbxtemp://rustudio/preload-content-missing", missing.clone());
+        preload_content("rbxtemp://rustudio/preload-content-missing", AssetUse::Any, missing.clone());
         let t0 = Instant::now();
         while missing.lock().unwrap().is_none() && t0.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(5));
@@ -7828,6 +8063,7 @@ mod tests {
     /// never schedules a download or waits for a session.
     #[test]
     fn offline_mode_serves_cache_and_local_store_only() {
+        let _alone = alone();
         let root = std::env::temp_dir().join(format!("rustudio-offline-{}", std::process::id()));
         let cache = root.join("cache");
         let store = root.join("store");

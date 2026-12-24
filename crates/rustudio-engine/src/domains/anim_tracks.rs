@@ -803,7 +803,7 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
             return Ok(None);
         }
     }
-    let bytes = match rustudio_core::assets::public_prefetch(n) {
+    let bytes = match rustudio_core::assets::public_prefetch_for(n, rustudio_core::assets::AssetUse::SoundOrAnimation) {
         rustudio_core::assets::Fetch::Ready(b) => b,
         rustudio_core::assets::Fetch::Pending => return Ok(Some((None, true))),
         rustudio_core::assets::Fetch::Unavailable(_) => return Ok(None),
@@ -1025,7 +1025,7 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
     // thousands of Pose instances into WeakDom or constructing Lua tables.
     if let Some(n) = asset {
         if !registered {
-            match rustudio_core::assets::public_prefetch(n) {
+            match rustudio_core::assets::public_prefetch_for(n, rustudio_core::assets::AssetUse::SoundOrAnimation) {
                 rustudio_core::assets::Fetch::Pending if !rbx_dom_weak::deterministic() => return Ok((None, true)),
                 rustudio_core::assets::Fetch::Pending => {}
                 rustudio_core::assets::Fetch::Ready(bytes) => {

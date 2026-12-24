@@ -381,7 +381,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(State {failure_seq:rustudio_core::assets::content_failures_since(u64::MAX).0,..State::default()});
     lua.globals().set(
         "__rs_asset_begin",
-        lua.create_function(|lua, (provider, ids): (Value, mlua::Table)| {
+        lua.create_function(|lua, (provider, ids, played): (Value, mlua::Table, Option<mlua::Table>)| {
             let r = opt_inst(&provider).ok_or_else(|| rt_err("Instance expected"))?;
             let mut s = lua.app_data_mut::<State>().unwrap();
             for id in ids.sequence_values::<String>() {
@@ -406,20 +406,31 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 // thread per id put a place's 2000-asset preload lists on
                 // 2000 threads, all contending for the download slots with
                 // the map's own meshes and textures.
-                rustudio_core::assets::preload_content(&id, result);
+                let wanted = match &played {
+                    Some(t) if t.raw_get::<Option<bool>>(id.as_str())?.unwrap_or(false) => rustudio_core::assets::AssetUse::SoundOrAnimation,
+                    _ => rustudio_core::assets::AssetUse::Any,
+                };
+                rustudio_core::assets::preload_content(&id, wanted, result);
             }
             Ok(())
         })?,
     )?;
+    // The ids to preload, and which of them only Sounds, AudioPlayers and
+    // Animations name (a plain string may be anything).
     lua.globals().set("__ac_content_ids", lua.create_function(|lua, assets: mlua::Table| {
         let mut out = Vec::<String>::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut add = |id: String| { if !id.is_empty() && seen.insert(id.clone()) { out.push(id); } };
+        let mut seen = std::collections::HashMap::<String, bool>::new();
+        let mut add = |id: String, played: bool| {
+            if id.is_empty() { return; }
+            if let Some(only) = seen.get_mut(&id) { *only &= played; return; }
+            seen.insert(id.clone(), played);
+            out.push(id);
+        };
         let mut w = world(lua)?;
         let d = w.dm();
         for value in assets.sequence_values::<Value>() {
             let value = value?;
-            if let Value::String(s) = &value { add(s.to_string_lossy()); continue; }
+            if let Value::String(s) = &value { add(s.to_string_lossy(), false); continue; }
             let Some(root) = opt_inst(&value) else { continue };
             let mut pending = vec![root];
             while let Some(r) = pending.pop() {
@@ -448,12 +459,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 }
                 let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
                 uris.retain(|u| !ids.iter().any(|id| same(id, u)));
+                let played = matches!(i.class.as_str(), "Sound" | "AudioPlayer" | "Animation");
                 for id in ids.into_iter().chain(uris) {
-                    add(id);
+                    add(id, played);
                 }
             }
         }
-        lua.create_sequence_from(out)
+        let played = lua.create_table_from(out.iter().filter(|id| seen[*id]).map(|id| (id.as_str(), true)))?;
+        Ok((lua.create_sequence_from(out.iter().map(String::as_str))?, played))
     })?)?;
     lua.globals().set(
         "__rs_preload_deadline",
@@ -588,8 +601,8 @@ local M = __rs_lua_methods
 -- bytes cached.
 function M.PreloadAsync(self, assets, callback)
     if type(assets) ~= 'table' then error('Unable to cast to Array', 2) end
-    local ids = __ac_content_ids(assets)
-    __rs_asset_begin(self,ids)
+    local ids, played = __ac_content_ids(assets)
+    __rs_asset_begin(self,ids,played)
     local deadline = os.clock() + __rs_preload_deadline()
     for _,id in ipairs(ids) do
         local s = self:GetAssetFetchStatus(id)

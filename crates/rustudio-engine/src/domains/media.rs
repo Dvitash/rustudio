@@ -924,7 +924,7 @@ fn builtin_sound_pcm(id: &str) -> Option<Arc<Pcm>> {
 }
 
 fn poll_fetch(id: &str, asset: u64, eager: bool) -> Got {
-    match rustudio_core::assets::public_prefetch(asset) {
+    match rustudio_core::assets::public_prefetch_for(asset, rustudio_core::assets::AssetUse::SoundOrAnimation) {
         rustudio_core::assets::Fetch::Ready(b) => decode(id, b, eager),
         rustudio_core::assets::Fetch::Pending => Got::Pending(Load::Fetch(asset, eager)),
         rustudio_core::assets::Fetch::Unavailable(e) => Got::Failed(e),
@@ -1019,7 +1019,7 @@ fn start_sound_len(id: &str, eager: bool) -> GotLen {
 }
 
 fn poll_sound_fetch(id: &str, asset: u64, eager: bool) -> GotLen {
-    match rustudio_core::assets::public_prefetch(asset) {
+    match rustudio_core::assets::public_prefetch_for(asset, rustudio_core::assets::AssetUse::SoundOrAnimation) {
         rustudio_core::assets::Fetch::Ready(b) => probe_len(id, b, eager),
         rustudio_core::assets::Fetch::Pending => GotLen::Pending(SoundLoad::Fetch(asset, eager)),
         rustudio_core::assets::Fetch::Unavailable(_) => GotLen::Failed,

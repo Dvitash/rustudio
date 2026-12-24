@@ -16280,7 +16280,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         g.set(
             "__rs_asset_ready",
             lua.create_function(|lua, id: f64| {
-                Ok(match rustudio_core::assets::public_prefetch(id as u64) {
+                // (only the animation libraries ask)
+                Ok(match rustudio_core::assets::public_prefetch_for(id as u64, rustudio_core::assets::AssetUse::SoundOrAnimation) {
                     rustudio_core::assets::Fetch::Ready(_) => Value::Boolean(true),
                     rustudio_core::assets::Fetch::Pending => Value::Boolean(false),
                     rustudio_core::assets::Fetch::Unavailable(e) => Value::String(lua.create_string(&e)?),
