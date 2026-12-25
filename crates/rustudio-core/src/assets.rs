@@ -76,7 +76,7 @@ pub fn unresolved_assets(store: &AssetStore, meshes: &MeshCache, textures: &Text
                 1 => Some("still downloading".into()),
                 3 => {
                     let asset = number.split('?').next()?.parse().ok()?;
-                    Some(refused_for(asset, AssetUse::SoundOrAnimation).unwrap_or_else(|| if offline() { offline_unavailable(asset) } else { "not fetched".into() }))
+                    Some(why_missing(asset))
                 }
                 _ => None,
             });
@@ -85,6 +85,24 @@ pub fn unresolved_assets(store: &AssetStore, meshes: &MeshCache, textures: &Text
         }
     }
     out
+}
+
+fn why_missing(asset: u64) -> String {
+    refused_for(asset, AssetUse::SoundOrAnimation)
+        .or_else(|| NOT_VISUAL.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&asset).cloned())
+        .unwrap_or_else(|| if offline() { offline_unavailable(asset) } else { "not fetched".into() })
+}
+
+/// The last failure of each sound and animation a headless run asked for, a
+/// passing one (429, broken link) too: [`unresolved_assets`] reports it.
+static NOT_VISUAL: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+
+/// The reason as a run's result gives it. Tools that read the result look for
+/// "not a visual asset", the keyed endpoint's old answer for these, to tell
+/// a silent sound from a picture missing in a still.
+#[cfg(target_os = "linux")]
+fn not_visual(why: &str) -> String {
+    format!("not a visual asset (sound or animation): {why}")
 }
 
 // Shared by render, audio and script preload requests. 0 = None, 1 = Loading,
@@ -2224,7 +2242,12 @@ fn fetch_ref(a: AssetRef, local: bool, wanted: AssetUse) -> Result<Arc<Vec<u8>>,
         // (not `download_shared`: this must not wait on another asker's
         // keyed request either)
         #[cfg(target_os = "linux")]
-        None if headless_run() && wanted == AssetUse::SoundOrAnimation => headless::anonymous(a),
+        None if headless_run() && wanted == AssetUse::SoundOrAnimation => headless::anonymous(a).map_err(|why| {
+            let why = not_visual(&why);
+            let mut g = NOT_VISUAL.lock().unwrap_or_else(|e| e.into_inner());
+            g.get_or_insert_with(HashMap::new).insert(id, why.clone());
+            why
+        }),
         None => download_shared(a, || {
             if let Some(b) = read_asset_cache(a) {
                 return Ok(b);
@@ -3516,6 +3539,10 @@ pub fn settle_sounds(ids: &[u64]) -> HashSet<u64> {
     if ids.len() < 2 {
         return failed;
     }
+    #[cfg(target_os = "linux")]
+    if headless_run() {
+        look_up_sounds(&ids, &PUBLIC_BATCH_GATE, public_asset_batch);
+    }
     let helpers = ids.len().min(MAX_ASSET_DOWNLOADS) - 1;
     let round = Arc::new(SoundRound {
         ids,
@@ -3539,7 +3566,10 @@ pub fn settle_sounds(ids: &[u64]) -> HashSet<u64> {
     errors.sort_unstable_by_key(|(i, _)| *i);
     for (i, err) in errors {
         let id = round.ids[i];
-        content_track(&format!("rbxassetid://{id}"), 3);
+        let key = format!("rbxassetid://{id}");
+        // (through Loading, so a retry that fails again is a new failure)
+        content_track(&key, 1);
+        content_track(&key, 3);
         let mut g = PREFETCH_STATES.lock().unwrap_or_else(|e| e.into_inner());
         let map = g.get_or_insert_with(HashMap::new);
         let attempts = map.get(&id).map_or(0, |st| st.attempts(AssetUse::SoundOrAnimation));
@@ -3556,6 +3586,46 @@ pub fn settle_sounds(ids: &[u64]) -> HashSet<u64> {
         failed.insert(id);
     }
     failed
+}
+
+/// Looks a round's sounds up in whole batches before anyone downloads one, as
+/// the place prescan does. Left to the workers they went out in as many small
+/// batches as the workers happened to form, and a be-a-cheater boot (264
+/// sounds) then ran into anonymous delivery's rate limit, which fails every
+/// sound after it. What this leaves open the workers ask for as ever.
+#[cfg(target_os = "linux")]
+fn look_up_sounds(
+    ids: &[u64],
+    gate: &BatchGate,
+    mut fetch_batch: impl FnMut(&[(u64, Option<u64>)]) -> Result<Vec<Result<String, AssetDownloadError>>, AssetDownloadError>,
+) {
+    for chunk in ids.chunks(MAX_BATCH_RESOLVE) {
+        if !gate.open() {
+            return;
+        }
+        let keys: Vec<(u64, Option<u64>)> = chunk.iter().map(|&id| (id, None)).collect();
+        match fetch_batch(&keys) {
+            Ok(answers) => {
+                for (&id, answer) in chunk.iter().zip(answers) {
+                    match answer {
+                        Ok(url) => {
+                            let asset = AssetRef { id, version: None };
+                            RESOLVED_LOCATIONS.insert(LocationKey { asset, authed: false, place_context: 0 }, url);
+                        }
+                        Err(e @ AssetDownloadError::Refused(_)) => {
+                            note_refused_for(id, AssetUse::SoundOrAnimation, &not_visual(&e.to_string()));
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+            Err(AssetDownloadError::Transient { status: 429, .. }) => {
+                gate.close();
+                return;
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 /// Whether a sound's bytes would have to be asked of delivery now.
@@ -7537,8 +7607,10 @@ mod tests {
         // Refused as a sound: remembered, and the key is never used.
         let id = 7_000_000_301;
         answer(id, refuse, image);
-        assert!(public_cached_for(id, sound).unwrap_err().contains("Authentication required"));
-        assert!(public_cached_for(id, sound).is_err());
+        let why = "not a visual asset (sound or animation): Authentication required to access Asset.";
+        assert_eq!(public_cached_for(id, sound).unwrap_err(), why);
+        assert_eq!(public_cached_for(id, sound).unwrap_err(), why);
+        assert_eq!(why_missing(id), why);
         assert_eq!(asked(id), ["anonymous"]);
         // The same id as an image still gets there.
         assert_eq!(refused(id), None);
@@ -7549,6 +7621,7 @@ mod tests {
         let id = 7_000_000_302;
         answer(id, |_| Err(transient(429, None)), image);
         assert!(public_cached_for(id, sound).is_err());
+        assert_eq!(why_missing(id), "not a visual asset (sound or animation): HTTP 429");
         assert_eq!(refused_for(id, sound), None);
         assert!(public_cached_for(id, sound).is_err());
         assert_eq!(asked(id), ["anonymous", "anonymous"]);
@@ -7628,6 +7701,9 @@ mod tests {
         }
         let twice: Vec<u64> = ids.iter().chain(&ids).copied().collect();
         let failed = settle_sounds(&twice);
+        // A passing failure is asked again after 2 s, on a stalled machine too.
+        let settled = Instant::now();
+        let fresh = || settled.elapsed() < Duration::from_secs(1);
         let peak = PEAK.load(SeqCst);
         assert!(peak > 1 && peak <= MAX_ASSET_DOWNLOADS, "{peak} at once");
         for &id in &ids {
@@ -7636,11 +7712,60 @@ mod tests {
             let got = public_prefetch_for(id, AssetUse::SoundOrAnimation);
             assert_eq!(matches!(got, Fetch::Ready(_)), id % 3 == 0, "{id}");
             assert!(!matches!(got, Fetch::Pending), "{id}");
-            assert_eq!(asked(id), ["anonymous"], "{id}");
+            assert!(asked(id) == ["anonymous"] || (id % 3 == 2 && !fresh()), "{id}");
         }
-        assert!(settle_sounds(&ids).is_empty(), "nothing is missing any more");
+        let again = settle_sounds(&ids);
+        assert!(again.is_empty() || !fresh(), "nothing is missing any more: {again:?}");
+        // A retry that fails again is reported again (AssetFetchFailed).
+        let passing: Vec<u64> = ids.iter().copied().filter(|id| id % 3 == 2).collect();
+        for id in &passing {
+            PREFETCH_STATES.lock().unwrap().as_mut().unwrap().remove(id);
+        }
+        let (cursor, _) = content_failures_since(u64::MAX);
+        assert_eq!(settle_sounds(&passing).len(), passing.len());
+        let (_, reported) = content_failures_since(cursor);
+        for id in &passing {
+            let key = format!("rbxassetid://{id}");
+            assert_eq!(reported.iter().filter(|r| **r == key).count(), 1, "{id}");
+        }
         std::env::remove_var("RUSTUDIO_CACHE_DIR");
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sounds_are_looked_up_in_whole_batches() {
+        let _alone = alone();
+        let gate = BatchGate::new();
+        let ids: Vec<u64> = (7_000_001_000..7_000_001_250).collect();
+        let mut sizes = Vec::new();
+        look_up_sounds(&ids, &gate, |items| {
+            sizes.push(items.len());
+            Ok(items
+                .iter()
+                .map(|(id, _)| match id % 3 {
+                    0 => Ok(format!("https://cdn/{id}")),
+                    1 => Err(AssetDownloadError::Refused(rustudio_account::Error::new("private"))),
+                    _ => Err(transient(500, None)),
+                })
+                .collect())
+        });
+        assert_eq!(sizes, [100, 100, 50]);
+        for &id in &ids {
+            let key = LocationKey { asset: AssetRef { id, version: None }, authed: false, place_context: 0 };
+            assert_eq!(RESOLVED_LOCATIONS.get(key), (id % 3 == 0).then(|| format!("https://cdn/{id}")));
+            assert_eq!(refused_for(id, AssetUse::SoundOrAnimation).is_some(), id % 3 == 1);
+            assert_eq!(refused(id), None, "an image may still have it");
+        }
+        // A rate limit ends it, and nobody asks for a batch after that.
+        let mut calls = 0;
+        for _ in 0..2 {
+            look_up_sounds(&ids, &gate, |_| {
+                calls += 1;
+                Err(transient(429, None))
+            });
+        }
+        assert_eq!(calls, 1);
     }
 
     #[test]

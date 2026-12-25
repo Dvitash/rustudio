@@ -319,7 +319,7 @@ pub(super) fn anonymous(a: AssetRef) -> Result<super::Arc<Vec<u8>>, String> {
             let why = error.to_string();
             // A 429, a cooldown or a broken link is not a refusal.
             if matches!(error, super::AssetDownloadError::Refused(_)) {
-                super::note_refused_for(a.id, super::AssetUse::SoundOrAnimation, &why);
+                super::note_refused_for(a.id, super::AssetUse::SoundOrAnimation, &super::not_visual(&why));
             }
             why
         })?;
