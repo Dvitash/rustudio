@@ -273,6 +273,10 @@ pub struct GameState {
     equipped: Option<Equipped>,
     active_server_tool: Option<Ref>,
     active_client_tool: Option<Ref>,
+    /// This frame's Mouse button and Tool.Activated / Deactivated signals for the
+    /// client (client refs), fired after UserInputService's events for the same press
+    /// (`finish_one_client`).
+    pub(super) client_presses: Vec<(Ref, String)>,
     /// A Tool only the client has, equipped by a client script (client refs): Studio's
     /// client welds it to its own character's hand and the server never hears of it
     /// (a game's script hands out its tools that way).
@@ -1601,7 +1605,7 @@ impl Game {
                                     if let Some(s) = self.play.as_mut() {
                                         s.game.active_server_tool = Some(ct);
                                     }
-                                    self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Activated", vec![]));
+                                    self.queue_client_press(ct, "Activated");
                                     out_actions.push(GuestAction::ToolActivate {
                                         tool: wt,
                                         activated: true,
@@ -1611,7 +1615,7 @@ impl Game {
                                 if let Some(s) = self.play.as_mut() {
                                     s.game.active_client_tool = Some(ct);
                                 }
-                                self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Activated", vec![]));
+                                self.queue_client_press(ct, "Activated");
                             }
                         }
                     }
@@ -1619,7 +1623,7 @@ impl Game {
                     if let Some(ct) = self.play.as_mut().and_then(|s| s.game.active_server_tool.take()) {
                         let wt = self.server_of(ct);
                         if self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|d| d.exists(ct)) {
-                            self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Deactivated", vec![]));
+                            self.queue_client_press(ct, "Deactivated");
                         }
                         if let Some(wt) = wt {
                             out_actions.push(GuestAction::ToolActivate {
@@ -1628,16 +1632,12 @@ impl Game {
                             });
                         }
                     }
-                    self.release_client_tool();
+                    if let Some(t) = self.take_active_client_tool() {
+                        self.queue_client_press(t, "Deactivated");
+                    }
                 }
             }
-            let ev = format!("Button{button}{}", if down { "Down" } else { "Up" });
-            if let Some(m) = mouse {
-                self.with_side(Side::Client, |rt, _, _| rt.fire(m, &ev, vec![]));
-            }
-            if let Some(tm) = tool_mouse.filter(|tm| Some(*tm) != mouse) {
-                self.with_side(Side::Client, |rt, _, _| rt.fire(tm, &ev, vec![]));
-            }
+            self.queue_mouse_button(mouse, tool_mouse, button, down);
         }
 
         // Escape menu Reset Character
@@ -1908,17 +1908,47 @@ impl Game {
                 if down {
                     self.activate_pointer_tools();
                 } else {
-                    self.release_server_tool();
-                    self.release_client_tool();
+                    if let Some(t) = self.take_active_server_tool() {
+                        self.with_side(Side::Server, |rt, _, _| rt.fire(t, "Deactivated", vec![]));
+                        if let Some(c) = self.client_of(t) {
+                            self.queue_client_press(c, "Deactivated");
+                        }
+                    }
+                    if let Some(t) = self.take_active_client_tool() {
+                        self.queue_client_press(t, "Deactivated");
+                    }
                 }
             }
-            let ev = format!("Button{button}{}", if down { "Down" } else { "Up" });
-            if let Some(m) = mouse {
-                self.with_side(Side::Client, |rt, _, _| rt.fire(m, &ev, vec![]));
-            }
-            if let Some(tm) = tool_mouse.filter(|tm| Some(*tm) != mouse) {
-                self.with_side(Side::Client, |rt, _, _| rt.fire(tm, &ev, vec![]));
-            }
+            self.queue_mouse_button(mouse, tool_mouse, button, down);
+        }
+    }
+
+    fn queue_mouse_button(&mut self, mouse: Option<Ref>, tool_mouse: Option<Ref>, button: u8, down: bool) {
+        let ev = format!("Button{button}{}", if down { "Down" } else { "Up" });
+        for m in mouse.into_iter().chain(tool_mouse.filter(|tm| Some(*tm) != mouse)) {
+            self.queue_client_press(m, &ev);
+        }
+    }
+
+    /// Holds a client signal for the frame's input step, where it fires
+    /// after UserInputService's events (`GameState::client_presses`).
+    fn queue_client_press(&mut self, target: Ref, event: &str) {
+        // (a host's proxy of a remote client runs no scripts or input step)
+        if let Some(s) = self.play.as_mut().filter(|s| !s.network_proxy() && s.client.is_some()) {
+            s.game.client_presses.push((target, event.to_string()));
+        }
+    }
+
+    /// Fires what `queue_client_press` held, for a release that can't wait
+    /// for the input step.
+    fn flush_client_presses(&mut self) {
+        let held = self.play.as_mut().map(|s| std::mem::take(&mut s.game.client_presses)).unwrap_or_default();
+        if !held.is_empty() {
+            self.with_side(Side::Client, |rt, _, _| {
+                for (r, ev) in &held {
+                    rt.fire(*r, ev, vec![]);
+                }
+            });
         }
     }
 
@@ -1943,24 +1973,40 @@ impl Game {
             if server.is_some() { s.game.active_server_tool = server; }
             if client.is_some() { s.game.active_client_tool = client; }
         }
-        if let Some(t) = server { self.fire_both(t, "Activated"); }
+        if let Some(t) = server {
+            self.with_side(Side::Server, |rt, _, _| rt.fire(t, "Activated", vec![]));
+            if let Some(c) = self.client_of(t) {
+                self.queue_client_press(c, "Activated");
+            }
+        }
         if let Some(t) = client {
-            self.with_side(Side::Client, |rt, _, _| rt.fire(t, "Activated", vec![]));
+            self.queue_client_press(t, "Activated");
         }
     }
 
     // Clear ownership before invoking callbacks. Do not release the unrelated side
     // when a client-only or a server-backed tool is independently unequipped.
-    fn release_server_tool(&mut self) {
+    fn take_active_server_tool(&mut self) -> Option<Ref> {
         let tool = self.play.as_mut().and_then(|s| s.game.active_server_tool.take());
-        if let Some(t) = tool.filter(|t| self.doc.exists(*t)) {
+        tool.filter(|t| self.doc.exists(*t))
+    }
+
+    fn take_active_client_tool(&mut self) -> Option<Ref> {
+        let s = self.play.as_mut()?;
+        let tool = s.game.active_client_tool.take()?;
+        s.other_doc.as_ref().is_some_and(|d| d.exists(tool)).then_some(tool)
+    }
+
+    fn release_server_tool(&mut self) {
+        if let Some(t) = self.take_active_server_tool() {
+            self.flush_client_presses();
             self.fire_both(t, "Deactivated");
         }
     }
 
     fn release_client_tool(&mut self) {
-        let tool = self.play.as_mut().and_then(|s| s.game.active_client_tool.take());
-        if let Some(t) = tool.filter(|t| self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|d| d.exists(*t))) {
+        if let Some(t) = self.take_active_client_tool() {
+            self.flush_client_presses();
             self.with_side(Side::Client, |rt, _, _| rt.fire(t, "Deactivated", vec![]));
         }
     }
@@ -5964,6 +6010,75 @@ mod tool_tests {
             local seen = table.concat(_G.pointerToolEvents, ",")
             assert(seen == "First:down,First:up,Second:down,Second:up", seen)
         "#), None);
+    }
+
+    /// A press reaches UserInputService before the Mouse and the held Tool, by
+    /// mouse and by touch: a game's Activated handler reads what its InputBegan
+    /// handler noted about the same press (dsv99 #1601).
+    #[test]
+    fn a_press_reaches_input_began_before_the_tool() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 120);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local plr = game:GetService("Players").LocalPlayer
+            local uis = game:GetService("UserInputService")
+            _G.seen = {}
+            local function on(signal, name)
+                signal:Connect(function() table.insert(_G.seen, name) end)
+            end
+            on(uis.InputBegan, "began")
+            on(uis.InputEnded, "ended")
+            on(plr:GetMouse().Button1Down, "down")
+            on(plr:GetMouse().Button1Up, "up")
+            local tool = Instance.new("Tool")
+            tool.RequiresHandle = false
+            tool.Parent = plr.Backpack
+            on(tool.Activated, "act")
+            on(tool.Deactivated, "deact")
+            plr.Character:FindFirstChildOfClass("Humanoid"):EquipTool(tool)
+        "#), None);
+        tick(&mut game, 5);
+        let seen = |game: &mut Game, want: &str| {
+            let code = format!(
+                "local s = table.concat(_G.seen, ',') table.clear(_G.seen) assert(s == '{want}', s)"
+            );
+            assert_eq!(game.run_luau(Side::Client, &code), None);
+        };
+        // A click within one frame, then a press held for some frames.
+        let g = &mut game.play.as_mut().unwrap().game;
+        g.uis_mouse.extend([(1, true, false), (1, false, false)]);
+        g.input.buttons.extend([(1, true), (1, false)]);
+        tick(&mut game, 1);
+        seen(&mut game, "began,act,down,ended,deact,up");
+        let g = &mut game.play.as_mut().unwrap().game;
+        g.uis_mouse.push((1, true, false));
+        g.input.buttons.push((1, true));
+        tick(&mut game, 3);
+        seen(&mut game, "began,act,down");
+        let g = &mut game.play.as_mut().unwrap().game;
+        g.uis_mouse.push((1, false, false));
+        g.input.buttons.push((1, false));
+        tick(&mut game, 1);
+        seen(&mut game, "ended,deact,up");
+        // A tap within one frame.
+        use crate::touch::TouchEvent as T;
+        let pos = egui::pos2(100.0, 100.0);
+        let g = &mut game.play.as_mut().unwrap().game;
+        g.touch_input.extend([
+            (T::Began { id: 1, pos }, false),
+            (T::Ended { id: 1, pos }, false),
+            (T::Tap { positions: vec![pos] }, false),
+        ]);
+        g.input.buttons.extend([(1, true), (1, false)]);
+        tick(&mut game, 1);
+        seen(&mut game, "began,ended,act,down,deact,up");
     }
 
     /// Roblox's Backpack CoreScript (what RUSTUDIO_CORE_SCRIPTS=1 runs)

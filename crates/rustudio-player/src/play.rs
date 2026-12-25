@@ -10645,6 +10645,7 @@ impl Game {
             s.vehicle_keys = keys_now;
         }
         let mut max_tb_seq = 0u64;
+        let presses = self.play.as_mut().map(|s| std::mem::take(&mut s.game.client_presses)).unwrap_or_default();
         self.with_client_and_joints(|rt, _, map, client_joints, player, guest_yaw_sync| {
             if let Some((_, cseat, tf, sf)) = key_write {
                 let (ti, si) = (vehicle_seat_int(tf), vehicle_seat_int(sf));
@@ -10850,8 +10851,21 @@ impl Game {
                     );
                 }
             };
+            // The Mouse's and the held Tool's signals follow UserInputService's
+            // for the same press: a click's downs its Begin, the rest (and all
+            // of a tap's, which is known once the finger lifts) the End.
+            let fire_presses = |list: &[(Ref, String)]| {
+                for (r, event) in list {
+                    rt.fire(*r, event, vec![]);
+                }
+            };
             use crate::touch::TouchEvent as TE;
             let has_touch = !touch_input.is_empty();
+            let with_begin = if has_touch {
+                0
+            } else {
+                presses.iter().take_while(|(_, e)| e == "Activated" || e.ends_with("Down")).count()
+            };
             let mut t_pre_ended: Vec<(TE, bool)> = Vec::new();
             let mut pre_ended_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
             let mut began_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -10982,6 +10996,7 @@ impl Game {
                 }
             } else {
                 mouse_buttons(true);
+                fire_presses(&presses[..with_begin]);
                 max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, gui_events, gui_service));
             }
             game::step_smooth_scrolls(rt, dt);
@@ -11020,6 +11035,7 @@ impl Game {
                 }
             }
             mouse_buttons(false);
+            fire_presses(&presses[with_begin..]);
             if let Some(uis) = cuis {
                 let pad = |i: usize| {
                     LEnumItem::from_name("UserInputType", &format!("Gamepad{}", i + 1))
