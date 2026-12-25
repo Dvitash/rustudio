@@ -1965,7 +1965,8 @@ impl Editor {
             }
             Op::Play { want } => {
                 let playing = self.game.play.is_some();
-                if playing == *want && (!*want || (!self.place_loading() && self.mcp_client_in_view())) {
+                let settled = !self.place_loading() && self.mcp_client_in_view() && !self.game.play_client_joining(0);
+                if playing == *want && (!*want || settled) {
                     let mut st = self.mcp_play_state();
                     st["output_errors"] = json!(self.mcp.output.lines.iter().rev().take(200).filter(|l| l.kind == "error").map(|l| l.text.clone()).take(10).collect::<Vec<_>>());
                     return Some(ToolResult::json(&st));
