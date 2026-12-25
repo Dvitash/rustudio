@@ -8697,6 +8697,7 @@ mod sky_turn_tests {
             assert!(st.lightgrid_job.is_none(), "a light grid build started at size {size}");
             assert!(st.lightocc_job.is_none(), "an occlusion grid build started at size {size}");
             assert!(st.sky_job.is_none(), "a sky was prepared at size {size}");
+            assert!(!st.sky_pending(), "the fetched sky is asked for again every frame");
             assert_eq!((globals.lightgrid, globals.lightocc), ([0.0; 4], [0.0; 4]));
             assert_eq!(st.drawn_lights, 1);
             assert!(st.lightgrid_dirty && st.lightocc_dirty, "the change isn't marked for a later renderer");
