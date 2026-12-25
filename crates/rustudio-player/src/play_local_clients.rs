@@ -579,12 +579,9 @@ impl PendingClientInput {
             self.queued_edits.extend(frame.edits);
         }
         self.pending_leave |= frame.leave;
-        if let Some(s) = game.play.as_mut() {
-            if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
-                if frame.viewport != Rect::NOTHING {
-                    w.input.view_size = [frame.viewport.width(), frame.viewport.height()];
-                }
-            }
+        // (a simulated device's safe area, not the window's rect)
+        game.sync_view_size();
+        if game.play.is_some() {
             let pointer = frame.events.pointer.map(|p| game.resolve_play_pointer(p));
             let ray_clicks = frame
                 .events
@@ -1434,6 +1431,42 @@ mod tests {
             full_quality: true,
             audible: false,
         }
+    }
+
+    /// Scripts that run before the frame's input step (Heartbeat, Tool.Activated)
+    /// read the simulated device's ViewportSize, not the window's.
+    #[test]
+    fn an_input_frame_keeps_the_devices_view_size() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let mut pending = PendingClientInput::new(&test_cfg());
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let view_size = |game: &Game| {
+            let s = game.play.as_ref().unwrap();
+            s.client.as_ref().unwrap().world.as_ref().unwrap().input.view_size
+        };
+        let mut frame = input_frame(PhysicalKeys::default());
+        frame.viewport = rect;
+        pending.apply_frame(&mut game, frame);
+        assert_eq!(view_size(&game), [1280.0, 720.0]);
+
+        use rustudio_core::devices::{preset, Insets, Orientation};
+        let device = crate::device_view::DeviceView::layout(
+            rect,
+            preset("iphone_14").unwrap(),
+            Orientation::Landscape,
+            crate::device_view::Scaling::FitToWindow,
+            Insets::default(),
+            96.0,
+            1.0,
+        );
+        let safe = device.safe_size();
+        assert_ne!(safe, [1280.0, 720.0]);
+        let mut frame = input_frame(PhysicalKeys::default());
+        frame.viewport = rect;
+        frame.device = Some(device);
+        pending.apply_frame(&mut game, frame);
+        assert_eq!(view_size(&game), safe);
     }
 
     #[test]
