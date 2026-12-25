@@ -1600,7 +1600,11 @@ pub fn run() -> eframe::Result<()> {
                 paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(),
                 scale: device_scale.unwrap_or(1.0),
             },
-            move |ctx, rs| app::RustudioApp::new_in(ctx, rs, None, open, harness, demo),
+            move |ctx, rs, waited| {
+                let mut harness = harness;
+                harness.run.held = waited;
+                app::RustudioApp::new_in(ctx, rs, None, open, harness, demo)
+            },
             app::RustudioApp::frame,
         );
         rustudio_core::telemetry::flush();

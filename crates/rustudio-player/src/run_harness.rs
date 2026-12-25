@@ -74,8 +74,9 @@ pub struct RunHarness {
     pub run_playing: bool,
     pub finished: bool,
     /// Seconds the (Edit state) schedule was held by a harness wait for an
-    /// event (`toolbox:await-ask`): actions, shots and the end come that
-    /// much later, so what follows the wait runs relative to the event.
+    /// event (`toolbox:await-ask`, a GPU that first refused its device):
+    /// actions, shots and the end come that much later, so what follows the
+    /// wait runs relative to the event.
     pub held: f32,
 }
 
@@ -256,6 +257,7 @@ impl RunHarness {
             "errors": errors,
             "warnings": warnings,
             "unresolved_assets": rustudio_core::assets::unresolved_assets(&game.assets, &game.meshes, &game.textures),
+            "gpu": gpu_json(rustudio_render::gpu_health::adapter()),
             "frames": {
                 "count": ms.len(),
                 "mean_ms": mean,
@@ -270,6 +272,18 @@ impl RunHarness {
             "output": output,
         })
     }
+}
+
+/// The adapter that drew the run (null without a device: --no-render).
+/// `software`: the CPU drew it, so its frame times and stills are not a GPU's.
+fn gpu_json(adapter: Option<&egui_wgpu::wgpu::AdapterInfo>) -> serde_json::Value {
+    adapter.map_or(serde_json::Value::Null, |a| {
+        serde_json::json!({
+            "adapter": a.name,
+            "backend": a.backend.to_str(),
+            "software": rustudio_render::gpu_caps::is_software(a),
+        })
+    })
 }
 
 /// This process's resident memory now (MB; NaN where not supported).
@@ -1242,6 +1256,35 @@ pub fn frame_grid(dt: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{resolve_show_core_gui, HarnessAction};
+
+    /// The --result JSON says which adapter drew, and when that was the CPU.
+    #[test]
+    fn the_result_names_the_adapter() {
+        use egui_wgpu::wgpu::{AdapterInfo, Backend, DeviceType};
+        let info = |name: &str, device_type| AdapterInfo {
+            name: name.into(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend: Backend::Vulkan,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        };
+        assert_eq!(
+            super::gpu_json(Some(&info("NVIDIA GB10", DeviceType::IntegratedGpu))),
+            serde_json::json!({"adapter": "NVIDIA GB10", "backend": "vulkan", "software": false})
+        );
+        assert_eq!(
+            super::gpu_json(Some(&info("llvmpipe (LLVM 20.1.2, 128 bits)", DeviceType::Cpu))),
+            serde_json::json!({"adapter": "llvmpipe (LLVM 20.1.2, 128 bits)", "backend": "vulkan", "software": true})
+        );
+        assert!(super::gpu_json(None).is_null());
+    }
 
     #[test]
     fn show_core_gui_defaults_off_in_headless_and_honors_overrides() {

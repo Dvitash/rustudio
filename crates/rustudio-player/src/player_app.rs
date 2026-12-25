@@ -659,7 +659,10 @@ pub fn run() -> eframe::Result<()> {
                 paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(),
                 scale: device_scale.unwrap_or(1.0),
             },
-            move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network),
+            move |ctx, rs, waited| {
+                let run = RunHarness { held: waited, ..run };
+                PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network)
+            },
             PlayerApp::frame,
         );
         drain_render_thread();

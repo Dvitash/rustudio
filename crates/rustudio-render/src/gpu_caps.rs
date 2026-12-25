@@ -1043,15 +1043,27 @@ pub fn decide_lowend(caps: &GpuCaps) -> bool {
     on
 }
 
+/// A software adapter (llvmpipe on Linux, WARP on Windows): the CPU draws.
+pub fn is_software(info: &wgpu::AdapterInfo) -> bool {
+    info.device_type == wgpu::DeviceType::Cpu
+        || info.name.contains("Microsoft Basic Render Driver")
+        || info.name.to_ascii_lowercase().contains("llvmpipe")
+}
+
+/// Whether a headless start waits for this adapter when it refuses the
+/// device for a moment (rustudio-player's offscreen.rs): a real GPU, unless
+/// WGPU_FORCE_FALLBACK_ADAPTER=1 asks for the software one.
+pub fn worth_waiting_for(info: &wgpu::AdapterInfo, force_fallback: bool) -> bool {
+    !force_fallback && !is_software(info)
+}
+
 /// Rank for picking an adapter: a real GPU before a software one, then the
 /// one WGPU_ADAPTER_NAME names (`wanted`, lowercase), a native API before
 /// OpenGL, discrete before integrated: Studio runs on the high-performance
 /// GPU of a hybrid laptop (observed: it uses the discrete GPU by default).
 /// With WGPU_FORCE_FALLBACK_ADAPTER=1, software adapters rank first.
 pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool, wanted: Option<&str>) -> u32 {
-    let cpu = info.device_type == wgpu::DeviceType::Cpu
-        || info.name.contains("Microsoft Basic Render Driver")
-        || info.name.to_ascii_lowercase().contains("llvmpipe");
+    let cpu = is_software(info);
     let device = match info.device_type {
         wgpu::DeviceType::DiscreteGpu => 0,
         wgpu::DeviceType::IntegratedGpu => 1,
@@ -1468,6 +1480,20 @@ mod tests {
         assert!(adapter_rank(&dgpu_gl, false, Some("7700s")) < adapter_rank(&igpu, false, Some("7700s")));
         assert!(adapter_rank(&igpu, false, Some("llvmpipe")) < adapter_rank(&sw, false, Some("llvmpipe")));
         assert!(adapter_rank(&sw, true, Some("llvmpipe")) < adapter_rank(&dgpu, true, Some("llvmpipe")));
+    }
+
+    /// The adapters of the machine that lost its GPU for a moment (Dec 23
+    /// 2026 logs): both NVIDIA ones are waited for, llvmpipe never is, and
+    /// nothing is when software drawing is asked for.
+    #[test]
+    fn only_a_real_gpu_is_waited_for() {
+        use wgpu::{Backend as B, DeviceType as D};
+        let vk = info("NVIDIA GB10", B::Vulkan, D::IntegratedGpu);
+        let gl = info("NVIDIA GB10/PCIe", B::Gl, D::Other);
+        let sw = info("llvmpipe (LLVM 20.1.2, 128 bits)", B::Vulkan, D::Cpu);
+        let sw_gl = info("llvmpipe (LLVM 20.1.2, 128 bits)", B::Gl, D::Other);
+        assert_eq!([&vk, &gl, &sw, &sw_gl].map(|a| worth_waiting_for(a, false)), [true, true, false, false]);
+        assert_eq!([&vk, &gl, &sw, &sw_gl].map(|a| worth_waiting_for(a, true)), [false; 4]);
     }
 
     #[test]

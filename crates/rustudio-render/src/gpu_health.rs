@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 static ADAPTER: OnceLock<String> = OnceLock::new();
+static INFO: OnceLock<wgpu::AdapterInfo> = OnceLock::new();
 static LOST: OnceLock<String> = OnceLock::new();
 /// Set once any GPU allocation hits OutOfMemory (uncaptured or caught by a
 /// scoped fallback). Tells the renderer to step down heavy optional features
@@ -55,11 +56,23 @@ fn describe(info: &wgpu::AdapterInfo) -> String {
     )
 }
 
+/// The adapter this process draws on (none before `watch`, or without a device).
+pub fn adapter() -> Option<&'static wgpu::AdapterInfo> {
+    INFO.get()
+}
+
 /// Log the adapter and watch the device for loss. Call once per device.
 pub fn watch(adapter: &wgpu::Adapter, device: &wgpu::Device) {
-    let gpu = describe(&adapter.get_info());
+    let info = adapter.get_info();
+    let gpu = describe(&info);
     log::info!(target: "rustudio::gpu", "GPU: {gpu}");
+    if crate::gpu_caps::is_software(&info) {
+        // (on stderr, which a test runner keeps with the run's timings and
+        // stills; the diagnostic log has it in the line above)
+        eprintln!("GPU warning: the CPU draws this run, not a GPU: {gpu}. Frames take many times longer, and weak-GPU mode leaves out shadows, clouds, grass and bloom: don't judge speed or stills by it.");
+    }
     let _ = ADAPTER.set(gpu);
+    let _ = INFO.set(info);
     // wgpu's default for an error no error scope catches is a panic: an
     // allocation the GPU refused (a 2.4M-instance place on an RTX 4070 Ti,
     // 2026-11-22: "wgpu error: Out of Memory" in Device::create_texture)
