@@ -5558,6 +5558,27 @@ mod server_mailbox_tests {
         game.stop_play(&mut ());
     }
 
+    /// An MCP / Command Bar chunk for the client runs in the client's own VM:
+    /// it sees what LocalScripts left there, and it resumes after a yield.
+    #[test]
+    fn a_client_eval_runs_in_the_parallel_client() {
+        let mut game = parallel_solo_play_with("", "_G.from_local_script = 7", "");
+        play_until(&mut game, "the client joins", |g| g.parallel_client_joined());
+        let code = "while not _G.from_local_script do task.wait() end task.wait(0.2)
+            return _G.from_local_script, workspace.DistributedGameTime > 0";
+        game.mcp_eval_start(Side::Client, code, 1).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let outcome = loop {
+            if let Some(outcome) = game.mcp_eval_poll(Side::Client, 1) {
+                break outcome;
+            }
+            assert!(std::time::Instant::now() < deadline, "the chunk never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(outcome, serde_json::json!({ "ok": true, "values": [7, true] }));
+        game.stop_play(&mut ());
+    }
+
     /// ReplicatedFirst's scripts start before the place counts as loaded, the
     /// others after it, whether or not CoreScripts start first.
     #[test]
