@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
@@ -44,7 +45,12 @@ pub fn save(cap: &Capture, path: &Path) -> std::io::Result<()> {
             std::fs::create_dir_all(dir)?;
         }
     }
-    let tmp = path.with_extension("tmp-write");
+    // Its own temporary: two processes saving to one path would write through
+    // each other's data and leave a corrupt file.
+    static SAVES: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}-{}.tmp-write", std::process::id(), SAVES.fetch_add(1, Ordering::Relaxed)));
+    let tmp = path.with_file_name(name);
     let write_res = (|| -> std::io::Result<()> {
         let file = std::fs::File::create(&tmp)?;
         let buf = BufWriter::with_capacity(256 * 1024, file);
