@@ -507,6 +507,33 @@ fn diff_tells_change_from_noise() {
 }
 
 #[test]
+fn concurrent_saves_to_one_path_leave_a_whole_capture() {
+    let dir = std::env::temp_dir().join(format!("rustudio-prof-race-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cap.rsprof");
+    let mut long = sample();
+    let span = long.tracks[0].spans[0].clone();
+    long.tracks[0].spans.extend(std::iter::repeat_n(span, 50_000));
+    let short = sample();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        for cap in [&long, &short] {
+            let (start, path) = (&start, &path);
+            s.spawn(move || {
+                start.wait();
+                for _ in 0..5 {
+                    export::save(cap, path).unwrap();
+                }
+            });
+        }
+    });
+    let spans = export::open(&path).unwrap().tracks[0].spans.len();
+    assert!(spans == long.tracks[0].spans.len() || spans == short.tracks[0].spans.len());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "a temporary was left behind");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn streaming_export_open_save_variants_and_errors() {
     let dir = std::env::temp_dir().join(format!("rustudio-prof-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
