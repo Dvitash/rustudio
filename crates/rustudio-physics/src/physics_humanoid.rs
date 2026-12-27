@@ -257,7 +257,7 @@ pub(super) struct OwnerHooks<'a>(
 pub struct MidSolve {
     /// The colliders of those characters.
     colliders: HashSet<rp::ColliderHandle>,
-    /// RUSTUDIO_SOLVER=studio (CHAR-3, T11): the other side's stand-ins touch this tick.
+    /// RUSTUDIO_SOLVER=studio (CHAR-3, T11): when the other side's stand-ins touch.
     /// The network interpolator writes a remote assembly's pose once a frame, after the
     /// frame's ticks (Studio → world dispatch → …
     /// Studio, STEP §7a), and setPV is a property wake (SLEEP §7.2); the copy is a
@@ -266,8 +266,18 @@ pub struct MidSolve {
     /// and the character pressed into it ends every frame at vz −9…−11 while moving
     /// 0.01–0.05 a frame — one tick stopped, then three of the Humanoid's capped push
     /// (3 × 839 h = 10.5); an anchored wall stops it every tick (−0.003). So the pair's
-    /// contact is solved on the first tick of a frame only. Always true under rapier.
-    pub remote_awake: bool,
+    /// contact is solved once a frame: in the first solve of the simulated body after
+    /// the write, which at level 2 can be the frame's second tick. By simulated body:
+    /// true on that solve's tick, false after it, absent before (and under rapier, where
+    /// the stand-ins touch on every tick).
+    remote_solve: HashMap<rp::RigidBodyHandle, bool>,
+}
+
+impl MidSolve {
+    /// Whether the other side's stand-ins touch this simulated body on this tick.
+    fn remote_awake(&self, body: Option<rp::RigidBodyHandle>) -> bool {
+        body.is_none_or(|b| self.remote_solve.get(&b) != Some(&false))
+    }
 }
 
 impl rp::PhysicsHooks for OwnerHooks<'_> {
@@ -280,10 +290,13 @@ impl rp::PhysicsHooks for OwnerHooks<'_> {
         match (a, b) {
             // Each side meets the other's stand-in, never the body itself.
             (Some(Client), Some(Server)) | (Some(Server), Some(Client)) => None,
-            // (RUSTUDIO_SOLVER=studio: only on the tick the stand-in was written, see
-            // `MidSolve::remote_awake`.)
-            (Some(Client), Some(GhostOfServer)) | (Some(GhostOfServer), Some(Client)) | (Some(Server), Some(GhostOfClient)) | (Some(GhostOfClient), Some(Server)) => {
-                self.2.remote_awake.then_some(rp::SolverFlags::COMPUTE_RIGID_IMPULSES)
+            // (RUSTUDIO_SOLVER=studio: only until the body's first solve after the
+            // stand-in was written, see `MidSolve::remote_solve`.)
+            (Some(Client), Some(GhostOfServer)) | (Some(Server), Some(GhostOfClient)) => {
+                self.2.remote_awake(c.rigid_body1).then_some(rp::SolverFlags::COMPUTE_RIGID_IMPULSES)
+            }
+            (Some(GhostOfServer), Some(Client)) | (Some(GhostOfClient), Some(Server)) => {
+                self.2.remote_awake(c.rigid_body2).then_some(rp::SolverFlags::COMPUTE_RIGID_IMPULSES)
             }
             (Some(GhostOfClient | GhostOfServer), _) | (_, Some(GhostOfClient | GhostOfServer)) => None,
             _ => Some(rp::SolverFlags::COMPUTE_RIGID_IMPULSES),
@@ -1249,12 +1262,28 @@ impl Physics {
         // RUSTUDIO_SOLVER=studio: the other side's copy takes the owner's pose and velocity
         // once a frame, when the network interpolator writes it (Studio →
         // world dispatch, after a frame's ticks, STEP §7); between, a copy is a
-        // non-sim record that keeps its pose (§7a step 5) and is touched only on the tick
-        // after the write (`MidSolve::remote_awake`). Under rapier the stand-ins follow
-        // every tick.
+        // non-sim record that keeps its pose (§7a step 5) and is touched only in the
+        // first solve after the write (`MidSolve::remote_solve`). Under rapier the
+        // stand-ins follow every tick.
         let frame = std::mem::take(&mut self.hums.frame_start);
         let studio = self.studio.is_some();
-        self.hums.mid.remote_awake = frame || !studio;
+        if studio && frame {
+            self.hums.mid.remote_solve.clear();
+            // The narrow phase asks about a pair again only once one of its colliders
+            // moved. With a still NPC and a level-2 character that did not solve on the
+            // last tick it kept the last frame's "no contact" through this frame's solve,
+            // and the character walked into the NPC. Mark the stand-ins as moved.
+            for g in self.hums.ghosts.values() {
+                for &(_, gc) in &g.colliders {
+                    if self.world.narrow_phase.contact_pairs_with(gc).next().is_none() {
+                        continue;
+                    }
+                    if let Some(c) = self.world.colliders.get_mut(gc) {
+                        c.set_position(*c.position());
+                    }
+                }
+            }
+        }
         for (orig, ghost) in list {
             if studio && !frame {
                 self.ghost_shapes(orig);
@@ -1337,6 +1366,19 @@ impl Physics {
                 }
             }
             self.ghost_shapes(orig);
+        }
+    }
+
+    /// After the tick's level requests: which simulated bodies meet the other side's
+    /// stand-ins on this tick (`MidSolve::remote_solve`).
+    fn remote_solves(&mut self) {
+        let Some(sv) = self.studio.as_ref() else { return };
+        for &b in self.hums.ghosts.keys() {
+            if let Some(now) = self.hums.mid.remote_solve.get_mut(&b) {
+                *now = false;
+            } else if sv.next_solve(b).1 {
+                self.hums.mid.remote_solve.insert(b, true);
+            }
         }
     }
 
@@ -3788,6 +3830,7 @@ impl Physics {
                 }
             }
         }
+        self.remote_solves();
         self.hums.fext.clear();
     }
 
