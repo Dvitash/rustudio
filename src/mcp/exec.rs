@@ -1219,6 +1219,7 @@ impl Editor {
         let now = self.harness.run.now().ok_or("The input clock isn't running (a --from-play run before Play)")?;
         let mut out = Vec::new();
         let mut until = now;
+        let mut pad = self.harness.run.input.pad;
         for (i, st) in steps.iter().enumerate() {
             let at = now + num(st, "at").unwrap_or(0.0).max(0.0) as f32;
             let bad = |what: &str| format!("Nothing was sent. step {}: {what}", i + 1);
@@ -1232,6 +1233,19 @@ impl Editor {
                     }
                     _ => out.push((at, H::Key(key, mods))),
                 }
+            } else if let Some(p) = s(st, "pad") {
+                /// Seconds the game gets to see a new pad before its first press.
+                const PAD_CONNECT_S: f32 = 0.1;
+                let mut at = at;
+                if !pad && p != "disconnect" {
+                    out.push((at, H::Pad(true)));
+                    at += PAD_CONNECT_S;
+                }
+                pad = p != "disconnect";
+                let press = H::pad_input(p, at, num(st, "hold").map(|h| h as f32))
+                    .ok_or_else(|| bad(&format!("{p:?} isn't a gamepad input (ButtonA, DPadUp, ButtonR2, Thumbstick1Up, connect, disconnect…)")))?;
+                until = press.iter().fold(until, |u, (t, _)| u.max(*t));
+                out.extend(press);
             } else if let Some(xy) = st.get("click").and_then(|c| c.as_array()) {
                 let v: Vec<f32> = xy.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
                 let [x, y] = v[..] else { return Err(bad("click: [x, y]")) };
@@ -1245,7 +1259,7 @@ impl Editor {
                 let [dx, dy] = v[..] else { return Err(bad("move: [dx, dy]")) };
                 out.push((at, H::MouseMotion(dx, dy)));
             } else {
-                return Err(bad("each step needs key, click, type, wheel or move"));
+                return Err(bad("each step needs key, pad, click, type, wheel or move"));
             }
             until = until.max(at);
         }

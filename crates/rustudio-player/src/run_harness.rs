@@ -92,6 +92,8 @@ pub struct HarnessInput {
     /// Modifiers held through a `--ldrag alt+…` / `alt+shift+…` (mouse-as-touch's
     /// pinch and two-finger pan).
     pub mods: egui::Modifiers,
+    /// `--pad`: the virtual controller is connected, so keys drive it.
+    pub pad: bool,
 }
 
 /// The process's exit code once a harness run finished (finish_run).
@@ -728,6 +730,8 @@ pub enum HarnessAction {
     Key(egui::Key, egui::Modifiers),
     /// A key held down (true) or let go (false): `--key [MOD+]NAME@S:HOLD`.
     KeyState(egui::Key, egui::Modifiers, bool),
+    /// The virtual controller plugged in (true) or out (false): `--pad`.
+    Pad(bool),
     /// `--paste TEXT@S`: paste text into a focused TextBox.
     Paste(String),
     /// `--wheel NOTCHES@S` over the 3D view's centre (positive = forward,
@@ -859,6 +863,41 @@ impl HarnessAction {
             }
             None => Some(vec![(at.trim().parse().ok()?, HarnessAction::Key(key, mods))]),
         }
+    }
+
+    /// One scripted pad input at `at`: a button by its KeyCode (`ButtonA`), a
+    /// stick direction (`Thumbstick1Up`), `connect` or `disconnect`. A press
+    /// needs the pad connected beforehand (`HarnessAction::Pad`).
+    pub fn pad_input(name: &str, at: f32, hold: Option<f32>) -> Option<Vec<(f32, HarnessAction)>> {
+        /// Seconds a button stays down without a hold (an estimate of a quick press).
+        const PRESS_S: f32 = 0.1;
+        match name.trim() {
+            "connect" => Some(vec![(at, HarnessAction::Pad(true))]),
+            "disconnect" => Some(vec![(at, HarnessAction::Pad(false))]),
+            name => {
+                let key = crate::virtual_pad::key_for(name)?;
+                let hold = hold.filter(|h| *h > 0.0).unwrap_or(PRESS_S);
+                Some(vec![
+                    (at, HarnessAction::KeyState(key, egui::Modifiers::NONE, true)),
+                    (at + hold, HarnessAction::KeyState(key, egui::Modifiers::NONE, false)),
+                ])
+            }
+        }
+    }
+
+    /// `--pad NAME@S[:HOLD]`. The pad is plugged in from the start of the
+    /// harness clock, unless `NAME` is `connect` or `disconnect`.
+    pub fn parse_pad(s: &str) -> Option<Vec<(f32, HarnessAction)>> {
+        let (name, at) = s.split_once('@')?;
+        let (at, hold) = match at.split_once(':') {
+            Some((at, hold)) => (at, Some(hold.trim().parse().ok()?)),
+            None => (at, None),
+        };
+        let mut out = Self::pad_input(name, at.trim().parse().ok()?, hold)?;
+        if !matches!(out[0].1, HarnessAction::Pad(_)) {
+            out.insert(0, (0.0, HarnessAction::Pad(true)));
+        }
+        Some(out)
     }
 
     /// `--dblclick X,Y@S`: two clicks 50ms apart in the 3D view.
@@ -1095,6 +1134,7 @@ impl HarnessInput {
                         modifiers,
                     });
                 }
+                HarnessAction::Pad(on) => self.pad = on,
                 HarnessAction::Paste(text) => raw.events.push(egui::Event::Paste(text)),
                 HarnessAction::Wheel(n, at) => {
                     let p = at.map_or(vp.center(), |(x, y)| vp.min + egui::vec2(x, y) * view_scale);

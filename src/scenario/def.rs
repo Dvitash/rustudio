@@ -116,7 +116,11 @@ pub struct Input {
     pub at: f64,
     /// An egui key name (`Space`, `B`, `Enter`, `ctrl+Z`).
     pub key: Option<String>,
-    /// With `key` or `click`: seconds held.
+    /// A gamepad input on Gamepad1: a KeyCode name (`ButtonA`, `DPadUp`) or a
+    /// stick direction (`Thumbstick1Up`). The pad is connected from Play's
+    /// start, and `key` inputs drive it too.
+    pub pad: Option<String>,
+    /// With `key`, `pad` or `click`: seconds held.
     pub hold: Option<f64>,
     /// View pixels `[x, y]`.
     pub click: Option<[f64; 2]>,
@@ -358,6 +362,19 @@ impl Input {
             };
             actions.push(vec!["--key".into(), v]);
         }
+        if let Some(p) = &self.pad {
+            let v = match self.hold {
+                Some(h) => format!("{p}@{at}:{h}"),
+                None => format!("{p}@{at}"),
+            };
+            if rustudio_player::run_harness::HarnessAction::parse_pad(&v).is_none() {
+                return Err(format!(
+                    "input {}: unknown gamepad input {p:?} (ButtonA, DPadUp, ButtonR2, Thumbstick1Up…)",
+                    self.label()
+                ));
+            }
+            actions.push(vec!["--pad".into(), v]);
+        }
         if let Some(p) = self.click {
             actions.push(match self.hold {
                 Some(h) => vec!["--lhold".into(), format!("{}@{at}:{h}", xy(p))],
@@ -391,9 +408,9 @@ impl Input {
         if let Some(h) = self.shift_hold {
             actions.push(vec!["--shift".into(), format!("{at}:{h}")]);
         }
-        if self.hold.is_some() && self.key.is_none() && self.click.is_none() {
+        if self.hold.is_some() && self.key.is_none() && self.pad.is_none() && self.click.is_none() {
             return Err(format!(
-                "input {}: hold goes with key or click",
+                "input {}: hold goes with key, pad or click",
                 self.label()
             ));
         }
@@ -417,7 +434,7 @@ impl Input {
         match actions.len() {
             1 => Ok(actions.pop().unwrap()),
             0 => Err(format!(
-                "input {}: give one of key, click, text, move, wheel, drag, right_drag, right_hold, shift_hold",
+                "input {}: give one of key, pad, click, text, move, wheel, drag, right_drag, right_hold, shift_hold",
                 self.label()
             )),
             _ => Err(format!("input {}: one action per [[input]]", self.label())),
@@ -434,6 +451,10 @@ impl Input {
         if let Some(k) = &self.key {
             let (key, _) = rustudio_player::run_harness::parse_harness_key(k)?;
             return Some(("Keyboard", Some(key_code(key))));
+        }
+        if let Some(p) = &self.pad {
+            // (a stick sends InputChanged only, connect and disconnect none)
+            return (p.starts_with("Button") || p.starts_with("DPad")).then(|| ("Gamepad1", Some(p.clone())));
         }
         if self.click.is_some() || self.drag.is_some() {
             return Some(("MouseButton1", None));

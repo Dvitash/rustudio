@@ -18,6 +18,15 @@ pub enum InputFlip {
     Key,
 }
 
+/// One frame's UI navigation from a gamepad (`Gui::navigate_gamepad`).
+#[derive(Clone, Copy)]
+pub(crate) struct PadNav {
+    pub dir: Option<(f32, f32, &'static str)>,
+    pub activate: bool,
+    pub back: bool,
+    pub toggle: bool,
+}
+
 /// State shared by Studio and the player.
 pub struct Game {
     pub phys: crate::keys::PhysicalKeys,
@@ -59,6 +68,9 @@ pub struct Game {
     /// True on the worker-owned `Game` inside `PlayWorker` (so `start_play`
     /// skips spilling its unused `saved_doc` copy to disk).
     pub(crate) is_play_worker_game: bool,
+    /// On a client's own thread: the pad's UI navigation, for the UI thread
+    /// to carry out (it has the hit regions and layout). None elsewhere.
+    pub(crate) pad_nav: Option<Vec<PadNav>>,
     /// The session such a `Game` ended, freed with it: whoever stopped Play
     /// has gone on by then.
     pub(crate) ended_play: Option<Box<crate::play::PlaySession>>,
@@ -135,6 +147,9 @@ pub struct Game {
     /// The Device Simulator's virtual controller is on (its Controller
     /// Emulator panel is open): keys drive a gamepad.
     pub controller_on: bool,
+    /// The harness plugged the virtual controller in (`--pad`), whatever the
+    /// Device Simulator shows.
+    pub scripted_pad: bool,
     pub frame_no: u64,
     /// Last `frame_no` on which `sync_view_draws` uploaded scene draws to the GPU.
     pub(crate) last_view_draws_frame: u64,
@@ -544,6 +559,7 @@ impl Game {
             play_starting: None,
             ended_play: None,
             is_play_worker_game: false,
+            pad_nav: None,
             teleport_job: None,
             teleport_to: None,
             quiet_stop: false,
@@ -576,6 +592,7 @@ impl Game {
             input_flip: InputFlip::None,
             mods_prev: egui::Modifiers::NONE,
             controller_on: false,
+            scripted_pad: false,
             frame_no: 0,
             last_view_draws_frame: u64::MAX,
             snap_move: mech::SNAP_ON_BY_DEFAULT,

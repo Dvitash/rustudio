@@ -72,6 +72,9 @@ rustudio place.rbxl --headless --play-only --from-play --shots 2,5,10 --screensh
 # (over a ScrollingFrame) instead of the centre:
 rustudio place.rbxl --play --from-play --shots 5 --screenshot t.png \
   --click 120,95@2 --type "hello"@2.5 --key Enter@3 --wheel -3@4:400,250
+# Press gamepad buttons (Gamepad1, connected from the start), hold a stick:
+rustudio place.rbxl --headless --play-only --no-ui --from-play --seconds 8 \
+  --pad ButtonA@3 --pad ButtonR2@4:0.5 --pad Thumbstick1Up@5:1
 # The Device Simulator on one of Studio's devices (ids in
 # crates/rustudio-core/src/devices.rs), upright; with a device, --click and
 # --ldrag positions are the device screen's points; --action switches it
