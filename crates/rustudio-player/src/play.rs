@@ -3217,8 +3217,8 @@ impl Game {
         let groups = rustudio_core::collision_groups::shared_from_place(&self.doc);
         let avatar = if multi_client { None } else { self.account.avatar().cloned() };
         let avatar_revision = if multi_client { 0 } else { self.account.avatar_revision() };
-        let configure_world = |w: &mut World| {
-            w.groups = groups.clone();
+        let configure_world = |w: &mut World, groups: rustudio_core::collision_groups::Shared| {
+            w.groups = groups;
             w.avatar = avatar.clone();
             w.authority = authority;
             w.sim.fixed = authority.fixed_simulation;
@@ -3230,11 +3230,14 @@ impl Game {
             w.realtime = self.fixed_dt.is_none();
         };
         if let Some(w) = server.world.as_mut() {
-            configure_world(w);
+            configure_world(w, groups.clone());
         }
         for c in &mut client_sides {
             if let Some(w) = c.world.as_mut() {
-                configure_world(w);
+                // (its own table: the server's changes arrive with the
+                // Workspace's CollisionGroupData, so a late one can't
+                // undo a newer change on the server)
+                configure_world(w, rustudio_core::collision_groups::shared_from_place(&self.doc));
             }
         }
         physics.groups = groups;
@@ -3736,10 +3739,7 @@ impl Game {
         }
         self.server_front();
         let signal_mode = SignalMode::of(&self.doc);
-        let groups = self
-            .server_world()
-            .map(|w| w.groups.clone())
-            .unwrap_or_else(|| rustudio_core::collision_groups::shared_from_place(&self.doc));
+        let groups = rustudio_core::collision_groups::shared_from_place(&self.doc);
         rustudio_engine::runtime::domains::services::set_keep_game_settings(self.keep_game_settings);
         let mut side = match new_side(RunMode::Play, Side::Client, true, signal_mode) {
             Ok(c) => c,
@@ -13274,6 +13274,32 @@ mod client_start_order_tests {
                 .. " " .. tostring(ps:CollisionGroupsAreCollidable("Corpse", "Default"))
         "#);
         assert_eq!(out, "true false true");
+    }
+
+    /// Groups a server script registers and sets apart during Play reach the
+    /// client's own table through Workspace.CollisionGroupData.
+    #[test]
+    fn groups_registered_in_play_reach_the_client() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 10);
+        let read = r#"
+            local ps = game:GetService("PhysicsService")
+            _G.out = tostring(ps:IsCollisionGroupRegistered("Ghosts")) .. " "
+                .. tostring(ps:IsCollisionGroupRegistered("Ghosts") and ps:CollisionGroupsAreCollidable("Ghosts", "Walkers"))
+        "#;
+        assert_eq!(client_string(&mut game, read), "false false");
+        for (code, want) in [
+            (r#"local ps = game:GetService("PhysicsService")
+                ps:RegisterCollisionGroup("Ghosts") ps:RegisterCollisionGroup("Walkers")
+                ps:CollisionGroupSetCollidable("Ghosts", "Walkers", false)"#, "true false"),
+            (r#"game:GetService("PhysicsService"):CollisionGroupSetCollidable("Ghosts", "Walkers", true)"#, "true true"),
+            (r#"game:GetService("PhysicsService"):UnregisterCollisionGroup("Ghosts")"#, "false false"),
+        ] {
+            assert_eq!(game.run_luau(Side::Server, code), None);
+            tick(&mut game, 10);
+            assert_eq!(client_string(&mut game, read), want);
+        }
     }
 
     /// ApplyDescription on R6 puts on the body parts a description names
