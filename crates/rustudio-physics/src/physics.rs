@@ -3678,11 +3678,14 @@ impl Physics {
         let can_collide = ustr("CanCollide");
         let mut trees: Vec<Ref> = Vec::new();
         let mut collide: Vec<Ref> = Vec::new();
+        let mut groups: Vec<Ref> = Vec::new();
+        let group = rustudio_core::ukey!("CollisionGroup");
         let mut all = false;
         let mut changed: Vec<Ref> = Vec::new();
         if !client.visit_marks_for(doc::Reader::ClientPhysics, |m| match *m {
             doc::Mark::Prop(c, name) if name == cframe || name == size => changed.push(c),
             doc::Mark::Prop(c, name) if name == can_collide => collide.push(c),
+            doc::Mark::Prop(c, name) if name == group => groups.push(c),
             doc::Mark::Tree(c) => trees.push(c),
             _ => {}
         }) {
@@ -3706,6 +3709,7 @@ impl Physics {
                     self.link_note_collide(server, client, c, s);
                 }
             }
+            self.link_note_groups(server, client, c2s, &groups, all);
         }
         rustudio_core::bench::add("count: pfc_changed", changed.len() as f64, 1);
         rustudio_core::bench::add("count: pfc_trees", trees.len() as f64, 1);

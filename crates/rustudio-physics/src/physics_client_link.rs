@@ -331,6 +331,14 @@ pub struct Link {
     /// the client simulates its character against its own copy, so the
     /// player's character passes through them; everything else still meets them.
     pub(super) nocollide: HashSet<Ref>,
+    /// Server parts whose CollisionGroup the client changed → the client's group, by
+    /// name and as filter bits: the player's character passes through those its own
+    /// group doesn't collide with there; everything else meets the server's group.
+    pub(super) regrouped: HashMap<Ref, (String, rp::InteractionGroups)>,
+    /// The collision group table (`version`) the bits in `regrouped` were read from.
+    regrouped_version: u64,
+    /// The group of the player's character, for its queries.
+    player_groups: rp::InteractionGroups,
     /// The player's character body (the only thing a stand-in touches).
     pub(super) player: Option<rp::RigidBodyHandle>,
     /// Its HumanoidRootPart (a query by the character has it in `own`).
@@ -383,6 +391,7 @@ impl Link {
     fn all_server_parts_visible(&self) -> bool {
         self.hidden.is_empty()
             && self.nocollide.is_empty()
+            && self.regrouped.is_empty()
             && self.unstreamed.is_empty()
             && self.remote_hidden.is_empty()
     }
@@ -392,6 +401,11 @@ impl Link {
             || self.nocollide.contains(r)
             || self.unstreamed.contains(r)
             || self.remote_hidden.contains(r)
+    }
+
+    /// Whether the client has the part in a group that a collider in `own` passes through.
+    fn passes_group(&self, r: &Ref, own: rp::InteractionGroups) -> bool {
+        self.regrouped.get(r).is_some_and(|(_, g)| !g.test(own))
     }
 
     pub(super) fn body_of(&self, r: Ref) -> Option<rp::RigidBodyHandle> {
@@ -434,7 +448,7 @@ impl Link {
         }
         let player = self.player_root.is_some_and(|r| own.contains(&r));
         if player {
-            by_collider.get(&h).is_some_and(|r| self.hides_part(r))
+            by_collider.get(&h).is_some_and(|r| self.hides_part(r) || self.passes_group(r, self.player_groups))
         } else {
             self.proxy_colliders.contains(&h)
         }
@@ -451,18 +465,19 @@ impl Link {
             let ok = !(p1 && p2) && if p1 { me(c.rigid_body2) } else { me(c.rigid_body1) };
             return Some(ok.then_some(rp::SolverFlags::COMPUTE_RIGID_IMPULSES));
         }
+        if !self.all_server_parts_visible() && (me(c.rigid_body1) || me(c.rigid_body2)) {
+            let (own, other) = if me(c.rigid_body1) { (c.collider1, c.collider2) } else { (c.collider2, c.collider1) };
+            let own = c.colliders.get(own).map(|c| c.collision_groups()).unwrap_or_default();
+            if by_collider.get(&other).is_some_and(|r| self.hides_part(r) || self.passes_group(r, own)) {
+                return Some(None);
+            }
+        }
         if !self.followed.is_empty() {
             let f1 = by_collider.get(&c.collider1).is_some_and(|r| self.followed.contains(r));
             let f2 = by_collider.get(&c.collider2).is_some_and(|r| self.followed.contains(r));
             if f1 || f2 {
                 let ok = !(f1 && f2) && if f1 { me(c.rigid_body2) } else { me(c.rigid_body1) };
                 return Some(ok.then_some(rp::SolverFlags::COMPUTE_RIGID_IMPULSES));
-            }
-        }
-        if !self.all_server_parts_visible() && (me(c.rigid_body1) || me(c.rigid_body2)) {
-            let other = if me(c.rigid_body1) { c.collider2 } else { c.collider1 };
-            if by_collider.get(&other).is_some_and(|r| self.hides_part(r)) {
-                return Some(None);
             }
         }
         None
@@ -488,17 +503,18 @@ impl Link {
         if p1 || p2 {
             return !(p1 && p2) && if p1 { me(c.rigid_body2) } else { me(c.rigid_body1) };
         }
+        if !self.all_server_parts_visible() && (me(c.rigid_body1) || me(c.rigid_body2)) {
+            let (own, other) = if me(c.rigid_body1) { (c.collider1, c.collider2) } else { (c.collider2, c.collider1) };
+            let own = c.colliders.get(own).map(|c| c.collision_groups()).unwrap_or_default();
+            if by_collider.get(&other).is_some_and(|r| self.hides_part(r) || self.passes_group(r, own)) {
+                return false;
+            }
+        }
         if !self.followed.is_empty() {
             let f1 = by_collider.get(&c.collider1).is_some_and(|r| self.followed.contains(r));
             let f2 = by_collider.get(&c.collider2).is_some_and(|r| self.followed.contains(r));
             if f1 || f2 {
                 return !(f1 && f2) && if f1 { me(c.rigid_body2) } else { me(c.rigid_body1) };
-            }
-        }
-        if !self.all_server_parts_visible() && (me(c.rigid_body1) || me(c.rigid_body2)) {
-            let other = if me(c.rigid_body1) { c.collider2 } else { c.collider1 };
-            if by_collider.get(&other).is_some_and(|r| self.hides_part(r)) {
-                return false;
             }
         }
         true
@@ -572,6 +588,56 @@ impl Physics {
         }
     }
 
+    /// A replicated part whose CollisionGroup changed on the client: in another group
+    /// there than on the server → `regrouped`; in the same again → out of it. (Studio
+    /// path only.) `all`: every replicated part is compared, not just `changed`.
+    pub(super) fn link_note_groups(&mut self, server: &Document, client: &Document, c2s: &rustudio_core::RefMap, changed: &[Ref], all: bool) {
+        let key = rustudio_core::ukey!("CollisionGroup");
+        let group = |d: &Document, r: Ref| -> Option<String> {
+            Some(match d.dom.get_by_ref(r)?.properties.get(&key) {
+                Some(Variant::String(g)) if !g.is_empty() => g.clone(),
+                _ => rustudio_core::collision_groups::DEFAULT.to_string(),
+            })
+        };
+        let note = |this: &mut Self, c: Ref, s: Ref| {
+            let known = this.parts.contains_key(&s) || this.hums.of_part.contains_key(&s);
+            match group(client, c).filter(|g| known && group(server, s).is_some_and(|sg| sg != *g)) {
+                Some(g) => {
+                    let bits = this.interaction(&g);
+                    this.link.regrouped.insert(s, (g, bits));
+                }
+                None => {
+                    this.link.regrouped.remove(&s);
+                }
+            }
+        };
+        if all {
+            self.link.regrouped.clear();
+            for (&c, &s) in c2s {
+                // (nearly every part has the same value on both sides)
+                let of = |d: &Document, r: Ref| d.dom.get_by_ref(r).and_then(|i| i.properties.get(&key)).cloned();
+                if of(client, c) != of(server, s) {
+                    note(self, c, s);
+                }
+            }
+        } else {
+            for c in changed {
+                if let Some(&s) = c2s.get(c) {
+                    note(self, *c, s);
+                }
+            }
+        }
+        let version = self.groups.lock().map(|g| g.version).unwrap_or(0);
+        if self.link.regrouped_version != version {
+            self.link.regrouped_version = version;
+            let mut regrouped = std::mem::take(&mut self.link.regrouped);
+            for (name, bits) in regrouped.values_mut() {
+                *bits = self.interaction(name);
+            }
+            self.link.regrouped = regrouped;
+        }
+    }
+
     /// The replicated parts under `trees` (client refs whose parent changed, or every
     /// replicated part) that the client has out of its Workspace now: hidden from the
     /// player's character; back in, shown again. (Studio path only.)
@@ -617,6 +683,7 @@ impl Physics {
         let player = player_model.and_then(|m| self.hums.by_model.get(&m)).map(|h| h.body);
         self.link.player = player;
         self.link.player_root = player_model.and_then(|m| self.hums.by_model.get(&m)).map(|h| h.root);
+        self.link.player_groups = self.interaction(&self.char_group);
         let mut want: Vec<rp::RigidBodyHandle> = Vec::new();
         let region = player.and_then(|b| self.world.bodies.get(b)).and_then(|b| {
             let mut bb: Option<rp::Aabb> = None;
