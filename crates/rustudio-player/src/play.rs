@@ -8519,8 +8519,10 @@ impl Game {
         // and `__rs_input_event` run in the same frame; otherwise on Android/iOS
         // touch devices `LastInputTypeChanged(Keyboard)` fires while
         // `KeyboardEnabled` is still `false` and Roblox's ControlModule never
-        // activates keyboard movement.
-        if !raw_keys.is_empty() && !textbox && !self.controller_on {
+        // activates keyboard movement. Only a new press flips it: a key still
+        // held when the controller closes or a touch begins doesn't.
+        let pressed = self.play.as_ref().is_some_and(|s| !raw_keys.is_subset(&s.keys_prev));
+        if pressed && !textbox && !self.controller_on {
             let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
                 || self.native_touch_mode();
             if can_flip {
