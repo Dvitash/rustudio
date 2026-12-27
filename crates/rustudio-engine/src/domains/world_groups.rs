@@ -618,27 +618,27 @@ fn write_reg<R>(lua: &Lua, owner: Owner, f: impl FnOnce(&mut Registry) -> mlua::
         }
         Owner::Shared => None,
     };
-    let (res, sync_shared, model_bytes) = {
+    // Both kinds are kept, and replicated to the clients, as their WorldRoot's
+    // CollisionGroupData.
+    let (res, shared_reg, root, bytes) = {
         let mut st = lua.app_data_mut::<GroupState>().ok_or_else(|| rt_err("world group state missing"))?;
         match owner {
             Owner::Shared => {
                 let reg = st.shared.get_or_insert_with(Registry::new);
-                (f(reg)?, true, None)
+                let out = f(reg)?;
+                (out, Some(reg.clone()), world(lua)?.d().workspace(), reg.encode_data())
             }
             Owner::Model(id) => {
                 let reg = st.models.entry(id).or_insert_with(|| seed_model.unwrap_or_else(Registry::new));
                 let out = f(reg)?;
-                (out, false, Some((id, reg.encode_data())))
+                (out, None, Some(id), reg.encode_data())
             }
         }
     };
-    if sync_shared {
-        let reg_clone = lua.app_data_ref::<GroupState>().and_then(|s| s.shared.clone());
-        if let Some(r) = reg_clone {
-            r.sync_to_core(lua)?;
-        }
+    if let Some(reg) = shared_reg {
+        reg.sync_to_core(lua)?;
     }
-    if let Some((id, bytes)) = model_bytes {
+    if let Some(id) = root {
         let mut w = world(lua)?;
         if let Some(inst) = w.dm().dom.get_by_ref_mut(id) {
             inst.properties.insert(ustr("CollisionGroupData"), Variant::BinaryString(bytes.into()));
