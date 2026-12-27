@@ -4132,6 +4132,7 @@ impl ThreadedPlay {
         let mut tracked_join_waited_ms = 0.0f64;
 
         let mut main_frames: Vec<ClientPublishedFrame> = Vec::new();
+        let mut main_nav = Vec::new();
         let mut any_leave = false;
         let already_drained_this_frame = self.drained_since_dispatch && self.last_drained_frame == main.frame_no;
         for (idx, lc) in self.local_clients.iter_mut().enumerate() {
@@ -4234,10 +4235,28 @@ impl ThreadedPlay {
                     main_frames.push(frame);
                 }
             }
+            let nav = lc.take_pad_nav();
+            if !multi_window {
+                if showing_client && idx == viewed {
+                    main_nav = nav;
+                }
+            } else if let Some(win) = main
+                .play
+                .as_mut()
+                .filter(|_| !nav.is_empty())
+                .and_then(|s| s.client_windows.iter_mut().find(|w| w.client_id == lc.client_id))
+            {
+                for n in nav {
+                    win.gui.navigate_gamepad(&win.doc, n.dir, n.activate, n.back, n.toggle);
+                }
+            }
         }
         let t_apply = trace.then(rustudio_core::time::Instant::now);
         for frame in main_frames {
             self.apply_main_client_frame(main, frame);
+        }
+        for n in main_nav {
+            main.gui.navigate_gamepad(&main.doc, n.dir, n.activate, n.back, n.toggle);
         }
         let apply_ms = t_apply.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         if let (Some(now), Some(_)) = (trace_now, active_tracked_idx) {

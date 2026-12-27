@@ -282,6 +282,7 @@ impl eframe::App for PlayerApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let now = self.run.now();
         self.run.input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.lock_center_held(), now, raw, |_, _| {});
+        self.game.controller_on = self.run.input.pad;
         if self.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
             crate::keys::PhysicalKeys::keep_tab_for_game(raw);
         }
@@ -363,6 +364,13 @@ pub fn run() -> eframe::Result<()> {
                 match HarnessAction::parse(&v, a == "--click") {
                     Some(x) => actions.extend(x),
                     None => eprintln!("{a}: can't read {v:?}"),
+                }
+            }
+            "--pad" => {
+                let v = args.next().unwrap_or_default();
+                match HarnessAction::parse_pad(&v) {
+                    Some(x) => actions.extend(x),
+                    None => eprintln!("--pad: can't read {v:?} (ButtonA@SECONDS[:HOLD], Thumbstick1Up@…, disconnect@…)"),
                 }
             }
             "--dblclick" => {
@@ -607,7 +615,7 @@ pub fn run() -> eframe::Result<()> {
     let run = RunHarness {
             shot_after,
             log_out,
-            input: HarnessInput { actions, pointer: None, shift: false, mods: egui::Modifiers::NONE },
+            input: HarnessInput { actions, pointer: None, shift: false, mods: egui::Modifiers::NONE, pad: false },
             started: rustudio_core::sim_clock::now(),
             held: 0.0,
             screenshot,

@@ -513,7 +513,7 @@ local function watchInput()
 				return
 			end
 			local rec = { k = "input", phase = phase, type = ty.Name, gp = gp and true or false }
-			if ty == Enum.UserInputType.Keyboard then
+			if ty == Enum.UserInputType.Keyboard or ty == Enum.UserInputType.Gamepad1 then
 				rec.key = input.KeyCode.Name
 			else
 				rec.pos = enc(Vector2.new(input.Position.X, input.Position.Y))
