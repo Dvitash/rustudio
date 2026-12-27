@@ -1149,7 +1149,11 @@ impl Game {
                 let facing = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
                 let reach = (if n.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * scale;
                 let height = n.shape.hip + n.shape.root_size.y * 0.5;
-                s.physics.ladder_normal_scaled(&self.doc, root_xf.pos, facing, height, reach, &view.own).is_some()
+                let group = match self.doc.dom.get_by_ref(root).and_then(|i| i.properties.get(&rustudio_core::ukey!("CollisionGroup"))) {
+                    Some(Variant::String(g)) if !g.is_empty() => g.as_str(),
+                    _ => rustudio_core::collision_groups::DEFAULT,
+                };
+                s.physics.ladder_normal_scaled(&self.doc, root_xf.pos, facing, height, reach, group, &view.own).is_some()
             } else {
                 false
             };
