@@ -1894,6 +1894,70 @@ mod tests {
         assert_eq!(meets(&game), (Some(true), Some(true)));
     }
 
+    /// A player walking steadily (the arbiter's level 2: a solve on every 2nd
+    /// world tick) is stopped by a server-owned NPC whichever world tick its
+    /// frames begin on.
+    #[test]
+    fn a_walking_player_is_stopped_by_a_server_owned_npc_at_any_tick_phase() {
+        let ctx = egui::Context::default();
+        for offset in 0..4 {
+            let mut game = Game::new(None);
+            game.start_play_joined();
+            for _ in 0..40 {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            let setup = r#"
+                local floor = Instance.new("Part")
+                floor.Anchored = true
+                floor.Size = Vector3.new(200, 1, 200)
+                floor.CFrame = CFrame.new(0, 100, 0)
+                floor.Parent = workspace
+                local m = Instance.new("Model")
+                m.Name = "WallNpc"
+                local root = Instance.new("Part")
+                root.Name = "HumanoidRootPart"
+                root.Size = Vector3.new(2, 6, 8)
+                root.CFrame = CFrame.new(12, 103.8, 0)
+                root.Parent = m
+                local h = Instance.new("Humanoid")
+                h.HipHeight = 0.2
+                h.RequiresNeck = false
+                h.Parent = m
+                m.PrimaryPart = root
+                m.Parent = workspace
+                root:SetNetworkOwner(nil)
+                game.Players:GetPlayers()[1].Character:PivotTo(CFrame.new(0, 104, 0))
+            "#;
+            assert_eq!(game.run_luau(Side::Server, setup), None);
+            for _ in 0..60 {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            for _ in 0..offset {
+                game.play_tick(&ctx, 1.0 / 240.0, &mut (), true, false);
+            }
+            let walk = r#"
+                local hum = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                local root = hum.Parent.HumanoidRootPart
+                local npc = workspace.WallNpc.HumanoidRootPart
+                workspace:SetAttribute("Gap", 100)
+                game:GetService("RunService").RenderStepped:Connect(function()
+                    hum:Move(Vector3.new(1, 0, 0))
+                    workspace:SetAttribute("Gap", math.min(workspace:GetAttribute("Gap"), npc.Position.X - root.Position.X))
+                end)
+            "#;
+            assert_eq!(game.run_luau(Side::Client, walk), None);
+            for _ in 0..90 {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            let check = r#"
+                local gap = workspace:GetAttribute("Gap")
+                assert(gap < 3, "the player never reached the NPC: " .. gap)
+                assert(gap > 1.2, "the player walked into the NPC: " .. gap)
+            "#;
+            assert_eq!(game.run_luau(Side::Client, check), None, "{offset} ticks off");
+        }
+    }
+
     /// The same for a part the server simulates or holds (an anchored NPC's
     /// body, a door): a LocalScript that moves it into a group its player
     /// doesn't collide with lets that player through at once, and back in
