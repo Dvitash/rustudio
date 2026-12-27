@@ -7665,17 +7665,21 @@ impl Physics {
 
     #[cfg(test)]
     pub fn ladder_ahead_scaled(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, own: &std::collections::HashSet<Ref>) -> bool {
-        self.ladder_normal_scaled(doc, root, dir, height, reach, own).is_some()
+        self.ladder_normal_scaled(doc, root, dir, height, reach, &self.char_group, own).is_some()
     }
 
     /// FindLadder's contact normal is retained for the climbing velocity basis.
-    pub fn ladder_normal_scaled<S: std::hash::BuildHasher>(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, own: &std::collections::HashSet<Ref, S>) -> Option<Vec3> {
-        self.ladder_hit_scaled(doc, root, dir, height, reach, own).map(|(_, _, n)| n)
+    #[allow(clippy::too_many_arguments)]
+    pub fn ladder_normal_scaled<S: std::hash::BuildHasher>(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, group: &str, own: &std::collections::HashSet<Ref, S>) -> Option<Vec3> {
+        self.ladder_hit_scaled(doc, root, dir, height, reach, group, own).map(|(_, _, n)| n)
     }
 
     /// Ladder scan returning `(hit_part, hit_point, hit_normal)` for both the
     /// legacy Humanoid ladder sensor and `ControllerPartSensor` (`SensorMode.Ladder`).
-    pub fn ladder_hit_scaled<S: std::hash::BuildHasher>(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, own: &std::collections::HashSet<Ref, S>) -> Option<(Ref, Vec3, Vec3)> {
+    /// `group` is the climbing root's CollisionGroup: parts it does not collide
+    /// with are neither climbed nor a floor for the scan, as for the floor rays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ladder_hit_scaled<S: std::hash::BuildHasher>(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, group: &str, own: &std::collections::HashSet<Ref, S>) -> Option<(Ref, Vec3, Vec3)> {
         if height <= mech::CLIMB_BOTTOM_MARGIN || reach <= 0.0 { return None; }
         let max_drop = height - mech::CLIMB_BOTTOM_MARGIN;
         let by_collider = &self.by_collider;
@@ -7693,7 +7697,7 @@ impl Physics {
         let hi = Vec3::new(centre.x + r, root.y + mech::CLIMB_QUERY_TOP, centre.z + r);
         let candidates: HashSet<rp::ColliderHandle> = {
             let not_own = |h: rp::ColliderHandle, _: &rp::Collider| by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !self.link.hides_from(h, by_collider, own);
-            let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().predicate(&not_own));
+            let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().groups(self.interaction(group)).predicate(&not_own));
             qp.intersect_aabb_conservative(rp::Aabb::new(rv(lo), rv(hi)))
                 .filter(|(_, co)| {
                     let b = co.compute_aabb();
@@ -9530,6 +9534,36 @@ mod tests {
         let own = HashSet::default();
         assert!(!p.ladder_ahead_scaled(&doc, Vec3::Y * 10.0, -Vec3::Z, 3.0, 0.7, &own));
         assert!(p.ladder_ahead_scaled(&doc, Vec3::Y * 10.0, -Vec3::Z, 6.0, 0.7, &own));
+    }
+
+    #[test]
+    fn ladder_scan_obeys_collision_groups() {
+        let own = HashSet::default();
+        let root = Vec3::new(0.0, 10.3, 0.0);
+        let truss = || truss_box(Vec3::new(0.0, 7.9, -1.5), Vec3::splat(2.0), 0.0);
+        let ghost = |b: InstanceBuilder| b.with_property("CollisionGroup", "Ghosts");
+        // A passed-through truss is not climbed; a passed-through slab does
+        // not lift the samples over a solid one.
+        for (parts, collides, passes) in [
+            (vec![ghost(truss())], true, false),
+            (vec![truss(), ghost(slab(-1.0))], false, true),
+        ] {
+            let (mut doc, mut p) = hum_world(parts);
+            {
+                let mut g = p.groups.lock().unwrap();
+                g.register("Ghosts").unwrap();
+                g.register("Walkers").unwrap();
+            }
+            p.char_group = "Walkers".into();
+            p.sync(&mut doc);
+            run(&mut p, &mut doc, 1);
+            assert_eq!(p.ladder_ahead_scaled(&doc, root, -Vec3::Z, 3.0, 0.7, &own), collides);
+            p.groups.lock().unwrap().set_collidable("Ghosts", "Walkers", false);
+            run(&mut p, &mut doc, 1);
+            assert_eq!(p.ladder_ahead_scaled(&doc, root, -Vec3::Z, 3.0, 0.7, &own), passes);
+            // Another character's group still collides with it.
+            assert_eq!(p.ladder_normal_scaled(&doc, root, -Vec3::Z, 3.0, 0.7, "Default", &own).is_some(), collides);
+        }
     }
 
     fn truss_box(centre: Vec3, size: Vec3, tilt_deg: f32) -> InstanceBuilder {

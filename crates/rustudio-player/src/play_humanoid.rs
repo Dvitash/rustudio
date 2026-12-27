@@ -375,6 +375,7 @@ impl HumDyn {
                 facing,
                 shape.hip + shape.root_size.y * 0.5,
                 (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * head_y,
+                &physics.char_group,
                 own,
             );
             *ladder_wait = ladder_interval(state);
@@ -2133,7 +2134,7 @@ impl Game {
                             .filter(|v| *v > 0.0)
                             .unwrap_or(shape.hip + shape.root_size.y * 0.5);
                         if let Some((part, pt, nrm_v)) =
-                            s.physics.ladder_hit_scaled(&self.doc, root_xf.pos, facing, height, reach, own)
+                            s.physics.ladder_hit_scaled(&self.doc, root_xf.pos, facing, height, reach, &s.physics.char_group, own)
                         {
                             let cf = Xform { pos: pt, rot: Mat3::IDENTITY }.to_cframe();
                             let nrm = rbx_dom_weak::types::Vector3::new(nrm_v.x, nrm_v.y, nrm_v.z);
