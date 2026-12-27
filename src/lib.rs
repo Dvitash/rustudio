@@ -286,6 +286,10 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --dump-scripts PLACE DIR  write every script's source under DIR
   --log FILE           with --screenshot: write the Output lines to FILE
   --key NAME@S[:HOLD]  press a key at S seconds (held HOLD seconds)
+  --pad NAME@S[:HOLD]  press a gamepad input at S seconds: ButtonA, DPadUp, ButtonR2, ...
+                       or a stick direction (Thumbstick1Up). Gamepad1 is plugged in
+                       from the start (connect@S / disconnect@S change that); while
+                       it is, --key presses drive it too, as the virtual controller's
   --shift S:HOLD       hold Shift from S seconds for HOLD seconds
   --clients N          number of simulated clients in Play (1..=8, default 1;
                        also RUSTUDIO_CLIENTS). Target clients with
@@ -958,6 +962,13 @@ pub fn run() -> eframe::Result<()> {
                     None => eprintln!("{a}: can't read {v:?}"),
                 }
             }
+            "--pad" => {
+                let v = args.next().unwrap_or_default();
+                match app::HarnessAction::parse_pad(&v) {
+                    Some(x) => actions.extend(x),
+                    None => eprintln!("--pad: can't read {v:?} (ButtonA@SECONDS[:HOLD], Thumbstick1Up@…, disconnect@…)"),
+                }
+            }
             "--dblclick" => {
                 let v = args.next().unwrap_or_default();
                 match app::HarnessAction::parse_dblclick(&v) {
@@ -1461,7 +1472,7 @@ pub fn run() -> eframe::Result<()> {
             playtest_only,
             playtest_seen: false,
             log_out,
-            input: run_harness::HarnessInput { actions, pointer: None, shift: false, mods: egui::Modifiers::NONE },
+            input: run_harness::HarnessInput { actions, pointer: None, shift: false, mods: egui::Modifiers::NONE, pad: false },
             started: rustudio_core::sim_clock::now(),
             held: 0.0,
             screenshot,

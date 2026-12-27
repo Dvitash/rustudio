@@ -194,6 +194,7 @@ impl Harness {
                     pointer: None,
                     shift: false,
                     mods: egui::Modifiers::NONE,
+                    pad: false,
                 },
                 started: rustudio_core::sim_clock::now(),
                 held: 0.0,
@@ -8588,6 +8589,7 @@ impl Editor {
         if fired_action || raw.events.len() != events_before || input.actions.len() != actions_before {
             rustudio_core::speech::agent_ran();
         }
+        self.game.scripted_pad = input.pad;
         self.harness.run.input = input;
     }
 }

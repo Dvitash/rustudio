@@ -43,6 +43,37 @@ pub fn is_mapped(key: &str) -> bool {
         || STICKS.iter().any(|(_, u, l, d, r)| [u, l, d, r].contains(&&key))
 }
 
+/// The key that drives a pad input named by its Roblox KeyCode (`ButtonA`,
+/// `DPadUp`), or a stick direction (`Thumbstick1Up`): scripted pad presses.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn key_for(input: &str) -> Option<egui::Key> {
+    let key = BUTTONS
+        .iter()
+        .chain(TRIGGERS)
+        .find(|(_, name)| *name == input)
+        .map(|(k, _)| *k)
+        .or_else(|| {
+            STICKS.iter().find_map(|&(stick, u, l, d, r)| match input.strip_prefix(stick)? {
+                "Up" => Some(u),
+                "Left" => Some(l),
+                "Down" => Some(d),
+                "Right" => Some(r),
+                _ => None,
+            })
+        })?;
+    Some(match key {
+        "Zero" => egui::Key::Num0,
+        "One" => egui::Key::Num1,
+        "Two" => egui::Key::Num2,
+        "Three" => egui::Key::Num3,
+        "Four" => egui::Key::Num4,
+        "Seven" => egui::Key::Num7,
+        "Eight" => egui::Key::Num8,
+        "Nine" => egui::Key::Num9,
+        letter => egui::Key::from_name(letter)?,
+    })
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct VirtualPad {
     pub on: bool,
@@ -184,6 +215,21 @@ mod tests {
         let mut p = VirtualPad { heard: true, ..Default::default() };
         p.set_on(true);
         p
+    }
+
+    #[test]
+    fn every_pad_input_has_a_scripted_key() {
+        for (_, name) in BUTTONS.iter().chain(TRIGGERS) {
+            assert!(key_for(name).is_some(), "{name}");
+        }
+        for (stick, ..) in STICKS {
+            for dir in ["Up", "Left", "Down", "Right"] {
+                assert!(key_for(&format!("{stick}{dir}")).is_some(), "{stick}{dir}");
+            }
+        }
+        assert_eq!(key_for("ButtonA"), Some(egui::Key::Num9));
+        assert_eq!(key_for("Thumbstick1"), None);
+        assert_eq!(key_for("Space"), None);
     }
 
     #[test]

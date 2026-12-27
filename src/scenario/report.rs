@@ -99,7 +99,7 @@ pub fn diagnose_inputs(inputs: &[Input], recs: &[Record]) -> Vec<InputDiag> {
                     gui_at_pointer: None,
                     bound_actions: Vec::new(),
                     states_after: Vec::new(),
-                    explanation: "not followed (only keys and mouse buttons are)".into(),
+                    explanation: "not followed (only keys, gamepad and mouse buttons are)".into(),
                 };
             };
             let hit = recs.iter().enumerate().find(|(i, r)| {

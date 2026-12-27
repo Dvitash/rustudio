@@ -289,6 +289,7 @@ pub(super) struct ClientMailbox {
     pub log: Vec<LogLine>,
     pub scopes: Vec<(&'static str, f64, u64)>,
     pub terrain_lod: Vec<rustudio_core::terrain::LodMesh>,
+    pad_nav: Vec<crate::game::PadNav>,
     pub joined: bool,
     pub disconnected: Option<String>,
     /// The session is over and its last log lines are in `log`.
@@ -776,6 +777,11 @@ impl LocalClientWorker {
         }
     }
 
+    /// The gamepad's UI navigation since the last call, in order.
+    pub(super) fn take_pad_nav(&self) -> Vec<crate::game::PadNav> {
+        std::mem::take(&mut self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).pad_nav)
+    }
+
     /// How the client ended by itself, told once.
     pub(super) fn take_failure(&self) -> Option<String> {
         self.mailbox.lock().unwrap_or_else(|e| e.into_inner()).failure.take()
@@ -897,6 +903,7 @@ fn run_client_thread(
 ) {
     let mut game = Game::new(None);
     game.is_play_worker_game = true;
+    game.pad_nav = Some(Vec::new());
     game.doc.path = cfg.place_path.clone();
     game.viewport_rect = cfg.viewport_rect;
     game.native_safe_insets = cfg.native_safe_insets;
@@ -1193,6 +1200,9 @@ fn run_client_thread(
                         }
                         if !terrain_lod.is_empty() {
                             mb.terrain_lod.extend(terrain_lod);
+                        }
+                        if let Some(nav) = game.pad_nav.as_mut() {
+                            mb.pad_nav.append(nav);
                         }
                     }
                     mailbox_ready.notify_all();

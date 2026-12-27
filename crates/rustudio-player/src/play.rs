@@ -10813,7 +10813,9 @@ impl Game {
                 }
             }
             if nav_dir.is_some() || nav_activate || nav_back || nav_toggle {
-                if let Some(cd) = self.play.as_ref().and_then(|s| s.other_doc.as_ref()) {
+                if let Some(queue) = self.pad_nav.as_mut() {
+                    queue.push(crate::game::PadNav { dir: nav_dir, activate: nav_activate, back: nav_back, toggle: nav_toggle });
+                } else if let Some(cd) = self.play.as_ref().and_then(|s| s.other_doc.as_ref()) {
                     self.gui.navigate_gamepad(cd, nav_dir, nav_activate, nav_back, nav_toggle);
                 }
             }
