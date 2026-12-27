@@ -194,6 +194,7 @@ impl Harness {
                     pointer: None,
                     shift: false,
                     mods: egui::Modifiers::NONE,
+                    pad: false,
                 },
                 started: rustudio_core::sim_clock::now(),
                 held: 0.0,
@@ -8576,6 +8577,7 @@ impl Editor {
                 self.harness.ui_due.push(name);
             }
         });
+        self.game.scripted_pad = input.pad;
         self.harness.run.input = input;
     }
 }
