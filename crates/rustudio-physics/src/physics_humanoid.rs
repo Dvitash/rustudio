@@ -1411,6 +1411,41 @@ impl Physics {
         }
     }
 
+    /// The shapes of `model`'s stand-in take the CollisionGroup their part has
+    /// on the side that meets the stand-in (`group_of`: None leaves a shape's
+    /// group alone). They used to keep the groups the body had when the
+    /// stand-in was made: a server-owned NPC that a client moved into a group
+    /// its player passes through went on blocking that player.
+    pub fn sync_stand_in_groups<'a>(&mut self, model: Ref, group_of: impl Fn(Ref) -> Option<&'a str>) {
+        let Some(ghost) = self.hums.by_model.get(&model).and_then(|h| self.hums.ghosts.get(&h.body)) else { return };
+        // (a character's parts mostly share one group)
+        let mut last: Option<(&str, rp::InteractionGroups)> = None;
+        for &(_, gc) in &ghost.colliders {
+            let Some(name) = self.by_collider.get(&gc).and_then(|&r| group_of(r)) else { continue };
+            let g = match last {
+                Some((n, g)) if n == name => g,
+                _ => self.interaction(name),
+            };
+            last = Some((name, g));
+            let Some(col) = self.world.colliders.get_mut(gc) else { continue };
+            if col.collision_groups() != g {
+                col.set_collision_groups(g);
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.support_changed(gc);
+                }
+            }
+        }
+    }
+
+    /// Whether the groups of `model`'s stand-in let it touch `other`'s own body
+    /// (None: no stand-in, or no body).
+    pub fn stand_in_collides(&self, model: Ref, other: Ref) -> Option<bool> {
+        let ghost = self.hums.ghosts.get(&self.hums.by_model.get(&model)?.body)?;
+        let body = self.world.bodies.get(self.hums.by_model.get(&other)?.body)?;
+        let groups = |c: &rp::ColliderHandle| self.world.colliders.get(*c).map(|c| c.collision_groups());
+        Some(ghost.colliders.iter().filter_map(|(_, gc)| groups(gc)).any(|a| body.colliders().iter().filter_map(groups).any(|b| a.test(b))))
+    }
+
     /// Bodies whose character left Workspace (destroyed, respawned,
     /// unparented) go: a LoadCharacter while the old character was alive
     /// left its assembly standing at the spawn, unseen, and the new

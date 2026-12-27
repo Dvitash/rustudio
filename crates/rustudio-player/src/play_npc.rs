@@ -754,6 +754,23 @@ impl Game {
                 }
             }
             s.physics.set_ownership_split_multi(&clients, &server);
+            // Each stand-in collides by the groups of the side that meets it: a
+            // server body's by the client's copy of its parts, a player
+            // character's by the server's. (Several clients share one stand-in,
+            // so what one of them changed for itself isn't in it.)
+            if !clients.is_empty() && !server.is_empty() {
+                let doc = &self.doc;
+                let copy = s.other_doc.as_ref().filter(|_| s.client_count == 1);
+                let s2c = &s.map.s2c;
+                for &m in &server {
+                    s.physics.sync_stand_in_groups(m, |r| {
+                        copy.zip(s2c.get(&r)).and_then(|(cd, &c)| collision_group(cd, c)).or_else(|| collision_group(doc, r))
+                    });
+                }
+                for &m in &clients {
+                    s.physics.sync_stand_in_groups(m, |r| collision_group(doc, r));
+                }
+            }
         }
         let workspace = self.doc.workspace();
         // Build bodies and apply script teleports before taking the frame's
@@ -941,18 +958,8 @@ impl Game {
                 if let Some(body) = s.physics.humanoid_body_handle(model) {
                     if view.applied_collide != Some(body) {
                         s.physics.sync_humanoid_collide(model, &view.collide);
-                        let cg_key = rustudio_core::ukey!("CollisionGroup");
-                        let groups: Vec<(Ref, &str)> = view
-                            .parts
-                            .iter()
-                            .map(|&r| {
-                                let g = match self.doc.dom.get_by_ref(r).and_then(|i| i.properties.get(&cg_key)) {
-                                    Some(Variant::String(s)) if !s.is_empty() => s.as_str(),
-                                    _ => rustudio_core::collision_groups::DEFAULT,
-                                };
-                                (r, g)
-                            })
-                            .collect();
+                        let groups: Vec<(Ref, &str)> =
+                            view.parts.iter().filter_map(|&r| Some((r, collision_group(&self.doc, r)?))).collect();
                         s.physics.sync_humanoid_groups(model, groups);
                         view.applied_collide = Some(body);
                     }
@@ -1149,10 +1156,7 @@ impl Game {
                 let facing = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
                 let reach = (if n.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * scale;
                 let height = n.shape.hip + n.shape.root_size.y * 0.5;
-                let group = match self.doc.dom.get_by_ref(root).and_then(|i| i.properties.get(&rustudio_core::ukey!("CollisionGroup"))) {
-                    Some(Variant::String(g)) if !g.is_empty() => g.as_str(),
-                    _ => rustudio_core::collision_groups::DEFAULT,
-                };
+                let group = collision_group(&self.doc, root).unwrap_or(rustudio_core::collision_groups::DEFAULT);
                 s.physics.ladder_normal_scaled(&self.doc, root_xf.pos, facing, height, reach, group, &view.own).is_some()
             } else {
                 false
@@ -1710,6 +1714,15 @@ impl Game {
     }
 }
 
+/// The name of a part's CollisionGroup in `doc`; None when the part isn't there.
+fn collision_group(doc: &Document, part: Ref) -> Option<&str> {
+    let i = doc.dom.get_by_ref(part)?;
+    Some(match i.properties.get(&rustudio_core::ukey!("CollisionGroup")) {
+        Some(Variant::String(g)) if !g.is_empty() => g.as_str(),
+        _ => rustudio_core::collision_groups::DEFAULT,
+    })
+}
+
 /// Reads a character's parts into its `NpcView`.
 fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
     let Some(n) = npcs.by_model.get_mut(&model) else { return };
@@ -1821,6 +1834,115 @@ mod tests {
             game.run_luau(Side::Server, "local l = _G.latch; assert(l.landed >= 1, 'never landed'); assert(l.jumps == 0, 'jumped again on landing: ' .. l.jumps); assert(l.h.Jump == false, 'Jump still set')"),
             None
         );
+    }
+
+    /// A LocalScript moves a server-owned NPC's parts into a group the
+    /// player's character doesn't collide with: from the next frame the
+    /// player passes through the NPC, the server's NPC still collides with
+    /// the player's character, and both hold again once the group is back.
+    #[test]
+    fn client_collision_group_on_a_server_owned_npc_applies_at_once() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 40);
+        let setup = r#"
+            local ps = game:GetService("PhysicsService")
+            ps:RegisterCollisionGroup("Corpse")
+            ps:CollisionGroupSetCollidable("Corpse", "Default", false)
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(200, 1, 200)
+            floor.CFrame = CFrame.new(0, 100, 0)
+            floor.Parent = workspace
+            local m = Instance.new("Model")
+            m.Name = "GroupNpc"
+            local root = Instance.new("Part")
+            root.Name = "HumanoidRootPart"
+            root.Size = Vector3.new(2, 2, 1)
+            root.CFrame = CFrame.new(20, 104, 20)
+            root.Parent = m
+            local h = Instance.new("Humanoid")
+            h.HipHeight = 2
+            h.RequiresNeck = false
+            h.Parent = m
+            m.PrimaryPart = root
+            m.Parent = workspace
+            root:SetNetworkOwner(nil)
+            game.Players:GetPlayers()[1].Character:PivotTo(CFrame.new(0, 104, 0))
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        tick(&mut game, 60);
+        // (the player meets the NPC, the NPC meets the player)
+        let meets = |game: &Game| {
+            let s = game.play.as_ref().unwrap();
+            let npc = *s.npcs.by_model.keys().next().unwrap();
+            let player = s.character.as_ref().unwrap().model;
+            (s.physics.stand_in_collides(npc, player), s.physics.stand_in_collides(player, npc))
+        };
+        assert_eq!(meets(&game), (Some(true), Some(true)));
+        assert_eq!(game.run_luau(Side::Client, "workspace.GroupNpc.HumanoidRootPart.CollisionGroup = 'Corpse'"), None);
+        tick(&mut game, 1);
+        assert_eq!(meets(&game), (Some(false), Some(true)));
+        assert_eq!(game.run_luau(Side::Client, "workspace.GroupNpc.HumanoidRootPart.CollisionGroup = 'Default'"), None);
+        tick(&mut game, 1);
+        assert_eq!(meets(&game), (Some(true), Some(true)));
+    }
+
+    /// The same for a part the server simulates or holds (an anchored NPC's
+    /// body, a door): a LocalScript that moves it into a group its player
+    /// doesn't collide with lets that player through at once, and back in
+    /// its group it stops the player again.
+    #[test]
+    fn client_collision_group_on_an_anchored_part_applies_at_once() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 40);
+        let setup = r#"
+            local ps = game:GetService("PhysicsService")
+            ps:RegisterCollisionGroup("Corpse")
+            ps:CollisionGroupSetCollidable("Corpse", "Default", false)
+            local function block(name, size, at)
+                local p = Instance.new("Part")
+                p.Name, p.Anchored, p.Size, p.CFrame = name, true, size, CFrame.new(at)
+                p.Parent = workspace
+            end
+            block("Floor", Vector3.new(200, 1, 200), Vector3.new(0, 100, 0))
+            block("Wall", Vector3.new(40, 20, 2), Vector3.new(0, 110, 0))
+            game.Players:GetPlayers()[1].Character:PivotTo(CFrame.new(0, 104, 6))
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        tick(&mut game, 60);
+        let walk = r#"
+            local ch = game.Players.LocalPlayer.Character
+            _G.g = { wall = workspace:WaitForChild("Wall"), dir = -1, z = function() return ch.HumanoidRootPart.Position.Z end }
+            game:GetService("RunService").PreAnimation:Connect(function()
+                ch:FindFirstChildOfClass("Humanoid"):Move(Vector3.new(0, 0, _G.g.dir))
+            end)
+        "#;
+        assert_eq!(game.run_luau(Side::Client, walk), None);
+        tick(&mut game, 60);
+        // (moved on the client as well, the wall is out of the server's contacts)
+        let moved = "_G.g.wall.Position += Vector3.new(0, 0.1, 0)";
+        let blocked = "local z = _G.g.z(); assert(z > 1 and z < 3, 'not pressed against the wall: ' .. z); _G.g.wall.CollisionGroup = 'Corpse'";
+        assert_eq!(game.run_luau(Side::Client, blocked), None);
+        assert_eq!(game.run_luau(Side::Client, moved), None);
+        tick(&mut game, 30);
+        let through = "local z = _G.g.z(); assert(z < -3, 'still held by the wall: ' .. z); _G.g.wall.CollisionGroup = 'Default'; _G.g.dir = 1";
+        assert_eq!(game.run_luau(Side::Client, through), None);
+        tick(&mut game, 60);
+        assert_eq!(game.run_luau(Side::Client, "local z = _G.g.z(); assert(z < -1, 'walked through the solid wall: ' .. z)"), None);
     }
 
     /// Humanoid:ChangeState(Jumping) on a grounded server NPC jumps it, as
