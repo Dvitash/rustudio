@@ -154,6 +154,11 @@ pub struct Character {
     /// the server anchored it this frame (`root_anchored`).
     server_anchored: bool,
     server_anchor_fresh: bool,
+    /// Server `HumanoidRootPart` CFrame last seen while decoupled by a
+    /// client-owned server-only anchored assembly (e.g. Chrono `CFrameLock`),
+    /// so unlocking without moving the server root does not look like a
+    /// server teleport.
+    server_locked_root: Option<Xform>,
     /// Its parts (server refs) the owning client has joined into an anchored
     /// assembly of its own (`pose_client_rejoined`): the body's pose is not
     /// written to their client copies.
@@ -6602,6 +6607,7 @@ impl Game {
             last_root: None,
             server_anchored: false,
             server_anchor_fresh: false,
+            server_locked_root: None,
             client_rejoined: HashSet::new(),
             seat: None,
             client_sit: false,
@@ -7056,6 +7062,7 @@ impl Game {
             last_root: Some(root_xf),
             server_anchored: false,
             server_anchor_fresh: false,
+            server_locked_root: None,
             client_rejoined: HashSet::new(),
             seat: None,
             client_sit: false,

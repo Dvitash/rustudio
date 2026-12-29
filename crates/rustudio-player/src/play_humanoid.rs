@@ -849,6 +849,10 @@ impl Game {
         pose.extend(self.tool_pose(&pose));
         let client_tool = self.client_tool_pose(&pose);
         let asm_root = rustudio_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.root(&self.doc, root));
+        let server_only_lock = self.play.as_ref().is_some_and(|s| {
+            let unseated = s.character.as_ref().is_some_and(|c| c.seat.is_none());
+            Self::client_owned_server_only_lock(&self.doc, s, root, unseated)
+        });
         if let Some(s) = self.play.as_mut() {
             s.write_client_pose(&pose);
             s.write_pose_to_other_clients(&pose, asm_root);
@@ -856,7 +860,9 @@ impl Game {
                 rig::write_pose(cdoc, &client_tool, None);
             }
         }
-        rig::write_pose(&mut self.doc, &pose, None);
+        if !server_only_lock {
+            rig::write_pose(&mut self.doc, &pose, None);
+        }
     }
 
     /// An R6 rig's leg length for its full hip (the taller of Left Leg and
@@ -933,8 +939,18 @@ impl Game {
         let changed = |xf: &Xform| {
             (xf.pos - last.pos).length() > 1e-4 || !(xf.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
         };
-        let next = server
-            .filter(changed)
+        let server_only_lock = Self::client_owned_server_only_lock(doc, s, root, ch.seat.is_none());
+        let server_written = if server_only_lock {
+            None
+        } else if let Some(locked_at) = ch.server_locked_root {
+            server.filter(|xf| {
+                (xf.pos - locked_at.pos).length() > 1e-4
+                    || !(xf.rot - locked_at.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
+            })
+        } else {
+            server.filter(changed)
+        };
+        let next = server_written
             .or_else(|| peer_pose().filter(changed))
             .or_else(|| client().filter(changed));
         if let Some(xf) = next {
@@ -1009,19 +1025,22 @@ impl Game {
                 .and_then(|w| w.play_peer.as_deref())
                 .and_then(|p| p.root_anchored)
             {
-                return peer_anc
-                    || (server_anchor_fresh && anchored(doc, root))
-                    || (joints && Self::server_only_joined_anchor(doc, s, root));
+                return peer_anc || (server_anchor_fresh && anchored(doc, root));
             }
         }
         match s.map.s2c.get(&root).copied().zip(s.other_doc.as_ref()).filter(|(c, cd)| cd.exists(*c) && !s.character_server_owned(doc)) {
-            Some((c, cd)) => {
-                anchored(cd, c)
-                    || (server_anchor_fresh && anchored(doc, root))
-                    || (joints && Self::server_only_joined_anchor(doc, s, root))
-            }
+            Some((c, cd)) => anchored(cd, c) || (server_anchor_fresh && anchored(doc, root)),
             None => anchored(doc, root),
         }
+    }
+
+    /// Whether a client-owned character is welded on the server to an
+    /// un-replicated anchored assembly (e.g. Chrono's `CFrameLock` under a
+    /// server-only `Camera`). On Roblox that holds the server's copy stationary
+    /// and disables built-in physics CFrame replication in both directions
+    /// while the owning client keeps simulating freely.
+    fn client_owned_server_only_lock(doc: &Document, s: &PlaySession, root: Ref, unseated: bool) -> bool {
+        unseated && !s.character_server_owned(doc) && Self::server_only_joined_anchor(doc, s, root)
     }
 
     /// Whether `root` is grounded on the server (`doc`) through an anchored
@@ -1263,17 +1282,12 @@ impl Game {
         }
         let want_client_owned = is_network_peer
             && self.play.as_ref().is_some_and(|s| {
-                let seated = s
-                    .character
-                    .as_ref()
-                    .is_some_and(|c| c.state == State::Seated || c.seat.is_some());
                 !s.authority.server
                     && !s.character_server_owned(&self.doc)
                     && !s.character.as_ref().is_some_and(|c| c.dead)
                     && !s.map.gameplay_paused()
                     && s.map.s2c.contains_key(&model)
                     && s.map.s2c.contains_key(&root)
-                    && (seated || !Self::server_only_joined_anchor(&self.doc, s, root))
             });
         if want_client_owned {
             return self.hum_pre_remote_owned(dt, humanoid, model, root);
@@ -1317,14 +1331,27 @@ impl Game {
                 ch.server_anchored = server_anchored;
             }
             let unseated = s.character.as_ref().is_some_and(|c| c.seat.is_none());
+            let server_only_lock = Self::client_owned_server_only_lock(&self.doc, s, root, unseated);
             let held = Self::root_anchored(&self.doc, s, root, unseated);
+            let client_root = s
+                .map
+                .s2c
+                .get(&root)
+                .and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, *c)));
             let ch = s.character.as_mut().expect("character");
+            if server_only_lock {
+                ch.server_locked_root = rustudio_render::scene::xform_of(&self.doc, root);
+            }
             if let Some(xf) = script_root {
                 s.physics.teleport_humanoid(model, &xf);
                 ch.last_root = Some(xf);
             }
             let at = if held {
-                rustudio_render::scene::xform_of(&self.doc, root).or(ch.last_root)
+                if server_only_lock {
+                    client_root.or(ch.last_root)
+                } else {
+                    rustudio_render::scene::xform_of(&self.doc, root).or(ch.last_root)
+                }
             } else {
                 None
             };
@@ -1840,6 +1867,10 @@ impl Game {
         let seat_root = self.seat_root_xform();
         let doc_root = rustudio_render::scene::xform_of(&self.doc, root);
         let unseated = !seated_state && seat_root.is_none();
+        let server_only_lock = self
+            .play
+            .as_ref()
+            .is_some_and(|s| Self::client_owned_server_only_lock(&self.doc, s, root, unseated));
         let server_anchored = matches!(self.doc.prop(root, "Anchored"), Some(Variant::Bool(true)))
             || (unseated
                 && rustudio_engine::runtime::domains::world::part::with_graph(&self.doc, |g| {
@@ -1874,7 +1905,10 @@ impl Game {
                 });
                 let new_character = owner.character != Some(model);
                 let mode_changed = owner.mode != PeerCharMode::ClientOwned;
-                let need_grant = mode_changed || new_character || server_teleported || anchor_fresh || seat_activated;
+                let need_grant = mode_changed
+                    || new_character
+                    || seat_activated
+                    || (!server_only_lock && (server_teleported || anchor_fresh));
                 if need_grant {
                     owner.epoch = owner.epoch.wrapping_add(1).max(1);
                     owner.mode = PeerCharMode::ClientOwned;
@@ -1916,6 +1950,15 @@ impl Game {
                         state: cur_state,
                         snap_pose: true,
                     });
+                } else if server_only_lock && (server_teleported || anchor_fresh) {
+                    // Server-only locker (e.g. Chrono CFrameLock) holds/moves
+                    // the server copy without snapping the owning client.
+                    let pose = doc_root
+                        .or(ch_last_root)
+                        .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                    s.physics.apply_remote_humanoid_pose(model, &pose, Vec3::ZERO, Vec3::ZERO);
+                    owner.last_applied_root = Some(pose);
+                    ch.last_root = Some(pose);
                 }
                 if server_anchored {
                     // While the server holds the root anchored or welded to a
@@ -2787,16 +2830,25 @@ impl Game {
     fn hum_root_moved(&mut self) -> Option<Option<Xform>> {
         let s = self.play.as_mut()?;
         let char_server_owned = s.character_server_owned(&self.doc);
+        let (root, model, unseated) = s
+            .character
+            .as_ref()
+            .map(|c| (c.rig.root, c.model, c.seat.is_none()))?;
+        let ignore_server = !s.physics.is_humanoid_remote_owned(model)
+            && Self::client_owned_server_only_lock(&self.doc, s, root, unseated);
         let ch = s.character.as_mut()?;
         let (server_was, client_was) = ch.dynamic.roots_seen.take()?;
-        let root = ch.rig.root;
         let client = s
             .map
             .s2c
             .get(&root)
             .filter(|_| !char_server_owned)
             .and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, *c)));
-        let server = rustudio_render::scene::xform_of(&self.doc, root);
+        let server = if ignore_server {
+            None
+        } else {
+            rustudio_render::scene::xform_of(&self.doc, root)
+        };
         let moved = |now: Option<Xform>, was: Option<Xform>| match (now, was) {
             (Some(n), Some(w)) => ((n.pos - w.pos).length() > 1e-4 || !(n.rot - w.rot).abs_diff_eq(Mat3::ZERO, 1e-4)).then_some(n),
             _ => None,
@@ -2972,8 +3024,14 @@ impl Game {
         };
         out.touches = Some(s.physics.humanoid_touching(model));
         let root = ch.rig.root;
+        let unseated = ch.seat.is_none();
         let server_owned = s.character_server_owned(&self.doc);
-        let fell = player_fell_below_destroy_height(root_xf.pos.y, s.physics.fallen_height, root_held);
+        let server_only_lock = Self::client_owned_server_only_lock(&self.doc, s, root, unseated);
+        let fell = player_fell_below_destroy_height(
+            root_xf.pos.y,
+            s.physics.fallen_height,
+            root_held || server_only_lock,
+        );
         if !articulated {
             let mut pose = pose;
             pose.extend(self.tool_pose(&pose));
@@ -2992,7 +3050,16 @@ impl Game {
                     rig::write_pose(cdoc, &client_tool, None);
                 }
             }
-            rig::write_pose(&mut self.doc, &pose, None);
+            if server_only_lock {
+                if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+                    ch.server_locked_root = rustudio_render::scene::xform_of(&self.doc, root);
+                }
+            } else {
+                if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
+                    ch.server_locked_root = None;
+                }
+                rig::write_pose(&mut self.doc, &pose, None);
+            }
         }
         let humanoid = out.humanoid;
         let fm_key = ustr("FloorMaterial");
@@ -3060,6 +3127,13 @@ impl Game {
         let Some((mut root_xf, v, _w)) = self.play.as_ref().and_then(|s| s.physics.humanoid_root_shown(model)) else {
             return;
         };
+        let server_only_lock = self.play.as_ref().is_some_and(|s| {
+            let unseated = s
+                .character
+                .as_ref()
+                .is_some_and(|c| c.state != State::Seated && c.seat.is_none());
+            Self::client_owned_server_only_lock(&self.doc, s, root, unseated)
+        });
         let mut mid_tick_teleport: Option<Xform> = None;
         if let Some(s) = self.play.as_mut() {
             if let Some(ch) = s.character.as_mut() {
@@ -3088,21 +3162,23 @@ impl Game {
                     .and_then(|w| w.play_peer.as_deref_mut())
                 {
                     let owner = &mut peer.char_owner;
-                    owner.epoch = owner.epoch.wrapping_add(1).max(1);
                     owner.last_applied_root = Some(xf);
                     owner.latest_pose = None;
                     owner.pending_sub_positions.clear();
-                    owner.pending_grant = Some(PeerCharGrant {
-                        model,
-                        root,
-                        epoch: owner.epoch,
-                        mode: PeerCharMode::ClientOwned,
-                        pose: xf,
-                        lin_vel: v,
-                        ang_vel: Vec3::ZERO,
-                        state: st,
-                        snap_pose: true,
-                    });
+                    if !server_only_lock {
+                        owner.epoch = owner.epoch.wrapping_add(1).max(1);
+                        owner.pending_grant = Some(PeerCharGrant {
+                            model,
+                            root,
+                            epoch: owner.epoch,
+                            mode: PeerCharMode::ClientOwned,
+                            pose: xf,
+                            lin_vel: v,
+                            ang_vel: Vec3::ZERO,
+                            state: st,
+                            snap_pose: true,
+                        });
+                    }
                 }
             }
         }
@@ -3129,7 +3205,9 @@ impl Game {
         };
         let asm_root = rustudio_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.root(&self.doc, root));
         if let Some(s) = self.play.as_mut() {
-            s.write_client_pose(&pose);
+            if !server_only_lock {
+                s.write_client_pose(&pose);
+            }
             s.write_pose_to_other_clients(&pose, asm_root);
             if let Some(ch) = s.character.as_mut() {
                 ch.last_root = Some(root_xf);
@@ -5140,7 +5218,7 @@ mod script_moves_player_character_tests {
         tick(&mut game, &ctx, 40);
 
         assert_eq!(game.run_luau(Side::Server, r#"
-            workspace.FallenPartsDestroyHeight = 50
+            workspace.FallenPartsDestroyHeight = -500
             local p = game.Players:GetPlayers()[1]
             local ch = p.Character
             local hrp = ch.HumanoidRootPart
@@ -5168,13 +5246,13 @@ mod script_moves_player_character_tests {
                 string.format("server client-owned character drifted: Y=%.4f", l.hrp.Position.Y))
             assert(l.hum.Health == 100, "server character died while anchored to server-only camera part")
         "#), None);
+        // On Roblox, a server-only Camera locker (e.g. Chrono's CFrameLock)
+        // does not replicate to the owning client, so the client keeps
+        // simulating freely while the server copy stays anchored at Y=105.
         assert_eq!(game.run_luau(Side::Client, r#"
-            local ch = game.Players.LocalPlayer.Character
-            local hrp = ch.HumanoidRootPart
-            local hum = ch:FindFirstChildOfClass("Humanoid")
-            assert(math.abs(hrp.Position.Y - 105) < 1e-2,
-                string.format("client-owned character drifted: Y=%.4f", hrp.Position.Y))
-            assert(hum.Health == 100, "client character died while anchored to server-only camera part")
+            local y = game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Y
+            assert(y < 90,
+                string.format("client-owned character was frozen by server-only camera anchor: Y=%.2f", y))
         "#), None);
 
         // Unanchoring the server-only anchor part releases the character.
@@ -5719,6 +5797,179 @@ mod floor_material_tests {
             let peer = s.client.as_ref().unwrap().world.as_ref().unwrap().play_peer.as_deref().unwrap();
             assert_eq!(peer.char_owner.epoch, cur_epoch);
             assert!(peer.char_owner.latest_pose.is_none(), "stale client pose must be discarded while anchored");
+        }
+        game.stop_play(&mut ());
+    }
+
+    /// Networked Play (Realtime): a server-only anchored locker under a `Camera`
+    /// (Chrono `CFrameLock`) must NOT revoke client ownership or emit snap
+    /// grants when latched or moved on the server, while still keeping the
+    /// server copy pinned against incoming client poses until released.
+    #[test]
+    fn remote_owned_server_only_camera_locker_keeps_client_ownership_without_snap() {
+        use super::*;
+        use rustudio_engine::runtime::{PeerCharMode, PeerCharPose, RunMode};
+
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.start_play_solo_hosted(RunMode::Play, &mut (), false, None);
+        let slot = game.add_play_slot(&mut (), true).expect("add proxy slot");
+        game.swap_client(slot);
+
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 20);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local p = game.Players:GetPlayers()[1]
+                assert(p, "no player")
+                if not p.Character then p:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 5);
+        game.swap_client(slot);
+
+        let (model, root) = {
+            let s = game.play.as_ref().unwrap();
+            let ch = s.character.as_ref().expect("character");
+            (ch.model, ch.rig.root)
+        };
+        let initial_xf = Xform { pos: Vec3::new(0.0, 50.0, 0.0), rot: Mat3::IDENTITY };
+        let epoch = {
+            let s = game.play.as_mut().unwrap();
+            s.map.s2c.entry(model).or_insert_with(Ref::new);
+            s.map.s2c.entry(root).or_insert_with(Ref::new);
+            let peer = s.client.as_mut().unwrap().world.as_mut().unwrap().play_peer.as_deref_mut().unwrap();
+            peer.char_owner.mode = PeerCharMode::ClientOwned;
+            peer.char_owner.character = Some(model);
+            peer.char_owner.root = Some(root);
+            peer.char_owner.epoch = 5;
+            peer.char_owner.last_applied_root = Some(initial_xf);
+            peer.char_owner.pending_grant = None;
+            peer.char_owner.epoch
+        };
+
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local hrp = p.Character.HumanoidRootPart
+                    hrp.CFrame = CFrame.new(0, 50, 0)
+                    local cam = Instance.new("Camera")
+                    cam.Name = "__CHRONO_LOCKER"
+                    cam.Parent = hrp
+                    local locker = Instance.new("Part")
+                    locker.Name = "Locker"
+                    locker.Anchored = true
+                    locker.CanCollide = false
+                    locker.Size = Vector3.zero
+                    locker.CFrame = hrp.CFrame
+                    locker.Parent = cam
+                    local weld = Instance.new("Weld")
+                    weld.Part0 = locker
+                    weld.Part1 = hrp
+                    weld.Parent = locker
+                    _G.rt_lock = { cam = cam, locker = locker, hrp = hrp }
+                "#,
+            ),
+            None
+        );
+        game.server_front();
+        assert!(
+            Game::server_only_joined_anchor(&game.doc, game.play.as_ref().unwrap(), root),
+            "camera locker must register as server_only_joined_anchor"
+        );
+
+        // 1. hum_pre must stay ClientOwned and must NOT emit a snap grant on latch.
+        let _ = game.hum_pre(1.0 / 60.0);
+        {
+            let s = game.play.as_ref().unwrap();
+            assert!(
+                s.physics.is_humanoid_remote_owned(model),
+                "server-only Camera locker must not revoke ClientOwned remote humanoid mode"
+            );
+            let peer = s.client.as_ref().unwrap().world.as_ref().unwrap().play_peer.as_deref().unwrap();
+            assert_eq!(peer.char_owner.mode, PeerCharMode::ClientOwned);
+            assert_eq!(peer.char_owner.epoch, epoch, "latching server-only locker must not bump client epoch");
+            assert!(peer.char_owner.pending_grant.is_none(), "latching server-only locker must not snap client");
+        }
+
+        // 2. Moving the server locker (Chrono SetPartCFrame) must not snap the client,
+        // and incoming raw client physics poses are still discarded on the server.
+        game.shown_front();
+        assert_eq!(
+            game.run_luau(Side::Server, "_G.rt_lock.locker.CFrame = CFrame.new(12, 50, -4)"),
+            None
+        );
+        game.server_front();
+        {
+            let s = game.play.as_mut().unwrap();
+            let peer = s.client.as_mut().unwrap().world.as_mut().unwrap().play_peer.as_deref_mut().unwrap();
+            peer.char_owner.latest_pose = Some(PeerCharPose {
+                model,
+                epoch,
+                root_pose: Xform { pos: Vec3::new(999.0, 5.0, 0.0), rot: Mat3::IDENTITY },
+                lin_vel: Vec3::ZERO,
+                ang_vel: Vec3::ZERO,
+                state: State::Running,
+                state_changes: Vec::new(),
+                running_speed: None,
+                move_event: None,
+                limb_poses: Vec::new(),
+                died: false,
+                sub_positions: Vec::new(),
+            });
+        }
+        let _ = game.hum_pre(1.0 / 60.0);
+        {
+            let s = game.play.as_ref().unwrap();
+            let ch = s.character.as_ref().unwrap();
+            assert!(
+                ch.last_root.is_some_and(|xf| (xf.pos - Vec3::new(12.0, 50.0, -4.0)).length() < 1e-2),
+                "server root should track locker move without accepting raw client pose: {:?}",
+                ch.last_root
+            );
+            let peer = s.client.as_ref().unwrap().world.as_ref().unwrap().play_peer.as_deref().unwrap();
+            assert_eq!(peer.char_owner.epoch, epoch, "moving server-only locker must not bump client epoch");
+            assert!(peer.char_owner.pending_grant.is_none(), "moving server-only locker must not snap client");
+            assert!(peer.char_owner.latest_pose.is_none(), "raw client pose must be discarded while server-locked");
+        }
+
+        // 3. Releasing the locker lets incoming client poses apply on the server again without snapping client.
+        game.shown_front();
+        assert_eq!(game.run_luau(Side::Server, "_G.rt_lock.cam:Destroy()"), None);
+        game.server_front();
+        {
+            let s = game.play.as_mut().unwrap();
+            let peer = s.client.as_mut().unwrap().world.as_mut().unwrap().play_peer.as_deref_mut().unwrap();
+            peer.char_owner.latest_pose = Some(PeerCharPose {
+                model,
+                epoch,
+                root_pose: Xform { pos: Vec3::new(30.0, 50.0, 10.0), rot: Mat3::IDENTITY },
+                lin_vel: Vec3::ZERO,
+                ang_vel: Vec3::ZERO,
+                state: State::Running,
+                state_changes: Vec::new(),
+                running_speed: None,
+                move_event: None,
+                limb_poses: Vec::new(),
+                died: false,
+                sub_positions: Vec::new(),
+            });
+        }
+        let _ = game.hum_pre(1.0 / 60.0);
+        {
+            let s = game.play.as_ref().unwrap();
+            let ch = s.character.as_ref().unwrap();
+            assert!(
+                ch.last_root.is_some_and(|xf| (xf.pos - Vec3::new(30.0, 50.0, 10.0)).length() < 1e-2),
+                "after releasing server-only locker, client pose must apply on server: {:?}",
+                ch.last_root
+            );
+            let peer = s.client.as_ref().unwrap().world.as_ref().unwrap().play_peer.as_deref().unwrap();
+            assert_eq!(peer.char_owner.epoch, epoch, "releasing server-only locker must not snap client");
+            assert!(peer.char_owner.pending_grant.is_none());
         }
         game.stop_play(&mut ());
     }
