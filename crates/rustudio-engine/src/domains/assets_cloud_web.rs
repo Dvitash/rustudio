@@ -258,6 +258,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     let r=crate::runtime::ext::load_fbx(lua,id,&bytes)?;
                     return Ok((true,inst_value(lua,r)?,None));
                 }
+                if rustudio_core::asset_import::is_glb(&bytes) {
+                    let r=crate::runtime::ext::load_glb(lua,id,&bytes)?;
+                    return Ok((true,inst_value(lua,r)?,None));
+                }
                 let mut tmp=rustudio_core::doc::Document::decode(load::model_bytes(&bytes)).map_err(|e|rt_err(format!("Asset {id} could not be decoded: {e}")))?;
                 let roots = rustudio_core::doc::prune_model_dom(&mut tmp, false);
                 let r=crate::runtime::ext::create_any(lua,"Model")?;

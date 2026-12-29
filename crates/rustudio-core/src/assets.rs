@@ -195,6 +195,7 @@ fn store_entry(dir: Option<&Path>, id: u64) -> Option<PathBuf> {
             ".anim.rbxm",
             ".decal.rbxmx",
             ".fbx",
+            ".glb",
         ] {
             let p = dir.join(format!("{id}{ext}"));
             if p.is_file() {

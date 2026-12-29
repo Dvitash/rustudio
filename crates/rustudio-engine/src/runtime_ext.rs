@@ -6339,15 +6339,16 @@ pub fn sound_ev(lua: &Lua, r: Ref, cmd: SoundCmd, events: bool) -> mlua::Result<
 enum LoadedAssetBytes {
     Model(Vec<u8>),
     Fbx(Vec<u8>),
+    Glb(Vec<u8>),
 }
 
 /// Resolves bytes for `InsertService:LoadAsset(id)`.
 ///
 /// Local-only sources (`RUSTUDIO_LOCAL_ASSETS` / `asset-sources.json`) may
-/// supply an `.fbx` directly. Uploaded assets recorded in `rbxasset/ledger.json`
-/// skip `.fbx` / `.png` source files first so Roblox's converted `.rbxm` (with
+/// supply an `.fbx` or `.glb` directly. Uploaded assets recorded in `rbxasset/ledger.json`
+/// skip `.fbx` / `.glb` / `.png` source files first so Roblox's converted `.rbxm` (with
 /// real `rbxassetid://<meshId>` sub-meshes) is fetched when signed in, falling
-/// back to the ledger's `.fbx` only when offline or refused by Roblox.
+/// back to the ledger's `.fbx` or `.glb` only when offline or refused by Roblox.
 fn resolve_load_asset_bytes<F>(
     id: u64,
     local_only: Option<&[u8]>,
@@ -6362,6 +6363,9 @@ where
     if let Some(b) = local_only {
         if rustudio_core::fbx::is_fbx(b) {
             return Ok(LoadedAssetBytes::Fbx(b.to_vec()));
+        }
+        if rustudio_core::asset_import::is_glb(b) {
+            return Ok(LoadedAssetBytes::Glb(b.to_vec()));
         }
         if is_model(b) {
             return Ok(LoadedAssetBytes::Model(b.to_vec()));
@@ -6378,8 +6382,13 @@ where
         Ok(_) => "Roblox's copy isn't a model".to_string(),
         Err(e) => e,
     };
-    if let Some(b) = ledger.filter(|b| rustudio_core::fbx::is_fbx(b)) {
-        return Ok(LoadedAssetBytes::Fbx(b.to_vec()));
+    if let Some(b) = ledger {
+        if rustudio_core::fbx::is_fbx(b) {
+            return Ok(LoadedAssetBytes::Fbx(b.to_vec()));
+        }
+        if rustudio_core::asset_import::is_glb(b) {
+            return Ok(LoadedAssetBytes::Glb(b.to_vec()));
+        }
     }
     Err(format!(
         "Asset {id} isn't available: not in the local asset store, upload ledger or cache, and Roblox refused it to this session ({why})"
@@ -6435,6 +6444,7 @@ fn load_asset(lua: &Lua, id: u64) -> mlua::Result<Ref> {
     .map_err(rt_err)?;
     let bytes = match loaded {
         LoadedAssetBytes::Fbx(b) => return load_fbx(lua, id, &b),
+        LoadedAssetBytes::Glb(b) => return load_glb(lua, id, &b),
         LoadedAssetBytes::Model(b) => b,
     };
     let mut tmp = Document::decode(&bytes)
@@ -7068,6 +7078,49 @@ pub fn load_fbx(lua: &Lua, id: u64, bytes: &[u8]) -> mlua::Result<Ref> {
         |i, _| format!("rbxtemp://rustudio/fbx/{id}/{i}"),
         |i, n| n.texture.as_ref().map(|_| format!("rbxtemp://rustudio/fbx/{id}/{i}.tex")),
     );
+    Ok(model)
+}
+
+/// A GLB upload, imported the way Roblox imports GLB models (asset_import): a
+/// Model of MeshParts, with a node whose name differs from its mesh wrapped in
+/// a Model named after the node. Meshes and textures get content-addressed
+/// `rbxtemp://rustudio/import/…` ids, so every copy of the parts draws them.
+/// The import is cached per id and bytes digest; each load copies it into the place.
+pub fn load_glb(lua: &Lua, id: u64, bytes: &[u8]) -> mlua::Result<Ref> {
+    static IMPORTED: std::sync::Mutex<
+        Option<HashMap<u64, (blake3::Hash, std::sync::Arc<rbx_dom_weak::WeakDom>)>>,
+    > = std::sync::Mutex::new(None);
+    let digest = blake3::hash(bytes);
+    let imported = {
+        let mut g = IMPORTED.lock().map_err(|_| rt_err("GLB import busy"))?;
+        let map = g.get_or_insert_with(HashMap::new);
+        match map.get(&id) {
+            Some((d, dom)) if *d == digest => dom.clone(),
+            _ => {
+                let dom = std::sync::Arc::new(
+                    rustudio_core::asset_import::import_local_bytes(
+                        &format!("{id}.glb"),
+                        bytes,
+                        None,
+                        rustudio_core::asset_import::TargetKind::Workspace,
+                    )
+                    .map_err(|e| rt_err(format!("Asset {id} (GLB) couldn't be imported: {e}")))?,
+                );
+                map.insert(id, (digest, dom.clone()));
+                dom
+            }
+        }
+    };
+    let mut w = world(lua)?;
+    let dom = &mut w.dm().dom;
+    let model = dom.insert(
+        Ref::none(),
+        InstanceBuilder::new("Model").with_name("Model"),
+    );
+    let roots = imported.root().children().to_vec();
+    for copy in imported.clone_multiple_into_external(&roots, dom) {
+        dom.transfer_within(copy, model);
+    }
     Ok(model)
 }
 
@@ -16887,6 +16940,104 @@ end
             q.mesh,
             "FBX MeshPart without PhysicalConfigData must raycast against its mesh BVH, not its bounding box"
         );
+    }
+
+    #[test]
+    fn resolve_load_asset_bytes_accepts_glb_local_and_ledger_fallback() {
+        let glb = b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00";
+        let rbxm = b"<roblox!\x89\xff\x0d\x0a\x1a\x0a";
+
+        // Local-only GLB (RUSTUDIO_LOCAL_ASSETS / asset-sources.json) is used directly.
+        let got = resolve_load_asset_bytes(201, Some(glb), None, None, || {
+            panic!("local-only GLB must not download")
+        })
+        .unwrap();
+        assert_eq!(got, LoadedAssetBytes::Glb(glb.to_vec()));
+
+        // Uploaded GLB in the ledger yields to Roblox's converted model when available.
+        let got = resolve_load_asset_bytes(202, None, Some(glb), None, || Ok(rbxm.to_vec())).unwrap();
+        assert_eq!(got, LoadedAssetBytes::Model(rbxm.to_vec()));
+
+        // Offline, or Roblox refuses it: falls back to the ledger GLB.
+        let got = resolve_load_asset_bytes(203, None, Some(glb), None, || Err("signed out".into())).unwrap();
+        assert_eq!(got, LoadedAssetBytes::Glb(glb.to_vec()));
+        let got = resolve_load_asset_bytes(204, None, Some(glb), None, || Ok(b"\x89PNG\r\n\x1a\n".to_vec()))
+            .unwrap();
+        assert_eq!(got, LoadedAssetBytes::Glb(glb.to_vec()));
+    }
+
+    /// One-triangle binary glTF: node "Hook HookShaft" draws mesh "HookShaft".
+    fn hook_glb() -> Vec<u8> {
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 0.28, 0.0, 0.0, 0.0, 0.56, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "Hook HookShaft", "mesh": 0}],
+            "meshes": [{"name": "HookShaft", "primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": bin.len()}],
+            "buffers": [{"byteLength": bin.len()}]
+        });
+        let mut json_bytes = serde_json::to_vec(&json).unwrap();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn insert_service_load_asset_returns_local_glb_model_with_named_meshpart() {
+        // A local GLB reached through RUSTUDIO_ASSET_SOURCES, loaded by script.
+        let id = 987_654_321_012u64;
+        let dir = std::env::temp_dir().join(format!("rustudio-glb-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let glb_path = dir.join(format!("{id}.glb"));
+        std::fs::write(&glb_path, hook_glb()).unwrap();
+        let sources = dir.join("asset-sources.json");
+        std::fs::write(&sources, format!(r#"{{"{id}": "{}"}}"#, glb_path.display())).unwrap();
+        std::env::set_var("RUSTUDIO_ASSET_SOURCES", &sources);
+
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let src = format!(
+            r#"
+            local m = game:GetService("InsertService"):LoadAsset({id})
+            local mp = m:FindFirstChild("HookShaft", true)
+            print(m.ClassName, mp and mp.ClassName, mp and mp.Parent.Name)
+            "#
+        );
+        let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", src));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..5 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        std::env::remove_var("RUSTUDIO_ASSET_SOURCES");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            w.output.iter().any(|(_, t)| t.contains("Model MeshPart Hook HookShaft")),
+            "output: {:?}",
+            w.output
+        );
+        assert_eq!(w.output.len(), 1, "unexpected output/errors: {:?}", w.output);
     }
 
     #[test]
