@@ -856,6 +856,11 @@ fn import_roblox_mesh_dom(stem: &str, bytes: &[u8]) -> Result<WeakDom, String> {
 /// Roblox standard conversion: 1 stud = 0.28 m (matches `GltfExporter`).
 const GLTF_STUDS_PER_METER: f32 = 1.0 / 0.28;
 
+/// True for a binary glTF (`glTF` magic and a full 12-byte header).
+pub fn is_glb(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"glTF"
+}
+
 fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<WeakDom, String> {
     let (json, bin_chunk): (serde_json::Value, Option<&[u8]>) = if bytes.starts_with(b"glTF") {
         parse_glb(bytes)?
@@ -1122,6 +1127,14 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("Bone_{ni}"))
+    };
+    let gltf_explicit_node_name = |ni: usize| -> Option<String> {
+        nodes
+            .get(ni)?
+            .get("name")?
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     };
 
     struct PrimOut {
@@ -1608,6 +1621,9 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
     };
 
     let mut created_parts: Vec<(Ref, Vec3, usize, usize, Option<Vec<usize>>)> = Vec::with_capacity(out_prims.len());
+    // Static glTF nodes whose name differs from their mesh's: Roblox's GLB
+    // importer nests the node's MeshParts in a Model named after the node.
+    let mut node_models: HashMap<usize, Ref> = HashMap::new();
     for (i, p) in out_prims.into_iter().enumerate() {
         let (centre, size) = bounds_of(&p.geom.positions);
         let local = recenter_geometry(&p.geom, centre);
@@ -1644,7 +1660,17 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
         if p.double_sided {
             part_builder = part_builder.with_property("DoubleSided", Variant::Bool(true));
         }
-        let part_ref = dom.insert(container, part_builder);
+        let node_wrap = (!has_any_skin && animations.is_empty())
+            .then(|| gltf_explicit_node_name(p.node_idx))
+            .flatten()
+            .filter(|n| *n != part_name);
+        let part_parent = match node_wrap {
+            Some(node_name) => *node_models.entry(p.node_idx).or_insert_with(|| {
+                dom.insert(container, InstanceBuilder::new("Model").with_name(node_name))
+            }),
+            None => container,
+        };
+        let part_ref = dom.insert(part_parent, part_builder);
         created_parts.push((part_ref, centre, p.node_idx, ctrl_node, p.skin_joints));
         if needs_sa {
             let mut sa = InstanceBuilder::new("SurfaceAppearance")
@@ -4022,6 +4048,55 @@ mod tests {
                 sb.name, w.rot, bind_world.rot
             );
         }
+    }
+
+    #[test]
+    fn is_glb_requires_glb_magic_and_full_header() {
+        assert!(is_glb(b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00"));
+        assert!(!is_glb(b"glTF\x02\x00\x00\x00"), "truncated header");
+        assert!(!is_glb(br#"{"asset":{"version":"2.0"}}"#), "JSON glTF is not GLB");
+        assert!(!is_glb(b"Kaydara FBX Binary  \x00\x1a\x00"));
+    }
+
+    #[test]
+    fn static_glb_node_named_differently_from_mesh_wraps_meshpart_in_node_model() {
+        // GrappleHook.glb pattern: node "Hook HookShaft" draws mesh "HookShaft".
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 0.28, 0.0, 0.0, 0.0, 0.56, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "Hook HookShaft", "mesh": 0}],
+            "meshes": [{"name": "HookShaft", "primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": bin.len()}],
+            "buffers": [{"byteLength": bin.len()}]
+        });
+        let mut json_bytes = serde_json::to_vec(&json).unwrap();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        assert!(is_glb(&glb));
+
+        let dom = import_local_bytes("GrappleHook.glb", &glb, None, TargetKind::Workspace).unwrap();
+        let mp = dom.descendants().find(|i| i.class == "MeshPart").expect("MeshPart");
+        assert_eq!(mp.name, "HookShaft");
+        let wrapper = dom.get_by_ref(mp.parent()).expect("MeshPart has a parent");
+        assert_eq!((wrapper.class.as_str(), wrapper.name.as_str()), ("Model", "Hook HookShaft"));
     }
 
     #[test]
