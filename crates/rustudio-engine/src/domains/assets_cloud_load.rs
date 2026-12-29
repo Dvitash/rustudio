@@ -19,7 +19,9 @@ fn is_roblox_model(bytes: &[u8]) -> bool {
 }
 
 fn is_model_source(bytes: &[u8]) -> bool {
-    is_roblox_model(bytes) || rustudio_core::fbx::is_fbx(bytes)
+    is_roblox_model(bytes)
+        || rustudio_core::fbx::is_fbx(bytes)
+        || rustudio_core::asset_import::is_glb(bytes)
 }
 
 pub fn select_model_source(
@@ -33,10 +35,10 @@ pub fn select_model_source(
 /// Resolves bytes for `InsertService:LoadAsset` / `AssetService:LoadAssetAsync`.
 ///
 /// Local-only sources (`RUSTUDIO_LOCAL_ASSETS` / `asset-sources.json`) may
-/// supply a model or `.fbx` directly. Upload-ledger entries bypass download
-/// only when already a Roblox model (`.rbxm`/`.rbxmx`); ledger `.fbx`/`.png`
+/// supply a model, `.fbx` or `.glb` directly. Upload-ledger entries bypass download
+/// only when already a Roblox model (`.rbxm`/`.rbxmx`); ledger `.fbx`/`.glb`/`.png`
 /// source files wait for Roblox's converted model first so real `rbxassetid://`
-/// sub-meshes are used when available, falling back to a ledger `.fbx` only
+/// sub-meshes are used when available, falling back to a ledger `.fbx` or `.glb` only
 /// when offline or refused by Roblox.
 pub fn select_model_source_with_ledger(
     local_only: Option<Vec<u8>>,
@@ -49,22 +51,13 @@ pub fn select_model_source_with_ledger(
     if let Some(bytes) = ledger.as_ref().filter(|b| is_roblox_model(b)) {
         return Ok(bytes.clone());
     }
+    let ledger_source = |ledger: Option<Vec<u8>>| {
+        ledger.filter(|b| rustudio_core::fbx::is_fbx(b) || rustudio_core::asset_import::is_glb(b))
+    };
     match delivered() {
         Ok(bytes) if is_roblox_model(&bytes) => Ok(bytes),
-        Ok(bytes) => {
-            if let Some(fbx) = ledger.filter(|b| rustudio_core::fbx::is_fbx(b)) {
-                Ok(fbx)
-            } else {
-                Ok(bytes)
-            }
-        }
-        Err(err) => {
-            if let Some(fbx) = ledger.filter(|b| rustudio_core::fbx::is_fbx(b)) {
-                Ok(fbx)
-            } else {
-                Err(err)
-            }
-        }
+        Ok(bytes) => Ok(ledger_source(ledger).unwrap_or(bytes)),
+        Err(err) => ledger_source(ledger).ok_or(err),
     }
 }
 
@@ -177,6 +170,31 @@ mod tests {
         rbx_binary::to_writer(&mut binary, &dom, dom.root().children()).unwrap();
         let selected = select_model_source(Some(binary), || panic!("binary model must not download")).unwrap();
         assert_eq!(Document::decode(model_bytes(&selected)).unwrap().root().children().len(), 1);
+    }
+
+    #[test]
+    fn ledger_glb_prefers_delivered_model_and_falls_back_on_error() {
+        let glb = b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00".to_vec();
+        // Ledger GLB tries delivered() first and uses Roblox's converted model.
+        let called = std::cell::Cell::new(false);
+        let got = select_model_source_with_ledger(None, Some(glb.clone()), || {
+            called.set(true);
+            Ok(FACTORY_DECAL.to_vec())
+        })
+        .unwrap();
+        assert!(called.get());
+        assert_eq!(got, FACTORY_DECAL);
+
+        // When Roblox refuses or offline, the ledger GLB is the fallback.
+        let got = select_model_source_with_ledger(None, Some(glb.clone()), || Err("refused".into())).unwrap();
+        assert_eq!(got, glb);
+
+        // Local-only GLB bypasses download.
+        let got = select_model_source_with_ledger(Some(glb.clone()), None, || {
+            panic!("local-only GLB must not download")
+        })
+        .unwrap();
+        assert_eq!(got, glb);
     }
 
     #[test]
