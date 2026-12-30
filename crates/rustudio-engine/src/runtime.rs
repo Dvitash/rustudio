@@ -1096,6 +1096,10 @@ struct Timer {
     /// real elapsed time, so it agrees with os.clock across frame hitches
     /// (Play caps dt at mech::MAX_FRAME_DT, so time() lags the wall clock then).
     wall: Instant,
+    /// The simulated game clock's reading (`game_clock_reading`) this wait or
+    /// delay is due at: it resumes no earlier in its frame than that
+    /// (`reach_game_clock`). None off that clock and for legacy timers.
+    clock_due: Option<f64>,
     thread: SchedThread,
     args: Option<Vec<Value>>,
     legacy: bool,
@@ -1248,6 +1252,9 @@ struct Sched {
     /// (`Runtime::advance_time`), for what a frame has spent so far.
     frame_dt: f64,
     frame_spent0: f64,
+    /// The simulated clock when the frame began: past it, that clock is on
+    /// the next frame already and this VM's time is not (`clock_ahead`).
+    frame_sim: Option<f64>,
 }
 
 /// Which due timers a resumption point takes: Studio resumes task waits and
@@ -1276,6 +1283,26 @@ impl Sched {
     #[inline]
     fn free_slot(&mut self, slot: i32) {
         self.free_slots.push(slot);
+    }
+
+    /// A frame of `dt` begins, the VM's time just moved by it.
+    fn begin_frame(&mut self, dt: f64) {
+        self.step += 1;
+        self.frame_dt = dt;
+        self.frame_sim = rustudio_core::sim_clock::seconds();
+        if self.frame_sim.is_some() {
+            self.frame_spent0 = game_clock_spent();
+        }
+    }
+
+    /// How far the simulated clock is ahead of the VM's time: it moves first
+    /// in a frame, so what runs before the VM's time does (a player joining,
+    /// what the network brought) already reads the next frame's os.clock.
+    fn clock_ahead(&self) -> f64 {
+        match (self.frame_sim, rustudio_core::sim_clock::seconds(), rustudio_core::sim_clock::dt_f64()) {
+            (Some(began), Some(now), Some(dt)) if now > began => dt.min(self.frame_dt),
+            _ => 0.0,
+        }
     }
 
     /// What the frame's scripts have spent of the game clock (os.clock) so
@@ -1323,7 +1350,19 @@ impl Sched {
         // elsewhere the frame's time plus what its scripts have spent so
         // far, at most a frame, so one made after a frame's long work counts
         // from the frame after it: REE long_frame "begun after it")
-        let now = if legacy { now + self.legacy_lookahead.max(self.frame_spent().min(self.frame_dt)) } else { now };
+        // (a task wait or delay counts from the frame os.clock reads; one of
+        // no time is due at the next resumption point either way, and
+        // returns the time since the VM's last frame)
+        let (now, clock_due) = if legacy {
+            (now + self.legacy_lookahead.max((self.clock_ahead() + self.frame_spent()).min(self.frame_dt)), None)
+        } else if delay > 0.0 {
+            match game_clock_reading() {
+                Some((clock, past_frame)) => (now + self.clock_ahead() + past_frame, Some(clock + delay)),
+                None => (now, None),
+            }
+        } else {
+            (now, None)
+        };
         let at = now + delay.max(minimum);
         self.next_id += 1;
         let id = self.next_id;
@@ -1339,6 +1378,7 @@ impl Sched {
                 at,
                 started: now,
                 wall: rustudio_core::sim_clock::now(),
+                clock_due,
                 thread,
                 args,
                 legacy,
@@ -1528,6 +1568,9 @@ impl Sched {
                 && !(t.args.is_some() && !t.legacy && unsafe { cannot_run(key as *mut mlua::ffi::lua_State) })
             {
                 self.thread_states.remove(&key);
+            }
+            if let Some(due) = t.clock_due {
+                reach_game_clock(due);
             }
             return Some((id, t));
         }
@@ -10967,15 +11010,18 @@ pub static THROTTLE_FRAMERATE: std::sync::atomic::AtomicBool = std::sync::atomic
 /// current frame; `overrun` holds past frames whose spin work exceeded their
 /// simulated frame budget (`dt`) so `long_frame` / `long_frame_clocks` still see
 /// `work + wait`, while ordinary frames (`frame < dt`) absorb into `dt` with zero
-/// cumulative drift.
+/// cumulative drift. `reached` is the part of `frame` no script spent: where a
+/// wait due part way into the frame moved the clock on (`reach_game_clock`);
+/// always less than `dt`.
 #[derive(Default)]
 struct GameClockSpent {
     frame: f64,
+    reached: f64,
     overrun: f64,
 }
 
 static GAME_CLOCK_SPENT: std::sync::Mutex<GameClockSpent> =
-    std::sync::Mutex::new(GameClockSpent { frame: 0.0, overrun: 0.0 });
+    std::sync::Mutex::new(GameClockSpent { frame: 0.0, reached: 0.0, overrun: 0.0 });
 const GAME_CLOCK_CALL: f64 = 1e-5;
 
 /// RUSTUDIO_GAME_CLOCK: the script time spent since the last call, in whole periods of a
@@ -10983,10 +11029,9 @@ const GAME_CLOCK_CALL: f64 = 1e-5;
 /// count. A frame whose scripts spun on os.clock for 0.083 s steps 5 periods more.
 pub fn take_game_clock_spent(hz: f32) -> f32 {
     let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    let total = e.overrun + e.frame;
+    let total = e.overrun + e.frame - e.reached;
     let n = (total * hz as f64).round();
-    e.frame = 0.0;
-    e.overrun = 0.0;
+    *e = GameClockSpent::default();
     (n / hz as f64) as f32
 }
 
@@ -10994,21 +11039,52 @@ pub fn take_game_clock_spent(hz: f32) -> f32 {
 /// steps forward by `dt`. Normal per-frame `os.clock()` calls (`frame < dt`) fit
 /// inside the frame's pacing budget and reset to 0 so `os.clock()` and
 /// `Workspace:GetServerTimeNow()` do not drift ahead of `sim_clock`. A genuine
-/// long-frame spin (`frame >= dt`) folds into `overrun` so clocks stay monotonic
-/// and preserve `work + wait`.
+/// long-frame spin (`dt` or more of work) folds into `overrun` so clocks stay
+/// monotonic and preserve `work + wait`. Less work that ends past the frame, as
+/// a wait resumed part way into it, only starts the next frame that far in.
 pub fn advance_sim_clock_frame(dt: f64) {
     let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
     let dt = dt.max(0.0);
-    if e.frame >= dt && dt > 0.0 {
-        e.overrun += e.frame;
+    let work = e.frame - e.reached;
+    let mut carried = 0.0;
+    if work >= dt && dt > 0.0 {
+        e.overrun += work;
+    } else {
+        carried = (e.frame - dt).max(0.0);
     }
-    e.frame = 0.0;
+    e.frame = carried;
+    e.reached = carried;
 }
 
 /// RUSTUDIO_GAME_CLOCK / `--fixed-dt`: the script time spent so far.
 pub(crate) fn game_clock_spent() -> f64 {
     let e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
     e.overrun + e.frame
+}
+
+/// os.clock's reading on the simulated clock (less its constant origin), and
+/// `dt` if that is past the frame's end and the next frame starts there
+/// (`advance_sim_clock_frame` carries it), else 0. None off that clock.
+fn game_clock_reading() -> Option<(f64, f64)> {
+    let (now, dt) = (rustudio_core::sim_clock::seconds()?, rustudio_core::sim_clock::dt_f64()?);
+    let e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    let carries = e.frame >= dt && e.frame - e.reached < dt;
+    Some((now + e.overrun + e.frame, if carries { dt } else { 0.0 }))
+}
+
+/// `--fixed-dt`: a wait or delay due at `due` (`game_clock_reading`) resumes
+/// now. Its frame is the one it is due in, but it was made part way into its
+/// own frame, so the game clock moves on to the same point of this one: os.clock
+/// has then moved by at least the time waited. The frame's own time takes the
+/// move in (`advance_sim_clock_frame`), so the clock doesn't drift.
+fn reach_game_clock(due: f64) {
+    let (Some(now), Some(dt)) = (rustudio_core::sim_clock::seconds(), rustudio_core::sim_clock::dt_f64()) else { return };
+    let mut e = GAME_CLOCK_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    let into_frame = due - (now + e.overrun);
+    if into_frame > e.frame && into_frame < dt {
+        e.reached += into_frame - e.frame;
+        e.frame = into_frame;
+    }
 }
 
 pub fn process_start() -> Instant {
@@ -17582,11 +17658,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             w.time += dt;
         }
         if let Ok(mut s) = sched(lua) {
-            s.step += 1;
-            s.frame_dt = dt;
-            if rustudio_core::sim_clock::on() {
-                s.frame_spent0 = game_clock_spent();
-            }
+            s.begin_frame(dt);
         }
     }
 
@@ -17957,11 +18029,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
 
     /// An Actor VM's frame: its due waits, delays, and Debris items (the side's
     /// VM runs the domains and dispatches).
-    fn step_actor_timers(&self, _dt: f64) {
+    fn step_actor_timers(&self, dt: f64) {
         let lua = &self.lua;
         let Some((now, realtime)) = lua.app_data_ref::<World>().map(|w| (w.time, w.realtime)) else { return };
         if let Ok(mut s) = sched(lua) {
-            s.step += 1;
+            s.begin_frame(dt);
         }
         self.resume_due_timers(now, realtime, !realtime && fixed_dt_env(), Due::All);
         if let Ok(Some(f)) = lua.globals().raw_get::<Option<Function>>("__rs_debris_step") {

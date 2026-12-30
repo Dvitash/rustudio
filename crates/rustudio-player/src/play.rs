@@ -3663,13 +3663,20 @@ impl Game {
             // Pass 4: set up each client's LocalPlayer, PlayerScripts, CoreScripts,
             // and initial character spawn countdown.
             let auto_loads = self.character_auto_loads();
-            for (idx, _, _, core_scripts) in joining {
+            for (idx, player, _, core_scripts) in joining {
                 self.swap_client(idx);
                 self.with_side(Side::Client, |rt, _, _| rt.warm_queries());
                 rustudio_core::load_trace::mark("play: client queries warmed");
                 self.setup_client_player(core_scripts);
+                // The server's Player joins Loading and turns Connected once
+                // its client has loaded, once a join (Roblox docs,
+                // Player.Presence); no pre-roll ad holds it back here.
+                self.with_side(Side::Server, |rt, _, _| {
+                    // Enum.PlayerPresence: Loading 0, Connected 1.
+                    rt.apply_prop(player, "Presence", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)));
+                    rt.dispatch();
+                });
                 if auto_loads {
-                    let player = self.play.as_ref().map_or_else(Ref::none, |s| s.player);
                     let frames = if self.offline_appearance(player) { mech::NO_WEB_JOIN_APPEARANCE_FRAMES } else { 6 };
                     if let Some(s) = self.play.as_mut() {
                         s.initial_spawn_frames = Some(frames);

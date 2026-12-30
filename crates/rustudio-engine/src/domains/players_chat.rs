@@ -1191,6 +1191,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         // a Player without them reads as Studio's offline answer.
         ("Player", "MembershipType") => stored_or(lua, r, key, Some("MembershipType"), || enum_val(lua, "MembershipType", "None")),
         ("Player", "AccountAge") => stored_or(lua, r, key, None, || Ok(Value::Number(0.0))),
+        ("Player", "Presence") => stored_or(lua, r, key, Some("PlayerPresence"), || enum_val(lua, "PlayerPresence", "Loading")),
         ("Player", "CharacterAppearanceId") => stored_or(lua, r, key, None, || {
             Ok(match world(lua)?.d().prop(r, "UserId") {
                 Some(Variant::Int64(u)) => Value::Number(u as f64),
