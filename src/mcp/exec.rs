@@ -2035,7 +2035,7 @@ impl Editor {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Op::Shot { save, requested, settled, asked, after, aimed } => {
-                let shot = self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked, *after);
+                let shot = self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked, *after, *aimed);
                 shot.map(|r| self.mcp_shot_note(r, *aimed))
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -2493,7 +2493,8 @@ impl Editor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant, after: u64) -> Option<ToolResult> {
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant, after: u64, aimed: bool) -> Option<ToolResult> {
         // Never submit GPU readback / screenshot commands while iOS or Android
         // is suspended with no surface.
         if self.app_suspended {
@@ -2518,7 +2519,11 @@ impl Editor {
             }
             *requested = true;
             *settled = ready && !loading;
-            let direct = self.mcp_read_view(|r, rs| r.read_frame(rs));
+            // With --no-ui the window is the game alone: in Play its picture
+            // is what the player sees, the ScreenGuis egui draws over the 3D
+            // view included, which read_frame leaves out.
+            let with_gui = !aimed && self.harness.run.no_ui && self.game.is_playing();
+            let direct = if with_gui { None } else { self.mcp_read_view(|r, rs| r.read_frame(rs)) };
             if let Some((w, h, rgba)) = direct {
                 return Some(shot_result(w, h, rgba, save.as_deref(), *settled));
             }

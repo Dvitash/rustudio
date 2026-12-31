@@ -89,7 +89,7 @@ pub static TOOLS: &[ToolDef] = &[
         "The Output panel's lines since a cursor (each line has a `seq`; pass the returned `next` back as `since` to tail). Filter by level and text. The first call without `since` returns the last `limit` lines.",
         r#"{"since": {"type": "integer", "minimum": 0}, "levels": {"type": "array", "items": {"enum": ["print", "info", "warn", "error"]}}, "contains": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "Default 200"}}"#, []),
     tool!("screenshot", Read, false, false,
-        "A PNG of the 3D view once everything in sight has loaded (or after 20 s). Returned as an image; with `path` it is also saved there.",
+        "A PNG of the 3D view once everything in sight has loaded (or after 20 s). In a headless (--no-ui) window's Play the game's GUI is in it too; elsewhere it is the 3D view alone. Returned as an image; with `path` it is also saved there.",
         r#"{"path": {"type": "string", "description": "Also save the PNG here (absolute path)"}}"#, []),
     tool!("record_view", Read, false, false,
         "Records the 3D view for `seconds` and returns its frames on one contact-sheet PNG (left to right, top to bottom), to see an animation, an effect or the game playing. Records what is in view: the edit view (a clip preview or a plugin's animation too), or the client or server in front in Play. The JSON gives each frame's measured time (times_s), the size of one frame, columns, rows and the mode; a slow machine takes fewer frames and says so. Waits once for what is in sight to load (up to 20 s), then records.",
