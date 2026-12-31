@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
@@ -39,7 +39,44 @@ impl Format {
     }
 }
 
+/// Whether `path` can name a capture file: not empty, `.`, `..`, a root or an
+/// existing folder. Callers that record first check before they start.
+pub fn check_path(path: &Path) -> std::io::Result<()> {
+    let why = if path.as_os_str().is_empty() {
+        "the output path is empty"
+    } else if path.file_name().is_none() || path.is_dir() {
+        "the output path is a folder, not a file"
+    } else {
+        return Ok(());
+    };
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why))
+}
+
+/// A half-written file, deleted on drop (a failed write or rename, a panic)
+/// unless it was renamed into place.
+struct TempFile {
+    path: PathBuf,
+    renamed: bool,
+}
+
+impl TempFile {
+    fn rename(mut self, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.path, to)?;
+        self.renamed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.renamed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub fn save(cap: &Capture, path: &Path) -> std::io::Result<()> {
+    check_path(path)?;
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             std::fs::create_dir_all(dir)?;
@@ -50,36 +87,29 @@ pub fn save(cap: &Capture, path: &Path) -> std::io::Result<()> {
     static SAVES: AtomicU64 = AtomicU64::new(0);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}-{}.tmp-write", std::process::id(), SAVES.fetch_add(1, Ordering::Relaxed)));
-    let tmp = path.with_file_name(name);
-    let write_res = (|| -> std::io::Result<()> {
-        let file = std::fs::File::create(&tmp)?;
-        let buf = BufWriter::with_capacity(256 * 1024, file);
-        match Format::from_path(path) {
-            Format::Native => {
-                let mut enc = flate2::write::GzEncoder::new(buf, flate2::Compression::new(6));
-                serde_json::to_writer(&mut enc, cap).map_err(std::io::Error::other)?;
-                enc.finish()?.flush()?;
-            }
-            Format::ChromeTrace => {
-                let v = to_chrome(cap);
-                if path.extension().is_some_and(|e| e == "gz") {
-                    let mut enc = flate2::write::GzEncoder::new(buf, flate2::Compression::new(6));
-                    serde_json::to_writer(&mut enc, &v).map_err(std::io::Error::other)?;
-                    enc.finish()?.flush()?;
-                } else {
-                    let mut buf = buf;
-                    serde_json::to_writer(&mut buf, &v).map_err(std::io::Error::other)?;
-                    buf.flush()?;
-                }
+    let tmp = TempFile { path: path.with_file_name(name), renamed: false };
+    // (declared after `tmp`, so an error closes the file before deleting it)
+    let mut buf = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&tmp.path)?);
+    match Format::from_path(path) {
+        Format::Native => write_gz(&mut buf, cap)?,
+        Format::ChromeTrace => {
+            let v = to_chrome(cap);
+            if path.extension().is_some_and(|e| e == "gz") {
+                write_gz(&mut buf, &v)?;
+            } else {
+                serde_json::to_writer(&mut buf, &v).map_err(std::io::Error::other)?;
             }
         }
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    buf.flush()?;
+    drop(buf);
+    tmp.rename(path)
+}
+
+fn write_gz(out: impl Write, v: &impl serde::Serialize) -> std::io::Result<()> {
+    let mut enc = flate2::write::GzEncoder::new(out, flate2::Compression::new(6));
+    serde_json::to_writer(&mut enc, v).map_err(std::io::Error::other)?;
+    enc.finish().map(drop)
 }
 
 pub fn open(path: &Path) -> Result<Capture, String> {

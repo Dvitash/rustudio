@@ -933,7 +933,12 @@ pub fn run() -> eframe::Result<()> {
         match a.as_str() {
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
             "--bench" => bench = args.next().map(PathBuf::from),
-            "--profile-capture" => profile_capture = args.next().map(PathBuf::from),
+            "--profile-capture" => {
+                profile_capture = Some(rustudio_core::profiler::cli::out_arg(&a, args.next()).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }));
+            }
             "--instr" => profile_instr = true,
             "--camera" => {
                 let v: Vec<f32> = args
@@ -1250,12 +1255,18 @@ pub fn run() -> eframe::Result<()> {
                 // Rewrites a capture in another format (no window): IN OUT,
                 // OUT.rsprof native, anything else Chrome trace JSON.
                 let input = args.next().map(PathBuf::from).unwrap_or_default();
-                let out = args.next().map(PathBuf::from).unwrap_or_default();
+                let out = rustudio_core::profiler::cli::out_arg(&a, args.next()).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                });
                 match rustudio_core::profiler::export::open(&input)
                     .and_then(|cap| rustudio_core::profiler::export::save(&cap, &out).map_err(|e| e.to_string()))
                 {
                     Ok(()) => println!("{} -> {}", input.display(), out.display()),
-                    Err(e) => eprintln!("{e}"),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
                 }
                 return Ok(());
             }

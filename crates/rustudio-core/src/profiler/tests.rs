@@ -534,6 +534,36 @@ fn concurrent_saves_to_one_path_leave_a_whole_capture() {
 }
 
 #[test]
+fn a_save_that_fails_leaves_no_temporary() {
+    let dir = std::env::temp_dir().join(format!("rustudio-prof-bad-out-{}", std::process::id()));
+    let folder = dir.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let c = sample();
+    for bad in ["", ".", "..", "/", folder.to_str().unwrap()] {
+        let e = export::save(&c, std::path::Path::new(bad)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}: {e}");
+    }
+    // A name only the final rename refuses: a file can't end in a slash.
+    #[cfg(unix)]
+    export::save(&c, std::path::Path::new(&format!("{}/cap.json/", dir.display()))).unwrap_err();
+
+    let left = |dir: &std::path::Path| {
+        std::fs::read_dir(dir).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().ends_with(".tmp-write"))
+    };
+    assert!(!left(std::path::Path::new(".")) && !left(&dir) && !left(&folder));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_command_line_without_an_output_file_is_refused() {
+    let out = |o: Option<&str>| super::cli::out_arg("--profile-capture", o.map(String::from));
+    for bad in [None, Some(""), Some("."), Some("--seconds")] {
+        assert!(out(bad).unwrap_err().starts_with("--profile-capture"), "{bad:?}");
+    }
+    assert_eq!(out(Some("cap.rsprof")), Ok("cap.rsprof".into()));
+}
+
+#[test]
 fn streaming_export_open_save_variants_and_errors() {
     let dir = std::env::temp_dir().join(format!("rustudio-prof-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

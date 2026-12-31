@@ -43,6 +43,17 @@ pub(super) fn path_arg(a: &J, k: &str) -> R<PathBuf> {
     Ok(p)
 }
 
+/// `capture_profile`'s optional `save_path`, refused before recording when it
+/// can't be a file.
+fn profile_save_path(a: &J) -> R<Option<PathBuf>> {
+    if a.get("save_path").is_none_or(J::is_null) {
+        return Ok(None);
+    }
+    let p = path_arg(a, "save_path")?;
+    rustudio_core::profiler::export::check_path(&p).map_err(|e| format!("\"save_path\" {}: {e}", p.display()))?;
+    Ok(Some(p))
+}
+
 /// Base64 (standard alphabet, padded).
 pub fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1858,10 +1869,7 @@ impl Editor {
         let gpu = flag(a, "gpu", true);
         let top = num(a, "top").unwrap_or(25.0).clamp(1.0, 200.0) as usize;
         let spikes = num(a, "spikes").unwrap_or(5.0).clamp(0.0, 50.0) as usize;
-        let save_path = match a.get("save_path") {
-            None | Some(J::Null) => None,
-            Some(_) => Some(path_arg(a, "save_path")?),
-        };
+        let save_path = profile_save_path(a)?;
 
         let prev_cfg = rustudio_core::profiler::config();
         let was_paused = rustudio_core::profiler::status().paused;
@@ -2847,6 +2855,17 @@ mod tests {
         assert_eq!(super::parse_asset_type("Model").unwrap(), ("Model", AssetKind::Model));
         assert_eq!(super::parse_asset_type("Animation").unwrap(), ("Animation", AssetKind::Animation));
         assert!(super::parse_asset_type("Place").is_err());
+    }
+
+    #[test]
+    fn capture_profile_refuses_a_save_path_that_is_not_a_file() {
+        let dir = std::env::temp_dir();
+        for bad in ["", ".", "/", dir.to_str().unwrap()] {
+            assert!(super::profile_save_path(&json!({ "save_path": bad })).is_err(), "{bad:?}");
+        }
+        assert_eq!(super::profile_save_path(&json!({ "save_path": null })), Ok(None));
+        let file = dir.join("cap.rsprof");
+        assert_eq!(super::profile_save_path(&json!({ "save_path": file.to_str().unwrap() })), Ok(Some(file)));
     }
 
     #[test]

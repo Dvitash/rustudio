@@ -348,7 +348,12 @@ pub fn run() -> eframe::Result<()> {
             "--play-invite" => invite = Some(PathBuf::from(args.next().unwrap_or_else(|| invalid("missing invite path")))),
             "--screenshot" => screenshot = args.next().map(PathBuf::from),
             "--bench" => bench = args.next().map(PathBuf::from),
-            "--profile-capture" => profile_capture = args.next().map(PathBuf::from),
+            "--profile-capture" => {
+                profile_capture = Some(rustudio_core::profiler::cli::out_arg(&a, args.next()).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }));
+            }
             "--instr" => profile_instr = true,
             "--camera" => {
                 let v: Vec<f32> = args

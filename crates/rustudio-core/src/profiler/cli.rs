@@ -2,10 +2,19 @@
 //! warm-up as `--bench`, from Play's start with `--play`) and write them to
 //! OUT (`.rsprof` native, anything else Chrome trace JSON), then end the run.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use crate::time::Instant;
 
 use super::analysis;
+
+/// The OUT that follows `flag` on the command line. A missing one (the end of
+/// the line, or the next `--flag`) or one that can't be a file is an error, so
+/// a run doesn't record for nothing.
+pub fn out_arg(flag: &str, out: Option<String>) -> Result<PathBuf, String> {
+    let out = out.filter(|o| !o.starts_with("--")).ok_or_else(|| format!("{flag}: needs an output file"))?;
+    super::export::check_path(Path::new(&out)).map_err(|e| format!("{flag} {out:?}: {e}"))?;
+    Ok(out.into())
+}
 
 pub struct CliCapture {
     pub out: PathBuf,
