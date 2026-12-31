@@ -96,6 +96,8 @@ pub struct HarnessInput {
     pub pad: bool,
     /// `--focus-loss`: the window counts as unfocused, whatever the OS says.
     pub focus_lost: bool,
+    /// Whether a `--touch` without a phone or tablet has already warned.
+    pub touch_without_device_warned: bool,
 }
 
 /// The process's exit code once a harness run finished (finish_run).
@@ -1128,8 +1130,18 @@ impl HarnessInput {
     /// Timed harness input, injected like real events.
     /// `view_scale`: window points per view unit (a simulated device's
     /// scale: --click X,Y are then the device screen's points).
-    pub fn inject(&mut self, view: egui::Rect, view_scale: f32, locked: bool, now: Option<f32>, raw: &mut egui::RawInput, mut ui_action: impl FnMut(String, &mut egui::RawInput)) {
-        let Some(t) = now else { return };
+    /// Returns a one-time warning when `--touch` comes due while `touch_mode` is false.
+    pub fn inject(
+        &mut self,
+        view: egui::Rect,
+        view_scale: f32,
+        locked: bool,
+        touch_mode: bool,
+        now: Option<f32>,
+        raw: &mut egui::RawInput,
+        mut ui_action: impl FnMut(String, &mut egui::RawInput),
+    ) -> Option<&'static str> {
+        let Some(t) = now else { return None };
         // No 3D view yet (the start page): clicks are window coordinates.
         let vp = if view.is_finite() {
             view
@@ -1149,6 +1161,7 @@ impl HarnessInput {
         }
         let held_at = self.pointer.unwrap_or(vp.center());
         let mut just_lost = false;
+        let mut warn: Option<&'static str> = None;
         let mut i = 0;
         while i < self.actions.len() {
             if self.actions[i].0 > t {
@@ -1283,13 +1296,22 @@ impl HarnessInput {
                     just_lost |= !on;
                     raw.events.push(egui::Event::WindowFocused(on));
                 }
-                HarnessAction::Touch { id, phase, x, y } => raw.events.push(egui::Event::Touch {
-                    device_id: egui::TouchDeviceId(0),
-                    id: egui::TouchId(id),
-                    phase,
-                    pos: vp.min + egui::vec2(x, y) * view_scale,
-                    force: None,
-                }),
+                HarnessAction::Touch { id, phase, x, y } => {
+                    if touch_mode {
+                        raw.events.push(egui::Event::Touch {
+                            device_id: egui::TouchDeviceId(0),
+                            id: egui::TouchId(id),
+                            phase,
+                            pos: vp.min + egui::vec2(x, y) * view_scale,
+                            force: None,
+                        });
+                    } else if !self.touch_without_device_warned {
+                        self.touch_without_device_warned = true;
+                        warn = Some(
+                            "--touch ignored: no phone or tablet active (pass --device iphone_14 or switch via --action device:iphone_14)",
+                        );
+                    }
+                }
                 HarnessAction::UiAction(name) => ui_action(name, raw),
                 HarnessAction::UiPointer(x, y) => {
                     raw.events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
@@ -1311,6 +1333,7 @@ impl HarnessInput {
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(false);
         }
         self.update_pointer(raw);
+        warn
     }
 
     pub fn update_pointer(&mut self, raw: &egui::RawInput) {
@@ -1451,12 +1474,33 @@ mod tests {
     }
 
     /// The input at `now`, as a headless frame hands it over (always focused).
-    fn frame(input: &mut HarnessInput, now: f32) -> egui::RawInput {
+    fn frame_with_touch(input: &mut HarnessInput, now: f32, touch_mode: bool) -> (egui::RawInput, Option<&'static str>) {
         let mut raw = egui::RawInput { focused: true, ..Default::default() };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
         let view = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 200.0));
-        input.inject(view, 0.5, false, Some(now), &mut raw, |_, _| {});
-        raw
+        let warn = input.inject(view, 0.5, false, touch_mode, Some(now), &mut raw, |_, _| {});
+        (raw, warn)
+    }
+
+    fn frame(input: &mut HarnessInput, now: f32) -> egui::RawInput {
+        frame_with_touch(input, now, true).0
+    }
+
+    #[test]
+    fn touch_without_touch_device_warns_once_and_allows_later_device_switch() {
+        let mut actions = HarnessAction::parse_touch("1:20,40@1:0.2").unwrap();
+        actions.extend(HarnessAction::parse_touch("2:60,80@2:0.2").unwrap());
+        let mut input = HarnessInput { actions, ..Default::default() };
+        let (r0, w0) = frame_with_touch(&mut input, 1.0, false);
+        assert!(w0.is_some_and(|m| m.contains("--device iphone_14")), "{w0:?}");
+        assert!(r0.events.is_empty(), "{:?}", r0.events);
+        let (r1, w1) = frame_with_touch(&mut input, 1.2, false);
+        assert_eq!(w1, None);
+        assert!(r1.events.is_empty(), "{:?}", r1.events);
+        // Switching to a touch device mid-run lets subsequent touches through without warning.
+        let (r2, w2) = frame_with_touch(&mut input, 2.0, true);
+        assert_eq!(w2, None);
+        assert!(matches!(r2.events.as_slice(), [egui::Event::Touch { id, phase: egui::TouchPhase::Start, .. }] if id.0 == 2), "{:?}", r2.events);
     }
 
     #[test]

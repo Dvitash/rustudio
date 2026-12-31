@@ -282,7 +282,17 @@ impl eframe::App for PlayerApp {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let now = self.run.now();
-        self.run.input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.lock_center_held(), now, raw, |_, _| {});
+        if let Some(warn) = self.run.input.inject(
+            self.game.viewport_rect,
+            self.game.device.as_ref().map_or(1.0, |v| v.k),
+            self.game.lock_center_held(),
+            self.game.client_touch_mode(),
+            now,
+            raw,
+            |_, _| {},
+        ) {
+            self.game.warn(warn);
+        }
         self.game.controller_on = self.run.input.pad;
         if self.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
             crate::keys::PhysicalKeys::keep_tab_for_game(raw);

@@ -8563,23 +8563,36 @@ impl Editor {
         let events_before = raw.events.len();
         let actions_before = input.actions.len();
         let mut fired_action = false;
-        input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.lock_center_held(), self.harness.run.now(), raw, |name, raw| {
-            fired_action = true;
-            if self.plugin_widget_action(&name, raw) {
-                // plugin-widget:PLUGIN/WIDGET:CMD
-            } else if self.harness_pointer(&name, raw) {
-                // ptr:VERB:TARGET
-            } else if let Some(ans) = name.strip_prefix("plugin-prompt:") {
-                crate::plugin_host::prompts::answer_oldest(ans);
-            } else if let Some(t) = crate::plugin_host::Trigger::parse(&name) {
-                match t {
-                    crate::plugin_host::Trigger::Button(tb, b) => self.plugin_harness_click(&tb, &b),
-                    t => self.plugins.trigger(t),
+        let touch_mode = self.game.client_touch_mode()
+            || (self.device_sim.shown
+                && self.device_sim.current().is_some_and(|d| d.flags().touch && !d.flags().mouse));
+        if let Some(warn) = input.inject(
+            self.game.viewport_rect,
+            self.game.device.as_ref().map_or(1.0, |v| v.k),
+            self.game.lock_center_held(),
+            touch_mode,
+            self.harness.run.now(),
+            raw,
+            |name, raw| {
+                fired_action = true;
+                if self.plugin_widget_action(&name, raw) {
+                    // plugin-widget:PLUGIN/WIDGET:CMD
+                } else if self.harness_pointer(&name, raw) {
+                    // ptr:VERB:TARGET
+                } else if let Some(ans) = name.strip_prefix("plugin-prompt:") {
+                    crate::plugin_host::prompts::answer_oldest(ans);
+                } else if let Some(t) = crate::plugin_host::Trigger::parse(&name) {
+                    match t {
+                        crate::plugin_host::Trigger::Button(tb, b) => self.plugin_harness_click(&tb, &b),
+                        t => self.plugins.trigger(t),
+                    }
+                } else {
+                    self.harness.ui_due.push(name);
                 }
-            } else {
-                self.harness.ui_due.push(name);
-            }
-        });
+            },
+        ) {
+            self.game.warn(warn);
+        }
         if fired_action || raw.events.len() != events_before || input.actions.len() != actions_before {
             rustudio_core::speech::agent_ran();
         }

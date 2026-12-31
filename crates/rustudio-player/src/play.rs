@@ -13534,7 +13534,7 @@ mod client_start_order_tests {
             let mut input = HarnessInput { actions: HarnessAction::parse(spec, false).unwrap(), ..Default::default() };
             for now in [14.8, 14.85, 14.91] {
                 let mut raw = egui::RawInput { focused: true, ..Default::default() };
-                input.inject(game.viewport_rect, 1.0, false, Some(now), &mut raw, |_, _| {});
+                input.inject(game.viewport_rect, 1.0, false, game.client_touch_mode(), Some(now), &mut raw, |_, _| {});
                 game.phys.ingest(&raw);
                 ctx.begin_pass(raw);
                 game.game_keys(&ctx, true);
@@ -13578,7 +13578,7 @@ mod client_start_order_tests {
             for frame in 0..30 {
                 let now = frame as f32 / 60.0;
                 let mut raw = egui::RawInput { focused: true, screen_rect: Some(panel), time: Some(now.into()), ..Default::default() };
-                input.inject(view, scale, false, Some(now), &mut raw, |_, _| {});
+                input.inject(view, scale, false, game.client_touch_mode(), Some(now), &mut raw, |_, _| {});
                 ctx.run_ui(raw, |ui| {
                     let resp = ui.allocate_rect(view, egui::Sense::click_and_drag());
                     let painter = ui.painter_at(view);
