@@ -285,7 +285,8 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        (RUSTUDIO_GAPS files from real runs add call gaps)
   --dump-scripts PLACE DIR  write every script's source under DIR
   --log FILE           with --screenshot: write the Output lines to FILE
-  --key NAME@S[:HOLD]  press a key at S seconds (held HOLD seconds)
+  --key NAME@S[:HOLD]  press a key at S seconds (held HOLD seconds), e.g. B,
+                       Enter, Ctrl+A, LeftShift (Shift), RightShift, RightControl
   --pad NAME@S[:HOLD]  press a gamepad input at S seconds: ButtonA, DPadUp, ButtonR2, ...
                        or a stick direction (Thumbstick1Up). Gamepad1 is plugged in
                        from the start (connect@S / disconnect@S change that); while
@@ -309,7 +310,6 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --click X,Y@S        click the 3D view at X,Y (pixels) S seconds after start
   --ui-click X,Y@S     click anywhere in the window (panels, menus) at window
                        pixels X,Y S seconds after start (hover, press, release)
-  --key NAME@S         press a key (egui name, e.g. Enter, B) S seconds after start
   --window WxH         window size for test runs
   --device ID          show the Device Simulator on that device (Studio's ids:
                        iphone_14, ipad_10th_generation, xbox, hd_1080, ...)
@@ -959,6 +959,10 @@ pub fn run() -> eframe::Result<()> {
                 let v = args.next().unwrap_or_default();
                 match app::HarnessAction::parse(&v, a == "--click") {
                     Some(x) => actions.extend(x),
+                    None if a == "--key" => {
+                        eprintln!("--key: unknown key or invalid timing in {v:?} (expected NAME@SECONDS[:HOLD])");
+                        std::process::exit(2);
+                    }
                     None => eprintln!("{a}: can't read {v:?}"),
                 }
             }

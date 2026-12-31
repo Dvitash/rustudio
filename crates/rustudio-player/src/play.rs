@@ -1963,7 +1963,7 @@ impl PlaySession {
 /// KeyCode names for the keys the play session reports to scripts. `all`
 /// (no-UI runs, where the editor reserves no key) adds the keys the editor
 /// keeps for itself or never reported: F5–F15, Slash.
-fn key_name(k: egui::Key, all: bool) -> Option<&'static str> {
+pub fn key_name(k: egui::Key, all: bool) -> Option<&'static str> {
     use egui::Key::*;
     if all {
         match k {
@@ -2010,6 +2010,14 @@ fn key_name(k: egui::Key, all: bool) -> Option<&'static str> {
         Y => "Y",
         Z => "Z",
         Space => "Space",
+        ShiftLeft => "LeftShift",
+        ShiftRight => "RightShift",
+        ControlLeft => "LeftControl",
+        ControlRight => "RightControl",
+        AltLeft => "LeftAlt",
+        AltRight => "RightAlt",
+        SuperLeft => "LeftSuper",
+        SuperRight => "RightSuper",
         ArrowUp => "Up",
         ArrowDown => "Down",
         ArrowLeft => "Left",
@@ -8609,14 +8617,15 @@ impl Game {
                 .filter_map(|k| key_name(k, all_keys))
                 .map(String::from)
                 .collect();
-            // egui reports modifiers apart from keys (shift-lock is LeftShift).
+            // Some backends only report aggregate modifiers. Don't invent a
+            // left key when a physical right key accounts for the modifier.
             let mods = keyboard.modifiers;
             for (on, name) in [
-                (mods.shift || keyboard.shift, "LeftShift"),
-                (mods.ctrl, "LeftControl"),
-                (mods.alt, "LeftAlt"),
+                (keyboard.shift || (mods.shift && !self.phys.down(egui::Key::ShiftRight)), "LeftShift"),
+                (mods.ctrl && !self.phys.down(egui::Key::ControlRight), "LeftControl"),
+                (mods.alt && !self.phys.down(egui::Key::AltRight), "LeftAlt"),
             ] {
-                if on {
+                if on && !k.contains(name) {
                     k.insert(name.to_string());
                 }
             }
@@ -8661,17 +8670,14 @@ impl Game {
                     }
                 }
             }
-            if !blocked {
-                // Shift has no key event in egui, only modifier state: a
-                // tap pressed and released between two frames (a hitch, a
-                // quick press) would never reach shift lock without this.
-                let shift = "LeftShift".to_string();
-                if !raw_keys.contains(&shift) && !s.keys_prev.contains(&shift) {
-                    if keyboard.shift_tapped {
-                        b.push((shift.clone(), textbox));
-                        e.push(shift);
-                    }
-                }
+            // A modifier-only Shift tap between two frames must reach shift
+            // lock, but a physical tap above already delivered its own edge.
+            if !blocked && keyboard.shift_tapped
+                && !raw_keys.contains("LeftShift") && !s.keys_prev.contains("LeftShift")
+                && !b.iter().any(|(name, _)| name == "LeftShift" || name == "RightShift")
+            {
+                b.push(("LeftShift".to_string(), textbox));
+                e.push("LeftShift".to_string());
             }
             for (k, p) in &b {
                 if *p {
@@ -13503,6 +13509,42 @@ mod client_start_order_tests {
             ctx.begin_pass(egui::RawInput { focused: true, ..Default::default() });
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
             ctx.end_pass().textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn harness_modifier_keys_reach_user_input_service() {
+        use crate::run_harness::{HarnessAction, HarnessInput};
+
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut game = pad_game(None);
+        let ctx = egui::Context::default();
+        pad_log(&mut game);
+        for (spec, code) in [
+            ("LeftShift@14.8:0.1", "LeftShift"),
+            ("Shift@14.8", "LeftShift"),
+            ("RightShift@14.8", "RightShift"),
+            ("LeftControl@14.8", "LeftControl"),
+            ("RightControl@14.8", "RightControl"),
+            ("LeftAlt@14.8", "LeftAlt"),
+            ("RightAlt@14.8", "RightAlt"),
+            ("LeftSuper@14.8", "LeftSuper"),
+            ("RightSuper@14.8", "RightSuper"),
+        ] {
+            let mut input = HarnessInput { actions: HarnessAction::parse(spec, false).unwrap(), ..Default::default() };
+            for now in [14.8, 14.85, 14.91] {
+                let mut raw = egui::RawInput { focused: true, ..Default::default() };
+                input.inject(game.viewport_rect, 1.0, false, Some(now), &mut raw, |_, _| {});
+                game.phys.ingest(&raw);
+                ctx.begin_pass(raw);
+                game.game_keys(&ctx, true);
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                ctx.end_pass().textures_delta.clear();
+            }
+            assert_eq!(pad_log(&mut game), [
+                format!("InputBegan Keyboard {code} 0,0,0"),
+                format!("InputEnded Keyboard {code} 0,0,0"),
+            ], "{spec}");
         }
     }
 

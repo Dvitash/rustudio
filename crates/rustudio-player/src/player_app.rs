@@ -364,6 +364,10 @@ pub fn run() -> eframe::Result<()> {
                 let v = args.next().unwrap_or_default();
                 match HarnessAction::parse(&v, a == "--click") {
                     Some(x) => actions.extend(x),
+                    None if a == "--key" => {
+                        eprintln!("--key: unknown key or invalid timing in {v:?} (expected NAME@SECONDS[:HOLD])");
+                        std::process::exit(2);
+                    }
                     None => eprintln!("{a}: can't read {v:?}"),
                 }
             }

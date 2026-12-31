@@ -450,7 +450,8 @@ impl Input {
     pub fn observed(&self) -> Option<(&'static str, Option<String>)> {
         if let Some(k) = &self.key {
             let (key, _) = rustudio_player::run_harness::parse_harness_key(k)?;
-            return Some(("Keyboard", Some(key_code(key))));
+            let name = rustudio_player::play::key_name(key, true).unwrap_or_else(|| key.name());
+            return Some(("Keyboard", Some(name.to_string())));
         }
         if let Some(p) = &self.pad {
             // (a stick sends InputChanged only, connect and disconnect none)
@@ -464,38 +465,6 @@ impl Input {
         }
         None
     }
-}
-
-/// Roblox's KeyCode name for an egui key.
-pub fn key_code(key: egui::Key) -> String {
-    use egui::Key as K;
-    let name = match key {
-        K::Space => "Space",
-        K::Enter => "Return",
-        K::Escape => "Escape",
-        K::Tab => "Tab",
-        K::Backspace => "Backspace",
-        K::Delete => "Delete",
-        K::ArrowUp => "Up",
-        K::ArrowDown => "Down",
-        K::ArrowLeft => "Left",
-        K::ArrowRight => "Right",
-        K::Home => "Home",
-        K::End => "End",
-        K::Slash => "Slash",
-        K::Num0 => "Zero",
-        K::Num1 => "One",
-        K::Num2 => "Two",
-        K::Num3 => "Three",
-        K::Num4 => "Four",
-        K::Num5 => "Five",
-        K::Num6 => "Six",
-        K::Num7 => "Seven",
-        K::Num8 => "Eight",
-        K::Num9 => "Nine",
-        other => return other.name().to_string(),
-    };
-    name.to_string()
 }
 
 /// A scenario with its composition resolved.

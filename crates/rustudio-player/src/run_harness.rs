@@ -809,6 +809,15 @@ pub fn parse_harness_key(spec: &str) -> Option<(egui::Key, egui::Modifiers)> {
         "tab" => egui::Key::Tab,
         "space" => egui::Key::Space,
         "slash" | "/" => egui::Key::Slash,
+        // Roblox puts the side first; egui calls these physical keys ShiftLeft, etc.
+        "shift" | "leftshift" => egui::Key::ShiftLeft,
+        "rightshift" => egui::Key::ShiftRight,
+        "ctrl" | "control" | "leftcontrol" => egui::Key::ControlLeft,
+        "rightcontrol" => egui::Key::ControlRight,
+        "alt" | "leftalt" => egui::Key::AltLeft,
+        "rightalt" => egui::Key::AltRight,
+        "super" | "leftsuper" => egui::Key::SuperLeft,
+        "rightsuper" => egui::Key::SuperRight,
         _ => egui::Key::from_name(key_name)?,
     };
     Some((key, mods))
