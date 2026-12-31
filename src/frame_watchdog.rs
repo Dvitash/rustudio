@@ -1,4 +1,5 @@
 //! Independent frame progress diagnostics; never holds a lock across editor work.
+use std::io::Write as _;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -100,14 +101,14 @@ impl Watchdog {
                         let msg = format!(
                             "rustudio {kind}: {elapsed_s:.1}s (cpu_spin={cpu_spin_secs}s); last completed stage={stage}; pending={pending}"
                         );
-                        eprintln!("{msg}");
+                        let _ = writeln!(std::io::stderr(), "{msg}");
                         log::error!("{msg}");
                         dump_waits();
                         #[cfg(all(target_os = "linux", target_env = "gnu"))]
                         if in_frame || cpu_spinning {
                             if let Some(path) = linux_stack::sample_main_thread(main_thread) {
                                 let note = format!("rustudio stall backtrace written to {path}");
-                                eprintln!("{note}");
+                                let _ = writeln!(std::io::stderr(), "{note}");
                                 log::error!("{note}");
                             }
                         }
@@ -225,7 +226,7 @@ fn dump_waits() {
             state,
             wait.trim()
         );
-        eprintln!("{line}");
+        let _ = writeln!(std::io::stderr(), "{line}");
         log::error!("{line}");
     }
 }

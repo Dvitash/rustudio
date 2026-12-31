@@ -1,6 +1,6 @@
 //! State and input shared by Studio and the standalone player.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, io::Write as _};
 use egui::Key;
 use glam::Vec3;
 use rbx_dom_weak::{InstanceBuilder, types::{Ref, Variant}};
@@ -758,7 +758,8 @@ impl Game {
     pub fn push_log(&mut self, level: Level, text: impl Into<String>) {
         let text = text.into();
         if matches!(level, Level::Warn | Level::Error) {
-            eprintln!("[{level:?}] {text}");
+            // Not eprintln!, which panics when the caller closed our stderr pipe.
+            let _ = writeln!(std::io::stderr(), "[{level:?}] {text}");
             rustudio_core::log::mirror_play_log(level, &text);
         }
         tee_log(&text);
@@ -1508,6 +1509,37 @@ pub fn build_demo_parts(doc: &mut Document) -> Ref {
             );
         }
         last
+}
+
+#[cfg(test)]
+mod push_log_tests {
+    use super::*;
+
+    /// Runs itself again with a stderr pipe nobody reads: libtest captures
+    /// eprintln! in this process, so only a child sees the real write fail.
+    #[test]
+    fn warnings_and_errors_are_recorded_when_stderr_is_a_closed_pipe() {
+        const CHILD: &str = "RUSTUDIO_TEST_CLOSED_STDERR";
+        if std::env::var_os(CHILD).is_none() {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("game::push_log_tests::warnings_and_errors_are_recorded_when_stderr_is_a_closed_pipe")
+                .env(CHILD, "1")
+                .stderr(writer)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{}: {stdout}", out.status);
+            return;
+        }
+        let mut game = Game::new(None);
+        game.push_log(Level::Warn, "careful");
+        game.push_log(Level::Error, "broken");
+        let lines: Vec<_> = game.log.iter().map(|l| (l.level, l.text.as_str())).collect();
+        assert!(lines.ends_with(&[(Level::Warn, "careful"), (Level::Error, "broken")]), "{lines:?}");
+    }
 }
 
 #[cfg(test)]

@@ -122,7 +122,7 @@ pub fn install() {
                 header("panic")
             );
             if let Some(p) = write_report(&body) {
-                eprintln!("rustudio: crash report written to {}", p.display());
+                let _ = writeln!(std::io::stderr(), "rustudio: crash report written to {}", p.display());
             }
         }
         default_hook(info);
@@ -464,7 +464,7 @@ pub fn record_platform_exception(kind: &str, summary: &str, details: &str) {
             header(kind)
         );
         if let Some(p) = write_report(&body) {
-            eprintln!("rustudio: crash report written to {}", p.display());
+            let _ = writeln!(std::io::stderr(), "rustudio: crash report written to {}", p.display());
         }
     }
 }

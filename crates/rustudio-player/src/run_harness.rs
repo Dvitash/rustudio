@@ -1,6 +1,6 @@
 //! Timing, input and capture shared by Studio and the standalone player.
 
-use std::{path::PathBuf, time::Instant};
+use std::{io::Write as _, path::PathBuf, time::Instant};
 use rustudio_core::{log::Level, mech};
 use rustudio_engine::runtime::STACK_MARK;
 use crate::game::Game;
@@ -181,13 +181,13 @@ impl RunHarness {
         let crash = game.play_failure.as_ref().filter(|_| self.playtest_only);
         let reason = if crash.is_some() { "playtest-crashed" } else { reason };
         let code = if let Some(what) = crash {
-            eprintln!("--playtest-only: {what}");
+            let _ = writeln!(std::io::stderr(), "--playtest-only: {what}");
             3
         } else if reason == "playtest-failed" {
-            eprintln!("--playtest-only: Play did not start");
+            let _ = writeln!(std::io::stderr(), "--playtest-only: Play did not start");
             1
         } else if self.fail_on_error && errors > 0 {
-            eprintln!("--fail-on-error: {errors} error line(s) in the Output");
+            let _ = writeln!(std::io::stderr(), "--fail-on-error: {errors} error line(s) in the Output");
             1
         } else {
             0
@@ -202,7 +202,7 @@ impl RunHarness {
                     .chain(self.shot_lines.iter().map(|l| format!("{l}\n")))
                     .collect();
                 if let Err(e) = std::fs::write(out, text) {
-                    eprintln!("log: can't write {}: {e}", out.display());
+                    let _ = writeln!(std::io::stderr(), "log: can't write {}: {e}", out.display());
                 }
             }
         }
@@ -216,7 +216,7 @@ impl RunHarness {
             body["process"] = process;
             body["output"] = output;
             if let Err(e) = std::fs::write(&out, serde_json::to_string_pretty(&body).unwrap_or_default()) {
-                eprintln!("--result: can't write {}: {e}", out.display());
+                let _ = writeln!(std::io::stderr(), "--result: can't write {}: {e}", out.display());
             }
         }
         rustudio_core::telemetry::flush();
@@ -529,14 +529,14 @@ impl RunHarness {
                     }
                     let copy = rustudio_core::doc::Document::from_play_dom(dom, String::new());
                     match copy.encode_all(false).and_then(|b| std::fs::write(&place, b).map_err(|e| e.to_string())) {
-                        Ok(()) => eprintln!("[place] {place}"),
-                        Err(e) => eprintln!("save place failed: {e}"),
+                        Ok(()) => { let _ = writeln!(std::io::stderr(), "[place] {place}"); }
+                        Err(e) => { let _ = writeln!(std::io::stderr(), "save place failed: {e}"); }
                     }
                 }
             }
             if let Ok(hdr_path) = std::env::var("RUSTUDIO_DUMP_HDR") {
                 if let Some((w,h,data)) = game.renderer.as_ref().zip(game.render_state.as_ref()).and_then(|(r,rs)| r.read_hdr(rs)) {
-                    if std::fs::write(&hdr_path, data).is_ok() { eprintln!("HDR {w} {h} RGBA16Float {hdr_path}"); }
+                    if std::fs::write(&hdr_path, data).is_ok() { let _ = writeln!(std::io::stderr(), "HDR {w} {h} RGBA16Float {hdr_path}"); }
                 }
             }
             let mut written = Vec::new();
@@ -544,7 +544,7 @@ impl RunHarness {
             if !(image.size == [0, 0] && self.no_render) {
                 match save_png(&image, &path) {
                     Ok(()) => written.push(path.clone()),
-                    Err(e) => eprintln!("screenshot failed: {e}"),
+                    Err(e) => { let _ = writeln!(std::io::stderr(), "screenshot failed: {e}"); }
                 }
             }
             // Just the 3D view too (FILE.view.png), to compare with Studio's viewport.
@@ -583,7 +583,7 @@ impl RunHarness {
                     .chain(self.shot_lines.iter().map(|l| format!("{l}\n")))
                     .collect();
                 if let Err(e) = std::fs::write(out, text) {
-                    eprintln!("log: can't write {}: {e}", out.display());
+                    let _ = writeln!(std::io::stderr(), "log: can't write {}: {e}", out.display());
                 }
             }
             rustudio_core::telemetry::flush();
@@ -626,7 +626,7 @@ impl RunHarness {
             && self.shots.is_empty()
             && game.frame_no > mech::SCREENSHOT_FRAMES + 600
         {
-            eprintln!("screenshot timed out");
+            let _ = writeln!(std::io::stderr(), "screenshot timed out");
             std::process::exit(2);
         }        None
     }
@@ -687,7 +687,7 @@ impl RunHarness {
                 }
                 if let Some(out) = &b.out {
                     if let Err(e) = std::fs::write(out, &text) {
-                        eprintln!("bench: can't write {}: {e}", out.display());
+                        let _ = writeln!(std::io::stderr(), "bench: can't write {}: {e}", out.display());
                     }
                     let _ = std::fs::write(out.with_extension("frames.json"), b.frames_json().to_string());
                 }
