@@ -440,8 +440,12 @@ impl SelfTest {
         }
         // Parts that reached the scene after that rebuild leave the grid stale
         // (it's rebuilt on a real-time timer): rebuild and read once it's
-        // current, or the outdoor light read depends on timing.
-        if ed.game.lighting.lightgrid_pending() && f.saturating_sub(self.r6.started) < 600 {
+        // current, or the outdoor light read depends on timing. (No renderer,
+        // no grid: it stays due, and there is no frame to read.)
+        if ed.game.renderer.is_some()
+            && ed.game.lighting.lightgrid_pending()
+            && f.saturating_sub(self.r6.started) < 600
+        {
             ed.game.lighting.refresh_lightgrid_now();
             return false;
         }

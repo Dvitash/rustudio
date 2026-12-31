@@ -1038,7 +1038,8 @@ impl Game {
             || self.asset_gen != self.draws_asset_gen
             || self.scene_more
             || !self.draw_cache.waiting.is_empty()
-            || self.lighting.lightgrid_pending()
+            // (no renderer, no grid: its changes stay marked for one attached later)
+            || (self.renderer.is_some() && self.lighting.lightgrid_pending())
     }
 
     pub fn play_step(&self, dt: f32) -> f32 {
