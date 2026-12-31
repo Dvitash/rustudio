@@ -1598,6 +1598,134 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
     }
 
     #[test]
+    fn parallel_client_physics_obeys_replicated_collision_groups() {
+        let mut game = Game::new(None);
+        let sss = game.doc.find_child(game.doc.dom.root_ref(), "ServerScriptService").unwrap();
+        game.doc.dom.insert(
+            sss,
+            rbx_dom_weak::InstanceBuilder::new("Script")
+                .with_name("RegisterGroups")
+                .with_property(
+                    "Source",
+                    r#"
+                    local ps = game:GetService("PhysicsService")
+                    ps:RegisterCollisionGroup("MonsterBarriers")
+                    ps:CollisionGroupSetCollidable("Default", "MonsterBarriers", false)
+                    "#,
+                ),
+        );
+
+        assert!(game.fixed_dt.is_none());
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        assert!(game.has_play_worker());
+        assert!(game.play_thread.as_ref().is_some_and(|t| t.parallel_clients));
+
+        let game_id = rustudio_engine::runtime::security::GAME;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut last_probe = String::new();
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            game.threaded_step(PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
+            let res = game
+                .threaded_luau_client(
+                    0,
+                    r#"
+                    local ps = game:GetService("PhysicsService")
+                    local reg = ps:IsCollisionGroupRegistered("MonsterBarriers")
+                    local col = reg and ps:CollisionGroupsAreCollidable("Default", "MonsterBarriers")
+                    error(string.format("GROUPS reg=%s col=%s", tostring(reg), tostring(col)), 0)
+                    "#,
+                    game_id,
+                )
+                .unwrap_or_default();
+            if !res.is_empty() {
+                last_probe = res;
+            }
+            if last_probe.contains("GROUPS reg=true col=false") {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(ready, "client never received MonsterBarriers group; last_probe={last_probe:?}");
+
+        // Spawn a non-colliding MonsterBarriers block + Default body, and a
+        // collidable Default block + Default body as a positive control.
+        let setup_err = game.threaded_luau_client(
+            0,
+            r#"
+            local function makePair(tag, x, cg)
+                local lb = Instance.new("Part")
+                lb.Name = "Barrier_" .. tag
+                lb.Size = Vector3.new(20, 45, 20)
+                lb.CFrame = CFrame.new(x, 22.5, 500)
+                lb.Anchored = true
+                lb.CanCollide = true
+                lb.CollisionGroup = cg
+                lb.Parent = workspace
+
+                local b = Instance.new("Part")
+                b.Name = "Probe_" .. tag
+                b.Size = Vector3.new(2, 2, 2)
+                b.CFrame = CFrame.new(x, 5, 500)
+                b.Anchored = false
+                b.CanCollide = true
+                b.Parent = workspace
+            end
+            makePair("Pass", 500, "MonsterBarriers")
+            makePair("Block", 600, "Default")
+            "#,
+            game_id,
+        );
+        assert!(setup_err.is_none(), "client setup failed: {setup_err:?}");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut last = String::new();
+        let mut passed = false;
+        while std::time::Instant::now() < deadline {
+            game.threaded_step(PlayKeyboard::unfocused(), 1.0 / 60.0, &mut ());
+            let res = game
+                .threaded_luau_client(
+                    0,
+                    r#"
+                    local p = workspace:FindFirstChild("Probe_Pass")
+                    local b = workspace:FindFirstChild("Probe_Block")
+                    if p and b then
+                        error(string.format("POS pass=%.2f block=%.2f", p.Position.Y, b.Position.Y), 0)
+                    end
+                    "#,
+                    game_id,
+                )
+                .unwrap_or_default();
+            if !res.is_empty() {
+                last = res;
+            }
+            // Control part must be ejected below the barrier (y < 0) while the
+            // non-colliding MonsterBarriers probe stays in freefall above y = 0.
+            if let Some(pos) = last.split("POS ").nth(1) {
+                let mut parts = pos.split_whitespace();
+                let pass_y: Option<f32> = parts.next().and_then(|s| s.strip_prefix("pass=")).and_then(|v| v.parse().ok());
+                let block_y: Option<f32> = parts.next().and_then(|s| s.strip_prefix("block=")).and_then(|v| v.parse().ok());
+                if let (Some(py), Some(by)) = (pass_y, block_y) {
+                    if by < 0.0 {
+                        assert!(
+                            py > 0.0 && py < 5.0,
+                            "non-colliding MonsterBarriers probe should freefall, not eject: {last}"
+                        );
+                        passed = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(passed, "control barrier never ejected or probe failed; last={last:?}");
+
+        game.stop_play(&mut ());
+        assert!(!game.is_playing());
+    }
+
+    #[test]
     fn parallel_clients_disabled_by_default_on_mobile_platforms() {
         use std::ffi::OsStr;
         assert!(parallel_clients_enabled(RunMode::Play, None, None, false, None));

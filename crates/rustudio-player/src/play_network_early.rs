@@ -144,8 +144,12 @@ impl Guest {
         if let Some(s) = game.play.as_mut() {
             s.player = player;
             if let Some(w) = s.client.as_mut().and_then(|side| side.world.as_mut()) {
-                w.groups = groups;
+                w.groups = groups.clone();
                 w.avatar = avatar;
+            }
+            s.physics.set_groups(groups.clone());
+            if let Some(cp) = s.client_sim.physics_mut() {
+                cp.set_groups(groups);
             }
         }
         game.with_side(Side::Client, |rt, place, map| {

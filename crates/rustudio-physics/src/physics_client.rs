@@ -753,14 +753,14 @@ impl ClientSim {
                     }
                 }
             }
-            let mut p = Physics::new_skipping_with_terrain(cd, skip, seed_from);
-            p.groups = groups;
+            let mut p = Physics::new_skipping_with_terrain(cd, skip, seed_from, Some(groups.clone()));
             p.enable_prediction_surfaces();
             p.fresh = Some(Vec::new());
             p.anchored_marks = Some(Vec::new());
             p.follower_eps = (FOLLOWER_EPS_POS, FOLLOWER_EPS_ROT);
             p
         });
+        p.set_groups(groups);
         p.enable_prediction_surfaces();
         p
     }
@@ -1194,13 +1194,13 @@ impl ClientSim {
                 }
             }
             }
-            let mut p = Physics::new_skipping_with_terrain(cd, skip, Some(server));
-            p.groups = server.groups.clone();
+            let mut p = Physics::new_skipping_with_terrain(cd, skip, Some(server), Some(server.groups.clone()));
             p.fresh = Some(Vec::new());
             p.anchored_marks = Some(Vec::new());
             p.follower_eps = (FOLLOWER_EPS_POS, FOLLOWER_EPS_ROT);
             p
         });
+        p.set_groups(server.groups.clone());
         p.char_group = server.char_group.clone();
         for (r, on) in std::mem::take(&mut self.hold_changes) {
             if on {
@@ -2365,5 +2365,62 @@ mod tests {
         let mut nan_hits = HashSet::default();
         bp.query_aabb(&doc, ws, Vec3::NAN, Vec3::splat(10.0), &mut nan_hits);
         assert!(nan_hits.is_empty());
+    }
+
+    #[test]
+    fn ensure_world_for_character_adopts_updated_groups_on_existing_world() {
+        use rbx_dom_weak::types::{CFrame, Vector3};
+
+        let mut sd = Document::new_place();
+        let mut cd = Document::new_place();
+        let ws = cd.workspace().unwrap();
+        let barrier = cd.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Barrier")
+                .with_property("Size", Variant::Vector3(Vector3::new(20.0, 40.0, 20.0)))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 20.0, 0.0), CFrame::identity().orientation)))
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("CanCollide", Variant::Bool(true))
+                .with_property("CollisionGroup", Variant::String("MonsterBarriers".into())),
+        );
+        let probe = cd.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Probe")
+                .with_property("Size", Variant::Vector3(Vector3::new(2.0, 2.0, 2.0)))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 5.0, 0.0), CFrame::identity().orientation)))
+                .with_property("Anchored", Variant::Bool(false))
+                .with_property("CanCollide", Variant::Bool(true)),
+        );
+        let s2c = rustudio_core::RefMap::default();
+        let c2s = rustudio_core::RefMap::default();
+
+        // First step with an empty default table (as when a Guest world started before groups arrived).
+        let empty_server = Physics::new(&mut sd);
+        let mut sim = ClientSim::default();
+        sim.step(&empty_server, &sd, &mut cd, &s2c, &c2s, &[], 1.0 / 60.0);
+        assert!(sim.physics().is_some());
+
+        // Now attach the real group table where Default does not collide with MonsterBarriers.
+        let real_groups = rustudio_core::collision_groups::shared();
+        {
+            let mut g = real_groups.lock().unwrap();
+            g.register("MonsterBarriers").unwrap();
+            g.set_collidable("Default", "MonsterBarriers", false);
+        }
+        sim.ensure_world_for_character(&mut cd, &c2s, real_groups.clone(), None);
+        // Reset Probe back inside Barrier and step with surfaces: must fall cleanly without ejection.
+        cd.set_prop_live(
+            probe,
+            ustr("CFrame"),
+            Variant::CFrame(CFrame::new(Vector3::new(0.0, 5.0, 0.0), CFrame::identity().orientation)),
+        );
+        let empty_vels = HashMap::default();
+        for _ in 0..5 {
+            sim.step_with_surfaces(Some(&sd), &mut cd, &c2s, &[], &empty_vels, 1.0 / 60.0);
+        }
+        let y = xform_of(&cd, probe).unwrap().pos.y;
+        assert!(y > 2.0 && y < 5.0, "probe should freefall inside non-colliding MonsterBarriers (y={y}), barrier={barrier:?}");
     }
 }

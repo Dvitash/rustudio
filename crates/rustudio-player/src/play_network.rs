@@ -1286,7 +1286,13 @@ impl Guest {
             return;
         }
         let _scope = rustudio_core::bench::scope("guest_physics_build");
-        s.physics = PlayPhysics(Some(Box::new(Physics::new(&mut game.doc))));
+        let groups = s
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .map(|w| w.groups.clone())
+            .unwrap_or_else(rustudio_core::collision_groups::shared);
+        s.physics = PlayPhysics(Some(Box::new(Physics::new_with_groups(&mut game.doc, groups))));
         self.physics_ready = true;
     }
 }
@@ -2407,7 +2413,8 @@ impl Guest {
         let authority = rustudio_core::authority::effective(&mirror);
         let w = side.world.as_mut().unwrap();
         w.realtime = game.fixed_dt.is_none();
-        w.groups = rustudio_core::collision_groups::shared_from_place(&mirror);
+        let groups = rustudio_core::collision_groups::shared_from_place(&mirror);
+        w.groups = groups.clone();
         w.avatar = local_avatar;
         w.authority = authority;
         w.guest_touch_interest = Some(Vec::new());
@@ -2417,7 +2424,7 @@ impl Guest {
         w.sim.fixed = authority.fixed_simulation;
         rustudio_core::load_trace::mark("session: client VM made");
         // An empty collider world until one is needed (`Guest::ensure_physics`).
-        let physics = Physics::new(&mut Document::placeholder());
+        let physics = Physics::new_with_groups(&mut Document::placeholder(), groups);
         if mirror.path.is_none() {
             mirror.path.clone_from(&game.doc.path);
         }

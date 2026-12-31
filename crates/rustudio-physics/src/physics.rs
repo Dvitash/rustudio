@@ -1968,7 +1968,7 @@ pub struct Physics {
     /// PhysicsService collision groups (shared with the session's runtimes)
     /// and the version last applied to the colliders.
     pub groups: rustudio_core::collision_groups::Shared,
-    groups_seen: u64,
+    groups_seen: Option<u64>,
     /// The player character's CollisionGroup (its HumanoidRootPart's).
     pub char_group: String,
     /// Humanoid characters as dynamic assemblies (physics_humanoid.rs).
@@ -2286,10 +2286,16 @@ impl Physics {
         Self::new_skipping(doc, HashSet::default())
     }
 
+    /// Builds a physics world initialized with a shared `CollisionGroups` table
+    /// so initial colliders take the place's groups immediately.
+    pub fn new_with_groups(doc: &mut Document, groups: rustudio_core::collision_groups::Shared) -> Self {
+        Self::new_skipping_with_terrain(doc, HashSet::default(), None, Some(groups))
+    }
+
     /// A world that leaves `skip` out from the start (the client's: its
     /// replicated parts come in only near its own bodies, physics_client.rs).
     pub fn new_skipping(doc: &mut Document, skip: HashSet<Ref>) -> Self {
-        Self::new_skipping_with_terrain(doc, skip, None)
+        Self::new_skipping_with_terrain(doc, skip, None, None)
     }
 
     /// Like [`Self::new_skipping`], optionally pre-seeding decoded terrain
@@ -2299,7 +2305,10 @@ impl Physics {
         doc: &mut Document,
         skip: HashSet<Ref>,
         seed_from: Option<&Physics>,
+        groups: Option<rustudio_core::collision_groups::Shared>,
     ) -> Self {
+        let groups = groups.unwrap_or_else(rustudio_core::collision_groups::shared);
+        let groups_seen = Some(groups.lock().map(|g| g.version).unwrap_or(0));
         let gravity = doc
             .workspace()
             .and_then(|w| f32_of(doc.prop(w, "Gravity")))
@@ -2408,8 +2417,8 @@ impl Physics {
             terrain_sync_focus: None,
             terrain_sync_hums: HashMap::default(),
             terrain_sync_asms: HashMap::default(),
-            groups: rustudio_core::collision_groups::shared(),
-            groups_seen: 0,
+            groups,
+            groups_seen,
             char_group: rustudio_core::collision_groups::DEFAULT.to_string(),
             hums: Default::default(),
             link: Default::default(),
@@ -2771,8 +2780,8 @@ impl Physics {
             terrain_sync_focus: None,
             terrain_sync_hums: HashMap::default(),
             terrain_sync_asms: HashMap::default(),
+            groups_seen: Some(groups.lock().map(|g| g.version).unwrap_or(0)),
             groups,
-            groups_seen: 0,
             char_group: rustudio_core::collision_groups::DEFAULT.to_string(),
             hums: Default::default(),
             link: Default::default(),
@@ -7511,14 +7520,24 @@ impl Physics {
         )
     }
 
+    /// Switches the collision-group table used by this world and marks
+    /// existing colliders for reapplication on the next `sync`.
+    pub fn set_groups(&mut self, groups: rustudio_core::collision_groups::Shared) {
+        if !std::sync::Arc::ptr_eq(&self.groups, &groups) {
+            self.groups = groups;
+            self.groups_seen = None;
+            self.link.regrouped_version = u64::MAX;
+        }
+    }
+
     /// Scripts changed the collision groups: every collider takes its
     /// group's new bits.
     fn reapply_groups(&mut self, doc: &Document) {
         let v = self.groups.lock().map(|g| g.version).unwrap_or(0);
-        if v == self.groups_seen {
+        if self.groups_seen == Some(v) {
             return;
         }
-        self.groups_seen = v;
+        self.groups_seen = Some(v);
         let all: Vec<(Ref, rp::ColliderHandle)> =
             self.parts.iter().map(|(r, p)| (*r, p.collider)).collect();
         for (r, c) in all {

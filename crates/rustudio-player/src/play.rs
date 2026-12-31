@@ -3278,7 +3278,7 @@ impl Game {
                 configure_world(w, rustudio_core::collision_groups::shared_from_place(&self.doc));
             }
         }
-        physics.groups = groups;
+        physics.set_groups(groups);
         physics.set_fixed_step(authority.fixed_simulation);
         let mut sides_it = client_sides.into_iter();
         let mut docs_it = client_docs.into_iter();

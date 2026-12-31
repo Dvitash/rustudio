@@ -336,7 +336,7 @@ pub struct Link {
     /// group doesn't collide with there; everything else meets the server's group.
     pub(super) regrouped: HashMap<Ref, (String, rp::InteractionGroups)>,
     /// The collision group table (`version`) the bits in `regrouped` were read from.
-    regrouped_version: u64,
+    pub(super) regrouped_version: u64,
     /// The group of the player's character, for its queries.
     player_groups: rp::InteractionGroups,
     /// The player's character body (the only thing a stand-in touches).
