@@ -317,6 +317,47 @@ fn composition_cycles_and_bad_definitions_are_refused() {
 }
 
 #[test]
+fn focus_loss_and_touch_inputs_become_harness_flags() {
+    let top = "place = \"../place.rbxl\"\n";
+    let phone = "place = \"../place.rbxl\"\ndevice = \"iphone_14\"\n";
+    let file = |top: &str, input: &str| format!("{top}[[input]]\nat = 2\n{input}\n");
+    let files = [
+        ("ok", format!("{phone}[[input]]\nat = 1\nfocus_loss = 0.5\n[[input]]\nat = 2\ntouch = [10, 20]\n\
+            [[input]]\nat = 3\ntouch = [10, 20, 30, 40]\nfinger = 2\nhold = 0.4\ncancel = true\n")),
+        ("no-device", file(top, "touch = [10, 20]")),
+        ("bad-device", file("place = \"../place.rbxl\"\ndevice = \"toaster\"\n", "key = \"A\"")),
+        ("bad-points", file(phone, "touch = [10]")),
+        ("bad-hold", file(phone, "touch = [10, 20]\nhold = 0")),
+        ("bad-loss", file(top, "focus_loss = 0")),
+        ("lone-cancel", file(top, "key = \"A\"\ncancel = true")),
+    ];
+    let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+    let (dir, lib) = temp_lib("focus-touch", &files);
+    let plan = plan::build(&lib.load("ok").unwrap(), &lib.roots, &Overrides::default()).unwrap();
+    let (args, _) = plan.phases[0].command(&dir, &dir).unwrap();
+    for pair in [
+        ["--device", "iphone_14"],
+        ["--focus-loss", "1:0.5"],
+        ["--touch", "1:10,20@2:0.1"],
+        ["--touch", "2:10,20>30,40@3:0.4:cancel"],
+    ] {
+        assert!(args.windows(2).any(|w| w == pair), "{pair:?} not in {args:?}");
+    }
+    for (name, why) in [
+        ("no-device", "needs device"),
+        ("bad-device", "toaster"),
+        ("bad-points", "touch is [x, y]"),
+        ("bad-hold", "hold above 0"),
+        ("bad-loss", "seconds above 0"),
+        ("lone-cancel", "go with touch"),
+    ] {
+        let err = lib.load(name).unwrap_err();
+        assert!(err.contains(why), "{name}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn inputs_are_traced_to_the_game_a_gui_or_nowhere() {
     let lib = fixture_lib();
     let s = lib.load("input/textbox-eats-jump").unwrap();

@@ -40,6 +40,9 @@ pub enum SwipeDirection {
 pub enum TouchEvent {
     Began { id: u32, pos: Pos2 },
     Moved { id: u32, pos: Pos2, delta: Vec2 },
+    /// The finger lifted, or the system took it away: scripts see
+    /// UserInputState.End for both (Roblox's CameraInput asserts it, and would
+    /// keep the finger otherwise), but a cancelled one makes no Tap or Swipe.
     Ended { id: u32, pos: Pos2 },
     Tap { positions: Vec<Pos2> },
     LongPress { positions: Vec<Pos2>, state: GestureState },
@@ -538,6 +541,7 @@ impl MultiTouchTracker {
                 let Some(f) = self.map.remove(&tid.0) else {
                     return out;
                 };
+                let cancelled = phase == egui::TouchPhase::Cancel;
                 out.push(TouchEvent::Ended { id: f.id, pos });
                 if let Some(pinch) = self.pinch.take() {
                     if pinch.active {
@@ -558,7 +562,7 @@ impl MultiTouchTracker {
                         state: GestureState::End,
                     });
                     let secs = (t - f.t0).max(1e-3) as f32;
-                    if translation.length() / secs >= mech::TOUCH_SWIPE_MIN_SPEED {
+                    if !cancelled && translation.length() / secs >= mech::TOUCH_SWIPE_MIN_SPEED {
                         let direction = if translation.x.abs() >= translation.y.abs() {
                             if translation.x >= 0.0 {
                                 SwipeDirection::Right
@@ -580,7 +584,7 @@ impl MultiTouchTracker {
                         positions: vec![pos],
                         state: GestureState::End,
                     });
-                } else if !f.moved && matches!(phase, egui::TouchPhase::End) {
+                } else if !f.moved && !cancelled {
                     out.push(TouchEvent::Tap {
                         positions: vec![pos],
                     });
@@ -827,5 +831,33 @@ mod tests {
         }
         assert!(matches!(events.first(), Some(TouchEvent::Ended { id, .. }) if *id == id1));
         assert!(events.iter().any(|e| matches!(e, TouchEvent::Began { id, pos } if *id == id2 && *pos == pos2(180.0, 320.0))));
+    }
+
+    #[test]
+    fn a_cancelled_finger_ends_without_a_tap_or_swipe() {
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        let tid = egui::TouchId(1);
+        let (from, to) = (pos2(100.0, 200.0), pos2(400.0, 200.0));
+        let still = |last| {
+            let mut mt = MultiTouchTracker::default();
+            mt.feed_with_id(tid, Start, from, 0.0, 7);
+            mt.feed_with_id(tid, last, from, 0.05, 7)
+        };
+        let flick = |last| {
+            let mut mt = MultiTouchTracker::default();
+            mt.feed_with_id(tid, Start, from, 0.0, 7);
+            mt.feed_with_id(tid, Move, to, 0.05, 7);
+            mt.feed_with_id(tid, last, to, 0.06, 7)
+        };
+        assert_eq!(still(End), [
+            TouchEvent::Ended { id: 7, pos: from },
+            TouchEvent::Tap { positions: vec![from] },
+        ]);
+        assert_eq!(still(Cancel), [TouchEvent::Ended { id: 7, pos: from }]);
+        assert!(flick(End).iter().any(|e| matches!(e, TouchEvent::Swipe { .. })));
+        let cancelled = flick(Cancel);
+        assert_eq!(cancelled[0], TouchEvent::Ended { id: 7, pos: to });
+        // (its pan still ends, so nothing waits for it)
+        assert!(matches!(cancelled[1..], [TouchEvent::Pan { state: GestureState::End, .. }]), "{cancelled:?}");
     }
 }

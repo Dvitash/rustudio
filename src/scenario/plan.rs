@@ -53,6 +53,7 @@ pub struct Phase {
     pub clients: u8,
     pub seconds: f64,
     pub window: String,
+    pub device: Option<String>,
     pub render: bool,
     pub profile: bool,
     pub timeout_s: f64,
@@ -144,6 +145,10 @@ impl Phase {
         if self.clients > 1 {
             a.push("--clients".into());
             a.push(self.clients.to_string());
+        }
+        if let Some(d) = &self.device {
+            a.push("--device".into());
+            a.push(d.clone());
         }
         if let Some(r) = self.rtt_ms {
             a.push("--rtt".into());
@@ -438,6 +443,7 @@ fn phase(s: &Scenario, o: &Overrides, last: bool) -> Result<Phase, String> {
         clients,
         seconds,
         window: d.window.clone().unwrap_or_else(|| DEFAULT_WINDOW.into()),
+        device: d.device.clone(),
         render,
         profile: o.profile || d.profile.unwrap_or(false),
         timeout_s,

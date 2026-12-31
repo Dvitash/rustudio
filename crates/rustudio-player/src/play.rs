@@ -13548,6 +13548,58 @@ mod client_start_order_tests {
         }
     }
 
+    /// `--focus-loss` and `--touch …:cancel` on a phone, through the view and
+    /// the client's tick to the game's scripts. A cancelled finger ends as End
+    /// (Roblox's CameraInput asserts it), without the tap.
+    #[test]
+    fn harness_focus_loss_and_cancelled_touch_reach_scripts() {
+        use crate::run_harness::{HarnessAction, HarnessInput};
+
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut game = pad_game(Some("iphone_14"));
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local U = game:GetService("UserInputService")
+            _G.log = {}
+            for _, n in {"InputBegan", "InputEnded", "TouchEnded"} do
+                U[n]:Connect(function(io)
+                    if io.UserInputType == Enum.UserInputType.Touch then table.insert(_G.log, n .. ":" .. io.UserInputState.Name) end
+                end)
+            end
+            for _, n in {"TouchTap", "WindowFocusReleased", "WindowFocused"} do
+                U[n]:Connect(function() table.insert(_G.log, n) end)
+            end
+        "#), None);
+        let ctx = egui::Context::default();
+        let panel = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1914.0, 718.0));
+        let view = game.viewport_rect;
+        let scale = game.device.as_ref().unwrap().k;
+        let mut run = |actions: Vec<(f32, HarnessAction)>| {
+            let mut input = HarnessInput { actions, ..Default::default() };
+            for frame in 0..30 {
+                let now = frame as f32 / 60.0;
+                let mut raw = egui::RawInput { focused: true, screen_rect: Some(panel), time: Some(now.into()), ..Default::default() };
+                input.inject(view, scale, false, Some(now), &mut raw, |_, _| {});
+                ctx.run_ui(raw, |ui| {
+                    let resp = ui.allocate_rect(view, egui::Sense::click_and_drag());
+                    let painter = ui.painter_at(view);
+                    let gui_took = game.draw_view_gui(ui.ctx(), &painter, view, &resp, true);
+                    game.finish_view_gui(ui.ctx(), view, 1.0 / 60.0);
+                    game.game_viewport(ui, view, &resp, gui_took);
+                })
+                .textures_delta
+                .clear();
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            assert!(input.actions.is_empty());
+            pad_log(&mut game)
+        };
+        run(Vec::new());
+        let touch = |s| HarnessAction::parse_touch(s).unwrap();
+        assert_eq!(run(touch("1:422,120@0.1:0.2:cancel")), ["InputBegan:Begin", "InputEnded:End", "TouchEnded:End"]);
+        assert_eq!(run(touch("1:422,120@0.1:0.2")), ["InputBegan:Begin", "InputEnded:End", "TouchEnded:End", "TouchTap"]);
+        assert_eq!(run(HarnessAction::parse_focus_loss("0.1:0.2").unwrap()), ["WindowFocusReleased", "WindowFocused"]);
+    }
+
     /// Opening the Controller Emulator on a phone (measured in Studio):
     /// GamepadEnabled and Gamepad1 at once, PreferredInput still Touch.
     #[test]

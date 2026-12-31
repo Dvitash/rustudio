@@ -59,6 +59,9 @@ pub struct Def {
     pub rtt_ms: Option<f64>,
     /// `WxH` of the view clicks and pictures use; default 1280x720.
     pub window: Option<String>,
+    /// A Device Simulator device id (`iphone_14`) to play on. Input positions
+    /// are then its screen's points; `touch` inputs need a phone or tablet.
+    pub device: Option<String>,
     /// Draw frames (GPU, headless) so captures write pictures; default off:
     /// CPU only, no renderer.
     pub render: Option<bool>,
@@ -120,7 +123,7 @@ pub struct Input {
     /// stick direction (`Thumbstick1Up`). The pad is connected from Play's
     /// start, and `key` inputs drive it too.
     pub pad: Option<String>,
-    /// With `key`, `pad` or `click`: seconds held.
+    /// With `key`, `pad`, `click` or `touch`: seconds held.
     pub hold: Option<f64>,
     /// View pixels `[x, y]`.
     pub click: Option<[f64; 2]>,
@@ -139,6 +142,16 @@ pub struct Input {
     pub right_hold: Option<f64>,
     /// Shift held this many seconds.
     pub shift_hold: Option<f64>,
+    /// The window without focus this many seconds.
+    pub focus_loss: Option<f64>,
+    /// A finger at `[x, y]`, or dragged `[x1, y1, x2, y2]`, down for `hold`
+    /// seconds (default 0.1).
+    pub touch: Option<Vec<f64>>,
+    /// With `touch`: which finger (default 1), to have several down at once.
+    pub finger: Option<u64>,
+    /// With `touch`: the system takes the finger away instead of it lifting
+    /// (it still ends with UserInputState.End, but taps and clicks nothing).
+    pub cancel: Option<bool>,
 }
 
 /// Camera state set on a client at a time.
@@ -408,9 +421,49 @@ impl Input {
         if let Some(h) = self.shift_hold {
             actions.push(vec!["--shift".into(), format!("{at}:{h}")]);
         }
-        if self.hold.is_some() && self.key.is_none() && self.pad.is_none() && self.click.is_none() {
+        if let Some(h) = self.focus_loss {
+            let v = format!("{at}:{h}");
+            if rustudio_player::run_harness::HarnessAction::parse_focus_loss(&v).is_none() {
+                return Err(format!(
+                    "input {}: focus_loss = {h}: seconds above 0, from an at of 0 or later",
+                    self.label()
+                ));
+            }
+            actions.push(vec!["--focus-loss".into(), v]);
+        }
+        if let Some(p) = &self.touch {
+            let path = match p[..] {
+                [x, y] => format!("{x},{y}"),
+                [x1, y1, x2, y2] => format!("{x1},{y1}>{x2},{y2}"),
+                _ => {
+                    return Err(format!(
+                        "input {}: touch is [x, y] or [x1, y1, x2, y2]",
+                        self.label()
+                    ));
+                }
+            };
+            let v = format!(
+                "{}:{path}@{at}:{}{}",
+                self.finger.unwrap_or(1),
+                self.hold.unwrap_or(0.1),
+                if self.cancel == Some(true) { ":cancel" } else { "" }
+            );
+            if rustudio_player::run_harness::HarnessAction::parse_touch(&v).is_none() {
+                return Err(format!(
+                    "input {}: touch needs a hold above 0 and an at of 0 or later",
+                    self.label()
+                ));
+            }
+            actions.push(vec!["--touch".into(), v]);
+        } else if self.finger.is_some() || self.cancel.is_some() {
             return Err(format!(
-                "input {}: hold goes with key, pad or click",
+                "input {}: finger and cancel go with touch",
+                self.label()
+            ));
+        }
+        if self.hold.is_some() && self.key.is_none() && self.pad.is_none() && self.click.is_none() && self.touch.is_none() {
+            return Err(format!(
+                "input {}: hold goes with key, pad, click or touch",
                 self.label()
             ));
         }
@@ -434,7 +487,7 @@ impl Input {
         match actions.len() {
             1 => Ok(actions.pop().unwrap()),
             0 => Err(format!(
-                "input {}: give one of key, pad, click, text, move, wheel, drag, right_drag, right_hold, shift_hold",
+                "input {}: give one of key, pad, click, text, move, wheel, drag, right_drag, right_hold, shift_hold, focus_loss, touch",
                 self.label()
             )),
             _ => Err(format!("input {}: one action per [[input]]", self.label())),
@@ -459,6 +512,9 @@ impl Input {
         }
         if self.click.is_some() || self.drag.is_some() {
             return Some(("MouseButton1", None));
+        }
+        if self.touch.is_some() {
+            return Some(("Touch", None));
         }
         if self.right_drag.is_some() || self.right_hold.is_some() {
             return Some(("MouseButton2", None));
@@ -782,6 +838,7 @@ pub fn merge(base: Def, top: Def) -> Def {
         epoch: top.epoch.or(base.epoch),
         rtt_ms: top.rtt_ms.or(base.rtt_ms),
         window: top.window.or(base.window),
+        device: top.device.or(base.device),
         render: top.render.or(base.render),
         profile: top.profile.or(base.profile),
         timeout: top.timeout.or(base.timeout),
@@ -831,6 +888,13 @@ pub fn validate(name: &str, d: &Def) -> Result<(), String> {
             return e(format!("window = {w:?}: WxH"));
         }
     }
+    let device = match &d.device {
+        Some(id) => match rustudio_core::devices::preset(id) {
+            Some(device) => Some(device),
+            None => return e(format!("device = {id:?}: no such device (rustudio --device lists them)")),
+        },
+        None => None,
+    };
     for s in &d.step {
         side_clients(&s.side, clients)
             .map_err(|m| format!("{name}: step {}: {m}", s.name.as_deref().unwrap_or("?")))?;
@@ -846,6 +910,9 @@ pub fn validate(name: &str, d: &Def) -> Result<(), String> {
     }
     for i in &d.input {
         i.flags().map_err(|m| format!("{name}: {m}"))?;
+        if i.touch.is_some() && !device.as_ref().is_some_and(|d| d.flags().touch && !d.flags().mouse) {
+            return e(format!("input {}: touch needs device = a phone or tablet (\"iphone_14\")", i.label()));
+        }
     }
     for c in &d.camera {
         if c.client == 0 || c.client > clients {

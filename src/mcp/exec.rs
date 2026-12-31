@@ -1294,8 +1294,32 @@ impl Editor {
                 let v: Vec<f32> = m.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
                 let [dx, dy] = v[..] else { return Err(bad("move: [dx, dy]")) };
                 out.push((at, H::MouseMotion(dx, dy)));
+            } else if let Some(p) = st.get("touch").and_then(|c| c.as_array()) {
+                /// Seconds a finger stays down without a hold.
+                const TAP_S: f64 = 0.1;
+                if !self.game.client_touch_mode() {
+                    return Err(bad("touch needs Play on a phone or tablet (ui_action \"device:iphone_14\")"));
+                }
+                let v: Vec<f32> = p.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                let (from, to) = match v[..] {
+                    [x, y] => ((x, y), None),
+                    [x1, y1, x2, y2] => ((x1, y1), Some((x2, y2))),
+                    _ => return Err(bad("touch: [x, y] or [x1, y1, x2, y2]")),
+                };
+                let finger = match st.get("finger") {
+                    Some(f) => f.as_u64().ok_or_else(|| bad("finger: a whole number"))?,
+                    None => 1,
+                };
+                let cancel = st.get("cancel").and_then(|c| c.as_bool()).unwrap_or(false);
+                let touch = H::touch(finger, from, to, at, num(st, "hold").unwrap_or(TAP_S) as f32, cancel)
+                    .ok_or_else(|| bad("touch: hold must be above 0"))?;
+                until = touch.iter().fold(until, |u, (t, _)| u.max(*t));
+                out.extend(touch);
+            } else if let Some(hold) = num(st, "focus_loss") {
+                out.extend(H::focus_loss(at, hold as f32).ok_or_else(|| bad("focus_loss: seconds above 0"))?);
+                until = until.max(at + hold as f32);
             } else {
-                return Err(bad("each step needs key, pad, click, type, wheel or move"));
+                return Err(bad("each step needs key, pad, click, type, wheel, move, touch or focus_loss"));
             }
             until = until.max(at);
         }

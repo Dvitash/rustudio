@@ -189,13 +189,7 @@ impl Harness {
             run: RunHarness {
                 shot_after: None,
                 log_out: None,
-                input: crate::run_harness::HarnessInput {
-                    actions: Vec::new(),
-                    pointer: None,
-                    shift: false,
-                    mods: egui::Modifiers::NONE,
-                    pad: false,
-                },
+                input: Default::default(),
                 started: rustudio_core::sim_clock::now(),
                 held: 0.0,
                 screenshot: None,

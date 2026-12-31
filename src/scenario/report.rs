@@ -59,7 +59,7 @@ pub struct InputDiag {
     pub name: String,
     pub at: f64,
     pub action: String,
-    /// `game`, `gui`, `dropped` or `untracked` (wheel, move, typing).
+    /// `game`, `gui`, `dropped` or `untracked` (wheel, move, typing, focus loss).
     pub outcome: String,
     pub observed_at: Option<f64>,
     pub game_processed: Option<bool>,
@@ -99,7 +99,7 @@ pub fn diagnose_inputs(inputs: &[Input], recs: &[Record]) -> Vec<InputDiag> {
                     gui_at_pointer: None,
                     bound_actions: Vec::new(),
                     states_after: Vec::new(),
-                    explanation: "not followed (only keys, gamepad and mouse buttons are)".into(),
+                    explanation: "not followed (only keys, gamepad, mouse buttons and touches are)".into(),
                 };
             };
             let hit = recs.iter().enumerate().find(|(i, r)| {
@@ -107,7 +107,8 @@ pub fn diagnose_inputs(inputs: &[Input], recs: &[Record]) -> Vec<InputDiag> {
                     && r.s == "client1"
                     && r.k == "input"
                     && r.body.get("phase").and_then(|p| p.as_str()) == Some("began")
-                    && r.body.get("type").and_then(|t| t.as_str()) == Some(ty)
+                    // (on a phone or tablet the left button is a finger)
+                    && r.body.get("type").and_then(|t| t.as_str()).is_some_and(|t| t == ty || (t, ty) == ("Touch", "MouseButton1"))
                     && key.as_deref().is_none_or(|k| r.body.get("key").and_then(|x| x.as_str()) == Some(k))
                     && r.t >= inp.at - INPUT_EARLY
                     && r.t <= inp.at + INPUT_LATE

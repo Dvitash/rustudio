@@ -292,6 +292,8 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        from the start (connect@S / disconnect@S change that); while
                        it is, --key presses drive it too, as the virtual controller's
   --shift S:HOLD       hold Shift from S seconds for HOLD seconds
+  --focus-loss S:HOLD  the window loses focus at S seconds and gets it back HOLD seconds
+                       later (WindowFocusReleased, WindowFocused)
   --clients N          number of simulated clients in Play (1..=8, default 1;
                        also RUSTUDIO_CLIENTS). Target clients with
                        --luau client:2 FILE@S
@@ -307,6 +309,12 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --rhold S:HOLD       hold the right mouse button from S seconds for HOLD seconds
   --ldrag X1,Y1>X2,Y2@S  left-drag in the 3D view between view positions
   --lhold X,Y@S:HOLD   press the left button at X,Y at S seconds, let go HOLD seconds later
+  --touch ID:X1,Y1[>X2,Y2]@S:HOLD[:cancel]  finger ID (a whole number) down at X1,Y1 at
+                       S seconds, dragged to X2,Y2 if given, and lifted HOLD seconds
+                       later. :cancel ends it as the system taking it away:
+                       InputEnded and TouchEnded still fire with
+                       UserInputState.End, as on Roblox, but there is no tap,
+                       swipe or button click. Needs a phone or tablet (--device)
   --click X,Y@S        click the 3D view at X,Y (pixels) S seconds after start
   --ui-click X,Y@S     click anywhere in the window (panels, menus) at window
                        pixels X,Y S seconds after start (hover, press, release)
@@ -1027,6 +1035,22 @@ pub fn run() -> eframe::Result<()> {
                     None => eprintln!("--shift: can't read {v:?} (SECONDS:HOLD)"),
                 }
             }
+            "--focus-loss" => {
+                let v = args.next().unwrap_or_default();
+                let Some(list) = app::HarnessAction::parse_focus_loss(&v) else {
+                    eprintln!("--focus-loss: can't read {v:?} (SECONDS:HOLD, SECONDS at least 0 and HOLD above 0)");
+                    std::process::exit(2);
+                };
+                actions.extend(list);
+            }
+            "--touch" => {
+                let v = args.next().unwrap_or_default();
+                let Some(list) = app::HarnessAction::parse_touch(&v) else {
+                    eprintln!("--touch: can't read {v:?} (ID:X1,Y1[>X2,Y2]@SECONDS:HOLD[:cancel], ID a whole number, SECONDS at least 0 and HOLD above 0)");
+                    std::process::exit(2);
+                };
+                actions.extend(list);
+            }
             "--action" => {
                 let v = args.next().unwrap_or_default();
                 match v.rsplit_once('@').and_then(|(n, at)| Some((at.trim().parse::<f32>().ok()?, n.trim().to_string()))) {
@@ -1476,7 +1500,7 @@ pub fn run() -> eframe::Result<()> {
             playtest_only,
             playtest_seen: false,
             log_out,
-            input: run_harness::HarnessInput { actions, pointer: None, shift: false, mods: egui::Modifiers::NONE, pad: false },
+            input: run_harness::HarnessInput { actions, ..Default::default() },
             started: rustudio_core::sim_clock::now(),
             held: 0.0,
             screenshot,

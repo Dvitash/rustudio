@@ -21,6 +21,11 @@ end)
 game:GetService("UserInputService").InputBegan:Connect(function(input)
 	print("[key] " .. input.KeyCode.Name)
 end)
+for _, name in { "WindowFocusReleased", "WindowFocused" } do
+	game:GetService("UserInputService")[name]:Connect(function()
+		print("[focus] " .. name)
+	end)
+end
 ]]></ProtectedString></Properties></Item></Item></Item>
 </roblox>"#;
 
@@ -165,6 +170,24 @@ fn studio_shortcuts_go_to_the_game_and_do_nothing_else() {
     assert_eq!(result["ended"], "seconds");
     assert_eq!(count(&lines, "[server] started"), 1, "{lines:#?}");
     assert_eq!(count(&lines, "[server] closed"), 0, "{lines:#?}");
+}
+
+#[test]
+fn a_focus_loss_reaches_the_game_once_each_way() {
+    let run = Run::new("focus");
+    let (_, lines) = run.play(&["--seconds", "4", "--focus-loss", "2:0.5"]);
+    let heard: Vec<&str> = lines.iter().filter_map(|l| l.split_once("[focus] ")?.1.split_whitespace().next()).collect();
+    assert_eq!(heard, ["WindowFocusReleased", "WindowFocused"], "{lines:#?}");
+}
+
+#[test]
+fn unreadable_focus_and_touch_flags_are_an_error() {
+    let run = Run::new("bad-input");
+    for (flag, value) in [("--focus-loss", "2:0"), ("--touch", "1:10,20@2"), ("--touch", "1:10,20@2:1:end")] {
+        let (code, err) = run.rustudio(&["place.rbxlx", "--no-render", flag, value]);
+        assert_eq!(code, Some(2), "{flag} {value}: {err}");
+        assert!(err.contains(&format!("{flag}: can't read {value:?}")), "{flag} {value}: {err}");
+    }
 }
 
 #[test]

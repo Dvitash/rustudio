@@ -4876,7 +4876,8 @@ impl Game {
                         let phase_u8 = match phase {
                             egui::TouchPhase::Start => 0u8,
                             egui::TouchPhase::Move => 1u8,
-                            egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                            egui::TouchPhase::End => 2u8,
+                            egui::TouchPhase::Cancel => 3u8,
                         };
                         gui_touches.push((id, phase_u8, pos));
                     }
@@ -7851,10 +7852,12 @@ impl Game {
                     screen,
                 });
                 for e in flush {
+                    use crate::touch::TouchEvent as T;
                     let gpe = match &e {
-                        crate::touch::TouchEvent::Ended { id, .. } => {
+                        T::Ended { id, .. } => {
                             self.touch_gpe.remove(id).unwrap_or(false)
                         }
+                        T::Tap { .. } | T::Swipe { .. } => continue,
                         _ => false,
                     };
                     canceled.push((e, gpe));
@@ -8157,7 +8160,8 @@ impl Game {
                                 let phase_u8 = match phase {
                                     egui::TouchPhase::Start => 0u8,
                                     egui::TouchPhase::Move => 1u8,
-                                    egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                                    egui::TouchPhase::End => 2u8,
+                                    egui::TouchPhase::Cancel => 3u8,
                                 };
                                 gui_touches.push((id, phase_u8, pos));
                             }

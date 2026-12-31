@@ -4126,6 +4126,8 @@ impl Gui {
     /// Real multi-touch input (simultaneous fingers on phones / tablets):
     /// each finger independently hit-tests GUI objects and fires Touch
     /// InputObjects + button/TextBox activation, returning `(touch_id, hit_gui)`.
+    /// `touches`: `(id, state, position)`, the state as in `GuiArg::Touch` or 3
+    /// for a cancelled finger, which scripts see as End, without its click.
     pub fn input_touches(
         &mut self,
         ctx: &egui::Context,
@@ -4220,7 +4222,7 @@ impl Gui {
             let (x, y) = gui_xy(p);
             let input = GuiArg::Touch {
                 id,
-                state: phase,
+                state: phase.min(2),
                 x,
                 y,
             };
@@ -4566,6 +4568,7 @@ impl Gui {
                 }
                 _ => {
                     // Ended / Cancelled
+                    let cancelled = phase == 3;
                     let drag_entry = self.touch_dragging.remove(&id);
                     let was_dragging = drag_entry
                         .is_some_and(|(_, start, moved)| moved || (p - start).length() > 8.0);
@@ -4582,7 +4585,7 @@ impl Gui {
                     }) = scroll_entry
                     {
                         let delta = if vertical { p.y - start.y } else { p.x - start.x };
-                        if delta.abs() >= 24.0 {
+                        if !cancelled && delta.abs() >= 24.0 {
                             super::share().page_scrolls.push((pl, if delta < 0.0 { 1 } else { -1 }, true));
                         }
                     }
@@ -4638,7 +4641,7 @@ impl Gui {
                                     "MouseButton1Up",
                                     vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
                                 ));
-                                if release_on_pressed {
+                                if release_on_pressed && !cancelled {
                                     self.events.push(GuiEvent::Fire(pr, "MouseButton1Click", vec![]));
                                     self.events.push(GuiEvent::Fire(
                                         pr,
@@ -10323,6 +10326,15 @@ mod image_waiter_tests {
             sh.drags.clear();
             sh.touch_dragging = false;
         }
+
+        // A finger the system takes away ends its press without a click.
+        let _ = gui.input_touches(&ctx, view, &[(6, 0, Pos2::new(150.0, 150.0))]);
+        let _ = gui.input_touches(&ctx, view, &[(6, 3, Pos2::new(150.0, 150.0))]);
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "InputEnded", args)
+            if *r == slot && matches!(args[..], [GuiArg::Touch { id: 6, state: 2, .. }]))));
+        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(_, "MouseButton1Click" | "Activated", _))));
+        gui.events.clear();
+        super::share().drags.clear();
 
         // Finger down on the Draggable inventory slot inside ScrollingFrame.
         let r0 = gui.input_touches(&ctx, view, &[(7, 0, Pos2::new(150.0, 150.0))]);

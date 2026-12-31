@@ -94,6 +94,8 @@ pub struct HarnessInput {
     pub mods: egui::Modifiers,
     /// `--pad`: the virtual controller is connected, so keys drive it.
     pub pad: bool,
+    /// `--focus-loss`: the window counts as unfocused, whatever the OS says.
+    pub focus_lost: bool,
 }
 
 /// The process's exit code once a harness run finished (finish_run).
@@ -768,6 +770,11 @@ pub enum HarnessAction {
     UiButton(f32, f32, bool),
     /// Modifiers held from now on (`--ldrag alt+…`).
     Mods(egui::Modifiers),
+    /// The window's focus gone (false) or back (true): `--focus-loss`.
+    Focus(bool),
+    /// A finger on the screen at a view position, as the OS reports one:
+    /// `--touch`.
+    Touch { id: u64, phase: egui::TouchPhase, x: f32, y: f32 },
 }
 
 pub fn parse_harness_key(spec: &str) -> Option<(egui::Key, egui::Modifiers)> {
@@ -1020,6 +1027,64 @@ impl HarnessAction {
         ])
     }
 
+    /// The window's focus lost at `at` and back `hold` seconds later.
+    pub fn focus_loss(at: f32, hold: f32) -> Option<Vec<(f32, HarnessAction)>> {
+        timed(at, hold).then(|| vec![(at, HarnessAction::Focus(false)), (at + hold, HarnessAction::Focus(true))])
+    }
+
+    /// `--focus-loss S:HOLD`.
+    pub fn parse_focus_loss(s: &str) -> Option<Vec<(f32, HarnessAction)>> {
+        let (at, hold) = s.split_once(':')?;
+        Self::focus_loss(at.trim().parse().ok()?, hold.trim().parse().ok()?)
+    }
+
+    /// Finger `id` down at `from` at `at`, moved evenly to `to` if given, and
+    /// `hold` seconds after its start lifted, or cancelled as the system does
+    /// (a notification shade, an app switch).
+    pub fn touch(id: u64, from: (f32, f32), to: Option<(f32, f32)>, at: f32, hold: f32, cancel: bool) -> Option<Vec<(f32, HarnessAction)>> {
+        /// A drag's moves per second, and the most one drag makes.
+        const MOVE_HZ: f32 = 60.0;
+        const MAX_MOVES: f32 = 600.0;
+        let end = to.unwrap_or(from);
+        if !timed(at, hold) || ![from.0, from.1, end.0, end.1].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let finger = |phase, (x, y)| HarnessAction::Touch { id, phase, x, y };
+        let mut v = vec![(at, finger(egui::TouchPhase::Start, from))];
+        if to.is_some() {
+            let moves = (hold * MOVE_HZ).round().clamp(1.0, MAX_MOVES);
+            for k in 1..=moves as u32 {
+                let f = k as f32 / moves;
+                let p = (from.0 + (end.0 - from.0) * f, from.1 + (end.1 - from.1) * f);
+                v.push((at + hold * f, finger(egui::TouchPhase::Move, p)));
+            }
+        }
+        let last = if cancel { egui::TouchPhase::Cancel } else { egui::TouchPhase::End };
+        v.push((at + hold, finger(last, end)));
+        Some(v)
+    }
+
+    /// `--touch ID:X1,Y1[>X2,Y2]@S:HOLD[:cancel]` (view coordinates).
+    pub fn parse_touch(s: &str) -> Option<Vec<(f32, HarnessAction)>> {
+        let (id, rest) = s.split_once(':')?;
+        let (path, when) = rest.split_once('@')?;
+        let xy = |p: &str| -> Option<(f32, f32)> {
+            let (x, y) = p.split_once(',')?;
+            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+        };
+        let (from, to) = match path.split_once('>') {
+            Some((a, b)) => (xy(a)?, Some(xy(b)?)),
+            None => (xy(path)?, None),
+        };
+        let (at, hold) = when.split_once(':')?;
+        let (hold, cancel) = match hold.split_once(':') {
+            Some((hold, end)) if end.trim() == "cancel" => (hold, true),
+            Some(_) => return None,
+            None => (hold, false),
+        };
+        Self::touch(id.trim().parse().ok()?, from, to, at.trim().parse().ok()?, hold.trim().parse().ok()?, cancel)
+    }
+
     /// `--rdrag DX,DY@S` or `--rdrag DX,DY@S:X,Y`: right-drag over the view
     /// (centre, or view position X,Y): pre-hover, press at S, move DX,DY
     /// pixels in 10 steps over 0.5 s, let go at S + 0.6.
@@ -1054,6 +1119,11 @@ impl HarnessAction {
     }
 }
 
+/// A time from the clock's start and a length: S >= 0, HOLD > 0.
+fn timed(at: f32, hold: f32) -> bool {
+    at.is_finite() && at >= 0.0 && hold.is_finite() && hold > 0.0
+}
+
 impl HarnessInput {
     /// Timed harness input, injected like real events.
     /// `view_scale`: window points per view unit (a simulated device's
@@ -1078,6 +1148,7 @@ impl HarnessInput {
             }
         }
         let held_at = self.pointer.unwrap_or(vp.center());
+        let mut just_lost = false;
         let mut i = 0;
         while i < self.actions.len() {
             if self.actions[i].0 > t {
@@ -1085,6 +1156,11 @@ impl HarnessInput {
                 continue;
             }
             if matches!(self.actions[i].1, HarnessAction::Luau(..) | HarnessAction::LuauClient(..)) {
+                i += 1;
+                continue;
+            }
+            // (a focus loss shorter than a frame still lasts one)
+            if just_lost && matches!(self.actions[i].1, HarnessAction::Focus(true)) {
                 i += 1;
                 continue;
             }
@@ -1202,6 +1278,18 @@ impl HarnessInput {
                 HarnessAction::MouseMotion(dx, dy) => {
                     raw.events.push(egui::Event::MouseMoved(egui::vec2(dx, dy)));
                 }
+                HarnessAction::Focus(on) => {
+                    self.focus_lost = !on;
+                    just_lost |= !on;
+                    raw.events.push(egui::Event::WindowFocused(on));
+                }
+                HarnessAction::Touch { id, phase, x, y } => raw.events.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(id),
+                    phase,
+                    pos: vp.min + egui::vec2(x, y) * view_scale,
+                    force: None,
+                }),
                 HarnessAction::UiAction(name) => ui_action(name, raw),
                 HarnessAction::UiPointer(x, y) => {
                     raw.events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
@@ -1217,6 +1305,10 @@ impl HarnessInput {
                     });
                 }
             }
+        }
+        if self.focus_lost {
+            raw.focused = false;
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(false);
         }
         self.update_pointer(raw);
     }
@@ -1321,7 +1413,7 @@ pub fn frame_grid(dt: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_show_core_gui, HarnessAction};
+    use super::{resolve_show_core_gui, HarnessAction, HarnessInput};
 
     #[test]
     fn show_core_gui_defaults_off_in_headless_and_honors_overrides() {
@@ -1356,6 +1448,66 @@ mod tests {
         assert!(matches!(hold[0].1, HarnessAction::PointerCenter));
         assert!(matches!(hold[1].1, HarnessAction::RightButton(None, true)));
         assert!(matches!(hold[2].1, HarnessAction::RightButton(None, false)));
+    }
+
+    /// The input at `now`, as a headless frame hands it over (always focused).
+    fn frame(input: &mut HarnessInput, now: f32) -> egui::RawInput {
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+        let view = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 200.0));
+        input.inject(view, 0.5, false, Some(now), &mut raw, |_, _| {});
+        raw
+    }
+
+    #[test]
+    fn focus_loss_holds_the_window_unfocused_until_it_returns() {
+        let focus = |raw: &egui::RawInput| {
+            let sent: Vec<bool> = raw.events.iter().filter_map(|e| if let egui::Event::WindowFocused(on) = e { Some(*on) } else { None }).collect();
+            assert_eq!(raw.viewports[&egui::ViewportId::ROOT].focused, Some(raw.focused));
+            (raw.focused, sent)
+        };
+        let mut input = HarnessInput { actions: HarnessAction::parse_focus_loss("1:0.5").unwrap(), ..Default::default() };
+        assert_eq!(focus(&frame(&mut input, 0.9)), (true, vec![]));
+        assert_eq!(focus(&frame(&mut input, 1.0)), (false, vec![false]));
+        assert_eq!(focus(&frame(&mut input, 1.2)), (false, vec![]));
+        assert_eq!(focus(&frame(&mut input, 1.5)), (true, vec![true]));
+        assert_eq!(focus(&frame(&mut input, 1.6)), (true, vec![]));
+        // Both times inside one slow frame: still seen as lost for one.
+        input.actions = HarnessAction::parse_focus_loss("2:0.01").unwrap();
+        assert_eq!(focus(&frame(&mut input, 2.1)), (false, vec![false]));
+        assert_eq!(focus(&frame(&mut input, 2.2)), (true, vec![true]));
+
+        for bad in ["", "1", "1:0", "1:-1", "-1:1", "x:1", "1:nan", "inf:1", "1:1:1"] {
+            assert!(HarnessAction::parse_focus_loss(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn touch_sends_a_finger_down_its_moves_and_its_end() {
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        let run = |spec: &str| {
+            let mut input = HarnessInput { actions: HarnessAction::parse_touch(spec).unwrap(), ..Default::default() };
+            let mut sent = Vec::new();
+            for now in [0.5, 1.0, 1.05, 1.1] {
+                sent.extend(frame(&mut input, now).events.into_iter().map(|e| match e {
+                    egui::Event::Touch { id, phase, pos, .. } => (now, id.0, phase, pos.x, pos.y),
+                    e => panic!("{e:?}"),
+                }));
+            }
+            sent
+        };
+        // (view points: the view's corner is at 100,50 and the scale 0.5)
+        assert_eq!(run("3:20,40@1:0.1"), [(1.0, 3, Start, 110.0, 70.0), (1.1, 3, End, 110.0, 70.0)]);
+        assert_eq!(run("3:20,40@1:0.1:cancel"), [(1.0, 3, Start, 110.0, 70.0), (1.1, 3, Cancel, 110.0, 70.0)]);
+        let drag = run("3:20,40>220,40@1:0.1:cancel");
+        assert_eq!(drag[0], (1.0, 3, Start, 110.0, 70.0));
+        assert_eq!(drag[drag.len() - 2..], [(1.1, 3, Move, 210.0, 70.0), (1.1, 3, Cancel, 210.0, 70.0)]);
+        assert!(drag.iter().any(|&(now, _, phase, x, _)| now == 1.05 && phase == Move && x > 110.0 && x < 210.0), "{drag:?}");
+
+        for bad in ["", "20,40@1:1", "a:20,40@1:1", "-1:20,40@1:1", "1:20@1:1", "1:20,40@1", "1:20,40@1:0", "1:20,40@-1:1",
+            "1:20,40>5@1:1", "1:nan,40@1:1", "1:20,40@1:1:end", "1:20,40@1:1:cancel:cancel"] {
+            assert!(HarnessAction::parse_touch(bad).is_none(), "{bad:?}");
+        }
     }
 
     fn harness() -> super::RunHarness {

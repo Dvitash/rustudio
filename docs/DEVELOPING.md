@@ -75,6 +75,15 @@ rustudio place.rbxl --play --from-play --shots 5 --screenshot t.png \
 # Press gamepad buttons (Gamepad1, connected from the start), hold a stick:
 rustudio place.rbxl --headless --play-only --no-ui --from-play --seconds 8 \
   --pad ButtonA@3 --pad ButtonR2@4:0.5 --pad Thumbstick1Up@5:1
+# Fingers on a phone (ID:X,Y or ID:X1,Y1>X2,Y2 @ start:seconds down; several IDs
+# may be down at once), one of them taken away by the system, and the window
+# without focus from 5 s to 6 s (WindowFocusReleased, then WindowFocused).
+# :cancel fires InputEnded and TouchEnded with UserInputState.End, not Cancel, as
+# Roblox does (its CameraInput asserts End and would keep the finger otherwise),
+# but no TouchTap, TouchSwipe, MouseButton1Click or Activated. A finger still down
+# when focus is lost ends the same way:
+rustudio place.rbxl --headless --play-only --no-ui --from-play --seconds 8 --device iphone_14 \
+  --touch 1:400,200@3:0.2 --touch "2:400,200>500,200@4:0.5:cancel" --focus-loss 5:1
 # The Device Simulator on one of Studio's devices (ids in
 # crates/rustudio-core/src/devices.rs), upright; with a device, --click and
 # --ldrag positions are the device screen's points; --action switches it

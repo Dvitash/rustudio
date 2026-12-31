@@ -432,6 +432,22 @@ pub fn run() -> eframe::Result<()> {
                     None => eprintln!("--shift: can't read {v:?} (SECONDS:HOLD)"),
                 }
             }
+            "--focus-loss" => {
+                let v = args.next().unwrap_or_default();
+                let Some(list) = HarnessAction::parse_focus_loss(&v) else {
+                    eprintln!("--focus-loss: can't read {v:?} (SECONDS:HOLD, SECONDS at least 0 and HOLD above 0)");
+                    std::process::exit(2);
+                };
+                actions.extend(list);
+            }
+            "--touch" => {
+                let v = args.next().unwrap_or_default();
+                let Some(list) = HarnessAction::parse_touch(&v) else {
+                    eprintln!("--touch: can't read {v:?} (ID:X1,Y1[>X2,Y2]@SECONDS:HOLD[:cancel], ID a whole number, SECONDS at least 0 and HOLD above 0)");
+                    std::process::exit(2);
+                };
+                actions.extend(list);
+            }
             "--ldrag" => {
                 let v = args.next().unwrap_or_default();
                 match HarnessAction::parse_ldrag(&v) {
@@ -620,7 +636,7 @@ pub fn run() -> eframe::Result<()> {
     let run = RunHarness {
             shot_after,
             log_out,
-            input: HarnessInput { actions, pointer: None, shift: false, mods: egui::Modifiers::NONE, pad: false },
+            input: HarnessInput { actions, ..Default::default() },
             started: rustudio_core::sim_clock::now(),
             held: 0.0,
             screenshot,
