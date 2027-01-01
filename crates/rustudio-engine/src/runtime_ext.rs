@@ -7098,13 +7098,8 @@ pub fn load_glb(lua: &Lua, id: u64, bytes: &[u8]) -> mlua::Result<Ref> {
             Some((d, dom)) if *d == digest => dom.clone(),
             _ => {
                 let dom = std::sync::Arc::new(
-                    rustudio_core::asset_import::import_local_bytes(
-                        &format!("{id}.glb"),
-                        bytes,
-                        None,
-                        rustudio_core::asset_import::TargetKind::Workspace,
-                    )
-                    .map_err(|e| rt_err(format!("Asset {id} (GLB) couldn't be imported: {e}")))?,
+                    rustudio_core::asset_import::import_uploaded_glb(&format!("{id}"), bytes)
+                        .map_err(|e| rt_err(format!("Asset {id} (GLB) couldn't be imported: {e}")))?,
                 );
                 map.insert(id, (digest, dom.clone()));
                 dom
@@ -17018,7 +17013,10 @@ end
             r#"
             local m = game:GetService("InsertService"):LoadAsset({id})
             local mp = m:FindFirstChild("HookShaft", true)
-            print(m.ClassName, mp and mp.ClassName, mp and mp.Parent.Name)
+            print(string.format("%s %s %s size=%.2f,%.2f,%.2f pos=%.2f,%.2f,%.2f",
+                m.ClassName, mp.ClassName, mp.Parent.Name,
+                mp.Size.X, mp.Size.Y, mp.Size.Z,
+                mp.CFrame.Position.X, mp.CFrame.Position.Y, mp.CFrame.Position.Z))
             "#
         );
         let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", src));
@@ -17033,7 +17031,9 @@ end
         std::env::remove_var("RUSTUDIO_ASSET_SOURCES");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(
-            w.output.iter().any(|(_, t)| t.contains("Model MeshPart Hook HookShaft")),
+            w.output
+                .iter()
+                .any(|(_, t)| t.contains("Model MeshPart Hook HookShaft size=0.28,0.56,0.00 pos=-0.14,0.28,0.00")),
             "output: {:?}",
             w.output
         );

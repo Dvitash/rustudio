@@ -209,7 +209,9 @@ fn import_local_bytes_inner(
     match ext.as_str() {
         "rbxm" | "rbxmx" => doc::Document::decode(bytes),
         "fbx" => import_fbx_dom(&stem, bytes, src),
-        "glb" | "gltf" => import_gltf_dom(&stem, bytes, src),
+        "glb" | "gltf" => {
+            import_gltf_dom(&stem, bytes, src, Mat4::from_scale(Vec3::splat(GLTF_STUDS_PER_METER)))
+        }
         "obj" => import_obj_dom(&stem, bytes, src),
         "mesh" => import_roblox_mesh_dom(&stem, bytes),
         "zip" => import_zip_dom(&stem, bytes, target, zip_depth),
@@ -224,7 +226,7 @@ fn import_local_bytes_inner(
             } else if fbx::is_fbx(bytes) {
                 import_fbx_dom(&stem, bytes, src)
             } else if bytes.starts_with(b"glTF") {
-                import_gltf_dom(&stem, bytes, src)
+                import_gltf_dom(&stem, bytes, src, Mat4::from_scale(Vec3::splat(GLTF_STUDS_PER_METER)))
             } else if bytes.starts_with(b"PK\x03\x04") {
                 import_zip_dom(&stem, bytes, target, zip_depth)
             } else if bytes.starts_with(b"version ") {
@@ -861,7 +863,24 @@ pub fn is_glb(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && &bytes[0..4] == b"glTF"
 }
 
-fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<WeakDom, String> {
+/// Imports a `.glb` matching Roblox's Open Cloud / Assets API Model importer:
+/// 1 glTF unit = 1 stud (no 1/0.28 meter conversion) and rotated 180° around Y
+/// baked into mesh vertices with identity MeshPart rotation (`(x, y, z) -> (-x, y, -z)`).
+pub fn import_uploaded_glb(stem: &str, bytes: &[u8]) -> Result<WeakDom, String> {
+    import_gltf_dom(
+        stem,
+        bytes,
+        SiblingSource::default(),
+        Mat4::from_rotation_y(std::f32::consts::PI),
+    )
+}
+
+fn import_gltf_dom(
+    stem: &str,
+    bytes: &[u8],
+    src: SiblingSource<'_>,
+    root_transform: Mat4,
+) -> Result<WeakDom, String> {
     let (json, bin_chunk): (serde_json::Value, Option<&[u8]>) = if bytes.starts_with(b"glTF") {
         parse_glb(bytes)?
     } else {
@@ -1033,7 +1052,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
             }
         }
     }
-    let root_scale = Mat4::from_scale(Vec3::splat(GLTF_STUDS_PER_METER));
+    let root_scale = root_transform;
     let mut node_world: Vec<Option<Mat4>> = vec![None; nodes.len()];
     {
         let mut wstack: Vec<(usize, Mat4)> = scene_roots
@@ -1556,7 +1575,21 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
         }
     }
 
-    let animations = gltf_parse_animations(&json, &nodes, &node_world, &buffers, &buffer_views, &accessors, stem);
+    let root_scale_vec = Vec3::new(
+        root_transform.x_axis.truncate().length(),
+        root_transform.y_axis.truncate().length(),
+        root_transform.z_axis.truncate().length(),
+    );
+    let animations = gltf_parse_animations(
+        &json,
+        &nodes,
+        &node_world,
+        root_scale_vec,
+        &buffers,
+        &buffer_views,
+        &accessors,
+        stem,
+    );
 
     if out_prims.is_empty() && animations.is_empty() {
         return Err("glTF file contains no triangle meshes or animations".into());
@@ -2075,6 +2108,7 @@ fn gltf_parse_animations(
     json: &serde_json::Value,
     nodes: &[serde_json::Value],
     node_world: &[Mat4],
+    root_scale_vec: Vec3,
     buffers: &[Vec<u8>],
     views: &[serde_json::Value],
     accessors: &[serde_json::Value],
@@ -2268,7 +2302,7 @@ fn gltf_parse_animations(
                 .and_then(|pi| node_world.get(pi))
                 .map(|m| Vec3::new(m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length()))
                 .filter(|s| s.x.is_finite() && s.y.is_finite() && s.z.is_finite() && s.min_element() > 1e-6)
-                .unwrap_or(Vec3::splat(GLTF_STUDS_PER_METER));
+                .unwrap_or(root_scale_vec);
             let mut poses = Vec::with_capacity(times.len());
             for &t in &times {
                 let tf = t as f32;
@@ -3649,7 +3683,13 @@ mod tests {
         let mut blend = json;
         blend["materials"][0]["alphaMode"] = "BLEND".into();
         blend["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"][3] = 0.25.into();
-        let blended = import_gltf_dom("Cape", &make_glb(&blend), SiblingSource::default()).unwrap();
+        let blended = import_gltf_dom(
+            "Cape",
+            &make_glb(&blend),
+            SiblingSource::default(),
+            Mat4::from_scale(Vec3::splat(GLTF_STUDS_PER_METER)),
+        )
+        .unwrap();
         let part = blended.descendants().find(|i| i.class == "MeshPart").unwrap();
         assert_eq!(part.properties.get(&"Transparency".into()), Some(&Variant::Float32(0.75)));
     }
@@ -4097,6 +4137,28 @@ mod tests {
         assert_eq!(mp.name, "HookShaft");
         let wrapper = dom.get_by_ref(mp.parent()).expect("MeshPart has a parent");
         assert_eq!((wrapper.class.as_str(), wrapper.name.as_str()), ("Model", "Hook HookShaft"));
+
+        // Uploaded GLB path (InsertService:LoadAsset): 1 glTF unit = 1 stud, rotated 180° around Y.
+        let uploaded = import_uploaded_glb("GrappleHook", &glb).unwrap();
+        let ump = uploaded.descendants().find(|i| i.class == "MeshPart").expect("MeshPart");
+        let Some(Variant::Vector3(sz)) = ump.properties.get(&"Size".into()) else {
+            panic!("missing Size");
+        };
+        assert!(
+            (sz.x - 0.28).abs() < 1e-4 && (sz.y - 0.56).abs() < 1e-4 && (sz.z - 0.001).abs() < 1e-4,
+            "size={sz:?}"
+        );
+        let Some(Variant::CFrame(cf)) = ump.properties.get(&"CFrame".into()) else {
+            panic!("missing CFrame");
+        };
+        assert!(
+            (cf.position.x + 0.14).abs() < 1e-4
+                && (cf.position.y - 0.28).abs() < 1e-4
+                && cf.position.z.abs() < 1e-4,
+            "pos={:?}",
+            cf.position
+        );
+        assert_eq!(cf.orientation, Matrix3::identity());
     }
 
     #[test]
